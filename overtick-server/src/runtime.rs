@@ -13,20 +13,20 @@ use overtick_engine::{
 use overtick_runtime_v8::{ForeignSegment, V8BotWorker, V8SandboxConfig};
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
 use overtick_types::{
-    GlobalIntent, Intent, Pos, ResourceType, RoomName, Store, Structure, StructureData,
-    StructureType, TileTerrain, UserId,
+    GlobalIntent, Intent, Pos, ResourceType, RoomName, RoomStatusKind, Store, Structure,
+    StructureData, StructureType, TileTerrain, UserId,
     constants::{
         CONTROLLER_DOWNGRADE, RAW_MEMORY_MAX_BYTES, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY,
         SPAWN_HITS,
     },
 };
-use simd_json::OwnedValue as Value;
+use simd_json::{OwnedValue as Value, owned::Object as Map};
 use thiserror::Error;
 
 use crate::{
-    diff::{RoomDiffTracker, serialize_room_map2, serialize_room_objects},
+    diff::{RoomDiffTracker, collect_room_users, serialize_room_map2, serialize_room_objects},
     hub::{ClientTx, SubscriptionHub},
-    persistence::{StorageError, WorldStore},
+    persistence::{PersistedUserSegments, StorageError, WorldStore},
 };
 
 #[derive(Debug, Error)]
@@ -61,6 +61,10 @@ pub enum ServerError {
     RoomNotFound,
     #[error("cannot place spawn on wall")]
     SpawnOnWall,
+    #[error("cannot place spawn on occupied tile")]
+    SpawnPositionOccupied,
+    #[error("cannot place spawn in closed room")]
+    RoomClosed,
     #[error("room has no claimable controller")]
     NoClaimableController,
     #[error("world lock poisoned")]
@@ -166,6 +170,9 @@ impl ServerState {
         let mut bots = BTreeMap::new();
         let mut user_js_modules = BTreeMap::new();
         let mut user_memories = BTreeMap::new();
+        let mut user_segments = BTreeMap::new();
+        let mut user_public_segments = BTreeMap::new();
+        let mut user_foreign_requests = BTreeMap::new();
 
         let mut loaded_from_db = false;
         if let Some(ref db) = store {
@@ -179,6 +186,12 @@ impl ServerState {
             for (uid, mem) in db.list_user_memories()? {
                 user_memories.insert(uid, mem);
             }
+            load_persisted_segments(
+                db,
+                &mut user_segments,
+                &mut user_public_segments,
+                &mut user_foreign_requests,
+            )?;
             reload_persisted_bots(db, &wasm_engine, &config, &mut bots, &mut user_js_modules)?;
         }
 
@@ -190,9 +203,9 @@ impl ServerState {
                 bots: Mutex::new(bots),
                 user_js_modules: RwLock::new(user_js_modules),
                 user_memories: RwLock::new(user_memories),
-                user_segments: RwLock::new(BTreeMap::new()),
-                user_public_segments: RwLock::new(BTreeMap::new()),
-                user_foreign_requests: RwLock::new(BTreeMap::new()),
+                user_segments: RwLock::new(user_segments),
+                user_public_segments: RwLock::new(user_public_segments),
+                user_foreign_requests: RwLock::new(user_foreign_requests),
                 tokens: RwLock::new(tokens),
                 hub: Mutex::new(SubscriptionHub::default()),
                 diffs: Mutex::new(RoomDiffTracker::default()),
@@ -329,6 +342,15 @@ impl ServerState {
     }
 
     #[must_use]
+    pub fn room_objects_and_users(&self, room: RoomName) -> Option<(Vec<Value>, Map)> {
+        let world = self.inner.world.read().ok()?;
+        let state = world.rooms.get(&room)?;
+        let objects = serialize_room_objects(state).into_values().collect();
+        let users = collect_room_users(&world, state);
+        Some((objects, users))
+    }
+
+    #[must_use]
     pub fn recent_logs(&self, user: UserId) -> Vec<String> {
         self.inner.recent_logs.lock().ok().and_then(|m| m.get(&user).cloned()).unwrap_or_default()
     }
@@ -368,28 +390,12 @@ impl ServerState {
         pos: Pos,
         spawn_name: &str,
     ) -> Result<(), ServerError> {
-        let trimmed = spawn_name.trim();
-        if trimmed.is_empty() || trimmed.len() > 32 {
-            return Err(ServerError::InvalidSpawnName);
-        }
-        if pos.x() == 0 || pos.y() == 0 || pos.x() >= 49 || pos.y() >= 49 {
-            return Err(ServerError::InvalidSpawnPosition);
-        }
+        let trimmed = validate_spawn_args(pos, spawn_name)?;
         let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
-        let has_owned = world.rooms.values().any(|r| {
-            r.structures
-                .iter()
-                .any(|s| s.owner == Some(user) && s.structure_type() == StructureType::Spawn)
-        });
-        if has_owned {
-            return Err(ServerError::SpawnAlreadyExists);
-        }
+        validate_spawn_world(&world, user, room_name, pos)?;
         let time = world.time;
         let spawn_id = world.alloc_global_id(time);
         let room = world.rooms.get_mut(&room_name).ok_or(ServerError::RoomNotFound)?;
-        if room.terrain.get(pos) == TileTerrain::Wall {
-            return Err(ServerError::SpawnOnWall);
-        }
         let ctrl_idx = room
             .structures
             .iter()
@@ -436,13 +442,25 @@ impl ServerState {
     }
 
     pub fn subscribe_room(&self, client_id: u64, room: RoomName, tx: ClientTx) -> Option<Value> {
-        if let Ok(mut hub) = self.inner.hub.lock() {
-            hub.subscribe_room(client_id, room, tx);
-        }
+        self.subscribe_room_channel(client_id, room, format!("room:{room}"), tx)
+    }
+
+    pub fn subscribe_room_channel(
+        &self,
+        client_id: u64,
+        room: RoomName,
+        channel: String,
+        tx: ClientTx,
+    ) -> Option<Value> {
         let world = self.inner.world.read().ok()?;
-        let state = world.rooms.get(&room)?;
-        let mut diffs = self.inner.diffs.lock().ok()?;
-        Some(diffs.snapshot_for(state, world.time))
+        let frame = {
+            let mut diffs = self.inner.diffs.lock().ok()?;
+            diffs.snapshot_for_world(&world, room)?
+        };
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_room(client_id, room, channel, tx);
+        }
+        Some(frame)
     }
 
     pub fn unsubscribe_room(&self, client_id: u64, room: RoomName) {
@@ -486,8 +504,18 @@ impl ServerState {
     }
 
     pub fn subscribe_map2(&self, client_id: u64, room: RoomName, tx: ClientTx) -> Option<Value> {
+        self.subscribe_map2_channel(client_id, room, format!("roomMap2:{room}"), tx)
+    }
+
+    pub fn subscribe_map2_channel(
+        &self,
+        client_id: u64,
+        room: RoomName,
+        channel: String,
+        tx: ClientTx,
+    ) -> Option<Value> {
         if let Ok(mut hub) = self.inner.hub.lock() {
-            hub.subscribe_map2(client_id, room, tx);
+            hub.subscribe_map2(client_id, room, channel, tx);
         }
         let world = self.inner.world.read().ok()?;
         let state = world.rooms.get(&room)?;
@@ -503,6 +531,12 @@ impl ServerState {
     pub fn subscribe_console(&self, client_id: u64, user: UserId, tx: ClientTx) {
         if let Ok(mut hub) = self.inner.hub.lock() {
             hub.subscribe_console(client_id, user, tx);
+        }
+    }
+
+    pub fn unsubscribe_console(&self, client_id: u64, user: UserId) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_console(client_id, user);
         }
     }
 
@@ -613,10 +647,12 @@ impl ServerState {
         public_ids: BTreeMap<UserId, Vec<u8>>,
         foreign_reqs: BTreeMap<UserId, (String, Option<u8>)>,
     ) {
+        let mut touched_users = BTreeSet::new();
         if !segments.is_empty()
             && let Ok(mut store) = self.inner.user_segments.write()
         {
             for (uid, map) in segments {
+                touched_users.insert(uid);
                 store.entry(uid).or_default().extend(map);
             }
         }
@@ -624,6 +660,7 @@ impl ServerState {
             && let Ok(mut pubs) = self.inner.user_public_segments.write()
         {
             for (uid, ids) in public_ids {
+                touched_users.insert(uid);
                 pubs.insert(uid, ids.into_iter().collect());
             }
         }
@@ -631,12 +668,51 @@ impl ServerState {
             && let Ok(mut reqs) = self.inner.user_foreign_requests.write()
         {
             for (uid, req) in foreign_reqs {
+                touched_users.insert(uid);
                 if req.0.is_empty() {
                     reqs.remove(&uid);
                 } else {
                     reqs.insert(uid, req);
                 }
             }
+        }
+        self.persist_touched_segments(&touched_users);
+    }
+
+    fn persist_touched_segments(&self, touched: &BTreeSet<UserId>) {
+        if touched.is_empty() {
+            return;
+        }
+        let Some(ref db_lock) = self.inner.store else {
+            return;
+        };
+        let Ok(db) = db_lock.lock() else {
+            return;
+        };
+        for &uid in touched {
+            let entry = PersistedUserSegments {
+                segments: self
+                    .inner
+                    .user_segments
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&uid).cloned())
+                    .unwrap_or_default(),
+                public_segments: self
+                    .inner
+                    .user_public_segments
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&uid).cloned())
+                    .unwrap_or_default(),
+                foreign_request: self
+                    .inner
+                    .user_foreign_requests
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&uid).cloned()),
+            };
+            let _ = db.save_user_segments(uid, &entry);
         }
     }
 
@@ -728,17 +804,19 @@ impl ServerState {
         };
         let mut emptied = Vec::new();
         for room_name in observed {
-            let Some(room) = world.rooms.get(&room_name) else {
-                continue;
-            };
-            let delta =
-                self.inner.diffs.lock().ok().and_then(|mut d| d.diff_and_advance(room, time));
+            let delta = self
+                .inner
+                .diffs
+                .lock()
+                .ok()
+                .and_then(|mut d| d.diff_and_advance_world(&world, room_name));
             if let Some(frame) = delta
                 && self.inner.hub.lock().is_ok_and(|mut h| h.publish_room(room_name, &frame))
             {
                 emptied.push(room_name);
             }
         }
+        let _ = time;
         for room_name in observed_map2 {
             if let Some(room) = world.rooms.get(&room_name)
                 && let Ok(mut hub) = self.inner.hub.lock()
@@ -786,6 +864,73 @@ fn clear_user_from_room(room: &mut overtick_types::RoomState, user: UserId) -> b
         }
     }
     changed
+}
+
+fn validate_spawn_args(pos: Pos, spawn_name: &str) -> Result<&str, ServerError> {
+    let trimmed = spawn_name.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err(ServerError::InvalidSpawnName);
+    }
+    if pos.x() == 0 || pos.y() == 0 || pos.x() >= 49 || pos.y() >= 49 {
+        return Err(ServerError::InvalidSpawnPosition);
+    }
+    Ok(trimmed)
+}
+
+fn validate_spawn_world(
+    world: &World,
+    user: UserId,
+    room_name: RoomName,
+    pos: Pos,
+) -> Result<(), ServerError> {
+    let has_owned = world.rooms.values().any(|r| {
+        r.structures
+            .iter()
+            .any(|s| s.owner == Some(user) && s.structure_type() == StructureType::Spawn)
+    });
+    if has_owned {
+        return Err(ServerError::SpawnAlreadyExists);
+    }
+    if world.room_status_of(room_name).status == RoomStatusKind::Closed {
+        return Err(ServerError::RoomClosed);
+    }
+    let room = world.rooms.get(&room_name).ok_or(ServerError::RoomNotFound)?;
+    if room.terrain.get(pos) == TileTerrain::Wall {
+        return Err(ServerError::SpawnOnWall);
+    }
+    if is_spawn_tile_occupied(room, pos) {
+        return Err(ServerError::SpawnPositionOccupied);
+    }
+    Ok(())
+}
+
+fn is_spawn_tile_occupied(room: &overtick_types::RoomState, pos: Pos) -> bool {
+    room.structures.iter().any(|s| s.pos == pos)
+        || room.sources.iter().any(|s| s.pos == pos)
+        || room.minerals.iter().any(|m| m.pos == pos)
+        || room.deposits.iter().any(|d| d.pos == pos)
+        || room.creeps.iter().any(|c| c.pos == pos)
+        || room.power_creeps.iter().any(|p| p.pos == pos)
+}
+
+fn load_persisted_segments(
+    db: &WorldStore,
+    user_segments: &mut BTreeMap<UserId, BTreeMap<u8, String>>,
+    user_public_segments: &mut BTreeMap<UserId, BTreeSet<u8>>,
+    user_foreign_requests: &mut BTreeMap<UserId, (String, Option<u8>)>,
+) -> Result<(), ServerError> {
+    for (uid, segs) in db.list_user_segments()? {
+        if !segs.segments.is_empty() {
+            user_segments.insert(uid, segs.segments);
+        }
+        if !segs.public_segments.is_empty() {
+            user_public_segments.insert(uid, segs.public_segments);
+        }
+        if let Some(req) = segs.foreign_request {
+            user_foreign_requests.insert(uid, req);
+        }
+    }
+    Ok(())
 }
 
 fn reload_persisted_bots(

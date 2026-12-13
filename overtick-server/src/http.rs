@@ -1,3 +1,5 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use axum::{
     Router,
     body::Bytes,
@@ -9,7 +11,7 @@ use axum::{
 use cyper_axum::ws::{Message, WebSocket, WebSocketUpgrade};
 use futures_channel::mpsc;
 use futures_util::{FutureExt as _, StreamExt as _};
-use overtick_types::{Pos, RoomName, StructureData, StructureType, UserId};
+use overtick_types::{Pos, RoomName, RoomStatusKind, StructureData, StructureType, UserId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 
@@ -96,17 +98,15 @@ async fn api_game_time(State(state): State<ServerState>) -> Json<Value> {
 
 async fn api_world_size(State(state): State<ServerState>) -> Json<Value> {
     let world = state.world_clone();
-    let (min_x, max_x, min_y, max_y) =
-        world.rooms.keys().fold((0i32, 0i32, 0i32, 0i32), |(mnx, mxx, mny, mxy), r| {
-            (
-                mnx.min(i32::from(r.wx)),
-                mxx.max(i32::from(r.wx)),
-                mny.min(i32::from(r.wy)),
-                mxy.max(i32::from(r.wy)),
-            )
-        });
-    let width = (max_x - min_x + 1).max(1);
-    let height = (max_y - min_y + 1).max(1);
+    let bounds = world.rooms.keys().fold(None, |acc: Option<(i32, i32, i32, i32)>, r| {
+        let (x, y) = (i32::from(r.wx), i32::from(r.wy));
+        Some(match acc {
+            None => (x, x, y, y),
+            Some((mnx, mxx, mny, mxy)) => (mnx.min(x), mxx.max(x), mny.min(y), mxy.max(y)),
+        })
+    });
+    let (width, height) =
+        bounds.map_or((0, 0), |(mnx, mxx, mny, mxy)| (mxx - mnx + 1, mxy - mny + 1));
     Json(json!({ "ok": 1, "width": width, "height": height }))
 }
 
@@ -115,22 +115,47 @@ struct RoomQuery {
     room: String,
 }
 
+#[derive(Deserialize)]
+struct RoomTerrainQuery {
+    room: String,
+    encoded: Option<String>,
+}
+
 async fn api_room_terrain(
     State(state): State<ServerState>,
-    Query(q): Query<RoomQuery>,
+    Query(q): Query<RoomTerrainQuery>,
 ) -> impl IntoResponse {
     let Ok(name) = q.room.parse::<RoomName>() else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid room" })));
     };
-    match state.room_terrain_encoded(name) {
-        Some(terrain) => (
+    let Some(terrain) = state.room_terrain_encoded(name) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "room not found" })));
+    };
+    let want_encoded =
+        q.encoded.as_deref().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if want_encoded {
+        return (
             StatusCode::OK,
             Json(
                 json!({ "ok": 1, "terrain": [{ "room": q.room, "terrain": terrain, "type": "terrain" }] }),
             ),
-        ),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "room not found" }))),
+        );
     }
+    let decoded = decode_room_terrain(&q.room, &terrain);
+    (StatusCode::OK, Json(json!({ "ok": 1, "terrain": decoded })))
+}
+
+fn decode_room_terrain(room: &str, encoded: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (idx, b) in encoded.bytes().enumerate() {
+        let kind = match b {
+            b'1' | b'3' => "wall",
+            b'2' => "swamp",
+            _ => continue,
+        };
+        out.push(json!({ "room": room, "x": idx % 50, "y": idx / 50, "type": kind }));
+    }
+    out
 }
 
 async fn api_room_objects(
@@ -140,8 +165,10 @@ async fn api_room_objects(
     let Ok(name) = q.room.parse::<RoomName>() else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid room" })));
     };
-    match state.room_objects_json(name) {
-        Some(objects) => (StatusCode::OK, Json(json!({ "ok": 1, "objects": objects }))),
+    match state.room_objects_and_users(name) {
+        Some((objects, users)) => {
+            (StatusCode::OK, Json(json!({ "ok": 1, "objects": objects, "users": users })))
+        }
         None => (StatusCode::NOT_FOUND, Json(json!({ "error": "room not found" }))),
     }
 }
@@ -360,26 +387,60 @@ async fn api_map_stats(
         if let Ok(rname) = rstr.parse::<RoomName>()
             && let Some(room) = world.rooms.get(&rname)
         {
-            let mut info = json!({ "status": "normal" });
-            if let Some(ctrl) = room.controller()
-                && let Some(uid) = ctrl.owner
-            {
-                let level = match ctrl.data {
-                    StructureData::Controller { level, .. } => level,
-                    _ => 0,
-                };
-                let _ = info.insert("own", json!({ "user": format_user_id(uid), "level": level }));
-                if let Some(u) = world.users.get(&uid) {
-                    users_out.insert(
-                        format_user_id(uid),
-                        json!({ "_id": format_user_id(uid), "username": u.username }),
-                    );
-                }
-            }
+            let info = build_map_stat_entry(&world, rname, room, &mut users_out);
             rooms_out.insert(rstr, info);
         }
     }
     Json(json!({ "ok": 1, "rooms": rooms_out, "users": users_out }))
+}
+
+fn build_map_stat_entry(
+    world: &overtick_engine::World,
+    rname: RoomName,
+    room: &overtick_types::RoomState,
+    users_out: &mut Map,
+) -> Value {
+    let status_info = world.room_status_of(rname);
+    let mut info = json!({ "status": status_info.status.screeps_name() });
+    if let Some(end) = status_info.end_time {
+        match status_info.status {
+            RoomStatusKind::Novice => {
+                let _ = info.insert("novice", end);
+            }
+            RoomStatusKind::Respawn => {
+                let _ = info.insert("respawn", end);
+            }
+            _ => {}
+        }
+    }
+    if let Some(ctrl) = room.controller() {
+        attach_map_stat_controller(&mut info, world, ctrl, users_out);
+    }
+    info
+}
+
+fn attach_map_stat_controller(
+    info: &mut Value,
+    world: &overtick_engine::World,
+    ctrl: &overtick_types::Structure,
+    users_out: &mut Map,
+) {
+    let StructureData::Controller { level, ref sign, .. } = ctrl.data else {
+        return;
+    };
+    if let Some(uid) = ctrl.owner {
+        let _ = info.insert("own", json!({ "user": format_user_id(uid), "level": level }));
+        if let Some(u) = world.users.get(&uid) {
+            let key = format_user_id(uid);
+            users_out.insert(key.clone(), json!({ "_id": key, "username": u.username }));
+        }
+    }
+    if let Some(sg) = sign {
+        let _ = info.insert(
+            "sign",
+            json!({ "user": format_user_id(sg.user), "text": sg.text, "time": sg.time }),
+        );
+    }
 }
 
 #[derive(Deserialize)]
@@ -443,16 +504,35 @@ async fn api_world_start_room(
     }
 }
 
-async fn api_get_memory(State(state): State<ServerState>, headers: HeaderMap) -> impl IntoResponse {
+#[derive(Deserialize)]
+struct MemoryQuery {
+    path: Option<String>,
+}
+
+async fn api_get_memory(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(q): Query<MemoryQuery>,
+) -> impl IntoResponse {
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let text = String::from_utf8_lossy(&state.raw_memory(uid)).into_owned();
+    let raw = state.raw_memory(uid);
+    if let Some(path) = q.path.as_deref().filter(|p| !p.is_empty()) {
+        let mut buf = raw;
+        let sub = simd_json::to_owned_value(&mut buf)
+            .ok()
+            .and_then(|v| get_json_path(&v, path).cloned())
+            .map_or_default(|v| v.encode());
+        return (StatusCode::OK, Json(json!({ "ok": 1, "data": sub })));
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
     (StatusCode::OK, Json(json!({ "ok": 1, "data": text })))
 }
 
 #[derive(Deserialize)]
 struct SetMemoryRequest {
+    path: Option<String>,
     value: Value,
 }
 
@@ -464,14 +544,50 @@ async fn api_set_memory(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let encoded = match req.value {
-        Value::String(s) => s,
-        other => other.encode(),
+    let encoded = if let Some(path) = req.path.as_deref().filter(|p| !p.is_empty()) {
+        let mut buf = state.raw_memory(uid);
+        let mut root = simd_json::to_owned_value(&mut buf).unwrap_or_else(|_| Value::object());
+        if !root.is_object() {
+            root = Value::object();
+        }
+        set_json_path(&mut root, path, req.value);
+        root.encode()
+    } else {
+        match req.value {
+            Value::String(s) => s,
+            other => other.encode(),
+        }
     };
     match state.set_raw_memory(uid, encoded.into_bytes()) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
     }
+}
+
+fn get_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = root;
+    for seg in path.split('.').filter(|s| !s.is_empty()) {
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+fn set_json_path(root: &mut Value, path: &str, val: Value) {
+    let segs: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return;
+    }
+    let mut cur = root;
+    for &seg in &segs[..segs.len() - 1] {
+        if !cur.get(seg).is_some_and(Value::is_object) {
+            let _ = cur.insert(seg, Value::object());
+        }
+        let Some(next) = cur.get_mut(seg) else {
+            return;
+        };
+        cur = next;
+    }
+    let _ = cur.insert(segs[segs.len() - 1], val);
 }
 
 #[derive(Deserialize)]
@@ -567,7 +683,7 @@ fn parse_inbound_commands(raw: &str, sockjs: bool) -> Vec<String> {
 }
 
 async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) {
-    if sockjs && socket.send(Message::Text("o".into())).await.is_err() {
+    if sockjs && send_sockjs_handshake(&mut socket).await.is_err() {
         return;
     }
     let client_id = state.alloc_client_id();
@@ -577,31 +693,50 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
     enum WsEvent {
         Outbound(Option<String>),
         Inbound(Option<Result<Message, axum::Error>>),
+        Heartbeat,
     }
 
     loop {
+        let mut hb = Box::pin(compio::time::sleep(Duration::from_secs(25))).fuse();
         let event = futures_util::select_biased! {
             outbound = rx.next().fuse() => WsEvent::Outbound(outbound),
             incoming = socket.recv().fuse() => WsEvent::Inbound(incoming),
+            () = hb => WsEvent::Heartbeat,
         };
-        match event {
+        let keep_open = match event {
             WsEvent::Outbound(Some(outbound)) => {
-                let framed = format_outbound(&outbound, sockjs);
-                if socket.send(Message::Text(framed.into())).await.is_err() {
-                    break;
-                }
+                socket.send(Message::Text(format_outbound(&outbound, sockjs).into())).await.is_ok()
             }
-            WsEvent::Outbound(None) => break,
+            WsEvent::Outbound(None)
+            | WsEvent::Inbound(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => false,
             WsEvent::Inbound(Some(Ok(Message::Text(text)))) => {
                 for cmd in parse_inbound_commands(&text, sockjs) {
                     handle_ws_command(&state, client_id, &mut authed_user, &tx, &cmd);
                 }
+                true
             }
-            WsEvent::Inbound(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => break,
-            WsEvent::Inbound(Some(Ok(_))) => {}
+            WsEvent::Inbound(Some(Ok(_))) => true,
+            WsEvent::Heartbeat => !sockjs || socket.send(Message::Text("h".into())).await.is_ok(),
+        };
+        if !keep_open {
+            break;
         }
     }
     state.disconnect_client(client_id);
+}
+
+async fn send_sockjs_handshake(socket: &mut WebSocket) -> Result<(), axum::Error> {
+    socket.send(Message::Text("o".into())).await?;
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    for frame in [format!("time {now_ms}"), "protocol 14".to_owned(), "package 4.0.0".to_owned()] {
+        socket.send(Message::Text(format_outbound(&frame, true).into())).await?;
+    }
+    Ok(())
+}
+
+fn parse_channel_room(channel_tail: &str) -> Option<RoomName> {
+    let room_part = channel_tail.rsplit('/').next().unwrap_or(channel_tail);
+    room_part.parse::<RoomName>().ok()
 }
 
 fn handle_ws_command(
@@ -612,6 +747,9 @@ fn handle_ws_command(
     cmd: &str,
 ) {
     let trimmed = cmd.trim();
+    if trimmed == "gzip on" || trimmed == "gzip off" {
+        return;
+    }
     if let Some(token) = trimmed.strip_prefix("auth ") {
         if let Some(uid) = state.authenticate(token.trim()) {
             *authed_user = Some(uid);
@@ -626,16 +764,23 @@ fn handle_ws_command(
         return;
     }
     if let Some(channel) = trimmed.strip_prefix("unsubscribe ") {
-        let ch = channel.trim();
-        if let Some(room_str) = ch.strip_prefix("room:")
-            && let Ok(room) = room_str.parse::<RoomName>()
-        {
-            state.unsubscribe_room(client_id, room);
-        } else if let Some(room_str) = ch.strip_prefix("roomMap2:")
-            && let Ok(room) = room_str.parse::<RoomName>()
-        {
-            state.unsubscribe_map2(client_id, room);
-        }
+        handle_unsubscribe(state, client_id, *authed_user, channel.trim());
+    }
+}
+
+fn handle_unsubscribe(state: &ServerState, client_id: u64, authed_user: Option<UserId>, ch: &str) {
+    if let Some(room_str) = ch.strip_prefix("room:")
+        && let Some(room) = parse_channel_room(room_str)
+    {
+        state.unsubscribe_room(client_id, room);
+    } else if let Some(room_str) = ch.strip_prefix("roomMap2:")
+        && let Some(room) = parse_channel_room(room_str)
+    {
+        state.unsubscribe_map2(client_id, room);
+    } else if ch.ends_with("/console")
+        && let Some(uid) = authed_user
+    {
+        state.unsubscribe_console(client_id, uid);
     }
 }
 
@@ -647,15 +792,17 @@ fn handle_subscribe(
     channel: &str,
 ) {
     if let Some(room_str) = channel.strip_prefix("room:")
-        && let Ok(room) = room_str.parse::<RoomName>()
-        && let Some(snapshot) = state.subscribe_room(client_id, room, tx.clone())
+        && let Some(room) = parse_channel_room(room_str)
+        && let Some(snapshot) =
+            state.subscribe_room_channel(client_id, room, channel.to_owned(), tx.clone())
     {
         let _ = tx.unbounded_send(json!([channel, snapshot]).encode());
         return;
     }
     if let Some(room_str) = channel.strip_prefix("roomMap2:")
-        && let Ok(room) = room_str.parse::<RoomName>()
-        && let Some(map2) = state.subscribe_map2(client_id, room, tx.clone())
+        && let Some(room) = parse_channel_room(room_str)
+        && let Some(map2) =
+            state.subscribe_map2_channel(client_id, room, channel.to_owned(), tx.clone())
     {
         let _ = tx.unbounded_send(json!([channel, map2]).encode());
         return;

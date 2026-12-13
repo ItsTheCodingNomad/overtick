@@ -6,8 +6,8 @@ use std::{
 
 use overtick_engine::World;
 use overtick_types::{
-    Flag, MarketOrder, MarketTransaction, ObjId, PowerCreepAccount, RoomName, RoomState, UserId,
-    UserState,
+    Flag, MarketOrder, MarketTransaction, ObjId, PowerCreepAccount, RoomName, RoomState,
+    RoomStatusInfo, UserId, UserState,
 };
 use redb::{Database, Key, ReadableDatabase, ReadableTable, TableDefinition, Value as RedbValue};
 use serde::{Deserialize, Serialize};
@@ -18,11 +18,22 @@ const ROOMS_TABLE: TableDefinition<'_, i32, &[u8]> = TableDefinition::new("world
 const WASM_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_wasm");
 const JS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_js");
 const MEMORY_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_memory");
+const SEGMENTS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_segments");
 const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_tokens");
 
 const META_KEY: &str = "latest";
 
 pub type JsModuleBundle = BTreeMap<String, String>;
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct PersistedUserSegments {
+    #[serde(default)]
+    pub segments: BTreeMap<u8, String>,
+    #[serde(default)]
+    pub public_segments: BTreeSet<u8>,
+    #[serde(default)]
+    pub foreign_request: Option<(String, Option<u8>)>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct WorldMeta {
@@ -38,6 +49,10 @@ struct WorldMeta {
     flags: Vec<Flag>,
     #[serde(default)]
     terminal_nodes_enabled: bool,
+    #[serde(default)]
+    room_status: BTreeMap<RoomName, RoomStatusInfo>,
+    #[serde(default)]
+    season12_scores: BTreeMap<UserId, u64>,
 }
 
 const fn pack_room_key(name: RoomName) -> i32 {
@@ -84,6 +99,7 @@ impl WorldStore {
             let _ = tx.open_table(WASM_TABLE)?;
             let _ = tx.open_table(JS_TABLE)?;
             let _ = tx.open_table(MEMORY_TABLE)?;
+            let _ = tx.open_table(SEGMENTS_TABLE)?;
             let _ = tx.open_table(TOKEN_TABLE)?;
         }
         tx.commit()?;
@@ -107,6 +123,8 @@ impl WorldStore {
             power_creeps: world.power_creeps.clone(),
             flags: world.flags.values().cloned().collect(),
             terminal_nodes_enabled: world.terminal_nodes_enabled,
+            room_status: world.room_status.clone(),
+            season12_scores: world.season12_scores.clone(),
         };
         let meta_bytes = postcard::to_allocvec(&meta)?;
 
@@ -154,6 +172,8 @@ impl WorldStore {
         world.transactions = meta.transactions;
         world.power_creeps = meta.power_creeps;
         world.flags = meta.flags.into_iter().map(|f| ((f.owner, f.name.clone()), f)).collect();
+        world.room_status = meta.room_status;
+        world.season12_scores = meta.season12_scores;
         if meta.terminal_nodes_enabled {
             world.enable_terminal_nodes();
         } else {
@@ -229,14 +249,20 @@ impl WorldStore {
         self.scan_entries(WASM_TABLE, |k, v| (UserId(k), v.to_vec()))
     }
 
-    pub fn list_user_js(&self) -> Result<Vec<(UserId, JsModuleBundle)>, StorageError> {
-        let raw = self.scan_entries(JS_TABLE, |k, v| (UserId(k), v.to_vec()))?;
+    fn scan_decoded<T: serde::de::DeserializeOwned>(
+        &self,
+        def: TableDefinition<'_, u64, &[u8]>,
+    ) -> Result<Vec<(UserId, T)>, StorageError> {
+        let raw = self.scan_entries(def, |k, v| (UserId(k), v.to_vec()))?;
         let mut out = Vec::with_capacity(raw.len());
         for (uid, bytes) in raw {
-            let mods = postcard::from_bytes::<BTreeMap<String, String>>(&bytes)?;
-            out.push((uid, mods));
+            out.push((uid, postcard::from_bytes::<T>(&bytes)?));
         }
         Ok(out)
+    }
+
+    pub fn list_user_js(&self) -> Result<Vec<(UserId, JsModuleBundle)>, StorageError> {
+        self.scan_decoded(JS_TABLE)
     }
 
     pub fn save_user_memory(&self, user: UserId, bytes: &[u8]) -> Result<(), StorageError> {
@@ -245,6 +271,19 @@ impl WorldStore {
 
     pub fn list_user_memories(&self) -> Result<Vec<(UserId, Vec<u8>)>, StorageError> {
         self.scan_entries(MEMORY_TABLE, |k, v| (UserId(k), v.to_vec()))
+    }
+
+    pub fn save_user_segments(
+        &self,
+        user: UserId,
+        segs: &PersistedUserSegments,
+    ) -> Result<(), StorageError> {
+        let bytes = postcard::to_allocvec(segs)?;
+        self.put_entry(SEGMENTS_TABLE, user.0, bytes.as_slice())
+    }
+
+    pub fn list_user_segments(&self) -> Result<Vec<(UserId, PersistedUserSegments)>, StorageError> {
+        self.scan_decoded(SEGMENTS_TABLE)
     }
 
     pub fn save_token(&self, token: &str, user: UserId) -> Result<(), StorageError> {

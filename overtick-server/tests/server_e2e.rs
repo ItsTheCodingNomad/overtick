@@ -245,14 +245,33 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
     state.unsubscribe_room(client_id, r1);
     assert_eq!(state.tracked_diff_rooms(), 0);
 
-    // 6. Query room terrain & objects via HTTP
+    // 6. Query room terrain (both encoded=1 and decoded) & objects+users via HTTP
     let (st, terr) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/game/room-terrain?room=W0N0&encoded=1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(terr["terrain"][0]["terrain"].as_str().unwrap().len(), 2500);
+
+    let (st, terr_dec) = http_call(
         app.clone(),
         Request::builder().uri("/api/game/room-terrain?room=W0N0").body(Body::empty()).unwrap(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(terr["terrain"][0]["terrain"].as_str().unwrap().len(), 2500);
+    assert!(terr_dec["terrain"].is_array());
+
+    let (st, objs_resp) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/game/room-objects?room=W0N0").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(objs_resp["users"]["u10"]["username"], "alice");
 
     // 7. Register a second player `bob` and upload a legacy JS bot via official JSON `{ modules }`
     let (st, bob_auth) = http_call(
@@ -599,4 +618,175 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
         state.recent_logs(uid)
     );
     assert!(state.recent_logs(uid).iter().any(|l| l == "s12:0:normal"));
+}
+
+#[compio::test]
+async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persistence() {
+    use overtick_types::{RoomStatusInfo, RoomStatusKind};
+
+    let tmp_db: PathBuf =
+        std::env::temp_dir().join(format!("overtick-server-parity-{}.redb", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_db);
+
+    let r_open: RoomName = "E5N5".parse().unwrap();
+    let r_closed: RoomName = "E6N6".parse().unwrap();
+    let mut world = World::new(100);
+    let mut open_room = RoomState::empty(r_open, Terrain::plain());
+    open_room.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(20, 20).unwrap(),
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 0,
+            progress: 0,
+            downgrade_time: None,
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+    world.insert_room(open_room);
+    world.insert_room(RoomState::empty(r_closed, Terrain::plain()));
+    world
+        .room_status
+        .insert(r_closed, RoomStatusInfo { status: RoomStatusKind::Closed, end_time: None });
+    world
+        .room_status
+        .insert(r_open, RoomStatusInfo { status: RoomStatusKind::Novice, end_time: Some(50_000) });
+
+    let store = WorldStore::open(&tmp_db).unwrap();
+    let state = ServerState::new(world, Some(store), ServerConfig::default()).unwrap();
+    let app = build_router(state.clone());
+
+    // 1. world-size bounding box excludes phantom (0, 0)
+    let (st, sz) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/game/world-size").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sz["width"], 2);
+    assert_eq!(sz["height"], 2);
+
+    // 2. map-stats reports real novice/closed statuses
+    let (st, ms) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/map-stats")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "rooms": ["E5N5", "E6N6"] }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ms["rooms"]["E5N5"]["status"], "novice");
+    assert_eq!(ms["rooms"]["E5N5"]["novice"], 50_000);
+    assert_eq!(ms["rooms"]["E6N6"]["status"], "closed");
+
+    // 3. place-spawn rejects closed room and occupied tile (controller at 20,20)
+    let (uid, token) = state.register_or_signin("tester").unwrap();
+    let (st_closed, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/place-spawn")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "room": "E6N6", "name": "Bad1", "x": 25, "y": 25 }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_closed, StatusCode::BAD_REQUEST);
+
+    let (st_occ, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/place-spawn")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "room": "E5N5", "name": "Bad2", "x": 20, "y": 20 }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_occ, StatusCode::BAD_REQUEST);
+
+    // 4. Memory path POST & GET
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/memory")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "path": "nested.count", "value": 99 }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, sub) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/memory?path=nested.count")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sub["data"], "99");
+
+    // 5. Shard-prefixed room subscription echoes exact channel name
+    let cid = state.alloc_client_id();
+    let (tx, mut rx) = mpsc::unbounded();
+    let _ = state.subscribe_room_channel(cid, r_open, "room:shard0/E5N5".to_owned(), tx).unwrap();
+    state.place_spawn(uid, r_open, Pos::new(25, 25).unwrap(), "Home").unwrap();
+    state.step_once();
+    let frame_str = rx.try_recv().unwrap();
+    assert!(frame_str.contains("room:shard0/E5N5"));
+
+    // 6. Persistence round-trip of room_status, season12_scores, and user segments
+    let mut seg_mods = std::collections::BTreeMap::new();
+    seg_mods.insert(
+        "main".to_owned(),
+        "module.exports.loop = function() { RawMemory.setActiveSegments([3]); RawMemory.setPublicSegments([3]); RawMemory.segments[3] = 'persisted-seg'; };".to_owned(),
+    );
+    state.upload_user_js(uid, &seg_mods).unwrap();
+    state.step_once();
+    let mut w = state.world_clone();
+    w.season12_scores.insert(uid, 777);
+    state.sync_world_snapshot(w);
+    state.flush_snapshot().unwrap();
+    drop(app);
+    drop(state);
+
+    let reopened = WorldStore::open(&tmp_db).unwrap();
+    let recovered =
+        ServerState::new(World::new(0), Some(reopened), ServerConfig::default()).unwrap();
+    let rw = recovered.world_clone();
+    assert_eq!(rw.room_status_of(r_closed).status, RoomStatusKind::Closed);
+    assert_eq!(rw.room_status_of(r_open).status, RoomStatusKind::Novice);
+    assert_eq!(rw.season12_scores.get(&uid), Some(&777));
+
+    // Second user can read `tester`'s persisted public segment 3 after restart!
+    let (reader, _) = recovered.register_or_signin("reader").unwrap();
+    let mut r_mods = std::collections::BTreeMap::new();
+    r_mods.insert(
+        "main".to_owned(),
+        "module.exports.loop = function() { RawMemory.setActiveForeignSegment('tester', 3); if (RawMemory.foreignSegment) console.log('got:' + RawMemory.foreignSegment.data); };".to_owned(),
+    );
+    recovered.upload_user_js(reader, &r_mods).unwrap();
+    recovered.step_once();
+    recovered.step_once();
+    assert!(recovered.recent_logs(reader).iter().any(|l| l == "got:persisted-seg"));
+
+    let _ = std::fs::remove_file(&tmp_db);
 }
