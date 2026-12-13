@@ -7,6 +7,7 @@ pub(crate) mod intents;
 pub(crate) mod labs;
 pub(crate) mod logistics;
 pub(crate) mod movement;
+pub(crate) mod npc;
 pub(crate) mod room_intents;
 pub(crate) mod spawn;
 pub(crate) mod structures;
@@ -49,6 +50,7 @@ use crate::{
         labs::{exec_lab_boost_creep, exec_lab_run_reaction, exec_lab_unboost_creep},
         logistics::{exec_pickup, exec_transfer, exec_withdraw},
         movement::{FatigueLedger, MovementPlanner, execute_creep_move},
+        npc::{run_npc_pretick, tick_keeper_lairs},
         room_intents::{
             exec_create_construction_site, exec_destroy_structure, exec_remove_construction_site,
         },
@@ -246,6 +248,7 @@ pub fn process_room(
 
     let (codes, mut table) = collect_intents(room, time, intents);
     pretick_nukes(room, time, &mut table);
+    run_npc_pretick(room, &mut table);
 
     let mut outbox = Outbox::default();
     sync_spawn_and_extension_active(room);
@@ -276,6 +279,7 @@ pub fn process_room(
     tick_structures_decay(room, &mut exec.id_gen, time);
     tick_controller(room, &exec.ctrl_state, time);
     tick_tombstones(room, &mut exec.id_gen, time);
+    tick_keeper_lairs(room, &mut exec.id_gen, time);
     tick_nukes(room, time);
 
     collect_gcl_gains(room, &mut outbox);

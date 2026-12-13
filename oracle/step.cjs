@@ -24,7 +24,12 @@ const powerSpawnIntents = require(path.join(engineSrc, 'processor/intents/power-
 const nukerLaunch = require(path.join(engineSrc, 'processor/intents/nukers/launch-nuke'));
 const factoryProduce = require(path.join(engineSrc, 'processor/intents/factories/produce'));
 const nukePretick = require(path.join(engineSrc, 'processor/intents/nukes/pretick'));
+const keeperPretick = require(path.join(engineSrc, 'processor/intents/creeps/keepers/pretick'));
+const invaderPretick = require(path.join(engineSrc, 'processor/intents/creeps/invaders/pretick'));
+const fakeRuntime = require(path.join(engineSrc, 'processor/common/fake-runtime'));
 const calcSpawns = require(path.join(engineSrc, 'processor/intents/_calc_spawns'));
+
+driver.pathFinder.make({ RoomPosition: fakeRuntime.RoomPosition });
 
 const tickHandlers = {
   energy: require(path.join(engineSrc, 'processor/intents/energy/tick')),
@@ -42,6 +47,7 @@ const tickHandlers = {
   extension: require(path.join(engineSrc, 'processor/intents/extensions/tick')),
   controller: require(path.join(engineSrc, 'processor/intents/controllers/tick')),
   factory: require(path.join(engineSrc, 'processor/intents/factories/tick')),
+  keeperLair: require(path.join(engineSrc, 'processor/intents/keeper-lairs/tick')),
   nuke: require(path.join(engineSrc, 'processor/intents/nukes/tick')),
 };
 
@@ -335,6 +341,21 @@ function stepTick(state, tickIntents) {
   for (const obj of Object.values(roomObjects)) {
     if (obj && obj.type === 'nuke') {
       nukePretick(obj, usersIntentWrap, scope);
+    }
+  }
+
+  for (const obj of Object.values(roomObjects)) {
+    if (!obj || obj.type !== 'creep' || obj.spawning) continue;
+    let npcIntents = null;
+    if (obj.user === '3') {
+      npcIntents = keeperPretick(obj, scope);
+    } else if (obj.user === '2') {
+      npcIntents = invaderPretick(obj, scope);
+    }
+    if (npcIntents && Object.keys(npcIntents).length > 0) {
+      const existing = byUser.get(obj.user) || { recorded: {} };
+      Object.assign(existing.recorded, npcIntents);
+      byUser.set(obj.user, existing);
     }
   }
 

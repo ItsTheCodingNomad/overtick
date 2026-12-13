@@ -28,7 +28,13 @@ const U1: UserId = UserId(10);
 const U2: UserId = UserId(20);
 
 fn uid_str(u: UserId) -> String {
-    format!("u{}", u.0)
+    if u == UserId::INVADER {
+        "2".to_owned()
+    } else if u == UserId::SOURCE_KEEPER {
+        "3".to_owned()
+    } else {
+        format!("u{}", u.0)
+    }
 }
 
 fn oracle_script() -> PathBuf {
@@ -213,6 +219,9 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 obj["storeCapacity"] = json!(FACTORY_CAPACITY);
                 obj["level"] = json!(level);
                 obj["cooldownTime"] = json!(cooldown_time);
+            }
+            StructureData::KeeperLair { next_spawn_time: Some(t) } => {
+                obj["nextSpawnTime"] = json!(t);
             }
             StructureData::Rampart { is_public, next_decay_time } => {
                 obj["isPublic"] = json!(is_public);
@@ -854,6 +863,9 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                     }
                     v["nonEnergy"] = Value::Object(non_energy);
                 }
+                StructureData::KeeperLair { next_spawn_time } => {
+                    v["nextSpawnTime"] = json!(next_spawn_time);
+                }
                 StructureData::Controller {
                     level,
                     progress,
@@ -905,6 +917,7 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                     | "powerSpawn"
                     | "nuker"
                     | "factory"
+                    | "keeperLair"
             )
         })
         .map(|o| {
@@ -982,6 +995,9 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                         }
                     }
                     v["nonEnergy"] = Value::Object(non_energy);
+                }
+                "keeperLair" => {
+                    v["nextSpawnTime"] = o.get("nextSpawnTime").cloned().unwrap_or(Value::Null);
                 }
                 "controller" => {
                     v["level"] = o["level"].clone();
@@ -3320,4 +3336,144 @@ fn diff_randomized_multi_tick_fuzzing() {
 
         assert_parity(&room, 100, &all_ticks);
     }
+}
+
+#[test]
+fn diff_keeper_lair_and_source_keeper_ai() {
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    room.sources.push(Source {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(20, 20).unwrap(),
+        energy: 4000,
+        energy_capacity: 4000,
+        next_regeneration_time: None,
+    });
+    // Lair with next_spawn_time = 102 -> spawns exact 50-part Source Keeper at tick 101!
+    room.structures.push(Structure {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(21, 20).unwrap(),
+        owner: Some(UserId::SOURCE_KEEPER),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::KeeperLair { next_spawn_time: Some(102) },
+    });
+    // Second lair with no keeper and no timer -> schedules next_spawn_time = 100 + 300 = 400 on tick 100!
+    room.structures.push(Structure {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(35, 35).unwrap(),
+        owner: Some(UserId::SOURCE_KEEPER),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::KeeperLair { next_spawn_time: None },
+    });
+    // Two player creeps next to the spawned keeper at (21, 20):
+    // range 1 + range 1 -> massDamage = 10 + 10 = 20 > 13 -> keeper uses melee (lowest hits) + rangedMassAttack!
+    let mut p1 = Creep::new(
+        ObjId::from_u64(10),
+        "p1",
+        U1,
+        Pos::new(22, 20).unwrap(),
+        &[BodyPartType::Tough, BodyPartType::Tough, BodyPartType::Move, BodyPartType::Move],
+    );
+    p1.hits = 350;
+    p1.age_time = Some(1000);
+    let mut p2 = Creep::new(
+        ObjId::from_u64(11),
+        "p2",
+        U1,
+        Pos::new(21, 21).unwrap(),
+        &[BodyPartType::Tough, BodyPartType::Tough, BodyPartType::Move, BodyPartType::Move],
+    );
+    p2.hits = 400;
+    p2.age_time = Some(1000);
+    room.creeps.push(p1);
+    room.creeps.push(p2);
+
+    // Tick 100: lair 3 schedules timer (+300); tick 101: lair 2 spawns exact 50-part Keeper!
+    assert_parity(&room, 100, &[vec![], vec![]]);
+
+    // Also verify Source Keeper combat AI (known ID so EventLog objectId matches exact ID):
+    let mut combat_room = room;
+    let mut parts = Vec::with_capacity(50);
+    parts.extend(std::iter::repeat_n(BodyPartType::Tough, 17));
+    parts.extend(std::iter::repeat_n(BodyPartType::Move, 13));
+    for _ in 0..10 {
+        parts.push(BodyPartType::Attack);
+        parts.push(BodyPartType::RangedAttack);
+    }
+    let mut keeper = Creep::new(
+        ObjId::from_u64(50),
+        format!("Keeper{}", ObjId::from_u64(2)),
+        UserId::SOURCE_KEEPER,
+        Pos::new(21, 20).unwrap(),
+        &parts,
+    );
+    keeper.age_time = Some(1500);
+    combat_room.creeps.push(keeper);
+    assert_parity(&combat_room, 100, &[vec![]]);
+}
+
+#[test]
+fn diff_invader_attacker_and_healer_ai() {
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    room.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 3,
+            progress: 0,
+            downgrade_time: Some(20_100),
+            safe_mode: None,
+            safe_mode_available: 1,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+
+    // Injured melee+ranged Invader adjacent to player target + Invader Healer adjacent to Invader.
+    let mut inv_atk = Creep::new(
+        ObjId::from_u64(10),
+        "invAtk",
+        UserId::INVADER,
+        Pos::new(25, 25).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::RangedAttack, BodyPartType::Move, BodyPartType::Move],
+    );
+    inv_atk.hits = 350;
+    inv_atk.age_time = Some(1000);
+
+    let mut inv_heal = Creep::new(
+        ObjId::from_u64(11),
+        "invHeal",
+        UserId::INVADER,
+        Pos::new(24, 25).unwrap(),
+        &[BodyPartType::Heal, BodyPartType::Move],
+    );
+    inv_heal.age_time = Some(1000);
+
+    let mut player_creep = Creep::new(
+        ObjId::from_u64(20),
+        "def",
+        U1,
+        Pos::new(26, 25).unwrap(),
+        &[BodyPartType::Tough, BodyPartType::Tough, BodyPartType::Move],
+    );
+    player_creep.age_time = Some(1000);
+
+    room.creeps.push(inv_atk);
+    room.creeps.push(inv_heal);
+    room.creeps.push(player_creep);
+
+    // 2 ticks: Invader attacker hits + shoots player creep; Invader healer heals injured attacker!
+    assert_parity(&room, 100, &[vec![], vec![]]);
 }

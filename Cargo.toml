@@ -6,6 +6,7 @@ members = [
   "overtick-engine",
   "overtick-sdk",
   "overtick-runtime-wasm",
+  "overtick",
 ]
 exclude = ["oracle", ".scratch", "overtick-runtime-wasm/fixtures/colony-bot"]
 
@@ -20,6 +21,7 @@ overtick-types = { path = "overtick-types" }
 overtick-pathfinder = { path = "overtick-pathfinder" }
 overtick-engine = { path = "overtick-engine" }
 overtick-sdk = { path = "overtick-sdk" }
+overtick-runtime-wasm = { path = "overtick-runtime-wasm" }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 rayon = "1.10"
 rustc-hash = "2.1"

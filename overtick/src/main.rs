@@ -1,0 +1,162 @@
+#![forbid(unsafe_code)]
+
+mod bot;
+mod scenario;
+
+use std::{env, fs, path::PathBuf, process::ExitCode, time::Instant};
+
+use overtick_engine::SimRunner;
+use overtick_runtime_wasm::{SandboxConfig, WasmEngine};
+use overtick_sdk::NativeBotAdapter;
+use overtick_types::{StructureData, UserId};
+
+use crate::{bot::MultiRoomBot, scenario::build_colony_world};
+
+struct SimArgs {
+    ticks: u32,
+    rooms: usize,
+    wasm_path: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("sim") => run_sim_command(&args[1..]),
+        Some("bench") => run_bench_command(&args[1..]),
+        Some("--help" | "-h") | None => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("unknown subcommand `{other}`");
+            print_usage();
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "overtick — deterministic Rust Screeps simulator & server\n\n\
+         USAGE:\n\
+         \tovertick sim   [--ticks N] [--rooms N] [--wasm PATH]\n\
+         \tovertick bench [--ticks N] [--rooms N]"
+    );
+}
+
+fn parse_sim_args(
+    raw: &[String],
+    default_ticks: u32,
+    default_rooms: usize,
+) -> Result<SimArgs, String> {
+    let mut cfg = SimArgs { ticks: default_ticks, rooms: default_rooms, wasm_path: None };
+    let mut i = 0;
+    while i < raw.len() {
+        let flag = raw[i].as_str();
+        let val = raw.get(i + 1).ok_or_else(|| format!("missing value for `{flag}`"))?;
+        match flag {
+            "--ticks" => {
+                cfg.ticks = val.parse().map_err(|_| format!("invalid --ticks `{val}`"))?;
+            }
+            "--rooms" => {
+                cfg.rooms = val.parse().map_err(|_| format!("invalid --rooms `{val}`"))?;
+            }
+            "--wasm" => cfg.wasm_path = Some(PathBuf::from(val)),
+            _ => return Err(format!("unknown flag `{flag}`")),
+        }
+        i += 2;
+    }
+    Ok(cfg)
+}
+
+fn run_sim_command(raw: &[String]) -> ExitCode {
+    let cfg = match parse_sim_args(raw, 500, 1) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let user = UserId(1);
+    let world = build_colony_world(cfg.rooms, user);
+    let mut runner = SimRunner::new(world);
+
+    let mode = if let Some(ref path) = cfg.wasm_path {
+        match load_wasm_bot(path) {
+            Ok(bot) => {
+                runner.seat_bot(user, "wasm", Box::new(bot));
+                "wasm"
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        runner.seat_bot(user, "native", Box::new(NativeBotAdapter::new(MultiRoomBot::default())));
+        "native"
+    };
+
+    let start = Instant::now();
+    runner.run_ticks(cfg.ticks);
+    let elapsed = start.elapsed();
+    print_summary(mode, cfg.ticks, cfg.rooms, elapsed, runner.world(), user);
+    ExitCode::SUCCESS
+}
+
+fn run_bench_command(raw: &[String]) -> ExitCode {
+    let cfg = match parse_sim_args(raw, 1000, 8) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let user = UserId(1);
+    let world = build_colony_world(cfg.rooms, user);
+    let mut runner = SimRunner::new(world);
+    runner.seat_bot(user, "bench", Box::new(NativeBotAdapter::new(MultiRoomBot::default())));
+
+    let start = Instant::now();
+    runner.run_ticks(cfg.ticks);
+    let elapsed = start.elapsed();
+    print_summary("bench-native", cfg.ticks, cfg.rooms, elapsed, runner.world(), user);
+    ExitCode::SUCCESS
+}
+
+fn load_wasm_bot(path: &PathBuf) -> Result<overtick_runtime_wasm::WasmBotInstance, String> {
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let engine = WasmEngine::new().map_err(|e| e.to_string())?;
+    let module = engine.compile(&bytes).map_err(|e| e.to_string())?;
+    module.instantiate(SandboxConfig::default()).map_err(|e| e.to_string())
+}
+
+fn print_summary(
+    mode: &str,
+    ticks: u32,
+    rooms: usize,
+    elapsed: std::time::Duration,
+    world: &overtick_engine::World,
+    user: UserId,
+) {
+    let secs = elapsed.as_secs_f64().max(1e-9);
+    let tps = f64::from(ticks) / secs;
+    let us_per_tick = (secs * 1_000_000.0) / f64::from(ticks.max(1));
+    let creeps: usize = world.rooms.values().map(|r| r.creeps.len()).sum();
+    let max_rcl = world
+        .rooms
+        .values()
+        .filter_map(|r| r.controller())
+        .filter_map(|c| match c.data {
+            StructureData::Controller { level, .. } => Some(level),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let gcl = world.users.get(&user).map_or(0, |u| u.gcl);
+
+    println!(
+        "mode={mode} rooms={rooms} ticks={ticks} elapsed={:.2}ms ({us_per_tick:.1} us/tick, {tps:.0} ticks/s) creeps={creeps} max_rcl={max_rcl} gcl={gcl}",
+        secs * 1000.0
+    );
+}
