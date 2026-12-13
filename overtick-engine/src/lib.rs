@@ -13,7 +13,7 @@ pub mod worldgen;
 
 pub use director::{
     DirectorConfig, InvaderRole, InvaderSize, WorldDirectorMod, invader_body, plan_invader_squad,
-    spawn_invader_wave,
+    restock_npc_market_orders, spawn_invader_wave,
 };
 pub use meter::{ChainedMod, CpuMeter, IntentBudgetMeter, NoopMod, RuleMod, UnlimitedMeter};
 pub use processor::structures::destroy_structure_in_room;
@@ -32,4 +32,5 @@ pub use validate::{
 };
 pub use worldgen::{
     RoomKind, SectorConfig, classify_room, generate_sector_world, is_highway_corridor,
+    is_highway_crossroads,
 };

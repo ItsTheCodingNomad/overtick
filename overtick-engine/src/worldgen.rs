@@ -3,7 +3,7 @@ use overtick_types::{
     Terrain, TileTerrain,
     constants::{
         MINERAL_DENSITY, SOURCE_ENERGY_KEEPER_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY,
-        TERMINAL_NODE_HITS,
+        TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
     },
 };
 
@@ -76,6 +76,14 @@ pub const fn is_highway_corridor(room: RoomName) -> bool {
     let rx = if room.wx < 0 { (-room.wx - 1) as u16 } else { room.wx as u16 };
     let ry = if room.wy < 0 { (-room.wy - 1) as u16 } else { room.wy as u16 };
     (rx % 10 == 0) != (ry % 10 == 0)
+}
+
+/// True for highway crossroads rooms (`x%10==0 && y%10==0`), which host NPC market terminals.
+#[must_use]
+pub const fn is_highway_crossroads(room: RoomName) -> bool {
+    let rx = if room.wx < 0 { (-room.wx - 1) as u16 } else { room.wx as u16 };
+    let ry = if room.wy < 0 { (-room.wy - 1) as u16 } else { room.wy as u16 };
+    rx % 10 == 0 && ry % 10 == 0
 }
 
 /// Classifies a room by official Screeps 10×10 sector coordinate rules.
@@ -173,7 +181,9 @@ fn generate_room(name: RoomName, cfg: SectorConfig) -> RoomState {
 
     match kind {
         RoomKind::Highway => {
-            if cfg.enable_highway_lairs && is_highway_corridor(name) {
+            if is_highway_crossroads(name) {
+                populate_npc_terminal(&mut room, &mut terrain, &mut id_gen);
+            } else if cfg.enable_highway_lairs && is_highway_corridor(name) {
                 populate_highway_lair(&mut room, &mut terrain, &mut id_gen, &mut rng);
             }
         }
@@ -370,6 +380,22 @@ fn paint_disc(terrain: &mut Terrain, cx: u8, cy: u8, rx: u8, ry: u8, tile: TileT
                 terrain.set(p, tile);
             }
         }
+    }
+}
+
+fn populate_npc_terminal(room: &mut RoomState, terrain: &mut Terrain, id_gen: &mut RoomIdGen) {
+    if let Some(pos) = Pos::new(25, 25) {
+        terrain.set(pos, TileTerrain::Plain);
+        room.structures.push(Structure {
+            id: id_gen.alloc(),
+            pos,
+            owner: None,
+            hits: TERMINAL_HITS,
+            hits_max: TERMINAL_HITS,
+            store: Store::with_general_capacity(TERMINAL_CAPACITY),
+            off: false,
+            data: StructureData::Terminal { cooldown_time: 0 },
+        });
     }
 }
 
