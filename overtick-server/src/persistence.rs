@@ -6,7 +6,8 @@ use std::{
 
 use overtick_engine::World;
 use overtick_types::{
-    MarketOrder, MarketTransaction, ObjId, RoomName, RoomState, UserId, UserState,
+    MarketOrder, MarketTransaction, ObjId, PowerCreepAccount, RoomName, RoomState, UserId,
+    UserState,
 };
 use redb::{Database, Key, ReadableTable, TableDefinition, Value as RedbValue};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,8 @@ struct WorldMeta {
     observed_rooms: BTreeMap<UserId, BTreeSet<RoomName>>,
     orders: BTreeMap<ObjId, MarketOrder>,
     transactions: Vec<MarketTransaction>,
+    #[serde(default)]
+    power_creeps: BTreeMap<ObjId, PowerCreepAccount>,
 }
 
 const fn pack_room_key(name: RoomName) -> i32 {
@@ -95,6 +98,7 @@ impl WorldStore {
             observed_rooms: world.observed_rooms.clone(),
             orders: world.orders.clone(),
             transactions: world.transactions.clone(),
+            power_creeps: world.power_creeps.clone(),
         };
         let meta_bytes =
             postcard::to_allocvec(&meta).map_err(|e| StorageError::Codec(e.to_string()))?;
@@ -145,6 +149,7 @@ impl WorldStore {
         world.observed_rooms = meta.observed_rooms;
         world.orders = meta.orders;
         world.transactions = meta.transactions;
+        world.power_creeps = meta.power_creeps;
         Ok(Some(world))
     }
 

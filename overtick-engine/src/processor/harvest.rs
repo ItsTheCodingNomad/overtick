@@ -1,6 +1,6 @@
 use overtick_types::{
-    BodyPartType, BoostAction, DroppedResource, EventKind, ObjId, Pos, ResourceType, RoomEvent,
-    StructureData, StructureType,
+    BodyPartType, BoostAction, DroppedResource, EventKind, ObjId, Pos, PowerId, ResourceType,
+    RoomEvent, StructureData, StructureType,
     constants::{
         DEPOSIT_DECAY_TIME, DEPOSIT_EXHAUST_MULTIPLY, DEPOSIT_EXHAUST_POW, ENERGY_DECAY,
         ENERGY_REGEN_TIME, EXTRACTOR_COOLDOWN, HARVEST_DEPOSIT_POWER, HARVEST_MINERAL_POWER,
@@ -273,6 +273,53 @@ pub(crate) fn tick_minerals_and_extractors(
     }
 }
 
+struct SourceTickEffect {
+    disrupted: bool,
+    regen: Option<(u8, u32)>,
+}
+
+fn source_tick_effect(room: &RoomState, id: ObjId, time: u32) -> SourceTickEffect {
+    let Some(list) = room.effects.get(&id) else {
+        return SourceTickEffect { disrupted: false, regen: None };
+    };
+    let disrupted =
+        list.iter().any(|e| e.id == PowerId::DisruptSource.effect_id() && e.end_time > time);
+    let regen = list
+        .iter()
+        .find(|e| e.id == PowerId::RegenSource.effect_id() && e.end_time > time)
+        .map(|e| (e.level, e.end_time));
+    SourceTickEffect { disrupted, regen }
+}
+
+fn tick_single_source(
+    source: &mut overtick_types::Source,
+    eff: SourceTickEffect,
+    target_cap: u32,
+    time: u32,
+) {
+    if source.energy < source.energy_capacity {
+        let regen_time = source.next_regeneration_time.get_or_insert(time + ENERGY_REGEN_TIME);
+        if eff.disrupted {
+            *regen_time = regen_time.saturating_add(1);
+        }
+        if time >= regen_time.saturating_sub(1) {
+            source.next_regeneration_time = None;
+            source.energy = source.energy_capacity;
+        }
+        if let Some((lvl, end_time)) = eff.regen {
+            let info = PowerId::RegenSource.info();
+            if end_time > time && (end_time - time - 1).is_multiple_of(info.period) {
+                let gain = info.effect_for(lvl) as u32;
+                source.energy = source.energy.saturating_add(gain).min(source.energy_capacity);
+            }
+        }
+    }
+    if source.energy_capacity != target_cap {
+        source.energy_capacity = target_cap;
+        source.energy = source.energy.min(target_cap);
+    }
+}
+
 pub(crate) fn tick_sources(room: &mut RoomState, time: u32) {
     let target_cap = match room.controller() {
         None => SOURCE_ENERGY_KEEPER_CAPACITY,
@@ -283,18 +330,10 @@ pub(crate) fn tick_sources(room: &mut RoomState, time: u32) {
         }
     };
 
-    for source in &mut room.sources {
-        if source.energy < source.energy_capacity {
-            let regen_time = *source.next_regeneration_time.get_or_insert(time + ENERGY_REGEN_TIME);
-            if time >= regen_time.saturating_sub(1) {
-                source.next_regeneration_time = None;
-                source.energy = source.energy_capacity;
-            }
-        }
-        if source.energy_capacity != target_cap {
-            source.energy_capacity = target_cap;
-            source.energy = source.energy.min(target_cap);
-        }
+    let effects: Vec<SourceTickEffect> =
+        room.sources.iter().map(|s| source_tick_effect(room, s.id, time)).collect();
+    for (source, eff) in room.sources.iter_mut().zip(effects) {
+        tick_single_source(source, eff, target_cap, time);
     }
 }
 

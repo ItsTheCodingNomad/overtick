@@ -1,7 +1,8 @@
 use overtick_types::{
     BodyPartType, ControllerAction, Creep, CreepAction, EffectId, ErrorCode, GlobalIntent, Intent,
-    LabAction, MarketAction, ObjId, OrderType, Pos, ResourceType, RoomAction, RoomName,
-    SpawnAction, Store, Structure, StructureData, StructureType, TowerAction, UserId,
+    LabAction, MarketAction, ObjId, OrderType, POWER_CREEP_MAX_LEVEL, Pos, PowerCreep,
+    PowerCreepAccount, PowerCreepAction, PowerCreepGlobalAction, PowerId, ResourceType, RoomAction,
+    RoomName, SpawnAction, Store, Structure, StructureData, StructureType, TowerAction, UserId,
     boosts::{can_boost_part, reaction_product, reverse_reaction_reagents},
     commodities::commodity_recipe,
     constants::{
@@ -12,13 +13,15 @@ use overtick_types::{
         SAFE_MODE_COST, TOWER_ENERGY_COST, body_cost, market_fee_milli, renew_creep_cost,
         renew_creep_effect, terminal_energy_cost,
     },
+    power_level,
 };
 
 use crate::{
     processor::{
         combat::{has_fortify_effect, is_invulnerable},
         labs::lab_mineral,
-        market::{find_room_terminal, terminal_cooldown_time},
+        market::terminal_cooldown_time,
+        power_creeps::{has_stronger_power_effect, power_target_pos},
         room_intents::can_place_construction_site,
     },
     state::{RoomState, World},
@@ -83,6 +86,10 @@ pub fn validate_intent(
         }
         Intent::FactoryProduce { actor, resource } => {
             validate_factory_produce(room, time, user, *actor, *resource)
+        }
+        Intent::PowerCreep { actor, action } => {
+            let pc = room.power_creep(*actor).ok_or(ErrorCode::NotFound)?;
+            validate_power_creep_action(room, time, user, pc, action)
         }
         Intent::Room(action) => validate_room_action(room, user, action),
     }
@@ -1426,7 +1433,7 @@ fn energy_structures_available(room: &RoomState, user: UserId, ids: &[ObjId]) ->
     total
 }
 
-/// Per-tick global intent validation context (mirrors `game/market.js` per-tick counters).
+/// Per-tick global intent validation context (mirrors `game/market.js` & `game/power-creeps.js`).
 #[derive(Debug, Default)]
 pub struct GlobalValidationCtx {
     orders_created: std::collections::BTreeMap<UserId, usize>,
@@ -1435,17 +1442,18 @@ pub struct GlobalValidationCtx {
 
 impl GlobalValidationCtx {
     pub fn record(&mut self, user: UserId, intent: &GlobalIntent) {
-        let GlobalIntent::Market(action) = intent;
-        match action {
-            MarketAction::CreateOrder { .. } => {
-                *self.orders_created.entry(user).or_default() += 1;
+        if let GlobalIntent::Market(action) = intent {
+            match action {
+                MarketAction::CreateOrder { .. } => {
+                    *self.orders_created.entry(user).or_default() += 1;
+                }
+                MarketAction::Deal { .. } => {
+                    *self.deals_queued.entry(user).or_default() += 1;
+                }
+                MarketAction::CancelOrder(_)
+                | MarketAction::ChangeOrderPrice { .. }
+                | MarketAction::ExtendOrder { .. } => {}
             }
-            MarketAction::Deal { .. } => {
-                *self.deals_queued.entry(user).or_default() += 1;
-            }
-            MarketAction::CancelOrder(_)
-            | MarketAction::ChangeOrderPrice { .. }
-            | MarketAction::ExtendOrder { .. } => {}
         }
     }
 }
@@ -1457,12 +1465,16 @@ pub fn validate_global_intent(
     ctx: &GlobalValidationCtx,
 ) -> Result<(), ErrorCode> {
     let orders: Vec<&overtick_types::MarketOrder> = world.orders.values().collect();
+    let pcs: Vec<&PowerCreepAccount> = world.power_creeps.values().collect();
+    let (credits, power) = world.users.get(&user).map_or((0, 0), |u| (u.credits_milli, u.power));
     validate_global_intent_view(
         world.time,
         user,
-        world.users.get(&user).map_or(0, |u| u.credits_milli),
-        |room_name| find_room_terminal(world, room_name),
+        credits,
+        power,
+        |room_name| world.rooms.get(&room_name),
         &orders,
+        &pcs,
         intent,
         ctx,
     )
@@ -1474,40 +1486,76 @@ pub fn validate_global_intent_snapshot(
     ctx: &GlobalValidationCtx,
 ) -> Result<(), ErrorCode> {
     let orders: Vec<&overtick_types::MarketOrder> = snapshot.orders.iter().collect();
+    let pcs: Vec<&PowerCreepAccount> = snapshot.power_creeps.iter().collect();
+    let (credits, power) =
+        snapshot.user_state.as_ref().map_or((0, 0), |u| (u.credits_milli, u.power));
     validate_global_intent_view(
         snapshot.time,
         snapshot.user,
-        snapshot.user_state.as_ref().map_or(0, |u| u.credits_milli),
-        |room_name| {
-            snapshot
-                .rooms
-                .get(&room_name)?
-                .structures
-                .iter()
-                .find(|s| s.structure_type() == StructureType::Terminal)
-        },
+        credits,
+        power,
+        |room_name| snapshot.rooms.get(&room_name),
         &orders,
+        &pcs,
         intent,
         ctx,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_global_intent_view<'a>(
     time: u32,
     user: UserId,
     credits_milli: u64,
-    terminal_in: impl Fn(RoomName) -> Option<&'a Structure>,
+    user_power: u64,
+    room_in: impl Fn(RoomName) -> Option<&'a RoomState>,
     orders: &[&overtick_types::MarketOrder],
+    power_creeps: &[&PowerCreepAccount],
     intent: &GlobalIntent,
     ctx: &GlobalValidationCtx,
 ) -> Result<(), ErrorCode> {
-    let GlobalIntent::Market(action) = intent;
+    let terminal_in = |room_name: RoomName| {
+        room_in(room_name)?
+            .structures
+            .iter()
+            .find(|s| s.structure_type() == StructureType::Terminal)
+    };
+    match intent {
+        GlobalIntent::Market(action) => validate_market_global_action(
+            time,
+            user,
+            credits_milli,
+            &terminal_in,
+            orders,
+            action,
+            ctx,
+        ),
+        GlobalIntent::PowerCreep(action) => validate_power_creep_global_action(
+            time,
+            user,
+            user_power,
+            &room_in,
+            power_creeps,
+            action,
+        ),
+    }
+}
+
+fn validate_market_global_action<'a>(
+    time: u32,
+    user: UserId,
+    credits_milli: u64,
+    terminal_in: &impl Fn(RoomName) -> Option<&'a Structure>,
+    orders: &[&overtick_types::MarketOrder],
+    action: &MarketAction,
+    ctx: &GlobalValidationCtx,
+) -> Result<(), ErrorCode> {
     match *action {
         MarketAction::CreateOrder { price_milli, total_amount, room_name, .. } => {
             validate_create_order(
                 user,
                 credits_milli,
-                &terminal_in,
+                terminal_in,
                 orders,
                 price_milli,
                 total_amount,
@@ -1529,7 +1577,7 @@ fn validate_global_intent_view<'a>(
             time,
             user,
             credits_milli,
-            &terminal_in,
+            terminal_in,
             orders,
             order_id,
             amount,
@@ -1537,6 +1585,326 @@ fn validate_global_intent_view<'a>(
             ctx,
         ),
     }
+}
+
+fn free_power_levels(user: UserId, user_power: u64, pcs: &[&PowerCreepAccount]) -> i64 {
+    let used: u32 = pcs.iter().filter(|p| p.owner == user).map(|p| 1 + u32::from(p.level)).sum();
+    i64::from(power_level(user_power)) - i64::from(used)
+}
+
+fn validate_power_creep_global_action<'a>(
+    time: u32,
+    user: UserId,
+    user_power: u64,
+    room_in: &impl Fn(RoomName) -> Option<&'a RoomState>,
+    pcs: &[&PowerCreepAccount],
+    action: &PowerCreepGlobalAction,
+) -> Result<(), ErrorCode> {
+    match action {
+        PowerCreepGlobalAction::Create { name, .. } => {
+            if name.is_empty() || name.len() > 100 {
+                return Err(ErrorCode::InvalidArgs);
+            }
+            if free_power_levels(user, user_power, pcs) <= 0 {
+                return Err(ErrorCode::NotEnough);
+            }
+            if pcs.iter().any(|p| p.owner == user && p.name == *name) {
+                return Err(ErrorCode::NameExists);
+            }
+            Ok(())
+        }
+        PowerCreepGlobalAction::Upgrade { id, power } => {
+            validate_pc_upgrade(user, user_power, pcs, *id, *power)
+        }
+        PowerCreepGlobalAction::Spawn { name, power_spawn_id, room } => {
+            validate_pc_spawn(time, user, room_in, pcs, name, *power_spawn_id, *room)
+        }
+        PowerCreepGlobalAction::Suicide(id) => {
+            let pc = pcs.iter().find(|p| p.id == *id).ok_or(ErrorCode::InvalidTarget)?;
+            if pc.room.is_none() {
+                return Err(ErrorCode::Busy);
+            }
+            if pc.owner != user {
+                return Err(ErrorCode::NotOwner);
+            }
+            Ok(())
+        }
+        PowerCreepGlobalAction::Delete { id } => {
+            let pc = pcs.iter().find(|p| p.id == *id).ok_or(ErrorCode::InvalidTarget)?;
+            if pc.room.is_some() {
+                return Err(ErrorCode::Busy);
+            }
+            if pc.owner != user {
+                return Err(ErrorCode::NotOwner);
+            }
+            Ok(())
+        }
+        PowerCreepGlobalAction::Rename { id, name } => validate_pc_rename(user, pcs, *id, name),
+    }
+}
+
+fn validate_pc_upgrade(
+    user: UserId,
+    user_power: u64,
+    pcs: &[&PowerCreepAccount],
+    id: ObjId,
+    power: PowerId,
+) -> Result<(), ErrorCode> {
+    let pc = pcs.iter().find(|p| p.id == id).ok_or(ErrorCode::InvalidTarget)?;
+    if pc.owner != user {
+        return Err(ErrorCode::NotOwner);
+    }
+    if free_power_levels(user, user_power, pcs) <= 0 {
+        return Err(ErrorCode::NotEnough);
+    }
+    if pc.level >= POWER_CREEP_MAX_LEVEL {
+        return Err(ErrorCode::Full);
+    }
+    let info = power.info();
+    if info.class != pc.class {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    let cur_lvl = pc.powers.get(&power).map_or(0, |s| s.level);
+    if cur_lvl >= 5 || pc.level < info.level[usize::from(cur_lvl)] {
+        return Err(ErrorCode::Full);
+    }
+    Ok(())
+}
+
+fn validate_pc_spawn<'a>(
+    time: u32,
+    user: UserId,
+    room_in: &impl Fn(RoomName) -> Option<&'a RoomState>,
+    pcs: &[&PowerCreepAccount],
+    name: &str,
+    power_spawn_id: ObjId,
+    room_name: RoomName,
+) -> Result<(), ErrorCode> {
+    let pc = pcs.iter().find(|p| p.owner == user && p.name == name).ok_or(ErrorCode::NotOwner)?;
+    if pc.room.is_some() {
+        return Err(ErrorCode::Busy);
+    }
+    let room = room_in(room_name).ok_or(ErrorCode::InvalidTarget)?;
+    let ps = room.structure(power_spawn_id).ok_or(ErrorCode::InvalidTarget)?;
+    if ps.structure_type() != StructureType::PowerSpawn {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if ps.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if !room.is_structure_active(ps) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    if pc.spawn_cooldown_time.is_none_or(|cd| cd > time) {
+        return Err(ErrorCode::Tired);
+    }
+    Ok(())
+}
+
+fn validate_pc_rename(
+    user: UserId,
+    pcs: &[&PowerCreepAccount],
+    id: ObjId,
+    name: &str,
+) -> Result<(), ErrorCode> {
+    let pc = pcs.iter().find(|p| p.id == id).ok_or(ErrorCode::InvalidTarget)?;
+    if pc.room.is_some() {
+        return Err(ErrorCode::Busy);
+    }
+    if pc.owner != user {
+        return Err(ErrorCode::NotOwner);
+    }
+    if name.is_empty() || name.len() > 100 {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    if pcs.iter().any(|p| p.owner == user && p.name == name) {
+        return Err(ErrorCode::NameExists);
+    }
+    Ok(())
+}
+
+fn validate_power_creep_action(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    pc: &PowerCreep,
+    action: &PowerCreepAction,
+) -> Result<(), ErrorCode> {
+    if pc.owner != user {
+        return Err(ErrorCode::NotOwner);
+    }
+    match action {
+        PowerCreepAction::Move(_) => Ok(()),
+        PowerCreepAction::Say { message, .. } => {
+            if message.chars().count() > 10 {
+                return Err(ErrorCode::InvalidArgs);
+            }
+            Ok(())
+        }
+        PowerCreepAction::EnableRoom(ctrl_id) => {
+            validate_pc_enable_room(room, time, user, pc, *ctrl_id)
+        }
+        PowerCreepAction::Renew(target_id) => validate_pc_renew(room, pc, *target_id),
+        PowerCreepAction::UsePower { power, target } => {
+            validate_pc_use_power(room, time, user, pc, *power, *target)
+        }
+        PowerCreepAction::Drop { resource, amount } => {
+            let held = pc.store.amount(*resource);
+            if held == 0 || amount.is_some_and(|a| a > held) {
+                return Err(ErrorCode::NotEnough);
+            }
+            Ok(())
+        }
+        PowerCreepAction::Pickup(tid) => validate_pc_pickup(room, pc, *tid),
+        PowerCreepAction::Transfer { target, resource, amount } => {
+            validate_pc_transfer(room, pc, *target, *resource, *amount)
+        }
+        PowerCreepAction::Withdraw { target, resource, amount } => {
+            validate_pc_withdraw(room, time, user, pc, *target, *resource, *amount)
+        }
+    }
+}
+
+fn validate_pc_enable_room(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    pc: &PowerCreep,
+    ctrl_id: ObjId,
+) -> Result<(), ErrorCode> {
+    let target = room.structure(ctrl_id).ok_or(ErrorCode::InvalidTarget)?;
+    if !pc.pos.is_near_to(target.pos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    if target.structure_type() != StructureType::Controller
+        || room.safe_mode_owner(time).is_some_and(|o| o != user)
+    {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    Ok(())
+}
+
+fn validate_pc_pickup(room: &RoomState, pc: &PowerCreep, tid: ObjId) -> Result<(), ErrorCode> {
+    let pile = room.dropped_resource(tid).ok_or(ErrorCode::InvalidTarget)?;
+    if pc.store.free_for(pile.resource_type) == 0 {
+        return Err(ErrorCode::Full);
+    }
+    if !pc.pos.is_near_to(pile.pos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    Ok(())
+}
+
+fn validate_pc_renew(room: &RoomState, pc: &PowerCreep, target_id: ObjId) -> Result<(), ErrorCode> {
+    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    match target.structure_type() {
+        StructureType::PowerBank => {}
+        StructureType::PowerSpawn => {
+            if !room.is_structure_active(target) {
+                return Err(ErrorCode::RclNotEnough);
+            }
+        }
+        _ => return Err(ErrorCode::InvalidTarget),
+    }
+    if !pc.pos.is_near_to(target.pos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    Ok(())
+}
+
+fn validate_pc_use_power(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    pc: &PowerCreep,
+    power: PowerId,
+    target: Option<ObjId>,
+) -> Result<(), ErrorCode> {
+    if room.controller().is_some()
+        && (!room.power_enabled || room.safe_mode_owner(time).is_some_and(|o| o != user))
+    {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    let state = pc.powers.get(&power).filter(|s| s.level > 0).ok_or(ErrorCode::NoBodypart)?;
+    if state.cooldown_time > time {
+        return Err(ErrorCode::Tired);
+    }
+    let info = power.info();
+    if pc.store.amount(ResourceType::Ops) < info.ops_for(state.level) {
+        return Err(ErrorCode::NotEnough);
+    }
+    if let Some(max_range) = info.range {
+        let tid = target.ok_or(ErrorCode::InvalidTarget)?;
+        let tpos = power_target_pos(room, tid).ok_or(ErrorCode::InvalidTarget)?;
+        if !pc.pos.in_range_to(tpos, max_range) {
+            return Err(ErrorCode::NotInRange);
+        }
+        if has_stronger_power_effect(room, tid, power, state.level, time) {
+            return Err(ErrorCode::Full);
+        }
+    }
+    Ok(())
+}
+
+fn validate_pc_transfer(
+    room: &RoomState,
+    pc: &PowerCreep,
+    target_id: ObjId,
+    resource: ResourceType,
+    amount: Option<u32>,
+) -> Result<(), ErrorCode> {
+    let (tpos, free) = if let Some(s) = room.structure(target_id) {
+        (s.pos, s.store.free_for(resource))
+    } else if let Some(c) = room.creep(target_id) {
+        (c.pos, c.store.free_for(resource))
+    } else {
+        return Err(ErrorCode::InvalidTarget);
+    };
+    let held = pc.store.amount(resource);
+    let qty = amount.unwrap_or_else(|| held.min(free));
+    if held == 0 || qty > held {
+        return Err(ErrorCode::NotEnough);
+    }
+    if free == 0 || qty > free {
+        return Err(ErrorCode::Full);
+    }
+    if !pc.pos.is_near_to(tpos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    Ok(())
+}
+
+fn validate_pc_withdraw(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    pc: &PowerCreep,
+    target_id: ObjId,
+    resource: ResourceType,
+    amount: Option<u32>,
+) -> Result<(), ErrorCode> {
+    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if target.owner.is_some_and(|o| o != user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if room.effects.get(&target_id).is_some_and(|list| {
+        list.iter().any(|e| e.id == PowerId::DisruptTerminal.effect_id() && e.end_time > time)
+    }) {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    let avail = target.store.amount(resource);
+    let free = pc.store.free_for(resource);
+    let qty = amount.unwrap_or_else(|| avail.min(free));
+    if avail == 0 || qty > avail {
+        return Err(ErrorCode::NotEnough);
+    }
+    if free == 0 || qty > free {
+        return Err(ErrorCode::Full);
+    }
+    if !pc.pos.is_near_to(target.pos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1,6 +1,6 @@
 use overtick_types::{
-    ControllerAction, CreepAction, Direction, LabAction, ObjId, ResourceType, RoomAction,
-    SpawnAction, TowerAction, UserId,
+    ControllerAction, CreepAction, Direction, LabAction, ObjId, PowerCreepAction, ResourceType,
+    RoomAction, SpawnAction, TowerAction, UserId,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -231,6 +231,7 @@ pub(crate) struct RoomIntentTable {
     pub nuke_launches: Vec<(ObjId, overtick_types::RoomName, overtick_types::Pos)>,
     pub factory_produces: Vec<(ObjId, ResourceType)>,
     pub rampart_public: Vec<(ObjId, bool)>,
+    pub power_creep_actions: Vec<(ObjId, PowerCreepAction)>,
 }
 
 impl RoomIntentTable {

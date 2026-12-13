@@ -238,7 +238,7 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
     }
 
     fn expand_exit_jump(&mut self, parent_idx: u32, room_name: RoomName, rec: NodeRecord) {
-        let Some((adj_room, adj_tile)) = exit_transition(room_name, rec.tile) else {
+        let Some((adj_room, adj_tile)) = room_name.exit_transition(rec.tile) else {
             return;
         };
         let Some(adj_idx) = self.load_room(adj_room) else {
@@ -320,21 +320,6 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
 
         let (path, cost) = self.reconstruct(self.best_node);
         SearchResult { path, ops: self.ops, cost, incomplete: true }
-    }
-}
-
-fn exit_transition(room: RoomName, pos: Pos) -> Option<(RoomName, Pos)> {
-    let (x, y) = (pos.x(), pos.y());
-    if x == 0 {
-        Some((room.offset(-1, 0)?, Pos::new(ROOM_SIZE - 1, y)?))
-    } else if x == ROOM_SIZE - 1 {
-        Some((room.offset(1, 0)?, Pos::new(0, y)?))
-    } else if y == 0 {
-        Some((room.offset(0, -1)?, Pos::new(x, ROOM_SIZE - 1)?))
-    } else if y == ROOM_SIZE - 1 {
-        Some((room.offset(0, 1)?, Pos::new(x, 0)?))
-    } else {
-        None
     }
 }
 

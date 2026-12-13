@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_types::{
-    Creep, ErrorCode, GlobalIntent, Intent, MarketOrder, MarketTransaction, ObjId, Pos,
-    ResourceType, RoomName, UserId,
+    Creep, ErrorCode, GlobalIntent, Intent, MarketOrder, MarketTransaction, ObjId, Pos, PowerCreep,
+    PowerCreepAccount, ResourceType, RoomName, UserId,
 };
 pub use overtick_types::{RoomState, UserState};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,13 @@ use crate::meter::{NoopMod, RuleMod};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreepExit {
     pub creep: Creep,
+    pub dest_room: RoomName,
+    pub dest_pos: Pos,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerCreepExit {
+    pub power_creep: PowerCreep,
     pub dest_room: RoomName,
     pub dest_pos: Pos,
 }
@@ -38,6 +45,7 @@ pub struct NukeLaunch {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Outbox {
     pub exits: Vec<CreepExit>,
+    pub power_creep_exits: Vec<PowerCreepExit>,
     pub terminal_sends: Vec<TerminalTransfer>,
     pub nuke_launches: Vec<NukeLaunch>,
     pub observed_rooms: Vec<(UserId, RoomName)>,
@@ -87,6 +95,8 @@ pub struct World {
     #[serde(default)]
     pub transactions: Vec<MarketTransaction>,
     #[serde(default)]
+    pub power_creeps: BTreeMap<ObjId, PowerCreepAccount>,
+    #[serde(default)]
     next_global_seq: u32,
 }
 
@@ -101,6 +111,7 @@ impl World {
             observed_rooms: BTreeMap::new(),
             orders: BTreeMap::new(),
             transactions: Vec::new(),
+            power_creeps: BTreeMap::new(),
             next_global_seq: 1,
         }
     }
@@ -135,6 +146,7 @@ impl World {
             return false;
         };
         room.creeps.iter().any(|c| c.owner == user)
+            || room.power_creeps.iter().any(|p| p.owner == user)
             || room.structures.iter().any(|s| s.owner == Some(user))
     }
 

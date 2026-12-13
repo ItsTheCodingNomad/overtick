@@ -195,6 +195,19 @@ impl RoomName {
         let dy = self.wy.abs_diff(other.wy) as u32;
         if dx > dy { dx } else { dy }
     }
+
+    /// Maps a room-edge tile to its matching entry tile in the adjacent room.
+    #[must_use]
+    pub fn exit_transition(self, pos: Pos) -> Option<(Self, Pos)> {
+        let (dx, dy, nx, ny) = match (pos.x(), pos.y()) {
+            (0, y) => (-1, 0, ROOM_SIZE - 1, y),
+            (x, 0) => (0, -1, x, ROOM_SIZE - 1),
+            (x, y) if x == ROOM_SIZE - 1 => (1, 0, 0, y),
+            (x, y) if y == ROOM_SIZE - 1 => (0, 1, x, 0),
+            _ => return None,
+        };
+        Some((self.offset(dx, dy)?, Pos::new(nx, ny)?))
+    }
 }
 
 impl fmt::Display for RoomName {

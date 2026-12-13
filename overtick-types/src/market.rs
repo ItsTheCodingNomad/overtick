@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ObjId, ResourceType, RoomName, UserId};
+use crate::{ObjId, PowerCreepGlobalAction, ResourceType, RoomName, UserId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -67,4 +67,5 @@ pub enum MarketAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlobalIntent {
     Market(MarketAction),
+    PowerCreep(PowerCreepGlobalAction),
 }

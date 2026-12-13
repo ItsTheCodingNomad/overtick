@@ -610,6 +610,9 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 "payload": {},
             })
         }
+        Intent::PowerCreep { .. } => {
+            panic!("power creep intents are verified in power_creep_oracle_diff")
+        }
         Intent::Room(action) => match action {
             RoomAction::CreateConstructionSite { pos, structure_type, name } => json!({
                 "user": uid_str(user),
@@ -737,6 +740,11 @@ fn normalize_event(ev: &RoomEvent) -> Value {
             "event": 10,
             "objectId": ev.object_id.to_string(),
             "data": { "room": room.to_string(), "x": pos.x(), "y": pos.y() },
+        }),
+        EventKind::Power { power, target_id } => json!({
+            "event": 11,
+            "objectId": ev.object_id.to_string(),
+            "data": { "power": power.as_u16(), "targetId": target_id.map(|id| id.to_string()) },
         }),
         EventKind::Transfer { target_id, resource_type, amount } => json!({
             "event": 12,

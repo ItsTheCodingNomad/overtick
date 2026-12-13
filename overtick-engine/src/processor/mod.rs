@@ -9,6 +9,7 @@ pub(crate) mod logistics;
 pub(crate) mod market;
 pub(crate) mod movement;
 pub(crate) mod npc;
+pub(crate) mod power_creeps;
 pub(crate) mod room_intents;
 pub(crate) mod spawn;
 pub(crate) mod structures;
@@ -18,8 +19,8 @@ use std::collections::BTreeMap;
 
 use overtick_types::{
     BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, GlobalIntent,
-    Intent, LabAction, Nuke, ObjId, Pos, ROOM_SIZE, ResourceType, RoomAction, RoomEvent, RoomName,
-    Structure, StructureData, StructureType, UserId,
+    Intent, LabAction, Nuke, ObjId, Pos, ResourceType, RoomAction, RoomEvent, RoomName, Structure,
+    StructureData, StructureType, UserId,
     constants::{TERMINAL_COOLDOWN, creep_life_time},
 };
 use rayon::prelude::*;
@@ -57,6 +58,9 @@ use crate::{
         market::process_global_market,
         movement::{FatigueLedger, MovementPlanner, execute_creep_move},
         npc::{run_npc_pretick, tick_keeper_lairs},
+        power_creeps::{
+            execute_power_creep_intents, process_global_power_creeps, tick_power_creeps,
+        },
         room_intents::{
             exec_create_construction_site, exec_destroy_structure, exec_remove_construction_site,
         },
@@ -67,7 +71,7 @@ use crate::{
         structures::{tick_structures_decay, tick_tombstones},
         work::{exec_build, exec_dismantle, exec_repair},
     },
-    state::{CreepExit, Outbox, RoomIdGen, RoomState, TickReport, World},
+    state::{CreepExit, Outbox, PowerCreepExit, RoomIdGen, RoomState, TickReport, World},
     validate::{GlobalValidationCtx, IntentValidationCtx, validate_global_intent, validate_intent},
 };
 
@@ -107,6 +111,7 @@ pub(crate) fn step_world(
 
     let mut report = install_room_results(world, time, results);
     report.global_codes = global_codes;
+    process_global_power_creeps(world, time, &accepted_global);
     process_global_market(world, time, &accepted_global);
     world.time = time + 1;
     rule_mod.post_global_tick(world);
@@ -160,6 +165,9 @@ fn drain_outbox(world: &mut World, time: u32, outbox: Outbox) {
     for exit in outbox.exits {
         deliver_exit(world, exit);
     }
+    for pc_exit in outbox.power_creep_exits {
+        deliver_power_creep_exit(world, pc_exit);
+    }
     for send in outbox.terminal_sends {
         deliver_terminal_send(world, time, &send);
     }
@@ -176,7 +184,11 @@ fn drain_outbox(world: &mut World, time: u32, outbox: Outbox) {
             u.power = u.power.saturating_add(power_delta);
         }
     }
-    for (seq, launch) in outbox.nuke_launches.into_iter().enumerate() {
+    deliver_nuke_launches(world, time, outbox.nuke_launches);
+}
+
+fn deliver_nuke_launches(world: &mut World, time: u32, launches: Vec<crate::state::NukeLaunch>) {
+    for (seq, launch) in launches.into_iter().enumerate() {
         if let Some(dest_room) = world.rooms.get_mut(&launch.target_room) {
             let mut id_gen = RoomIdGen::new(launch.target_room, time.wrapping_add(0x8000_0000));
             let mut id = id_gen.alloc();
@@ -247,6 +259,19 @@ fn deliver_exit(world: &mut World, exit: CreepExit) {
     }
 }
 
+fn deliver_power_creep_exit(world: &mut World, exit: PowerCreepExit) {
+    if let Some(dest_room) = world.rooms.get_mut(&exit.dest_room) {
+        let mut pc = exit.power_creep;
+        let id = pc.id;
+        pc.pos = exit.dest_pos;
+        dest_room.power_creeps.push(pc);
+        world.active_rooms.insert(exit.dest_room);
+        if let Some(acc) = world.power_creeps.get_mut(&id) {
+            acc.room = Some(exit.dest_room);
+        }
+    }
+}
+
 struct RoomExecCtx {
     id_gen: RoomIdGen,
     ledger: CombatLedger,
@@ -257,6 +282,7 @@ struct RoomExecCtx {
     deposit_cooldowns: Vec<(ObjId, u32)>,
     pending_creeps: Vec<overtick_types::Creep>,
     pending_structures: Vec<Structure>,
+    pending_pc_moves: Vec<(ObjId, overtick_types::Direction)>,
 }
 
 pub fn process_room(
@@ -275,6 +301,7 @@ pub fn process_room(
         deposit_cooldowns: Vec::new(),
         pending_creeps: Vec::new(),
         pending_structures: Vec::new(),
+        pending_pc_moves: Vec::new(),
     };
     exec.ledger.record_start_ttl(room, time);
     exec.fatigue.init(room);
@@ -286,6 +313,14 @@ pub fn process_room(
     let mut outbox = Outbox::default();
     sync_spawn_and_extension_active(room);
     execute_creep_intents(room, &mut exec, time, &table);
+    execute_power_creep_intents(
+        room,
+        &mut exec.id_gen,
+        &mut exec.pending_structures,
+        &mut exec.pending_pc_moves,
+        time,
+        &table.power_creep_actions,
+    );
     execute_spawn_intents(room, &mut exec, time, &table);
     execute_structure_intents(room, &mut exec, &mut outbox, time, &table);
     execute_room_intents(room, &mut exec, time, &table);
@@ -300,6 +335,7 @@ pub fn process_room(
     tick_deposits(room, &exec.deposit_cooldowns, time);
     tick_minerals_and_extractors(room, &exec.extractor_cooldowns, time);
     tick_creeps(room, &mut exec, &mut outbox, time);
+    tick_power_creeps(room, &exec.ledger, &exec.pending_pc_moves, &mut outbox);
     exec.fatigue.commit(room);
     tick_spawns(
         room,
@@ -418,6 +454,9 @@ fn record_valid_intent(
         }
         Intent::SetPublic { actor, is_public } => {
             table.rampart_public.push((*actor, *is_public));
+        }
+        Intent::PowerCreep { actor, action } => {
+            table.power_creep_actions.push((*actor, action.clone()));
         }
         Intent::Room(action) => table.room_actions.push((user, action.clone())),
     }
@@ -828,16 +867,5 @@ fn edge_exit_target(room_name: RoomName, creep: &overtick_types::Creep) -> Optio
     if creep.owner == UserId::INVADER || creep.owner == UserId::SOURCE_KEEPER {
         return None;
     }
-    let (x, y) = (creep.pos.x(), creep.pos.y());
-    if x == 0 {
-        Some((room_name.offset(-1, 0)?, Pos::new(ROOM_SIZE - 1, y)?))
-    } else if y == 0 {
-        Some((room_name.offset(0, -1)?, Pos::new(x, ROOM_SIZE - 1)?))
-    } else if x == ROOM_SIZE - 1 {
-        Some((room_name.offset(1, 0)?, Pos::new(0, y)?))
-    } else if y == ROOM_SIZE - 1 {
-        Some((room_name.offset(0, 1)?, Pos::new(x, 0)?))
-    } else {
-        None
-    }
+    room_name.exit_transition(creep.pos)
 }

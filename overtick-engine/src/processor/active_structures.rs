@@ -1,6 +1,6 @@
 use overtick_types::{
-    AttackType, EventKind, HealType, ObjId, ResourceType, RoomEvent, RoomName, StructureData,
-    StructureType, TowerAction,
+    AttackType, EventKind, HealType, ObjId, PowerId, ResourceType, RoomEvent, RoomName,
+    StructureData, StructureType, TowerAction,
     constants::{
         LINK_COOLDOWN, LINK_LOSS_RATIO, OBSERVER_RANGE, TOWER_ENERGY_COST, TOWER_POWER_ATTACK,
         TOWER_POWER_HEAL, TOWER_POWER_REPAIR, terminal_energy_cost, tower_effectiveness,
@@ -30,18 +30,34 @@ pub(crate) fn exec_tower_action(
         return;
     }
     let tower_pos = room.structures[t_idx].pos;
+    let mult = tower_power_multiplier(room, tower_id, time);
     let spent = match *action {
         TowerAction::Heal(target_id) => {
-            exec_tower_heal(room, ledger, tower_id, tower_pos, target_id)
+            exec_tower_heal(room, ledger, tower_id, tower_pos, target_id, mult)
         }
-        TowerAction::Repair(target_id) => exec_tower_repair(room, tower_id, tower_pos, target_id),
+        TowerAction::Repair(target_id) => {
+            exec_tower_repair(room, tower_id, tower_pos, target_id, mult)
+        }
         TowerAction::Attack(target_id) => {
-            exec_tower_attack(room, id_gen, ledger, time, tower_id, tower_pos, target_id)
+            exec_tower_attack(room, id_gen, ledger, time, tower_id, tower_pos, target_id, mult)
         }
     };
     if spent && let Some(tower) = room.structure_mut(tower_id) {
         tower.store.remove(ResourceType::Energy, TOWER_ENERGY_COST);
     }
+}
+
+fn tower_power_multiplier(room: &RoomState, tower_id: ObjId, time: u32) -> f64 {
+    let Some(list) = room.effects.get(&tower_id) else {
+        return 1.0;
+    };
+    let mut mult = 1.0;
+    for power in [PowerId::OperateTower, PowerId::DisruptTower] {
+        if let Some(eff) = list.iter().find(|e| e.id == power.effect_id() && e.end_time > time) {
+            mult *= power.info().effect_for(eff.level);
+        }
+    }
+    mult
 }
 
 fn exec_tower_heal(
@@ -50,6 +66,7 @@ fn exec_tower_heal(
     tower_id: ObjId,
     tower_pos: overtick_types::Pos,
     target_id: ObjId,
+    mult: f64,
 ) -> bool {
     let Some(target) = room.creep(target_id) else {
         return false;
@@ -57,7 +74,8 @@ fn exec_tower_heal(
     if target.spawning {
         return false;
     }
-    let amount = tower_effectiveness(TOWER_POWER_HEAL, tower_pos.range_to(target.pos));
+    let base = tower_effectiveness(TOWER_POWER_HEAL, tower_pos.range_to(target.pos));
+    let amount = (f64::from(base) * mult).floor() as u32;
     if amount == 0 {
         return false;
     }
@@ -74,6 +92,7 @@ fn exec_tower_repair(
     tower_id: ObjId,
     tower_pos: overtick_types::Pos,
     target_id: ObjId,
+    mult: f64,
 ) -> bool {
     let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) else {
         return false;
@@ -82,7 +101,8 @@ fn exec_tower_repair(
     if !target.structure_type().is_constructible() || target.hits >= target.hits_max {
         return false;
     }
-    let amount = tower_effectiveness(TOWER_POWER_REPAIR, tower_pos.range_to(target.pos));
+    let base = tower_effectiveness(TOWER_POWER_REPAIR, tower_pos.range_to(target.pos));
+    let amount = (f64::from(base) * mult).floor() as u32;
     if amount == 0 {
         return false;
     }
@@ -95,6 +115,7 @@ fn exec_tower_repair(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_tower_attack(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
@@ -103,6 +124,7 @@ fn exec_tower_attack(
     tower_id: ObjId,
     tower_pos: overtick_types::Pos,
     target_id: ObjId,
+    mult: f64,
 ) -> bool {
     if target_id == tower_id {
         return false;
@@ -110,7 +132,8 @@ fn exec_tower_attack(
     let Some((resolved_id, target_pos, is_creep)) = resolve_tower_target(room, target_id) else {
         return false;
     };
-    let amount = tower_effectiveness(TOWER_POWER_ATTACK, tower_pos.range_to(target_pos));
+    let base = tower_effectiveness(TOWER_POWER_ATTACK, tower_pos.range_to(target_pos));
+    let amount = (f64::from(base) * mult).floor() as u32;
     if amount == 0 {
         return false;
     }

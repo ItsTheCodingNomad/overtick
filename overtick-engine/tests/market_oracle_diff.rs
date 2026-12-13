@@ -118,7 +118,9 @@ fn world_to_oracle(world: &World) -> (Value, Vec<Value>, Vec<Value>) {
 }
 
 fn global_intent_to_oracle(user: UserId, intent: &GlobalIntent) -> Value {
-    let GlobalIntent::Market(action) = intent;
+    let GlobalIntent::Market(action) = intent else {
+        panic!("expected Market intent");
+    };
     let (method, payload) = match action {
         MarketAction::CreateOrder {
             order_type,

@@ -6,8 +6,9 @@ use smol_str::SmolStr;
 
 use crate::{
     ConstructionSite, Creep, Deposit, DroppedResource, Effect, Intent, MarketOrder, Mineral, Nuke,
-    ObjId, Pos, ResourceType, RoomEvent, RoomName, Ruin, Source, Structure, StructureData,
-    StructureType, Terrain, Tombstone, UserId, constants::controller_structures,
+    ObjId, Pos, PowerCreep, PowerCreepAccount, ResourceType, RoomEvent, RoomName, Ruin, Source,
+    Structure, StructureData, StructureType, Terrain, Tombstone, UserId,
+    constants::controller_structures,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +16,8 @@ pub struct RoomState {
     pub name: RoomName,
     pub terrain: Terrain,
     pub creeps: Vec<Creep>,
+    #[serde(default)]
+    pub power_creeps: Vec<PowerCreep>,
     pub structures: Vec<Structure>,
     pub sources: Vec<Source>,
     pub minerals: Vec<Mineral>,
@@ -26,6 +29,9 @@ pub struct RoomState {
     pub nukes: Vec<Nuke>,
     /// Zero-cost sparse side-table for Power Creep / Stronghold effects.
     pub effects: BTreeMap<ObjId, SmallVec<[Effect; 2]>>,
+    /// Whether `PowerCreep::enableRoom` has enabled powers in this room.
+    #[serde(default)]
+    pub power_enabled: bool,
     pub events: Vec<RoomEvent>,
 }
 
@@ -36,6 +42,7 @@ impl RoomState {
             name,
             terrain,
             creeps: Vec::new(),
+            power_creeps: Vec::new(),
             structures: Vec::new(),
             sources: Vec::new(),
             minerals: Vec::new(),
@@ -46,6 +53,7 @@ impl RoomState {
             sites: Vec::new(),
             nukes: Vec::new(),
             effects: BTreeMap::new(),
+            power_enabled: false,
             events: Vec::new(),
         }
     }
@@ -57,6 +65,15 @@ impl RoomState {
 
     pub fn creep_mut(&mut self, id: ObjId) -> Option<&mut Creep> {
         self.creeps.iter_mut().find(|c| c.id == id)
+    }
+
+    #[must_use]
+    pub fn power_creep(&self, id: ObjId) -> Option<&PowerCreep> {
+        self.power_creeps.iter().find(|c| c.id == id)
+    }
+
+    pub fn power_creep_mut(&mut self, id: ObjId) -> Option<&mut PowerCreep> {
+        self.power_creeps.iter_mut().find(|c| c.id == id)
     }
 
     #[must_use]
@@ -223,6 +240,8 @@ pub struct TickSnapshot {
     pub rooms: BTreeMap<RoomName, RoomState>,
     #[serde(default)]
     pub orders: Vec<MarketOrder>,
+    #[serde(default)]
+    pub power_creeps: Vec<PowerCreepAccount>,
 }
 
 /// Single intent envelope sent from a sandboxed guest to the host validation layer.

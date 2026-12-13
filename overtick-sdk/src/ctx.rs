@@ -5,9 +5,9 @@ use overtick_pathfinder::{
 };
 use overtick_types::{
     BodyPartType, Creep, CreepAction, Direction, ErrorCode, GlobalIntent, Intent, MarketAction,
-    MarketOrder, ObjId, OrderType, Pos, ResourceType, RoomAction, RoomName, RoomState, Source,
-    SpawnAction, Structure, StructureType, Terrain, TowerAction, UserId, UserState,
-    constants::gcl_level,
+    MarketOrder, ObjId, OrderType, Pos, PowerClass, PowerCreepAction, PowerCreepGlobalAction,
+    PowerId, ResourceType, RoomAction, RoomName, RoomState, Source, SpawnAction, Structure,
+    StructureType, Terrain, TowerAction, UserId, UserState, constants::gcl_level,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -233,6 +233,68 @@ impl<'a> GameCtx<'a> {
             amount,
             target_room,
         }))
+    }
+
+    pub fn power_creep_create(
+        &mut self,
+        name: impl Into<SmolStr>,
+        class: PowerClass,
+    ) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::PowerCreep(PowerCreepGlobalAction::Create {
+            name: name.into(),
+            class,
+        }))
+    }
+
+    pub fn power_creep_upgrade(&mut self, id: ObjId, power: PowerId) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::PowerCreep(PowerCreepGlobalAction::Upgrade { id, power }))
+    }
+
+    pub fn power_creep_spawn(
+        &mut self,
+        name: impl Into<SmolStr>,
+        power_spawn_id: ObjId,
+        room: RoomName,
+    ) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::PowerCreep(PowerCreepGlobalAction::Spawn {
+            name: name.into(),
+            power_spawn_id,
+            room,
+        }))
+    }
+
+    pub fn power_creep_enable_room(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        controller: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(
+            room,
+            Intent::PowerCreep { actor, action: PowerCreepAction::EnableRoom(controller) },
+        )
+    }
+
+    pub fn power_creep_renew(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::PowerCreep { actor, action: PowerCreepAction::Renew(target) })
+    }
+
+    pub fn power_creep_use_power(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        power: PowerId,
+        target: Option<ObjId>,
+    ) -> Result<(), ErrorCode> {
+        self.submit(
+            room,
+            Intent::PowerCreep { actor, action: PowerCreepAction::UsePower { power, target } },
+        )
     }
 
     pub fn creep_move(

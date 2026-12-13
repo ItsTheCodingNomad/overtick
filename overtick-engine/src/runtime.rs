@@ -61,12 +61,15 @@ impl<'a> WorldSnapshot<'a> {
     #[must_use]
     pub fn to_tick_snapshot(&self) -> TickSnapshot {
         let rooms = self.visible_rooms.iter().map(|(&name, &room)| (name, room.clone())).collect();
+        let power_creeps =
+            self.world.power_creeps.values().filter(|pc| pc.owner == self.user).cloned().collect();
         TickSnapshot {
             time: self.world.time,
             user: self.user,
             user_state: self.user().cloned(),
             rooms,
             orders: self.orders(),
+            power_creeps,
         }
     }
 

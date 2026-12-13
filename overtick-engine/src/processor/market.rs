@@ -31,7 +31,9 @@ pub(crate) fn process_global_market(
 ) {
     let mut scratch = MarketTickScratch::default();
     for (user, intent) in intents {
-        let GlobalIntent::Market(action) = intent;
+        let GlobalIntent::Market(action) = intent else {
+            continue;
+        };
         dispatch_market_action(world, time, *user, action, &mut scratch);
     }
 

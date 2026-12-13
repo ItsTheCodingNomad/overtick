@@ -6,6 +6,7 @@ use crate::{
     constants::{BodyPartType, ResourceType, StructureType},
     coords::{Direction, Pos, RoomName},
     ids::ObjId,
+    power::{PowerCreepAction, PowerId},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +93,7 @@ pub enum Intent {
     LaunchNuke { actor: ObjId, target_room: RoomName, target_pos: Pos },
     FactoryProduce { actor: ObjId, resource: ResourceType },
     SetPublic { actor: ObjId, is_public: bool },
+    PowerCreep { actor: ObjId, action: PowerCreepAction },
     Room(RoomAction),
 }
 
@@ -155,6 +157,10 @@ pub enum EventKind {
     Exit {
         room: RoomName,
         pos: Pos,
+    },
+    Power {
+        power: PowerId,
+        target_id: Option<ObjId>,
     },
     Transfer {
         target_id: ObjId,

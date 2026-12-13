@@ -9,6 +9,7 @@ pub mod entities;
 pub mod ids;
 pub mod intent;
 pub mod market;
+pub mod power;
 pub mod snapshot;
 pub mod store;
 
@@ -30,5 +31,11 @@ pub use intent::{
     LabAction, RoomAction, RoomEvent, SpawnAction, TowerAction,
 };
 pub use market::{GlobalIntent, MarketAction, MarketOrder, MarketTransaction, OrderType};
+pub use power::{
+    POWER_CREEP_LIFE_TIME, POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN_TICKS, POWER_INFO,
+    POWER_LEVEL_MULTIPLY, POWER_LEVEL_POW, PowerClass, PowerCreep, PowerCreepAccount,
+    PowerCreepAction, PowerCreepGlobalAction, PowerId, PowerInfo, PowerState,
+    TOMBSTONE_DECAY_POWER_CREEP, power_level,
+};
 pub use snapshot::{IntentEnvelope, RoomState, TickSnapshot, UserState};
 pub use store::{Store, StoreCapacity};
