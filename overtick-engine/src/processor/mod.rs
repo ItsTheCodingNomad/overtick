@@ -101,6 +101,21 @@ pub(crate) fn step_world(
             world.active_rooms.insert(room_name);
         }
     }
+    let due_rooms: Vec<RoomName> = world
+        .scheduled_wakes
+        .iter()
+        .filter(|&(_, &wake_at)| wake_at <= time)
+        .map(|(&r, _)| r)
+        .collect();
+    for room_name in due_rooms {
+        world.scheduled_wakes.remove(&room_name);
+        if world.rooms.contains_key(&room_name) {
+            world.active_rooms.insert(room_name);
+        }
+    }
+    for &name in &world.active_rooms {
+        world.scheduled_wakes.remove(&name);
+    }
 
     let active_names: Vec<RoomName> = world.active_rooms.iter().copied().collect();
     let mut work = Vec::with_capacity(active_names.len());
@@ -219,10 +234,20 @@ fn install_room_results(
     let mut nuked_pcs = std::collections::BTreeSet::new();
     let mut outboxes: Vec<(RoomName, Outbox)> = Vec::with_capacity(results.len());
     for (name, room, codes, outbox) in results {
-        let stay_active = room_should_stay_active(&room, nodes_enabled);
+        let next_wake = next_room_wake_time(&room, time, nodes_enabled);
         world.rooms.insert(name, room);
-        if !stay_active {
-            world.active_rooms.remove(&name);
+        match next_wake {
+            Some(t) if t <= time + 1 => {
+                world.scheduled_wakes.remove(&name);
+            }
+            Some(t) => {
+                world.active_rooms.remove(&name);
+                world.scheduled_wakes.insert(name, t);
+            }
+            None => {
+                world.active_rooms.remove(&name);
+                world.scheduled_wakes.remove(&name);
+            }
         }
         if !codes.is_empty() {
             report.codes.insert(name, codes);
@@ -283,55 +308,141 @@ fn can_enter_room(world: &World, from: RoomName, dest: RoomName) -> bool {
     true
 }
 
-fn room_should_stay_active(room: &RoomState, terminal_nodes_enabled: bool) -> bool {
-    if room_has_dynamic_entities(room) {
-        return true;
+fn next_room_wake_time(room: &RoomState, time: u32, terminal_nodes_enabled: bool) -> Option<u32> {
+    if room_needs_immediate_next_tick(room, terminal_nodes_enabled) {
+        return Some(time + 1);
     }
-    let natural_ticking = room
-        .sources
-        .iter()
-        .any(|s| s.next_regeneration_time.is_some() || s.energy < s.energy_capacity)
-        || room.minerals.iter().any(|m| m.next_regeneration_time.is_some());
-    if natural_ticking || room.structures.iter().any(structure_needs_tick) {
+    let mut earliest: Option<u32> = None;
+    let mut schedule = |t: u32| {
+        earliest = Some(earliest.map_or(t, |cur| cur.min(t)));
+    };
+    collect_ephemeral_wakes(room, &mut schedule);
+    collect_natural_wakes(room, time, &mut schedule);
+    collect_structure_wakes(room, time, &mut schedule);
+    earliest
+}
+
+fn room_needs_immediate_next_tick(room: &RoomState, terminal_nodes_enabled: bool) -> bool {
+    if !room.events.is_empty()
+        || !room.creeps.is_empty()
+        || !room.power_creeps.is_empty()
+        || !room.sites.is_empty()
+        || !room.resources.is_empty()
+        || !room.effects.is_empty()
+    {
         return true;
     }
     terminal_nodes_enabled
         && !room.structures.iter().any(|s| s.structure_type() == StructureType::TerminalNode)
 }
 
-fn room_has_dynamic_entities(room: &RoomState) -> bool {
-    let counts = [
-        room.creeps.len(),
-        room.power_creeps.len(),
-        room.sites.len(),
-        room.resources.len(),
-        room.tombstones.len(),
-        room.ruins.len(),
-        room.nukes.len(),
-        room.deposits.len(),
-        room.effects.len(),
-    ];
-    counts.into_iter().any(|n| n > 0)
+fn collect_ephemeral_wakes(room: &RoomState, schedule: &mut impl FnMut(u32)) {
+    for t in &room.tombstones {
+        schedule(t.decay_time.saturating_sub(1));
+    }
+    for r in &room.ruins {
+        schedule(r.decay_time.saturating_sub(1));
+    }
+    for n in &room.nukes {
+        schedule(n.land_time.saturating_sub(1));
+    }
+    for d in &room.deposits {
+        if d.decay_time > 0 {
+            schedule(d.decay_time.saturating_sub(1));
+        }
+    }
 }
 
-fn structure_needs_tick(s: &Structure) -> bool {
-    if s.owner.is_some() {
-        return true;
+fn collect_natural_wakes(room: &RoomState, time: u32, schedule: &mut impl FnMut(u32)) {
+    for s in &room.sources {
+        if let Some(rt) = s.next_regeneration_time {
+            schedule(rt.saturating_sub(1));
+        } else if s.energy < s.energy_capacity {
+            schedule(time + 1);
+        }
     }
+    for m in &room.minerals {
+        if let Some(rt) = m.next_regeneration_time {
+            schedule(rt.saturating_sub(1));
+        } else if m.amount == 0 {
+            schedule(time + 1);
+        }
+    }
+}
+
+fn collect_structure_wakes(room: &RoomState, time: u32, schedule: &mut impl FnMut(u32)) {
+    for s in &room.structures {
+        match &s.data {
+            StructureData::Spawn { spawning, .. } => {
+                let needs_regen = s.owner.is_some_and(|u| {
+                    room.energy_available(u) < overtick_types::constants::SPAWN_ENERGY_CAPACITY
+                });
+                if spawning.is_some() || needs_regen {
+                    schedule(time + 1);
+                }
+            }
+            StructureData::Road { next_decay_time }
+            | StructureData::Container { next_decay_time }
+            | StructureData::Rampart { next_decay_time, .. } => {
+                schedule(next_decay_time.saturating_sub(1));
+            }
+            StructureData::PowerBank { decay_time } => schedule(decay_time.saturating_sub(1)),
+            StructureData::Portal { decay_time: Some(dt), .. } => schedule(dt.saturating_sub(1)),
+            StructureData::Link { cooldown } | StructureData::Extractor { cooldown }
+                if *cooldown > 0 =>
+            {
+                schedule(time + 1);
+            }
+            _ => collect_special_structure_wakes(s, time, schedule),
+        }
+    }
+}
+
+fn collect_special_structure_wakes(s: &Structure, time: u32, schedule: &mut impl FnMut(u32)) {
     match &s.data {
-        StructureData::Road { .. }
-        | StructureData::Container { .. }
-        | StructureData::Portal { .. }
-        | StructureData::PowerBank { .. }
-        | StructureData::InvaderCore { .. }
-        | StructureData::KeeperLair { .. } => true,
-        StructureData::Controller { reservation, upgrade_blocked, safe_mode_cooldown, .. } => {
-            reservation.is_some() || upgrade_blocked.is_some() || safe_mode_cooldown.is_some()
+        StructureData::KeeperLair { next_spawn_time } => {
+            schedule(next_spawn_time.map_or(time + 1, |t| t.saturating_sub(1)));
         }
+        StructureData::InvaderCore { deploy_time, spawning, .. } => match (deploy_time, spawning) {
+            (Some(dt), None) => schedule(dt.saturating_sub(1)),
+            _ => schedule(time + 1),
+        },
         StructureData::TerminalNode { active } => {
-            !*active || s.hits < overtick_types::constants::TERMINAL_NODE_HITS
+            if !*active || s.hits < overtick_types::constants::TERMINAL_NODE_HITS {
+                schedule(time + 1);
+            }
         }
-        _ => false,
+        StructureData::Controller { .. } => collect_controller_wakes(s, time, schedule),
+        _ => {}
+    }
+}
+
+fn collect_controller_wakes(s: &Structure, time: u32, schedule: &mut impl FnMut(u32)) {
+    let StructureData::Controller {
+        level,
+        downgrade_time,
+        safe_mode,
+        safe_mode_cooldown,
+        upgrade_blocked,
+        reservation,
+        ..
+    } = &s.data
+    else {
+        return;
+    };
+    if let Some(res) = reservation {
+        schedule(res.end_time.saturating_sub(1));
+    }
+    if s.owner.is_none() || s.owner == Some(UserId::INVADER) {
+        return;
+    }
+    if let Some(dt) = downgrade_time {
+        schedule(dt.saturating_sub(1));
+    } else if *level > 0 {
+        schedule(time + 1);
+    }
+    for &t in [safe_mode, safe_mode_cooldown, upgrade_blocked].into_iter().flatten() {
+        schedule(t.saturating_sub(1));
     }
 }
 

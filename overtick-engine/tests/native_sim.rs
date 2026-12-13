@@ -409,3 +409,129 @@ fn invader_core_reserve_tower_defense_destroy_and_collapse() {
     world.step(&BTreeMap::new());
     assert!(world.rooms[&rname].structure(core2_id).is_none());
 }
+
+#[test]
+fn event_driven_room_sleep_is_bit_exact_with_forced_every_tick() {
+    let build = || {
+        let mut world = World::new(100);
+        world.register_user(U1, "alice");
+
+        // Room 1: Roads + Containers + Rampart + PowerBank decaying at different future ticks
+        let r1: RoomName = "E0N0".parse().unwrap();
+        let mut rm1 = RoomState::empty(r1, Terrain::plain());
+        rm1.structures.push(Structure {
+            id: ObjId::from_u64(1),
+            pos: Pos::new(10, 10).unwrap(),
+            owner: None,
+            hits: 5000,
+            hits_max: 5000,
+            store: Store::default(),
+            off: false,
+            data: StructureData::Road { next_decay_time: 140 },
+        });
+        rm1.structures.push(Structure {
+            id: ObjId::from_u64(2),
+            pos: Pos::new(12, 12).unwrap(),
+            owner: None,
+            hits: 10_000,
+            hits_max: 250_000,
+            store: Store::with_general_capacity(2000),
+            off: false,
+            data: StructureData::Container { next_decay_time: 165 },
+        });
+        rm1.structures.push(Structure {
+            id: ObjId::from_u64(3),
+            pos: Pos::new(14, 14).unwrap(),
+            owner: None,
+            hits: 2_000_000,
+            hits_max: 2_000_000,
+            store: Store::default(),
+            off: false,
+            data: StructureData::PowerBank { decay_time: 190 },
+        });
+        world.insert_room(rm1);
+
+        // Room 2: Permanent Portal (should deep-sleep with zero scheduled wake!) + decaying Portal
+        let r2: RoomName = "E1N0".parse().unwrap();
+        let mut rm2 = RoomState::empty(r2, Terrain::plain());
+        rm2.structures.push(Structure {
+            id: ObjId::from_u64(10),
+            pos: Pos::new(25, 25).unwrap(),
+            owner: None,
+            hits: 0,
+            hits_max: 0,
+            store: Store::default(),
+            off: false,
+            data: StructureData::Portal {
+                destination_room: r1,
+                destination_pos: Pos::new(25, 25).unwrap(),
+                decay_time: None,
+            },
+        });
+        rm2.structures.push(Structure {
+            id: ObjId::from_u64(11),
+            pos: Pos::new(26, 25).unwrap(),
+            owner: None,
+            hits: 0,
+            hits_max: 0,
+            store: Store::default(),
+            off: false,
+            data: StructureData::Portal {
+                destination_room: r1,
+                destination_pos: Pos::new(26, 25).unwrap(),
+                decay_time: Some(150),
+            },
+        });
+        world.insert_room(rm2);
+
+        // Room 3: KeeperLair scheduled to spawn at tick 175 + Source regenerating at 130
+        let r3: RoomName = "E2N0".parse().unwrap();
+        let mut rm3 = RoomState::empty(r3, Terrain::plain());
+        rm3.sources.push(Source {
+            id: ObjId::from_u64(20),
+            pos: Pos::new(20, 20).unwrap(),
+            energy: 500,
+            energy_capacity: 4000,
+            next_regeneration_time: Some(130),
+            invader_harvested: 0,
+        });
+        rm3.structures.push(Structure {
+            id: ObjId::from_u64(21),
+            pos: Pos::new(22, 20).unwrap(),
+            owner: Some(UserId::SOURCE_KEEPER),
+            hits: 0,
+            hits_max: 0,
+            store: Store::default(),
+            off: false,
+            data: StructureData::KeeperLair { next_spawn_time: Some(175) },
+        });
+        world.insert_room(rm3);
+
+        // Room 4: Pure empty room with permanent portal only -> sleeps immediately forever
+        let r4: RoomName = "E3N0".parse().unwrap();
+        world.insert_room(RoomState::empty(r4, Terrain::plain()));
+
+        world
+    };
+
+    let mut lazy = build();
+    let mut eager = build();
+    let empty = BTreeMap::new();
+    let mut lazy_active_room_ticks = 0usize;
+
+    for _ in 0..120 {
+        lazy_active_room_ticks += lazy.active_rooms.len();
+        lazy.step(&empty);
+
+        eager.active_rooms = eager.rooms.keys().copied().collect();
+        eager.step(&empty);
+    }
+
+    assert_eq!(lazy.rooms, eager.rooms, "event-driven sleep diverged from forced every-tick");
+    assert_eq!(lazy.time, eager.time);
+    // 4 rooms * 120 ticks = 480 room-ticks; lazy sleep should skip the vast majority!
+    assert!(
+        lazy_active_room_ticks < 100,
+        "expected lazy sleep to skip idle room ticks, ran {lazy_active_room_ticks}/480"
+    );
+}

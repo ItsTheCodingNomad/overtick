@@ -60,6 +60,8 @@ pub struct PersistedUserSegments {
 struct WorldMeta {
     time: u32,
     active_rooms: BTreeSet<RoomName>,
+    #[serde(default)]
+    scheduled_wakes: BTreeMap<RoomName, u32>,
     users: BTreeMap<UserId, UserState>,
     observed_rooms: BTreeMap<UserId, BTreeSet<RoomName>>,
     orders: BTreeMap<ObjId, MarketOrder>,
@@ -139,6 +141,7 @@ impl WorldStore {
         let meta = WorldMeta {
             time: world.time,
             active_rooms: world.active_rooms.clone(),
+            scheduled_wakes: world.scheduled_wakes.clone(),
             users: world.users.clone(),
             observed_rooms: world.observed_rooms.clone(),
             orders: world.orders.clone(),
@@ -189,6 +192,7 @@ impl WorldStore {
         let mut world = World::new(meta.time);
         world.rooms = rooms;
         world.active_rooms = meta.active_rooms;
+        world.scheduled_wakes = meta.scheduled_wakes;
         world.users = meta.users;
         world.observed_rooms = meta.observed_rooms;
         world.orders = meta.orders;

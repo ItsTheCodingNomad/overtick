@@ -90,6 +90,9 @@ pub struct World {
     pub time: u32,
     pub rooms: BTreeMap<RoomName, RoomState>,
     pub active_rooms: BTreeSet<RoomName>,
+    /// Sleeping rooms scheduled to wake on a future tick (`room -> wake_time`).
+    #[serde(default)]
+    pub scheduled_wakes: BTreeMap<RoomName, u32>,
     pub users: BTreeMap<UserId, UserState>,
     /// Rooms granted observer vision for the current tick (reset each tick).
     pub observed_rooms: BTreeMap<UserId, BTreeSet<RoomName>>,
@@ -124,6 +127,7 @@ impl World {
             time,
             rooms: BTreeMap::new(),
             active_rooms: BTreeSet::new(),
+            scheduled_wakes: BTreeMap::new(),
             users: BTreeMap::new(),
             observed_rooms: BTreeMap::new(),
             orders: BTreeMap::new(),
@@ -212,6 +216,7 @@ impl World {
         let name = room.name;
         self.rooms.insert(name, room);
         self.active_rooms.insert(name);
+        self.scheduled_wakes.remove(&name);
         crate::processor::terminal_nodes::rebuild_terminal_network(self);
     }
 
