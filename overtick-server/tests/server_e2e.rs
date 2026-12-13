@@ -141,7 +141,11 @@ async fn http_call(app: axum::Router, req: Request<Body>) -> (StatusCode, Value)
     let status_code: u16 =
         head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
     let mut body_buf = resp[sep + 4..].to_vec();
-    let json_body: Value = simd_json::to_owned_value(&mut body_buf).unwrap();
+    let json_body: Value = if body_buf.is_empty() {
+        Value::Static(simd_json::StaticNode::Null)
+    } else {
+        simd_json::to_owned_value(&mut body_buf).unwrap()
+    };
     (StatusCode::from_u16(status_code).unwrap(), json_body)
 }
 
@@ -176,31 +180,57 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(info["websocket"], true);
 
-    // 2. Sign in as alice -> receive token -> query /api/auth/me
+    // 2. Seed password for pre-registered alice, verify wrong password is rejected, sign in -> /api/auth/me
+    state.set_user_password(alice, "alice-secret").unwrap();
+    let (st_bad, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/signin")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "username": "alice", "password": "wrong" }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::UNAUTHORIZED);
+
     let (st, auth) = http_call(
         app.clone(),
         Request::builder()
             .method("POST")
             .uri("/api/auth/signin")
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "username": "alice" }).encode()))
+            .body(Body::from(json!({ "username": "alice", "password": "alice-secret" }).encode()))
             .unwrap(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let token = auth["token"].as_str().unwrap().to_owned();
+    assert_eq!(token.len(), 64, "auth token must be random 256-bit hex");
 
+    // Verify HTTP Basic Auth & ?_token= query auth work on /api/auth/me
     let (st, me) = http_call(
+        app.clone(),
+        Request::builder().uri(format!("/api/auth/me?_token={token}")).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me["username"], "alice");
+
+    use base64::Engine as _;
+    let basic_hdr =
+        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("alice:alice-secret"));
+    let (st, me_basic) = http_call(
         app.clone(),
         Request::builder()
             .uri("/api/auth/me")
-            .header("x-token", &token)
+            .header("authorization", basic_hdr)
             .body(Body::empty())
             .unwrap(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(me["username"], "alice");
+    assert_eq!(me_basic["username"], "alice");
 
     // 3. Upload compiled colony-bot.wasm via POST /api/user/code
     let (st, upload) = http_call(
@@ -273,14 +303,14 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(objs_resp["users"]["u10"]["username"], "alice");
 
-    // 7. Register a second player `bob` and upload a legacy JS bot via official JSON `{ modules }`
+    // 7. Register a second player `bob` with password and upload a legacy JS bot via official JSON `{ modules }`
     let (st, bob_auth) = http_call(
         app.clone(),
         Request::builder()
             .method("POST")
-            .uri("/api/auth/signin")
+            .uri("/api/register/submit")
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "username": "bob" }).encode()))
+            .body(Body::from(json!({ "username": "bob", "password": "bob-secret" }).encode()))
             .unwrap(),
     )
     .await;
@@ -402,9 +432,11 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
         app.clone(),
         Request::builder()
             .method("POST")
-            .uri("/api/auth/signin")
+            .uri("/api/register/submit")
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "username": "newcomer" }).encode()))
+            .body(Body::from(
+                json!({ "username": "newcomer", "password": "newcomer-pass" }).encode(),
+            ))
             .unwrap(),
     )
     .await;
@@ -478,7 +510,8 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(ms["rooms"][room_str.as_str()]["own"]["level"], 1);
+    assert_eq!(ms["stats"][room_str.as_str()]["own"]["level"], 1);
+    assert!(ms["users"][format!("u{}", uid.0).as_str()]["badge"].is_object());
 
     // 4. Write & read user memory via HTTP
     let (st, _) = http_call(
@@ -690,9 +723,9 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(ms["rooms"]["E5N5"]["status"], "novice");
-    assert_eq!(ms["rooms"]["E5N5"]["novice"], 50_000);
-    assert_eq!(ms["rooms"]["E6N6"]["status"], "closed");
+    assert_eq!(ms["stats"]["E5N5"]["status"], "novice");
+    assert!(ms["stats"]["E5N5"]["novice"].as_u64().is_some_and(|ts| ts > 1_000_000_000_000));
+    assert_eq!(ms["stats"]["E6N6"]["status"], "closed");
 
     // 3. place-spawn rejects closed room and occupied tile (controller at 20,20)
     let (uid, token) = state.register_or_signin("tester").unwrap();
@@ -1196,4 +1229,192 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
         mem_http_msg.contains(&mem_ch) && mem_http_msg.contains(",99]"),
         "mem_http_msg={mem_http_msg}"
     );
+}
+
+#[compio::test]
+async fn phase1_and_phase3_isolation_persistence_and_extra_routes() {
+    use overtick_types::{BodyPartType, Color, Creep, Flag, PowerClass, PowerCreepAccount};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "overtick_p13_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let db_path = tmp_dir.join("p13.redb");
+
+    let r0: RoomName = "W0N0".parse().unwrap();
+    let r_sleep: RoomName = "W1N0".parse().unwrap();
+    let mut world = World::new(10);
+    let alice = UserId(301);
+    let bob = UserId(302);
+    world.register_user(alice, "alice");
+    world.register_user(bob, "bob");
+
+    let mut room0 = RoomState::empty(r0, Terrain::plain());
+    let mut c_alice = Creep::new(
+        ObjId::from_u64(1),
+        "a1",
+        alice,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Move],
+    );
+    c_alice.say = Some(overtick_types::Say { message: "SECRET".into(), is_public: false });
+    room0.creeps.push(c_alice);
+    world.insert_room(room0);
+    world.insert_room(RoomState::empty(r_sleep, Terrain::plain()));
+
+    world.flags.insert(
+        (alice, "A|B~C".into()),
+        Flag {
+            name: "A|B~C".into(),
+            owner: alice,
+            room: r0,
+            pos: Pos::new(5, 5).unwrap(),
+            color: Color::Red,
+            secondary_color: Color::Blue,
+        },
+    );
+    world.flags.insert(
+        (bob, "BobFlag".into()),
+        Flag {
+            name: "BobFlag".into(),
+            owner: bob,
+            room: r0,
+            pos: Pos::new(6, 6).unwrap(),
+            color: Color::Green,
+            secondary_color: Color::Green,
+        },
+    );
+
+    // Seed an unspawned PowerCreep on Alice and verify respawn preserves spawn_cooldown_time = Some(0)
+    let pc_id = ObjId::from_u64(900);
+    world.power_creeps.insert(
+        pc_id,
+        PowerCreepAccount {
+            id: pc_id,
+            name: "OpKeep".into(),
+            owner: alice,
+            class: PowerClass::Operator,
+            level: 1,
+            hits_max: 2000,
+            store_capacity: 200,
+            powers: std::collections::BTreeMap::new(),
+            spawn_cooldown_time: Some(0),
+            delete_time: None,
+            room: None,
+        },
+    );
+
+    let store = WorldStore::open(&db_path).unwrap();
+    let state = ServerState::new(world, Some(store), ServerConfig::default()).unwrap();
+    let _ = state.set_user_password(alice, "pass1");
+    let _ = state.set_user_password(bob, "pass2");
+    let (_, alice_tok) = state.signin_with_password("alice", "pass1").unwrap();
+    let (_, bob_tok) = state.signin_with_password("bob", "pass2").unwrap();
+    let app = build_router(state.clone());
+
+    // 1. Per-viewer Flag isolation + `|`/`~` escaping + private `say` isolation
+    let cid_a = state.alloc_client_id();
+    let cid_b = state.alloc_client_id();
+    let (tx_a, _rx_a) = mpsc::unbounded();
+    let (tx_b, _rx_b) = mpsc::unbounded();
+    let snap_a = state
+        .subscribe_room_for_user(cid_a, Some(alice), r0, "room:W0N0".to_owned(), tx_a)
+        .unwrap();
+    let snap_b =
+        state.subscribe_room_for_user(cid_b, Some(bob), r0, "room:W0N0".to_owned(), tx_b).unwrap();
+    let flags_a = snap_a["flags"].as_str().unwrap();
+    let flags_b = snap_b["flags"].as_str().unwrap();
+    assert!(
+        flags_a.contains("A$VLINE$B$TILDE$C") && !flags_a.contains("BobFlag"),
+        "flags_a={flags_a}"
+    );
+    assert!(flags_b.contains("BobFlag") && !flags_b.contains("VLINE"), "flags_b={flags_b}");
+    let cid_str = format!("{:024x}", 1u128);
+    assert_eq!(
+        snap_a["objects"][cid_str.as_str()]["actionLog"]["say"]["message"].as_str(),
+        Some("SECRET")
+    );
+    assert!(
+        snap_b["objects"][cid_str.as_str()].get("actionLog").and_then(|a| a.get("say")).is_none(),
+        "Bob must not see Alice's private say"
+    );
+
+    // 2. Extra HTTP endpoints + CORS OPTIONS
+    let (st_opt, _) = http_call(
+        app.clone(),
+        Request::builder().method("OPTIONS").uri("/api/game/tick").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st_opt, StatusCode::NO_CONTENT);
+
+    let (st_tick, body_tick) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/game/tick").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st_tick, StatusCode::OK);
+    assert!(body_tick["tick"].as_u64().is_some());
+
+    let (st_chk, body_chk) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/register/check-username?username=alice")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_chk, StatusCode::OK);
+    assert_eq!(body_chk["error"].as_str(), Some("exists"));
+
+    let (st_shards, body_shards) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/game/shards/info").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st_shards, StatusCode::OK);
+    assert_eq!(body_shards["shards"][0]["name"].as_str(), Some("shard0"));
+
+    // Create flag via HTTP route
+    let (st_cf, body_cf) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/create-flag")
+            .header("x-token", &bob_tok)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "room": "W0N0", "x": 12, "y": 13, "name": "HttpFlag", "color": 1, "secondaryColor": 2 }).encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_cf, StatusCode::OK);
+    assert_eq!(body_cf["ok"].as_u64(), Some(1));
+
+    // 3. Respawn preserves PowerCreep with spawn_cooldown_time = Some(0)
+    let (st_rsp, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/respawn")
+            .header("x-token", &alice_tok)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_rsp, StatusCode::OK);
+    assert_eq!(state.world_clone().power_creeps[&pc_id].spawn_cooldown_time, Some(0));
+
+    // 4. Persist & reload: verify next_global_seq advances cleanly without ID collision
+    state.flush_snapshot().unwrap();
+    drop(app);
+    drop(state);
+    let store2 = WorldStore::open(&db_path).unwrap();
+    let state2 = ServerState::new(World::new(1), Some(store2), ServerConfig::default()).unwrap();
+    assert!(state2.world_clone().flags.contains_key(&(bob, "HttpFlag".into())));
+    assert!(state2.world_clone().next_global_seq() >= 1);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

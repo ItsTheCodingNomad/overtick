@@ -32,7 +32,9 @@ pub fn init_v8_platform() {
 pub struct V8BotInstance {
     isolate: v8::OwnedIsolate,
     context: v8::Global<v8::Context>,
+    modules: BTreeMap<String, JsModule>,
     config: V8SandboxConfig,
+    cpu_bucket: f64,
     segments: BTreeMap<u8, String>,
     active_segments: Vec<u8>,
     last_result: Option<V8TickResult>,
@@ -109,11 +111,22 @@ impl V8BotInstance {
         Ok(Self {
             isolate,
             context: global_ctx,
+            modules: modules.clone(),
             config,
+            cpu_bucket: 10_000.0,
             segments: BTreeMap::new(),
             active_segments: Vec::new(),
             last_result: None,
         })
+    }
+
+    pub fn sync_segments(&mut self, segments: BTreeMap<u8, String>, active: Option<Vec<u8>>) {
+        for (id, val) in segments {
+            self.segments.insert(id, val);
+        }
+        if let Some(act) = active {
+            self.active_segments = act;
+        }
     }
 
     #[must_use]
@@ -166,9 +179,10 @@ impl V8BotInstance {
         let active_segs: BTreeMap<u8, String> = self
             .active_segments
             .iter()
-            .map(|id| (*id, self.segments.get(id).cloned().unwrap_or_default()))
+            .filter_map(|id| self.segments.get(id).map(|v| (*id, v.clone())))
             .collect();
 
+        let tick_limit = (self.config.cpu_limit + self.cpu_bucket).clamp(0.0, 500.0);
         if let Some(slot) = self.isolate.get_slot_mut::<V8HostSlot>() {
             let validation_ctx =
                 overtick_engine::IntentValidationCtx::from_snapshot(&tick_snapshot);
@@ -182,12 +196,16 @@ impl V8BotInstance {
                 foreign_segment,
                 public_segments: None,
                 active_foreign_segment: None,
-                terrains,
+                terrains: Arc::new(terrains),
                 validation_ctx,
                 global_ctx: Default::default(),
                 accepted: BTreeMap::new(),
                 global_accepted: Vec::new(),
                 accepted_count: 0,
+                cpu_limit: self.config.cpu_limit,
+                cpu_bucket: self.cpu_bucket,
+                tick_limit,
+                halt_requested: false,
                 logs: Vec::new(),
                 console_results: Vec::new(),
                 visuals: BTreeMap::new(),
@@ -203,30 +221,39 @@ impl V8BotInstance {
             self.isolate.cancel_terminate_execution();
         }
 
-        let result = self.extract_tick_result(outcome);
+        let (result, halt_requested) = self.extract_tick_result(outcome);
+        self.cpu_bucket =
+            (self.cpu_bucket + self.config.cpu_limit - result.cpu_used).clamp(0.0, 10_000.0);
+        if halt_requested && let Ok(fresh) = Self::new_bundle(&self.modules, self.config) {
+            self.isolate = fresh.isolate;
+            self.context = fresh.context;
+        }
         self.last_result = Some(result.clone());
         Ok(result)
     }
 
-    fn extract_tick_result(&mut self, outcome: V8TickOutcome) -> V8TickResult {
+    fn extract_tick_result(&mut self, outcome: V8TickOutcome) -> (V8TickResult, bool) {
         let Some(active) = self.isolate.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.take())
         else {
-            return V8TickResult {
-                outcome,
-                cpu_used: 0.0,
-                accepted_intents: 0,
-                intents: BTreeMap::new(),
-                global_intents: Vec::new(),
-                logs: Vec::new(),
-                console_results: Vec::new(),
-                visuals: BTreeMap::new(),
-                map_visual: None,
-                updated_raw_memory: None,
-                updated_segments: BTreeMap::new(),
-                active_segments: None,
-                public_segments: None,
-                active_foreign_segment: None,
-            };
+            return (
+                V8TickResult {
+                    outcome,
+                    cpu_used: 0.0,
+                    accepted_intents: 0,
+                    intents: BTreeMap::new(),
+                    global_intents: Vec::new(),
+                    logs: Vec::new(),
+                    console_results: Vec::new(),
+                    visuals: BTreeMap::new(),
+                    map_visual: None,
+                    updated_raw_memory: None,
+                    updated_segments: BTreeMap::new(),
+                    active_segments: None,
+                    public_segments: None,
+                    active_foreign_segment: None,
+                },
+                false,
+            );
         };
         for (&id, val) in &active.updated_segments {
             self.segments.insert(id, val.clone());
@@ -234,7 +261,8 @@ impl V8BotInstance {
         if let Some(ref next_active) = active.active_segments {
             self.active_segments = next_active.clone();
         }
-        V8TickResult {
+        let halt = active.halt_requested;
+        let res = V8TickResult {
             outcome,
             cpu_used: active.cpu_used(),
             accepted_intents: active.accepted_count,
@@ -249,7 +277,8 @@ impl V8BotInstance {
             active_segments: active.active_segments,
             public_segments: active.public_segments,
             active_foreign_segment: active.active_foreign_segment,
-        }
+        };
+        (res, halt)
     }
 
     fn invoke_js_tick(&mut self, snapshot_json: &str, console_json: &str) -> V8TickOutcome {
@@ -406,6 +435,11 @@ fn spawn_watchdog(isolate_handle: v8::IsolateHandle, timeout_ms: u64) -> Watchdo
     WatchdogGuard { state, handle: Some(handle) }
 }
 
+enum WorkerCmd {
+    RunTick(Box<TickReq>),
+    SyncSegments(BTreeMap<u8, String>, Option<Vec<u8>>),
+}
+
 type TickReq = (
     TickSnapshot,
     BTreeMap<RoomName, Terrain>,
@@ -418,7 +452,7 @@ type TickReq = (
 /// Thread-safe (`Send`) handle owning a `V8BotInstance` pinned to its own OS thread,
 /// avoiding cross-thread V8 isolate migration and keeping `#![forbid(unsafe_code)]`.
 pub struct V8BotWorker {
-    tx: Option<mpsc::SyncSender<TickReq>>,
+    tx: Option<mpsc::SyncSender<WorkerCmd>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -443,7 +477,7 @@ impl V8BotWorker {
         config: V8SandboxConfig,
     ) -> Result<Self, V8Error> {
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), V8Error>>(1);
-        let (req_tx, req_rx) = mpsc::sync_channel::<TickReq>(1);
+        let (req_tx, req_rx) = mpsc::sync_channel::<WorkerCmd>(8);
         let handle = thread::spawn(move || {
             let mut inst = match V8BotInstance::new_bundle(&modules, config) {
                 Ok(i) => {
@@ -455,15 +489,20 @@ impl V8BotWorker {
                     return;
                 }
             };
-            while let Ok((snap, terrains, raw_memory, console_cmds, foreign, reply)) = req_rx.recv()
-            {
-                let _ = reply.send(inst.run_owned_snapshot_full(
-                    snap,
-                    terrains,
-                    raw_memory,
-                    &console_cmds,
-                    foreign,
-                ));
+            while let Ok(cmd) = req_rx.recv() {
+                match cmd {
+                    WorkerCmd::SyncSegments(segs, act) => inst.sync_segments(segs, act),
+                    WorkerCmd::RunTick(req) => {
+                        let (snap, terrains, raw_memory, console_cmds, foreign, reply) = *req;
+                        let _ = reply.send(inst.run_owned_snapshot_full(
+                            snap,
+                            terrains,
+                            raw_memory,
+                            &console_cmds,
+                            foreign,
+                        ));
+                    }
+                }
             }
         });
         match init_rx.recv() {
@@ -491,6 +530,12 @@ impl V8BotWorker {
         self.run_snapshot_full(snapshot, console_cmds, None)
     }
 
+    pub fn sync_segments(&self, segments: BTreeMap<u8, String>, active: Option<Vec<u8>>) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(WorkerCmd::SyncSegments(segments, active));
+        }
+    }
+
     pub fn run_snapshot_full(
         &self,
         snapshot: &WorldSnapshot<'_>,
@@ -501,14 +546,14 @@ impl V8BotWorker {
             return Err(V8Error::Runtime("v8 worker closed".to_owned()));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send((
+        tx.send(WorkerCmd::RunTick(Box::new((
             snapshot.to_tick_snapshot(),
             snapshot.all_terrains(),
             snapshot.raw_memory().to_vec(),
             console_cmds,
             foreign_segment,
             reply_tx,
-        ))
+        ))))
         .map_err(|_| V8Error::Runtime("v8 worker channel closed".to_owned()))?;
         reply_rx.recv().map_err(|_| V8Error::Runtime("v8 worker dropped response".to_owned()))?
     }

@@ -1,5 +1,5 @@
 use overtick_types::{
-    ConstructionSite, ObjId, Pos, ROOM_SIZE, ResourceType, StructureData, StructureType,
+    ConstructionSite, ErrorCode, ObjId, Pos, ROOM_SIZE, ResourceType, StructureData, StructureType,
     TileTerrain, UserId, constants::controller_structures,
 };
 use smol_str::SmolStr;
@@ -44,27 +44,46 @@ pub(crate) fn can_place_construction_site(
     pos: Pos,
     stype: StructureType,
 ) -> bool {
-    if pos.x() == 0 || pos.x() >= ROOM_SIZE - 1 || pos.y() == 0 || pos.y() >= ROOM_SIZE - 1 {
-        return false;
-    }
-    if !stype.is_constructible() {
-        return false;
-    }
-    if !controller_allows_site(room, user, stype) {
-        return false;
-    }
-    tile_accepts_site(room, pos, stype)
+    check_construction_site_placement(room, user, pos, stype).is_ok()
 }
 
-fn controller_allows_site(room: &RoomState, user: UserId, stype: StructureType) -> bool {
+pub(crate) fn check_construction_site_placement(
+    room: &RoomState,
+    user: UserId,
+    pos: Pos,
+    stype: StructureType,
+) -> Result<(), ErrorCode> {
+    if !stype.is_constructible() {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    check_controller_allows_site(room, user, stype)?;
+    if pos.x() == 0
+        || pos.x() >= ROOM_SIZE - 1
+        || pos.y() == 0
+        || pos.y() >= ROOM_SIZE - 1
+        || !tile_accepts_site(room, pos, stype)
+    {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    Ok(())
+}
+
+fn check_controller_allows_site(
+    room: &RoomState,
+    user: UserId,
+    stype: StructureType,
+) -> Result<(), ErrorCode> {
     let rcl = if let Some(ctrl) = room.controller() {
-        let hostile_owner = ctrl.owner.is_some_and(|o| o != user);
+        let hostile_owner = matches!(
+            ctrl.data,
+            StructureData::Controller { level, .. } if level > 0
+        ) && ctrl.owner != Some(user);
         let hostile_res = matches!(
             ctrl.data,
             StructureData::Controller { reservation: Some(ref r), .. } if r.user != user
         );
         if hostile_owner || hostile_res {
-            return false;
+            return Err(ErrorCode::NotOwner);
         }
         match ctrl.data {
             StructureData::Controller { level, .. } if ctrl.owner == Some(user) => level,
@@ -75,11 +94,11 @@ fn controller_allows_site(room: &RoomState, user: UserId, stype: StructureType) 
     };
     let cap = controller_structures(stype, rcl);
     if cap == 0 {
-        return false;
+        return Err(ErrorCode::RclNotEnough);
     }
     let existing = room.structures.iter().filter(|s| s.structure_type() == stype).count()
         + room.sites.iter().filter(|s| s.structure_type == stype).count();
-    existing < usize::from(cap)
+    if existing >= usize::from(cap) { Err(ErrorCode::RclNotEnough) } else { Ok(()) }
 }
 
 pub(crate) fn tile_accepts_site(room: &RoomState, pos: Pos, stype: StructureType) -> bool {

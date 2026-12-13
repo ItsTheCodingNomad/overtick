@@ -171,8 +171,13 @@ pub(crate) fn tick_nukes(
     pre_tick_tombstones: &FxHashSet<ObjId>,
     pre_tick_ruins: &FxHashSet<ObjId>,
     time: u32,
+    is_protected_area: bool,
 ) {
     if room.nukes.is_empty() {
+        return;
+    }
+    if is_protected_area {
+        room.nukes.clear();
         return;
     }
     let detonating: Vec<Nuke> =
@@ -271,6 +276,7 @@ fn damage_structure_by_nuke(room: &mut RoomState, nuke_id: ObjId, target_id: Obj
     let stype = room.structures[idx].structure_type();
     if room.structures[idx].hits <= damage {
         room.structures.remove(idx);
+        room.effects.remove(&target_id);
         if stype == StructureType::InvaderCore {
             crate::processor::structures::reset_controller_after_core(room);
         }

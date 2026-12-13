@@ -4682,7 +4682,7 @@ fn diff_validation_order_mass_attack_rampart_and_mineral_regen() {
         (U1, Intent::Controller { actor: ctrl_id, action: ControllerAction::ActivateSafeMode }),
     ];
 
-    assert_parity(&room, 100, &[tick0]);
+    assert_parity(&room, 100, std::slice::from_ref(&tick0));
 }
 
 #[test]
@@ -5225,7 +5225,7 @@ fn diff_spawnstomp_moving_hostile_dead_puller_and_room_intent_phases() {
         ),
     ];
 
-    assert_parity(&room, 100, &[tick0]);
+    assert_parity(&room, 100, std::slice::from_ref(&tick0));
 }
 
 #[test]
@@ -5377,7 +5377,7 @@ fn diff_transfer_abort_own_tombstone_rampart_overflow_and_powerbank_half_hitback
         (U1, Intent::Creep { actor: ObjId::from_u64(14), action: CreepAction::RangedMassAttack }),
     ];
 
-    assert_parity(&room, 100, &[tick0]);
+    assert_parity(&room, 100, std::slice::from_ref(&tick0));
 }
 
 #[test]
@@ -5432,4 +5432,304 @@ fn diff_invader_adjacent_chase_and_ranged_wall_restraint() {
         Intent::Creep { actor: ObjId::from_u64(11), action: CreepAction::Move(Direction::Right) },
     )];
     assert_parity(&room, 100, &[tick0, vec![]]);
+}
+
+#[test]
+fn diff_phase4_downgrade_remainder_link_abort_frozen_amount_and_ruin_cleanup() {
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    // RCL 3 controller with tiny downgradeTime = 100 (so 20 CLAIM parts = 6000 subtraction
+    // drives downgradeTime deeply negative and must carry remainder across downgrade!).
+    let ctrl_id = ObjId::from_u64(1);
+    room.structures.push(Structure {
+        id: ctrl_id,
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 3,
+            progress: 100,
+            downgrade_time: Some(100),
+            safe_mode: None,
+            safe_mode_available: 1,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+
+    // Two links: link1 starts with 100 energy, requests transferEnergy(link2, 100),
+    // but a creep withdraws 50 from link1 BEFORE link1 transfers -> link1 has 50 < 100 -> ABORT!
+    let link1 = ObjId::from_u64(2);
+    let link2 = ObjId::from_u64(3);
+    let mut l1_store = Store::with_resource_capacity(ResourceType::Energy, 800);
+    l1_store.add(ResourceType::Energy, 100);
+    room.structures.push(Structure {
+        id: link1,
+        pos: Pos::new(20, 20).unwrap(),
+        owner: Some(U1),
+        hits: 1000,
+        hits_max: 1000,
+        store: l1_store,
+        off: false,
+        data: StructureData::Link { cooldown: 0 },
+    });
+    room.structures.push(Structure {
+        id: link2,
+        pos: Pos::new(25, 20).unwrap(),
+        owner: Some(U1),
+        hits: 1000,
+        hits_max: 1000,
+        store: Store::with_resource_capacity(ResourceType::Energy, 800),
+        off: false,
+        data: StructureData::Link { cooldown: 0 },
+    });
+
+    // Storage to destroy (verify Ruin.store capacity reset & effect cleanup)
+    let storage_id = ObjId::from_u64(4);
+    let mut st_store = Store::with_general_capacity(overtick_types::constants::STORAGE_CAPACITY);
+    st_store.add(ResourceType::Energy, 200);
+    room.structures.push(Structure {
+        id: storage_id,
+        pos: Pos::new(30, 30).unwrap(),
+        owner: Some(U1),
+        hits: 100,
+        hits_max: 10_000,
+        store: st_store,
+        off: false,
+        data: StructureData::Storage,
+    });
+    room.effects.insert(
+        storage_id,
+        smallvec::smallvec![overtick_types::Effect {
+            id: overtick_types::PowerId::OperateStorage.effect_id(),
+            level: 1,
+            end_time: 500,
+        }],
+    );
+
+    // U2 attacker on controller with 20 CLAIM parts -> 6000 downgrade subtraction
+    let claimer = ObjId::from_u64(10);
+    let mut claim_body = vec![BodyPartType::Claim; 20];
+    claim_body.push(BodyPartType::Move);
+    let mut c_claim = Creep::new(claimer, "c_claim", U2, Pos::new(11, 10).unwrap(), &claim_body);
+    c_claim.age_time = Some(500);
+
+    // U1 creep withdraws 50 from link1 before link1 executes transfer(100)
+    let withdrawer = ObjId::from_u64(11);
+    let mut c_wd = Creep::new(
+        withdrawer,
+        "c_wd",
+        U1,
+        Pos::new(21, 20).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Carry, BodyPartType::Move],
+    );
+    c_wd.age_time = Some(500);
+
+    // U1 creep A gives 40 energy to creep B; creep B started with 10 energy and transfers omitted amount to link2.
+    // Official pre-freezes creep B's omitted transfer to 10 (not 50)!
+    let giver = ObjId::from_u64(12);
+    let mut c_give = Creep::new(
+        giver,
+        "c_give",
+        U1,
+        Pos::new(24, 19).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Move],
+    );
+    c_give.age_time = Some(500);
+    c_give.store.add(ResourceType::Energy, 40);
+
+    let relay = ObjId::from_u64(13);
+    let mut c_relay = Creep::new(
+        relay,
+        "c_relay",
+        U1,
+        Pos::new(24, 20).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Carry, BodyPartType::Move],
+    );
+    c_relay.age_time = Some(500);
+    c_relay.store.add(ResourceType::Energy, 10);
+
+    // U2 dismantler destroys storage
+    let killer = ObjId::from_u64(14);
+    let mut c_kill = Creep::new(
+        killer,
+        "c_kill",
+        U2,
+        Pos::new(31, 30).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Attack, BodyPartType::Attack, BodyPartType::Attack],
+    );
+    c_kill.age_time = Some(500);
+
+    room.creeps.extend([c_claim, c_wd, c_give, c_relay, c_kill]);
+
+    let tick0 = vec![
+        (
+            U1,
+            Intent::Creep {
+                actor: withdrawer,
+                action: CreepAction::Withdraw {
+                    target: link1,
+                    resource: ResourceType::Energy,
+                    amount: Some(50),
+                },
+            },
+        ),
+        (U1, Intent::LinkTransfer { actor: link1, target: link2, amount: Some(100) }),
+        (
+            U1,
+            Intent::Creep {
+                actor: giver,
+                action: CreepAction::Transfer {
+                    target: relay,
+                    resource: ResourceType::Energy,
+                    amount: Some(40),
+                },
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: relay,
+                action: CreepAction::Transfer {
+                    target: link2,
+                    resource: ResourceType::Energy,
+                    amount: None,
+                },
+            },
+        ),
+        (U2, Intent::Creep { actor: claimer, action: CreepAction::AttackController(ctrl_id) }),
+        (U2, Intent::Creep { actor: killer, action: CreepAction::Attack(storage_id) }),
+    ];
+
+    assert_parity(&room, 100, std::slice::from_ref(&tick0));
+
+    // Also verify post-tick invariants directly: storage effects cleared & ruin store capacity reset to 0.
+    let mut r_check = room.clone();
+    overtick_engine::processor::process_room(&mut r_check, 100, &tick0);
+    assert!(!r_check.effects.contains_key(&storage_id));
+    let ruin = r_check.ruins.iter().find(|r| r.structure_id == storage_id).unwrap();
+    assert_eq!(ruin.store.capacity_for(ResourceType::Energy), Some(0));
+    assert_eq!(ruin.store.free_for(ResourceType::Energy), 0);
+}
+
+#[test]
+fn validate_create_site_and_claim_order_match_official() {
+    use overtick_engine::validate::{IntentValidationCtx, validate_intent};
+
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    let ctrl_id = ObjId::from_u64(1);
+    room.structures.push(Structure {
+        id: ctrl_id,
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U2),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 2,
+            progress: 0,
+            downgrade_time: Some(5000),
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+    // Even with 100 existing sites (Full), official checks InvalidArgs / NotOwner / RclNotEnough / InvalidTarget FIRST!
+    let mut site_counts = BTreeMap::new();
+    site_counts.insert(U1, 100);
+    let mut capped = std::collections::BTreeSet::new();
+    capped.insert(U1);
+    let ctx = IntentValidationCtx::with_world_limits(
+        std::collections::BTreeSet::new(),
+        capped,
+        site_counts,
+    );
+
+    assert_eq!(
+        validate_intent(
+            &room,
+            100,
+            U1,
+            &Intent::Room(RoomAction::CreateConstructionSite {
+                pos: Pos::new(20, 20).unwrap(),
+                structure_type: StructureType::Controller,
+                name: None,
+            }),
+            &ctx,
+        ),
+        Err(ErrorCode::InvalidArgs)
+    );
+    assert_eq!(
+        validate_intent(
+            &room,
+            100,
+            U1,
+            &Intent::Room(RoomAction::CreateConstructionSite {
+                pos: Pos::new(20, 20).unwrap(),
+                structure_type: StructureType::Road,
+                name: None,
+            }),
+            &ctx,
+        ),
+        Err(ErrorCode::NotOwner)
+    );
+    // U2 owns RCL 2 room: Storage requires RCL 4 -> RclNotEnough; Road on edge -> InvalidTarget
+    assert_eq!(
+        validate_intent(
+            &room,
+            100,
+            U2,
+            &Intent::Room(RoomAction::CreateConstructionSite {
+                pos: Pos::new(20, 20).unwrap(),
+                structure_type: StructureType::Storage,
+                name: None,
+            }),
+            &ctx,
+        ),
+        Err(ErrorCode::RclNotEnough)
+    );
+    assert_eq!(
+        validate_intent(
+            &room,
+            100,
+            U2,
+            &Intent::Room(RoomAction::CreateConstructionSite {
+                pos: Pos::new(0, 20).unwrap(),
+                structure_type: StructureType::Road,
+                name: None,
+            }),
+            &ctx,
+        ),
+        Err(ErrorCode::InvalidTarget)
+    );
+    // ClaimController checks GclNotEnough BEFORE InvalidTarget/NoBodypart/NotInRange
+    let c_id = ObjId::from_u64(9);
+    room.creeps.push(Creep::new(
+        c_id,
+        "no_claim",
+        U1,
+        Pos::new(30, 30).unwrap(),
+        &[BodyPartType::Move],
+    ));
+    assert_eq!(
+        validate_intent(
+            &room,
+            100,
+            U1,
+            &Intent::Creep {
+                actor: c_id,
+                action: CreepAction::ClaimController(ObjId::from_u64(999)),
+            },
+            &ctx,
+        ),
+        Err(ErrorCode::GclNotEnough)
+    );
 }

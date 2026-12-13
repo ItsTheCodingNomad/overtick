@@ -3,8 +3,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::{
     Router,
     body::Bytes,
-    extract::{FromRequest, Query, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{DefaultBodyLimit, FromRequest, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -16,12 +17,16 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 
 use crate::{
-    diff::format_user_id,
+    auth,
+    diff::{default_user_badge, format_user_id},
     gzip::{decode_gz_base64, encode_gz_base64},
+    http_extra::mount_extra_routes,
     runtime::ServerState,
 };
 
-struct Json<T>(T);
+const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) struct Json<T>(pub(crate) T);
 
 impl<T: Serialize> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
@@ -52,7 +57,7 @@ where
 
 /// Builds the official Screeps-compatible HTTP + WebSocket/SockJS `axum::Router`.
 pub fn build_router(state: ServerState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/api/version", get(api_version))
         .route("/api/game/time", get(api_game_time))
         .route("/api/game/world-size", get(api_world_size))
@@ -65,8 +70,8 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/game/market/orders", get(api_market_orders))
         .route("/api/game/market/orders-index", get(api_market_orders_index))
         .route("/api/game/market/my-orders", get(api_market_my_orders))
-        .route("/api/register/submit", post(api_auth_submit))
-        .route("/api/auth/signin", post(api_auth_submit))
+        .route("/api/register/submit", post(api_register_submit))
+        .route("/api/auth/signin", post(api_auth_signin))
         .route("/api/auth/me", get(api_auth_me))
         .route("/api/user/rooms", get(api_user_rooms))
         .route("/api/user/world-status", get(api_world_status))
@@ -83,8 +88,68 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/season12/scoreboard", get(api_season12_scoreboard))
         .route("/socket/info", get(sockjs_info))
         .route("/socket/websocket", get(ws_raw))
-        .route("/socket/{server_id}/{session_id}/websocket", get(ws_sockjs))
+        .route("/socket/{server_id}/{session_id}/websocket", get(ws_sockjs));
+    mount_extra_routes(router)
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(state.clone(), cors_and_token_middleware))
         .with_state(state)
+}
+
+async fn cors_and_token_middleware(
+    State(state): State<ServerState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        apply_cors_headers(resp.headers_mut());
+        return resp;
+    }
+    if !req.headers().contains_key("x-token")
+        && let Some(tok) = extract_query_token(req.uri().query())
+        && let Ok(hv) = HeaderValue::from_str(&tok)
+    {
+        req.headers_mut().insert("x-token", hv);
+    }
+    let valid_token = req
+        .headers()
+        .get("x-token")
+        .and_then(|v| v.to_str().ok())
+        .filter(|t| state.authenticate(t).is_some())
+        .map(str::to_owned);
+    let mut resp = next.run(req).await;
+    apply_cors_headers(resp.headers_mut());
+    if let Some(tok) = valid_token
+        && let Ok(hv) = HeaderValue::from_str(&tok)
+    {
+        resp.headers_mut().insert("x-token", hv);
+    }
+    resp
+}
+
+fn apply_cors_headers(headers: &mut HeaderMap) {
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type, X-Token, X-Username, Authorization"),
+    );
+    headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("X-Token"));
+}
+
+fn extract_query_token(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some(val) = pair.strip_prefix("_token=")
+            && !val.is_empty()
+        {
+            return Some(val.to_owned());
+        }
+    }
+    None
 }
 
 async fn api_version(State(state): State<ServerState>) -> Json<Value> {
@@ -158,24 +223,27 @@ async fn api_room_terrain(
 fn decode_room_terrain(room: &str, encoded: &str) -> Vec<Value> {
     let mut out = Vec::new();
     for (idx, b) in encoded.bytes().enumerate() {
-        let kind = match b {
-            b'1' | b'3' => "wall",
-            b'2' => "swamp",
-            _ => continue,
-        };
-        out.push(json!({ "room": room, "x": idx % 50, "y": idx / 50, "type": kind }));
+        let (x, y) = (idx % 50, idx / 50);
+        if matches!(b, b'1' | b'3') {
+            out.push(json!({ "room": room, "x": x, "y": y, "type": "wall" }));
+        }
+        if matches!(b, b'2' | b'3') {
+            out.push(json!({ "room": room, "x": x, "y": y, "type": "swamp" }));
+        }
     }
     out
 }
 
 async fn api_room_objects(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Query(q): Query<RoomQuery>,
 ) -> impl IntoResponse {
     let Ok(name) = q.room.parse::<RoomName>() else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid room" })));
     };
-    match state.room_objects_and_users(name) {
+    let viewer = extract_auth_user(&state, &headers);
+    match state.room_objects_and_users_for_viewer(name, viewer) {
         Some((objects, users)) => {
             (StatusCode::OK, Json(json!({ "ok": 1, "objects": objects, "users": users })))
         }
@@ -187,14 +255,16 @@ async fn api_room_objects(
 struct AuthRequest {
     username: Option<String>,
     email: Option<String>,
+    password: Option<String>,
 }
 
-async fn api_auth_submit(
+async fn api_register_submit(
     State(state): State<ServerState>,
     Json(req): Json<AuthRequest>,
 ) -> impl IntoResponse {
     let name = req.username.or(req.email).unwrap_or_default();
-    match state.register_or_signin(&name) {
+    let password = req.password.unwrap_or_default();
+    match state.register_user_with_password(&name, &password) {
         Ok((uid, token)) => {
             (StatusCode::OK, Json(json!({ "ok": 1, "_id": format_user_id(uid), "token": token })))
         }
@@ -202,9 +272,31 @@ async fn api_auth_submit(
     }
 }
 
-fn extract_auth_user(state: &ServerState, headers: &HeaderMap) -> Option<UserId> {
-    let token = headers.get("x-token").and_then(|v| v.to_str().ok())?;
-    state.authenticate(token)
+async fn api_auth_signin(
+    State(state): State<ServerState>,
+    Json(req): Json<AuthRequest>,
+) -> impl IntoResponse {
+    let name = req.username.or(req.email).unwrap_or_default();
+    let password = req.password.unwrap_or_default();
+    match state.signin_with_password(&name, &password) {
+        Ok((uid, token)) => {
+            (StatusCode::OK, Json(json!({ "ok": 1, "_id": format_user_id(uid), "token": token })))
+        }
+        Err(e) => (StatusCode::UNAUTHORIZED, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+pub(crate) fn extract_auth_user(state: &ServerState, headers: &HeaderMap) -> Option<UserId> {
+    if let Some(token) = headers.get("x-token").and_then(|v| v.to_str().ok()) {
+        let expected_user = headers.get("x-username").and_then(|v| v.to_str().ok());
+        return state.authenticate_with_username(token, expected_user);
+    }
+    if let Some(auth_hdr) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some((user, pass)) = auth::parse_basic_auth(auth_hdr)
+    {
+        return state.authenticate_basic(&user, &pass);
+    }
+    None
 }
 
 async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> impl IntoResponse {
@@ -221,9 +313,13 @@ async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> im
             "ok": 1,
             "_id": format_user_id(uid),
             "username": user.username,
+            "usernameLower": user.username.to_lowercase(),
             "gcl": user.gcl,
             "power": user.power,
-            "cpu": state.config().sandbox.cpu_limit,
+            "money": (user.credits_milli as f64) / 1000.0,
+            "cpu": state.config().v8_sandbox.cpu_limit,
+            "active": 10000,
+            "badge": default_user_badge(uid),
         })),
     )
 }
@@ -357,7 +453,11 @@ async fn api_user_code(
             })
     };
     match result {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": state.time() }))),
+        Ok(()) => {
+            let ts_ms =
+                SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u64, |d| d.as_millis() as u64);
+            (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": ts_ms })))
+        }
         Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
     }
 }
@@ -417,9 +517,11 @@ async fn api_season12_scoreboard(State(state): State<ServerState>) -> Json<Value
         .season12_scores
         .iter()
         .map(|(&uid, &score)| {
-            let username =
-                world.users.get(&uid).map_or_else(|| uid.0.to_string(), |u| u.username.to_string());
-            (score, uid.0.to_string(), username)
+            let username = world
+                .users
+                .get(&uid)
+                .map_or_else(|| format_user_id(uid), |u| u.username.to_string());
+            (score, format_user_id(uid), username)
         })
         .collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -469,7 +571,7 @@ async fn api_map_stats(
             rooms_out.insert(rstr, info);
         }
     }
-    Json(json!({ "ok": 1, "rooms": rooms_out, "users": users_out }))
+    Json(json!({ "ok": 1, "stats": rooms_out, "users": users_out, "gameTime": world.time }))
 }
 
 fn build_map_stat_entry(
@@ -481,12 +583,16 @@ fn build_map_stat_entry(
     let status_info = world.room_status_of(rname);
     let mut info = json!({ "status": status_info.status.screeps_name() });
     if let Some(end) = status_info.end_time {
+        let now_ms =
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u64, |d| d.as_millis() as u64);
+        let delta_ms = u64::from(end.saturating_sub(world.time)) * 3_000;
+        let ts_ms = now_ms.saturating_add(delta_ms);
         match status_info.status {
             RoomStatusKind::Novice => {
-                let _ = info.insert("novice", end);
+                let _ = info.insert("novice", ts_ms);
             }
             RoomStatusKind::Respawn => {
-                let _ = info.insert("respawn", end);
+                let _ = info.insert("respawn", ts_ms);
             }
             _ => {}
         }
@@ -503,14 +609,19 @@ fn attach_map_stat_controller(
     ctrl: &overtick_types::Structure,
     users_out: &mut Map,
 ) {
-    let StructureData::Controller { level, ref sign, .. } = ctrl.data else {
+    let StructureData::Controller { level, ref reservation, ref sign, .. } = ctrl.data else {
         return;
     };
-    if let Some(uid) = ctrl.owner {
-        let _ = info.insert("own", json!({ "user": format_user_id(uid), "level": level }));
+    let own_pair =
+        ctrl.owner.map(|uid| (uid, level)).or_else(|| reservation.as_ref().map(|r| (r.user, 0)));
+    if let Some((uid, lvl)) = own_pair {
+        let _ = info.insert("own", json!({ "user": format_user_id(uid), "level": lvl }));
         if let Some(u) = world.users.get(&uid) {
             let key = format_user_id(uid);
-            users_out.insert(key.clone(), json!({ "_id": key, "username": u.username }));
+            users_out.insert(
+                key.clone(),
+                json!({ "_id": key, "username": u.username, "badge": default_user_badge(uid) }),
+            );
         }
     }
     if let Some(sg) = sign {
@@ -580,15 +691,28 @@ async fn api_world_start_room(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if extract_auth_user(&state, &headers).is_none() {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
-    }
+    };
     let world = state.world_clone();
-    let room = world
+    let owned = world
         .rooms
         .values()
-        .find(|r| r.controller().is_some_and(|c| c.owner.is_none()))
+        .find(|r| r.controller().is_some_and(|c| c.owner == Some(uid)))
         .map(|r| r.name.to_string());
+    let room = owned.or_else(|| {
+        world
+            .rooms
+            .values()
+            .find(|r| {
+                world.room_status_of(r.name).status != RoomStatusKind::Closed
+                    && r.controller().is_some_and(|c| {
+                        c.owner.is_none()
+                            && matches!(c.data, StructureData::Controller { reservation: None, .. })
+                    })
+            })
+            .map(|r| r.name.to_string())
+    });
     match room {
         Some(name) => (StatusCode::OK, Json(json!({ "ok": 1, "room": [name] }))),
         None => (StatusCode::NOT_FOUND, Json(json!({ "error": "no claimable room available" }))),
@@ -615,7 +739,9 @@ async fn api_get_memory(
         simd_json::to_owned_value(&mut buf)
             .ok()
             .and_then(|v| crate::hub::resolve_json_path(&v, path).cloned())
-            .map_or_default(|v| v.encode().into_bytes())
+            .map_or_else(|| b"null".to_vec(), |v| v.encode().into_bytes())
+    } else if raw.is_empty() {
+        b"{}".to_vec()
     } else {
         raw
     };
@@ -630,7 +756,7 @@ async fn api_get_memory(
 #[derive(Deserialize)]
 struct SetMemoryRequest {
     path: Option<String>,
-    value: Value,
+    value: Option<Value>,
 }
 
 async fn api_set_memory(
@@ -647,11 +773,12 @@ async fn api_set_memory(
         if !root.is_object() {
             root = Value::object();
         }
-        set_json_path(&mut root, path, req.value);
+        set_or_delete_json_path(&mut root, path, req.value);
         root.encode().into_bytes()
     } else {
         match req.value {
-            Value::String(s) if s.starts_with("gz:") => match decode_gz_base64(&s) {
+            None => b"{}".to_vec(),
+            Some(Value::String(s)) if s.starts_with("gz:") => match decode_gz_base64(&s) {
                 Some(raw) => raw,
                 None => {
                     return (
@@ -660,8 +787,8 @@ async fn api_set_memory(
                     );
                 }
             },
-            Value::String(s) => s.into_bytes(),
-            other => other.encode().into_bytes(),
+            Some(Value::String(s)) => s.into_bytes(),
+            Some(other) => other.encode().into_bytes(),
         }
     };
     match state.set_raw_memory(uid, bytes) {
@@ -670,7 +797,7 @@ async fn api_set_memory(
     }
 }
 
-fn set_json_path(root: &mut Value, path: &str, val: Value) {
+fn set_or_delete_json_path(root: &mut Value, path: &str, val: Option<Value>) {
     let segs: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
     if segs.is_empty() {
         return;
@@ -678,6 +805,9 @@ fn set_json_path(root: &mut Value, path: &str, val: Value) {
     let mut cur = root;
     for &seg in &segs[..segs.len() - 1] {
         if !cur.get(seg).is_some_and(Value::is_object) {
+            if val.is_none() {
+                return;
+            }
             let _ = cur.insert(seg, Value::object());
         }
         let Some(next) = cur.get_mut(seg) else {
@@ -685,7 +815,17 @@ fn set_json_path(root: &mut Value, path: &str, val: Value) {
         };
         cur = next;
     }
-    let _ = cur.insert(segs[segs.len() - 1], val);
+    let leaf = segs[segs.len() - 1];
+    match val {
+        Some(v) => {
+            let _ = cur.insert(leaf, v);
+        }
+        None => {
+            if let Some(obj) = cur.as_object_mut() {
+                obj.remove(leaf);
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -788,8 +928,8 @@ async fn api_get_memory_segment(
 
 #[derive(Deserialize)]
 struct SetSegmentRequest {
-    segment: u8,
-    data: String,
+    segment: Value,
+    data: Option<String>,
 }
 
 async fn api_set_memory_segment(
@@ -800,7 +940,15 @@ async fn api_set_memory_segment(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    match state.set_user_segment(uid, req.segment, req.data) {
+    let seg_opt = req
+        .segment
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .or_else(|| req.segment.as_str().and_then(|s| s.parse::<u8>().ok()));
+    let Some(seg) = seg_opt else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid segment" })));
+    };
+    match state.set_user_segment(uid, seg, req.data) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
     }
@@ -891,7 +1039,7 @@ fn parse_inbound_commands(raw: &str, sockjs: bool) -> Vec<String> {
 }
 
 async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) {
-    if sockjs && send_sockjs_handshake(&mut socket).await.is_err() {
+    if send_ws_handshake(&mut socket, sockjs).await.is_err() {
         return;
     }
     let client_id = state.alloc_client_id();
@@ -907,8 +1055,8 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
     loop {
         let mut hb = Box::pin(compio::time::sleep(Duration::from_secs(25))).fuse();
         let event = futures_util::select_biased! {
-            outbound = rx.next().fuse() => WsEvent::Outbound(outbound),
             incoming = socket.recv().fuse() => WsEvent::Inbound(incoming),
+            outbound = rx.next().fuse() => WsEvent::Outbound(outbound),
             () = hb => WsEvent::Heartbeat,
         };
         let keep_open = match event {
@@ -934,11 +1082,13 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
     state.disconnect_client(client_id);
 }
 
-async fn send_sockjs_handshake(socket: &mut WebSocket) -> Result<(), axum::Error> {
-    socket.send(Message::Text("o".into())).await?;
+async fn send_ws_handshake(socket: &mut WebSocket, sockjs: bool) -> Result<(), axum::Error> {
+    if sockjs {
+        socket.send(Message::Text("o".into())).await?;
+    }
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
     for frame in [format!("time {now_ms}"), "protocol 14".to_owned(), "package 4.0.0".to_owned()] {
-        socket.send(Message::Text(format_outbound(&frame, true, false).into())).await?;
+        socket.send(Message::Text(format_outbound(&frame, sockjs, false).into())).await?;
     }
     Ok(())
 }
@@ -964,11 +1114,18 @@ fn handle_ws_command(
         conn.gzip_enabled = false;
         return;
     }
-    if let Some(token) = trimmed.strip_prefix("auth ") {
-        if let Some(uid) = state.authenticate(token.trim()) {
+    if let Some(raw_tok) = trimmed.strip_prefix("auth ") {
+        let token = raw_tok.trim();
+        if let Some(uid) = state.authenticate(token) {
+            if conn.authed_user.is_some_and(|prev| prev != uid) {
+                state.clear_client_user_subs(client_id);
+            }
             conn.authed_user = Some(uid);
             let _ = tx.unbounded_send(format!("auth ok {token}"));
         } else {
+            if conn.authed_user.take().is_some() {
+                state.clear_client_user_subs(client_id);
+            }
             let _ = tx.unbounded_send("auth failed".to_owned());
         }
         return;
@@ -991,7 +1148,8 @@ fn parse_authed_user_channel(ch: &str, authed_user: Option<UserId>) -> Option<(U
 
 fn parse_authed_map_visual(ch: &str, authed_user: Option<UserId>) -> Option<UserId> {
     let uid = authed_user?;
-    let id_part = ch.strip_prefix("mapVisual:")?;
+    let tail = ch.strip_prefix("mapVisual:")?;
+    let id_part = tail.rsplit('/').next().unwrap_or(tail);
     (id_part == crate::diff::format_user_id(uid)).then_some(uid)
 }
 

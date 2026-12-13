@@ -1,13 +1,22 @@
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod diff;
 pub mod gzip;
 pub mod http;
+mod http_extra;
 pub mod hub;
 pub mod persistence;
 pub mod runtime;
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use compio::net::TcpListener;
 
@@ -18,8 +27,8 @@ pub use crate::{
     runtime::{SeatedBot, ServerConfig, ServerError, ServerState},
 };
 
-/// Runs the HTTP/SockJS server and background simulation tick loop until Ctrl-C,
-/// flushing a final atomic snapshot on shutdown.
+/// Runs the HTTP/SockJS server and background simulation tick thread until Ctrl-C,
+/// keeping the single-threaded `compio` I/O loop unblocked during bot runs and snapshots.
 pub async fn serve(
     state: ServerState,
     bind_addr: SocketAddr,
@@ -30,11 +39,15 @@ pub async fn serve(
         .map_err(|source| ServerError::Bind { addr: bind_addr, source })?;
     let app = build_router(state.clone());
 
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
     let tick_state = state.clone();
-    let ticker = compio::runtime::spawn(async move {
-        let mut interval = compio::time::interval(tick_interval);
-        loop {
-            interval.tick().await;
+    let tick_thread = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            std::thread::sleep(tick_interval);
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
             tick_state.step_once();
         }
     });
@@ -45,18 +58,23 @@ pub async fn serve(
 
     cyper_axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
 
-    ticker.cancel().await;
+    stop.store(true, Ordering::Relaxed);
+    let _ = tick_thread.join();
     state.flush_snapshot()?;
     Ok(())
 }
 
 /// Runs the HTTP/SockJS server without an internal tick loop (driven externally via
-/// `ServerState::sync_world_snapshot`).
+/// `ServerState::sync_world_snapshot`), flushing a final snapshot on Ctrl-C.
 pub async fn serve_passive(state: ServerState, bind_addr: SocketAddr) -> Result<(), ServerError> {
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|source| ServerError::Bind { addr: bind_addr, source })?;
-    let app = build_router(state);
-    cyper_axum::serve(listener, app).await?;
+    let app = build_router(state.clone());
+    let shutdown = async {
+        let _ = compio::signal::ctrl_c().await;
+    };
+    cyper_axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
+    state.flush_snapshot()?;
     Ok(())
 }

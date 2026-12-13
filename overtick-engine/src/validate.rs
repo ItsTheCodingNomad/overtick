@@ -4,15 +4,15 @@ use overtick_types::{
     BodyPartType, ControllerAction, Creep, CreepAction, EffectId, ErrorCode, Flag, FlagAction,
     GlobalIntent, Intent, LabAction, MarketAction, ObjId, OrderType, POWER_CREEP_MAX_LEVEL, Pos,
     PowerCreep, PowerCreepAccount, PowerCreepAction, PowerCreepGlobalAction, PowerId, ResourceType,
-    RoomAction, RoomName, SpawnAction, Store, Structure, StructureData, StructureType,
-    TerminalNetwork, TowerAction, UserId,
+    RoomAction, RoomName, RoomStatusInfo, RoomStatusKind, SpawnAction, Store, Structure,
+    StructureData, StructureType, TerminalNetwork, TowerAction, UserId,
     boosts::{can_boost_part, reaction_product, reverse_reaction_reagents},
     commodities::commodity_recipe,
     constants::{
         CONTROLLER_DOWNGRADE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD, CREEP_LIFE_TIME,
-        FLAG_NAME_MAX_LEN, FLAGS_LIMIT, LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, LAB_MINERAL_CAPACITY,
-        LAB_REACTION_AMOUNT, MARKET_MAX_DEALS_PER_TICK, MARKET_MAX_ORDERS, MAX_CREEP_SIZE,
-        NUKE_RANGE, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, OBSERVER_RANGE,
+        FLAG_NAME_MAX_LEN, FLAGS_LIMIT, GCL_NOVICE, LAB_BOOST_ENERGY, LAB_BOOST_MINERAL,
+        LAB_MINERAL_CAPACITY, LAB_REACTION_AMOUNT, MARKET_MAX_DEALS_PER_TICK, MARKET_MAX_ORDERS,
+        MAX_CREEP_SIZE, NUKE_RANGE, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, OBSERVER_RANGE,
         POWER_SPAWN_ENERGY_RATIO, SAFE_MODE_COST, TOWER_ENERGY_COST, body_cost, market_fee_milli,
         renew_creep_cost, renew_creep_effect, terminal_energy_cost,
     },
@@ -25,7 +25,7 @@ use crate::{
         labs::lab_mineral,
         market::terminal_cooldown_time,
         power_creeps::{has_stronger_power_effect, power_target_pos},
-        room_intents::can_place_construction_site,
+        room_intents::check_construction_site_placement,
     },
     state::{RoomState, World},
 };
@@ -34,20 +34,19 @@ use crate::{
 #[derive(Debug, Default)]
 pub struct IntentValidationCtx {
     created_names: Vec<(UserId, String)>,
+    created_spawn_names: Vec<(UserId, String)>,
     safe_mode_active_users: BTreeSet<UserId>,
     gcl_capped_users: BTreeSet<UserId>,
+    remaining_gcl_slots: BTreeMap<UserId, u32>,
+    claimed_room_counts: BTreeMap<UserId, u32>,
     site_counts: BTreeMap<UserId, usize>,
+    room_status: BTreeMap<RoomName, RoomStatusInfo>,
 }
 
 impl IntentValidationCtx {
     #[must_use]
     pub fn with_safe_mode_users(users: BTreeSet<UserId>) -> Self {
-        Self {
-            created_names: Vec::new(),
-            safe_mode_active_users: users,
-            gcl_capped_users: BTreeSet::new(),
-            site_counts: BTreeMap::new(),
-        }
+        Self { safe_mode_active_users: users, ..Self::default() }
     }
 
     #[must_use]
@@ -57,43 +56,108 @@ impl IntentValidationCtx {
         site_counts: BTreeMap<UserId, usize>,
     ) -> Self {
         Self {
-            created_names: Vec::new(),
             safe_mode_active_users: safe_mode_users,
             gcl_capped_users,
             site_counts,
+            ..Self::default()
         }
     }
 
     #[must_use]
+    pub fn with_gcl_slots(mut self, slots: BTreeMap<UserId, u32>) -> Self {
+        for (&uid, &rem) in &slots {
+            if rem == 0 {
+                self.gcl_capped_users.insert(uid);
+            }
+        }
+        self.remaining_gcl_slots = slots;
+        self
+    }
+
+    #[must_use]
+    pub fn with_room_status(mut self, status: BTreeMap<RoomName, RoomStatusInfo>) -> Self {
+        self.room_status = status;
+        self
+    }
+
+    #[must_use]
+    pub fn from_world(world: &World) -> Self {
+        let mut ctx = Self::with_world_limits(
+            world.users_with_active_safe_mode(),
+            world.users_at_gcl_cap(),
+            world.user_construction_site_counts(),
+        )
+        .with_gcl_slots(world.user_remaining_gcl_slots());
+        ctx.room_status = world.room_status.clone();
+        for room in world.rooms.values() {
+            ctx.seed_room_entities(room);
+        }
+        ctx
+    }
+
+    #[must_use]
     pub fn from_snapshot(snapshot: &overtick_types::TickSnapshot) -> Self {
-        let mut safe_mode_users = BTreeSet::new();
-        let mut claimed = 0u32;
+        let mut ctx = Self { room_status: snapshot.room_status.clone(), ..Self::default() };
         let mut visible_sites = 0usize;
         for room in snapshot.rooms.values() {
             if let Some(owner) = room.safe_mode_owner(snapshot.time) {
-                safe_mode_users.insert(owner);
+                ctx.safe_mode_active_users.insert(owner);
             }
-            if room.controller().and_then(|c| c.owner) == Some(snapshot.user) {
-                claimed += 1;
-            }
+            ctx.seed_room_entities(room);
             visible_sites += room.sites.iter().filter(|s| s.owner == snapshot.user).count();
         }
-        let mut gcl_capped_users = BTreeSet::new();
+        let claimed = ctx.claimed_room_counts.get(&snapshot.user).copied().unwrap_or(0);
         let gcl = snapshot.user_state.as_ref().map_or(0, |u| u.gcl);
-        if gcl < overtick_types::constants::needed_gcl(claimed + 1) {
-            gcl_capped_users.insert(snapshot.user);
+        let max_rooms = overtick_types::constants::gcl_level(gcl);
+        let mut slots = BTreeMap::new();
+        slots.insert(snapshot.user, max_rooms.saturating_sub(claimed));
+        ctx.site_counts.insert(snapshot.user, snapshot.user_site_count.max(visible_sites));
+        ctx.with_gcl_slots(slots)
+    }
+
+    fn seed_room_entities(&mut self, room: &RoomState) {
+        if let Some(owner) = room.controller().and_then(|c| c.owner) {
+            *self.claimed_room_counts.entry(owner).or_default() += 1;
         }
-        let mut site_counts = BTreeMap::new();
-        site_counts.insert(snapshot.user, snapshot.user_site_count.max(visible_sites));
-        Self::with_world_limits(safe_mode_users, gcl_capped_users, site_counts)
+        for c in &room.creeps {
+            self.created_names.push((c.owner, c.name.to_string()));
+        }
+        for s in &room.structures {
+            if let Some(owner) = s.owner
+                && let StructureData::Spawn { ref name, .. } = s.data
+            {
+                self.created_spawn_names.push((owner, name.to_string()));
+            }
+        }
+        for site in &room.sites {
+            if site.structure_type == StructureType::Spawn
+                && let Some(ref name) = site.name
+            {
+                self.created_spawn_names.push((site.owner, name.to_string()));
+            }
+        }
     }
 
     pub fn record_spawn_name(&mut self, user: UserId, name: &str) {
         self.created_names.push((user, name.to_owned()));
     }
 
+    pub fn record_spawn_site_name(&mut self, user: UserId, name: &str) {
+        self.created_spawn_names.push((user, name.to_owned()));
+    }
+
     pub fn mark_safe_mode_active(&mut self, user: UserId) {
         self.safe_mode_active_users.insert(user);
+    }
+
+    pub fn record_claim(&mut self, user: UserId) {
+        *self.claimed_room_counts.entry(user).or_default() += 1;
+        if let Some(rem) = self.remaining_gcl_slots.get_mut(&user) {
+            *rem = rem.saturating_sub(1);
+            if *rem == 0 {
+                self.gcl_capped_users.insert(user);
+            }
+        }
     }
 
     pub fn record_construction_site(&mut self, room: &RoomState, user: UserId) {
@@ -109,10 +173,15 @@ impl IntentValidationCtx {
             Intent::Spawn { action: SpawnAction::SpawnCreep { name, .. }, .. } => {
                 self.record_spawn_name(user, name);
             }
-            Intent::Controller { action: ControllerAction::ActivateSafeMode, .. } => {
-                self.mark_safe_mode_active(user);
+            Intent::Creep { action: CreepAction::ClaimController(_), .. } => {
+                self.record_claim(user);
             }
-            Intent::Room(RoomAction::CreateConstructionSite { .. }) => {
+            Intent::Room(RoomAction::CreateConstructionSite { structure_type, name, .. }) => {
+                if *structure_type == StructureType::Spawn
+                    && let Some(n) = name.as_deref()
+                {
+                    self.record_spawn_site_name(user, n);
+                }
                 self.record_construction_site(room, user);
             }
             _ => {}
@@ -138,9 +207,40 @@ impl IntentValidationCtx {
     }
 
     #[must_use]
+    pub fn is_novice_room(&self, room: RoomName, time: u32) -> bool {
+        self.room_status.get(&room).is_some_and(|st| {
+            st.status == RoomStatusKind::Novice && st.end_time.is_none_or(|end| end > time)
+        })
+    }
+
+    #[must_use]
+    pub fn is_protected_area(&self, room: RoomName, time: u32) -> bool {
+        self.room_status.get(&room).is_some_and(|st| {
+            matches!(st.status, RoomStatusKind::Novice | RoomStatusKind::Respawn)
+                && st.end_time.is_none_or(|end| end > time)
+        })
+    }
+
+    #[must_use]
     pub fn is_name_taken(&self, room: &RoomState, user: UserId, name: &str) -> bool {
         room.creeps.iter().any(|c| c.owner == user && c.name == name)
             || self.created_names.iter().any(|(u, n)| *u == user && n == name)
+    }
+
+    #[must_use]
+    pub fn is_spawn_name_taken(&self, room: &RoomState, user: UserId, name: &str) -> bool {
+        let dup_spawn = room.structures.iter().any(|s| {
+            s.owner == Some(user)
+                && matches!(&s.data, StructureData::Spawn { name: sn, .. } if sn == name)
+        });
+        let dup_site = room.sites.iter().any(|s| {
+            s.owner == user
+                && s.structure_type == StructureType::Spawn
+                && s.name.as_deref() == Some(name)
+        });
+        dup_spawn
+            || dup_site
+            || self.created_spawn_names.iter().any(|(u, n)| *u == user && n == name)
     }
 }
 
@@ -199,7 +299,7 @@ pub fn validate_intent_with_network(
         }
         Intent::ProcessPower { actor } => validate_process_power(room, time, user, *actor),
         Intent::LaunchNuke { actor, target_room, .. } => {
-            validate_launch_nuke(room, time, user, *actor, *target_room)
+            validate_launch_nuke(room, time, user, *actor, *target_room, ctx)
         }
         Intent::FactoryProduce { actor, resource } => {
             validate_factory_produce(room, time, user, *actor, *resource)
@@ -316,6 +416,7 @@ fn validate_launch_nuke(
     user: UserId,
     actor: ObjId,
     target_room: overtick_types::RoomName,
+    ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
     let nuker = room.structure(actor).ok_or(ErrorCode::NotFound)?;
     if nuker.structure_type() != StructureType::Nuker {
@@ -323,6 +424,9 @@ fn validate_launch_nuke(
     }
     if nuker.owner != Some(user) {
         return Err(ErrorCode::NotOwner);
+    }
+    if ctx.is_protected_area(room.name, time) || ctx.is_protected_area(target_room, time) {
+        return Err(ErrorCode::InvalidTarget);
     }
     if matches!(nuker.data, StructureData::Nuker { cooldown_time } if cooldown_time > time) {
         return Err(ErrorCode::Tired);
@@ -689,9 +793,6 @@ fn validate_room_action(
         }
         RoomAction::DestroyStructure(struct_id) => {
             let s = room.structure(*struct_id).ok_or(ErrorCode::NotFound)?;
-            if !s.structure_type().is_constructible() {
-                return Err(ErrorCode::InvalidTarget);
-            }
             if room.controller().and_then(|c| c.owner) != Some(user) {
                 return Err(ErrorCode::NotOwner);
             }
@@ -699,6 +800,9 @@ fn validate_room_action(
                 || room.power_creeps.iter().any(|pc| pc.owner != user)
             {
                 return Err(ErrorCode::Busy);
+            }
+            if !s.structure_type().is_constructible() {
+                return Err(ErrorCode::InvalidTarget);
             }
             Ok(())
         }
@@ -713,30 +817,18 @@ fn validate_create_site(
     name: Option<&str>,
     ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
-    if ctx.user_site_count(room, user) >= overtick_types::constants::MAX_CONSTRUCTION_SITES {
-        return Err(ErrorCode::Full);
+    if !structure_type.is_constructible() {
+        return Err(ErrorCode::InvalidArgs);
     }
     if structure_type == StructureType::Spawn
         && let Some(n) = name
+        && (n.is_empty() || n.len() > 100 || ctx.is_spawn_name_taken(room, user, n))
     {
-        if n.is_empty() || n.len() > 100 {
-            return Err(ErrorCode::InvalidArgs);
-        }
-        let dup_spawn = room.structures.iter().any(|s| {
-            s.owner == Some(user)
-                && matches!(&s.data, StructureData::Spawn { name: sn, .. } if sn == n)
-        });
-        let dup_site = room.sites.iter().any(|s| {
-            s.owner == user
-                && s.structure_type == StructureType::Spawn
-                && s.name.as_deref() == Some(n)
-        });
-        if dup_spawn || dup_site {
-            return Err(ErrorCode::InvalidTarget);
-        }
+        return Err(ErrorCode::InvalidArgs);
     }
-    if !can_place_construction_site(room, user, pos, structure_type) {
-        return Err(ErrorCode::InvalidTarget);
+    check_construction_site_placement(room, user, pos, structure_type)?;
+    if ctx.user_site_count(room, user) >= overtick_types::constants::MAX_CONSTRUCTION_SITES {
+        return Err(ErrorCode::Full);
     }
     Ok(())
 }
@@ -996,12 +1088,16 @@ fn validate_claim(
     target_id: ObjId,
     ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
+    if ctx.is_gcl_capped(user) {
+        return Err(ErrorCode::GclNotEnough);
+    }
+    let claimed = ctx.claimed_room_counts.get(&user).copied().unwrap_or(0);
+    if claimed >= GCL_NOVICE && ctx.is_novice_room(room.name, time) {
+        return Err(ErrorCode::Full);
+    }
     let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if creep.active_parts(BodyPartType::Claim) == 0 {
         return Err(ErrorCode::NoBodypart);
-    }
-    if ctx.is_gcl_capped(user) {
-        return Err(ErrorCode::GclNotEnough);
     }
     if !creep.pos.is_near_to(target.pos) {
         return Err(ErrorCode::NotInRange);
@@ -1009,10 +1105,7 @@ fn validate_claim(
     let StructureData::Controller { level, reservation, .. } = &target.data else {
         return Err(ErrorCode::InvalidTarget);
     };
-    if *level > 0 {
-        return Err(ErrorCode::InvalidTarget);
-    }
-    if reservation.as_ref().is_some_and(|r| r.user != user) {
+    if *level > 0 || reservation.as_ref().is_some_and(|r| r.user != user) {
         return Err(ErrorCode::InvalidTarget);
     }
     check_safe_mode_blocked(room, time, user)
@@ -1452,22 +1545,26 @@ fn validate_withdraw_actor(
     resource: ResourceType,
     amount: Option<u32>,
 ) -> Result<(), ErrorCode> {
-    let (target_pos, target_owner, target_store, is_remains) =
-        withdraw_target(room, time, target_id)?;
+    let target = withdraw_target(room, time, target_id)?;
     // Official game/creeps.js:525 checks `target.my === false` synchronously, while
     // processor/intents/creeps/withdraw.js:25 blocks ownerless containers/tombstones/ruins too.
-    let hostile = target_owner.is_some_and(|o| o != user);
-    if hostile && room.has_hostile_closed_rampart(target_pos, user) {
+    let hostile = target.owner.is_some_and(|o| o != user);
+    if hostile && room.has_hostile_closed_rampart(target.pos, user) {
         return Err(ErrorCode::NotOwner);
     }
     if room.safe_mode_owner(time).is_some_and(|o| o != user) {
         return Err(ErrorCode::NotOwner);
     }
-    let held = target_store.amount(resource);
-    if !is_remains && target_store.capacity_for(resource).unwrap_or(0) == 0 && held == 0 {
+    if target.non_withdrawable {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !actor_pos.is_near_to(target_pos) {
+    let held = target.store.amount(resource);
+    let has_cap = target.store.capacity_for(resource).unwrap_or(0) > 0
+        || (target.is_lab && resource != ResourceType::Energy);
+    if !target.is_tombstone && !has_cap && held == 0 {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if !actor_pos.is_near_to(target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     check_withdraw_quantities(actor_store.free_for(resource), held, amount)
@@ -1487,15 +1584,21 @@ fn check_withdraw_quantities(empty: u32, held: u32, amount: Option<u32>) -> Resu
     Ok(())
 }
 
-fn withdraw_target(
-    room: &RoomState,
+struct WithdrawTarget<'a> {
+    pos: Pos,
+    owner: Option<UserId>,
+    store: &'a Store,
+    is_tombstone: bool,
+    is_lab: bool,
+    non_withdrawable: bool,
+}
+
+fn withdraw_target<'a>(
+    room: &'a RoomState,
     time: u32,
     target_id: ObjId,
-) -> Result<(Pos, Option<UserId>, &Store, bool), ErrorCode> {
+) -> Result<WithdrawTarget<'a>, ErrorCode> {
     if let Some(s) = room.structure(target_id) {
-        if matches!(s.structure_type(), StructureType::Nuker | StructureType::PowerBank) {
-            return Err(ErrorCode::InvalidTarget);
-        }
         if s.structure_type() == StructureType::Terminal
             && room.effects.get(&target_id).is_some_and(|list| {
                 list.iter()
@@ -1504,13 +1607,37 @@ fn withdraw_target(
         {
             return Err(ErrorCode::InvalidTarget);
         }
-        return Ok((s.pos, s.owner, &s.store, false));
+        return Ok(WithdrawTarget {
+            pos: s.pos,
+            owner: s.owner,
+            store: &s.store,
+            is_tombstone: false,
+            is_lab: s.structure_type() == StructureType::Lab,
+            non_withdrawable: matches!(
+                s.structure_type(),
+                StructureType::Nuker | StructureType::PowerBank
+            ),
+        });
     }
     if let Some(t) = room.tombstone(target_id) {
-        return Ok((t.pos, None, &t.store, true));
+        return Ok(WithdrawTarget {
+            pos: t.pos,
+            owner: None,
+            store: &t.store,
+            is_tombstone: true,
+            is_lab: false,
+            non_withdrawable: false,
+        });
     }
     if let Some(r) = room.ruin(target_id) {
-        return Ok((r.pos, None, &r.store, false));
+        return Ok(WithdrawTarget {
+            pos: r.pos,
+            owner: None,
+            store: &r.store,
+            is_tombstone: false,
+            is_lab: false,
+            non_withdrawable: false,
+        });
     }
     Err(ErrorCode::InvalidTarget)
 }
@@ -1813,9 +1940,6 @@ fn validate_flag_global_action(
 ) -> Result<(), ErrorCode> {
     match action {
         FlagAction::Create { name, .. } => {
-            if name.is_empty() || name.len() > FLAG_NAME_MAX_LEN {
-                return Err(ErrorCode::InvalidArgs);
-            }
             let existing = flags.iter().filter(|f| f.owner == user).count();
             let pending = ctx.flags_created.iter().filter(|(u, _)| *u == user).count();
             if existing + pending >= FLAGS_LIMIT {
@@ -1826,12 +1950,16 @@ fn validate_flag_global_action(
             if dup {
                 return Err(ErrorCode::NameExists);
             }
+            if name.is_empty() || name.len() > FLAG_NAME_MAX_LEN {
+                return Err(ErrorCode::InvalidArgs);
+            }
             Ok(())
         }
         FlagAction::Remove { name }
         | FlagAction::SetPosition { name, .. }
         | FlagAction::SetColor { name, .. } => {
-            let exists = flags.iter().any(|f| f.owner == user && f.name == *name);
+            let exists = flags.iter().any(|f| f.owner == user && f.name == *name)
+                || ctx.flags_created.contains(&(user, name.to_string()));
             if exists { Ok(()) } else { Err(ErrorCode::NotFound) }
         }
     }

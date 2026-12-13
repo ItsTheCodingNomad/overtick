@@ -2,13 +2,13 @@ use std::collections::BTreeSet;
 
 use overtick_types::{
     EffectId, GlobalIntent, MarketAction, MarketOrder, MarketTransaction, ObjId, OrderType,
-    ResourceType, RoomName, StructureType, UserId,
-    constants::{TERMINAL_COOLDOWN, market_fee_milli, terminal_energy_cost},
+    PowerId, ResourceType, RoomName, StructureType, UserId,
+    constants::{
+        MARKET_ORDER_LIFE_TIME_TICKS, TERMINAL_COOLDOWN, market_fee_milli, terminal_energy_cost,
+    },
 };
 
 use crate::state::World;
-
-const OPERATE_TERMINAL_EFFECT: [f64; 5] = [0.9, 0.8, 0.7, 0.6, 0.5];
 
 struct PendingDeal {
     order_id: ObjId,
@@ -52,7 +52,7 @@ pub(crate) fn process_global_market(
         exec_deal(world, time, &deal);
     }
 
-    refresh_existing_orders(world, &scratch.cancelled_orders);
+    refresh_existing_orders(world, time, &scratch.cancelled_orders);
 
     // Newly created orders enter the book inactive and activate on the next tick (official parity).
     for order in scratch.new_orders {
@@ -254,17 +254,13 @@ fn exec_deal(world: &mut World, time: u32, deal: &PendingDeal) {
 fn plan_deal(world: &World, time: u32, deal: &PendingDeal) -> Option<DealPlan> {
     let order = world.orders.get(&deal.order_id)?;
     let target_term = find_room_terminal(world, deal.target_room)?;
-    let order_term = find_room_terminal(world, order.room_name);
-    // Player orders require a terminal in the order room; NPC orders (user == None) do not.
-    if order.user.is_some() && order_term.is_none() {
-        return None;
-    }
+    let order_term = find_room_terminal(world, order.room_name)?;
     if terminal_cooldown_time(target_term) > time {
         return None;
     }
     let (seller_room, buyer_room, seller_term, buyer_term) = match order.order_type {
-        OrderType::Sell => (order.room_name, deal.target_room, order_term, Some(target_term)),
-        OrderType::Buy => (deal.target_room, order.room_name, Some(target_term), order_term),
+        OrderType::Sell => (order.room_name, deal.target_room, Some(order_term), Some(target_term)),
+        OrderType::Buy => (deal.target_room, order.room_name, Some(target_term), Some(order_term)),
     };
     if !world.has_terminal_connection(seller_room, buyer_room) {
         return None;
@@ -396,7 +392,7 @@ fn commit_deal(world: &mut World, time: u32, plan: &DealPlan) {
     });
 }
 
-fn refresh_existing_orders(world: &mut World, cancelled: &BTreeSet<ObjId>) {
+fn refresh_existing_orders(world: &mut World, time: u32, cancelled: &BTreeSet<ObjId>) {
     for id in cancelled {
         world.orders.remove(id);
     }
@@ -408,6 +404,17 @@ fn refresh_existing_orders(world: &mut World, cancelled: &BTreeSet<ObjId>) {
         let Some(owner) = order.user else {
             continue;
         };
+        if time.saturating_sub(order.created) > MARKET_ORDER_LIFE_TIME_TICKS {
+            let refund =
+                (u128::from(order.remaining_amount) * u128::from(order.price_milli) / 20) as u64;
+            if refund > 0
+                && let Some(u) = world.users.get_mut(&owner)
+            {
+                u.credits_milli = u.credits_milli.saturating_add(refund);
+            }
+            world.orders.remove(&id);
+            continue;
+        }
         let (new_active, new_amount) = compute_order_availability(world, owner, order);
         if let Some(order_mut) = world.orders.get_mut(&id) {
             order_mut.active = new_active;
@@ -490,5 +497,5 @@ fn operate_terminal_multiplier(
                 e.id == EffectId::PWR_OPERATE_TERMINAL && e.end_time > time && e.level >= 1
             })
         })
-        .map_or(1.0, |e| OPERATE_TERMINAL_EFFECT[usize::from((e.level - 1).min(4))])
+        .map_or(1.0, |e| PowerId::OperateTerminal.info().effect_for(e.level))
 }

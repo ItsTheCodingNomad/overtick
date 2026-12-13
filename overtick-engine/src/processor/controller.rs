@@ -1,6 +1,6 @@
 use overtick_types::{
     BodyPartType, BoostAction, ControllerSign, EventKind, ObjId, PowerId, Reservation,
-    ResourceType, RoomEvent, StructureData, StructureType,
+    ResourceType, RoomEvent, StructureData, StructureType, UserId,
     constants::{
         CONTROLLER_ATTACK_BLOCKED_UPGRADE, CONTROLLER_CLAIM_DOWNGRADE, CONTROLLER_DOWNGRADE,
         CONTROLLER_DOWNGRADE_RESTORE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD, CONTROLLER_LEVELS,
@@ -20,6 +20,17 @@ pub(crate) struct ControllerTickState {
     pub upgraded: u32,
     pub pending_upgrade_blocked: Option<u32>,
     pub safe_mode_activated: bool,
+    pub downgrade_time_signed: Option<i64>,
+    pub gcl_gains: Vec<(UserId, u64)>,
+}
+
+impl ControllerTickState {
+    pub(crate) fn subtract_downgrade_time(&mut self, current: Option<u32>, delta: u32) -> u32 {
+        let base = self.downgrade_time_signed.unwrap_or_else(|| i64::from(current.unwrap_or(0)));
+        let next = base - i64::from(delta);
+        self.downgrade_time_signed = Some(next);
+        next.max(0) as u32
+    }
 }
 
 pub(crate) fn exec_upgrade_controller(
@@ -91,7 +102,11 @@ pub(crate) fn exec_upgrade_controller(
     {
         apply_upgrade_progress(level, progress, downgrade_time, safe_mode_available, boosted, time);
     }
+    let owner = room.creeps[c_idx].owner;
     ctrl_state.upgraded += base_effect;
+    if boosted > 0 {
+        ctrl_state.gcl_gains.push((owner, u64::from(boosted)));
+    }
     room.creeps[c_idx].store.remove(ResourceType::Energy, base_effect);
     room.events.push(RoomEvent {
         object_id: creep_id,
@@ -215,8 +230,9 @@ pub(crate) fn exec_attack_controller(
     if owned {
         // Official `attackController.js:46` subtracts from `null` (`0 - effect < 0`) when
         // `downgradeTime` is unset (e.g. same-tick `claimController`), forcing immediate downgrade.
-        let prev = downgrade_time.unwrap_or(0);
-        *downgrade_time = Some(prev.saturating_sub(claim_parts * CONTROLLER_CLAIM_DOWNGRADE));
+        let clamped = ctrl_state
+            .subtract_downgrade_time(*downgrade_time, claim_parts * CONTROLLER_CLAIM_DOWNGRADE);
+        *downgrade_time = Some(clamped);
         ctrl_state.pending_upgrade_blocked = Some(time + CONTROLLER_ATTACK_BLOCKED_UPGRADE);
     }
     room.events.push(RoomEvent { object_id: creep_id, kind: EventKind::AttackController });
@@ -390,7 +406,12 @@ pub(crate) fn exec_controller_activate_safe_mode(
     ctrl_state.safe_mode_activated = true;
 }
 
-pub(crate) fn tick_controller(room: &mut RoomState, ctrl_state: &ControllerTickState, time: u32) {
+pub(crate) fn tick_controller(
+    room: &mut RoomState,
+    ctrl_state: &ControllerTickState,
+    time: u32,
+    is_novice: bool,
+) {
     let Some(idx) =
         room.structures.iter().position(|s| s.structure_type() == StructureType::Controller)
     else {
@@ -426,16 +447,20 @@ pub(crate) fn tick_controller(room: &mut RoomState, ctrl_state: &ControllerTickS
     if ctrl_state.safe_mode_activated && !upgrade_blocked.is_some_and(|ub| ub > time) {
         *safe_mode_available = safe_mode_available.saturating_sub(1);
         *safe_mode = Some(time + SAFE_MODE_DURATION);
-        *safe_mode_cooldown = Some(time + SAFE_MODE_COOLDOWN);
+        *safe_mode_cooldown = if is_novice { None } else { Some(time + SAFE_MODE_COOLDOWN) };
     }
 
     let max_dt = CONTROLLER_DOWNGRADE[usize::from((*level).min(8))];
-    let Some(dt) = *downgrade_time else {
+    let Some(dt_signed) =
+        ctrl_state.downgrade_time_signed.or_else(|| downgrade_time.map(i64::from))
+    else {
         *downgrade_time = Some(time + max_dt + 1);
         return;
     };
     if ctrl_state.upgraded > 0 && !upgrade_blocked.is_some_and(|end| end > time) {
-        *downgrade_time = Some((dt + CONTROLLER_DOWNGRADE_RESTORE + 1).min(time + max_dt + 1));
+        let next = (dt_signed + i64::from(CONTROLLER_DOWNGRADE_RESTORE) + 1)
+            .min(i64::from(time + max_dt + 1));
+        *downgrade_time = Some(next.max(0) as u32);
         return;
     }
 
@@ -443,11 +468,13 @@ pub(crate) fn tick_controller(room: &mut RoomState, ctrl_state: &ControllerTickS
         level,
         progress,
         downgrade_time,
+        dt_signed,
         safe_mode,
         safe_mode_available,
         safe_mode_cooldown,
         upgrade_blocked,
         time,
+        is_novice,
     );
     if lost_ownership {
         room.structures[idx].owner = None;
@@ -460,17 +487,20 @@ fn process_controller_downgrade(
     level: &mut u8,
     progress: &mut u32,
     downgrade_time: &mut Option<u32>,
+    mut dt_signed: i64,
     safe_mode: &mut Option<u32>,
     safe_mode_available: &mut u16,
     safe_mode_cooldown: &mut Option<u32>,
     upgrade_blocked: &mut Option<u32>,
     time: u32,
+    is_novice: bool,
 ) -> bool {
     let mut lost_ownership = false;
-    while *level > 0 && downgrade_time.is_some_and(|t| time >= t.saturating_sub(1)) {
+    let time_i64 = i64::from(time);
+    while *level > 0 && time_i64 >= dt_signed - 1 {
         *level -= 1;
         *safe_mode_available = 0;
-        *safe_mode_cooldown = Some(time + SAFE_MODE_COOLDOWN);
+        *safe_mode_cooldown = if is_novice { None } else { Some(time + SAFE_MODE_COOLDOWN) };
         if *level == 0 {
             lost_ownership = true;
             *progress = 0;
@@ -479,8 +509,8 @@ fn process_controller_downgrade(
             *safe_mode = None;
         } else {
             let new_max = CONTROLLER_DOWNGRADE[usize::from(*level)];
-            let prev_dt = downgrade_time.unwrap_or(time);
-            *downgrade_time = Some(prev_dt + new_max / 2 + 1);
+            dt_signed += i64::from(new_max / 2) + 1;
+            *downgrade_time = Some(dt_signed.max(0) as u32);
             *progress += (f64::from(CONTROLLER_LEVELS[usize::from(*level)]) * 0.9).round() as u32;
         }
     }

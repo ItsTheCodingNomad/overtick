@@ -422,8 +422,8 @@ fn build_power_info() -> Map {
         if info.period > 0 {
             let _ = entry.insert("period", info.period);
         }
-        if info.id == overtick_types::PowerId::Shield {
-            let _ = entry.insert("energy", 100u32);
+        if info.energy > 0 {
+            let _ = entry.insert("energy", info.energy);
         }
         power_info.insert(info.id.as_u16().to_string(), entry);
     }
@@ -559,11 +559,6 @@ fn insert_event_constants(map: &mut Map) {
     for &(k, v) in entries {
         map.insert(k.to_owned(), json!(v));
     }
-    map.insert("ERR_NOT_ENOUGH_EXTENSIONS".to_owned(), json!(ErrorCode::NotEnough.as_i8()));
-    map.insert("CREEP_CORPSE_RATE".to_owned(), json!(CREEP_CORPSE_RATE));
-    map.insert("CREEP_PART_MAX_ENERGY".to_owned(), json!(CREEP_PART_MAX_ENERGY));
-    map.insert("REPAIR_COST".to_owned(), json!(REPAIR_COST));
-    map.insert("DISMANTLE_COST".to_owned(), json!(DISMANTLE_COST));
 }
 
 fn nonzero_index_map(arr: &[u32; 9]) -> Map {

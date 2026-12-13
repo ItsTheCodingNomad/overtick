@@ -3,24 +3,24 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use crate::{Direction, EffectId, ObjId, Pos, ResourceType, RoomName, Say, Store, UserId};
+use crate::{
+    Direction, EffectId, ObjId, Pos, ResourceType, RoomName, Say, Store, UserId,
+    constants::{POWER_LEVEL_MULTIPLY, POWER_LEVEL_POW},
+};
 
-pub const POWER_LEVEL_MULTIPLY: u64 = 1000;
-pub const POWER_LEVEL_POW: f64 = 2.0;
-pub const POWER_CREEP_MAX_LEVEL: u8 = 25;
-pub const POWER_CREEP_LIFE_TIME: u32 = 5000;
 /// Deterministic tick equivalent of official 8h spawn cooldown (at ~3s/tick).
 pub const POWER_CREEP_SPAWN_COOLDOWN_TICKS: u32 = 9600;
 /// Deterministic tick equivalent of official 24h delete cooldown (at ~3s/tick).
 pub const POWER_CREEP_DELETE_COOLDOWN_TICKS: u32 = 28_800;
-pub const TOMBSTONE_DECAY_POWER_CREEP: u32 = 500;
 
 #[must_use]
 pub fn power_level(power: u64) -> u32 {
     if power == 0 {
         return 0;
     }
-    ((power as f64) / (POWER_LEVEL_MULTIPLY as f64)).powf(1.0 / POWER_LEVEL_POW).floor() as u32
+    ((power as f64) / f64::from(POWER_LEVEL_MULTIPLY))
+        .powf(1.0 / f64::from(POWER_LEVEL_POW))
+        .floor() as u32
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -70,6 +70,7 @@ pub struct PowerInfo {
     pub cooldown: u32,
     pub range: Option<u8>,
     pub ops: [u32; 5],
+    pub energy: u32,
     pub duration: [u32; 5],
     pub effect: [f64; 5],
     pub period: u32,
@@ -78,17 +79,17 @@ pub struct PowerInfo {
 impl PowerInfo {
     #[must_use]
     pub const fn ops_for(&self, level: u8) -> u32 {
-        self.ops[level_idx(level)]
+        if level == 0 { 0 } else { self.ops[level_idx(level)] }
     }
 
     #[must_use]
     pub const fn duration_for(&self, level: u8) -> u32 {
-        self.duration[level_idx(level)]
+        if level == 0 { 0 } else { self.duration[level_idx(level)] }
     }
 
     #[must_use]
     pub const fn effect_for(&self, level: u8) -> f64 {
-        self.effect[level_idx(level)]
+        if level == 0 { 0.0 } else { self.effect[level_idx(level)] }
     }
 }
 
@@ -114,6 +115,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 50,
         range: None,
         ops: [0; 5],
+        energy: 0,
         duration: [0; 5],
         effect: [1.0, 2.0, 4.0, 6.0, 8.0],
         period: 0,
@@ -125,6 +127,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 300,
         range: Some(3),
         ops: [100; 5],
+        energy: 0,
         duration: [1000; 5],
         effect: [0.9, 0.7, 0.5, 0.35, 0.2],
         period: 0,
@@ -136,6 +139,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 10,
         range: Some(3),
         ops: [10; 5],
+        energy: 0,
         duration: [100; 5],
         effect: [1.1, 1.2, 1.3, 1.4, 1.5],
         period: 0,
@@ -147,6 +151,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 800,
         range: Some(3),
         ops: [100; 5],
+        energy: 0,
         duration: [1000; 5],
         effect: [500_000.0, 1_000_000.0, 2_000_000.0, 4_000_000.0, 7_000_000.0],
         period: 0,
@@ -158,6 +163,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 50,
         range: Some(3),
         ops: [10; 5],
+        energy: 0,
         duration: [1000; 5],
         effect: [2.0, 4.0, 6.0, 8.0, 10.0],
         period: 0,
@@ -169,6 +175,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 50,
         range: Some(3),
         ops: [2; 5],
+        energy: 0,
         duration: [0; 5],
         effect: [0.2, 0.4, 0.6, 0.8, 1.0],
         period: 0,
@@ -180,6 +187,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 400,
         range: Some(3),
         ops: [10; 5],
+        energy: 0,
         duration: [200, 400, 600, 800, 1000],
         effect: [0.0; 5],
         period: 0,
@@ -191,6 +199,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 500,
         range: Some(3),
         ops: [100; 5],
+        energy: 0,
         duration: [1000; 5],
         effect: [0.9, 0.8, 0.7, 0.6, 0.5],
         period: 0,
@@ -202,6 +211,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 5,
         range: Some(20),
         ops: [10; 5],
+        energy: 0,
         duration: [1, 2, 3, 4, 5],
         effect: [0.0; 5],
         period: 0,
@@ -213,6 +223,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 0,
         range: Some(50),
         ops: [10; 5],
+        energy: 0,
         duration: [5; 5],
         effect: [0.9, 0.8, 0.7, 0.6, 0.5],
         period: 0,
@@ -224,6 +235,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 100,
         range: Some(3),
         ops: [100; 5],
+        energy: 0,
         duration: [100, 200, 300, 400, 500],
         effect: [0.0; 5],
         period: 0,
@@ -235,6 +247,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 20,
         range: None,
         ops: [0; 5],
+        energy: 100,
         duration: [50; 5],
         effect: [5000.0, 10_000.0, 15_000.0, 20_000.0, 25_000.0],
         period: 0,
@@ -246,6 +259,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 100,
         range: Some(3),
         ops: [0; 5],
+        energy: 0,
         duration: [300; 5],
         effect: [50.0, 100.0, 150.0, 200.0, 250.0],
         period: 15,
@@ -257,6 +271,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 100,
         range: Some(3),
         ops: [0; 5],
+        energy: 0,
         duration: [100; 5],
         effect: [2.0, 4.0, 6.0, 8.0, 10.0],
         period: 10,
@@ -268,6 +283,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 8,
         range: Some(50),
         ops: [50, 40, 30, 20, 10],
+        energy: 0,
         duration: [10; 5],
         effect: [0.0; 5],
         period: 0,
@@ -279,6 +295,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 800,
         range: Some(3),
         ops: [200; 5],
+        energy: 0,
         duration: [1000; 5],
         effect: [1.0, 2.0, 3.0, 4.0, 5.0],
         period: 0,
@@ -290,6 +307,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 5,
         range: Some(3),
         ops: [5; 5],
+        energy: 0,
         duration: [1, 2, 3, 4, 5],
         effect: [0.0; 5],
         period: 0,
@@ -301,6 +319,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 800,
         range: Some(3),
         ops: [200; 5],
+        energy: 0,
         duration: [1000; 5],
         effect: [10.0, 20.0, 30.0, 40.0, 50.0],
         period: 0,
@@ -312,6 +331,7 @@ pub const POWER_INFO: [PowerInfo; 19] = [
         cooldown: 800,
         range: Some(3),
         ops: [100; 5],
+        energy: 0,
         duration: [1000; 5],
         effect: [0.0; 5],
         period: 0,

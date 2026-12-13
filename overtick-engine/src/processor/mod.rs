@@ -19,9 +19,11 @@ pub(crate) mod work;
 use std::collections::BTreeMap;
 
 use overtick_types::{
-    BodyPartType, BoostAction, CreepAction, ErrorCode, EventKind, GlobalIntent, Intent, Nuke,
-    ObjId, Pos, ResourceType, RoomAction, RoomEvent, RoomName, Structure, StructureData,
-    StructureType, TerminalNetwork, UserId, constants::creep_life_time,
+    BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, GlobalIntent,
+    Intent, Nuke, ObjId, Pos, PowerCreepAction, ResourceType, RoomAction, RoomEvent, RoomName,
+    RoomStatusInfo, RoomStatusKind, Structure, StructureData, StructureType, TerminalNetwork,
+    UserId,
+    constants::{LAB_MINERAL_CAPACITY, creep_life_time},
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
@@ -95,8 +97,10 @@ pub(crate) fn step_world(
     let terminal_network = world.terminal_network.clone();
     let respawn_nodes = world.terminal_nodes_enabled;
     let safe_mode_users = world.users_with_active_safe_mode();
-    let gcl_capped_users = world.users_at_gcl_cap();
+    let last_safe_mode_room = find_last_safe_mode_rooms(world, time, intents, &safe_mode_users);
+    let mut remaining_gcl_slots = world.user_remaining_gcl_slots();
     let mut running_site_counts = world.user_construction_site_counts();
+    let room_status_snapshot = world.room_status.clone();
     let (global_codes, accepted_global) = collect_global_intents(world, global_intents);
 
     for &room_name in intents.keys() {
@@ -127,13 +131,38 @@ pub(crate) fn step_world(
             let room_intents = intents.get(&name).cloned().unwrap_or_default();
             let room_site_counts = running_site_counts.clone();
             advance_global_site_counts(&room, time, &room_intents, &mut running_site_counts);
-            work.push((name, room, room_intents, room_site_counts));
+            let room_gcl_capped = advance_global_claim_slots(
+                &room,
+                time,
+                &room_intents,
+                &safe_mode_users,
+                &mut remaining_gcl_slots,
+            );
+            let suppressed_safe_mode = suppressed_safe_mode_for_room(name, &last_safe_mode_room);
+            let status_info = room_status_snapshot.get(&name);
+            let is_novice = status_info.is_some_and(|st| {
+                st.status == RoomStatusKind::Novice && st.end_time.is_none_or(|end| end > time)
+            });
+            let is_protected_area = status_info.is_some_and(|st| {
+                matches!(st.status, RoomStatusKind::Novice | RoomStatusKind::Respawn)
+                    && st.end_time.is_none_or(|end| end > time)
+            });
+            let limits = RoomWorldLimits {
+                safe_mode_users: safe_mode_users.clone(),
+                suppressed_safe_mode,
+                gcl_capped_users: room_gcl_capped,
+                site_counts: room_site_counts,
+                room_status: room_status_snapshot.clone(),
+                is_novice,
+                is_protected_area,
+            };
+            work.push((name, room, room_intents, limits));
         }
     }
 
     let results: Vec<(RoomName, RoomState, Vec<ErrorCode>, Outbox)> = work
         .into_par_iter()
-        .map(|(name, mut room, room_intents, room_site_counts)| {
+        .map(|(name, mut room, room_intents, limits)| {
             rule_mod.pre_room_tick(&mut room, time);
             let mut extra = Vec::new();
             rule_mod.extra_room_intents(&room, time, &mut extra);
@@ -144,9 +173,7 @@ pub(crate) fn step_world(
                 &extra,
                 terminal_network.as_ref(),
                 respawn_nodes,
-                &safe_mode_users,
-                &gcl_capped_users,
-                &room_site_counts,
+                &limits,
             );
             rule_mod.post_room_tick(&mut room, time);
             (name, room, codes, outbox)
@@ -488,17 +515,22 @@ fn drain_outbox(
 
 fn deliver_nuke_launches(world: &mut World, time: u32, launches: Vec<crate::state::NukeLaunch>) {
     for launch in launches {
-        if world.rooms.contains_key(&launch.target_room) {
-            let id = world.alloc_global_id(time);
-            if let Some(dest_room) = world.rooms.get_mut(&launch.target_room) {
-                dest_room.nukes.push(Nuke {
-                    id,
-                    pos: launch.target_pos,
-                    launch_room: launch.launch_room,
-                    land_time: launch.land_time,
-                });
-                world.active_rooms.insert(launch.target_room);
-            }
+        let dest_protected = matches!(
+            world.room_status_of(launch.target_room).status,
+            RoomStatusKind::Novice | RoomStatusKind::Respawn
+        );
+        if dest_protected || !world.rooms.contains_key(&launch.target_room) {
+            continue;
+        }
+        let id = world.alloc_global_id(time);
+        if let Some(dest_room) = world.rooms.get_mut(&launch.target_room) {
+            dest_room.nukes.push(Nuke {
+                id,
+                pos: launch.target_pos,
+                launch_room: launch.launch_room,
+                land_time: launch.land_time,
+            });
+            world.active_rooms.insert(launch.target_room);
         }
     }
 }
@@ -510,11 +542,7 @@ fn deliver_terminal_send(world: &mut World, time: u32, send: &crate::state::Term
     let Some((recipient, free_space)) = world.rooms.get(&send.target_room).and_then(|r| {
         r.structures
             .iter()
-            .find(|s| {
-                s.structure_type() == StructureType::Terminal
-                    && s.owner.is_some()
-                    && r.is_structure_active(s)
-            })
+            .find(|s| s.structure_type() == StructureType::Terminal && s.owner.is_some())
             .and_then(|s| Some((s.owner?, s.store.free_for(send.resource))))
     }) else {
         return;
@@ -662,6 +690,17 @@ pub fn process_room(
     process_room_with_network(room, time, intents, None, false)
 }
 
+#[derive(Default)]
+struct RoomWorldLimits {
+    safe_mode_users: std::collections::BTreeSet<UserId>,
+    suppressed_safe_mode: std::collections::BTreeSet<UserId>,
+    gcl_capped_users: std::collections::BTreeSet<UserId>,
+    site_counts: BTreeMap<UserId, usize>,
+    room_status: BTreeMap<RoomName, RoomStatusInfo>,
+    is_novice: bool,
+    is_protected_area: bool,
+}
+
 pub fn process_room_with_network(
     room: &mut RoomState,
     time: u32,
@@ -669,8 +708,7 @@ pub fn process_room_with_network(
     terminal_network: Option<&TerminalNetwork>,
     respawn_terminal_node: bool,
 ) -> (Vec<ErrorCode>, Outbox) {
-    let empty = std::collections::BTreeSet::new();
-    let empty_sites = BTreeMap::new();
+    let limits = RoomWorldLimits::default();
     process_room_with_context(
         room,
         time,
@@ -678,13 +716,10 @@ pub fn process_room_with_network(
         &[],
         terminal_network,
         respawn_terminal_node,
-        &empty,
-        &empty,
-        &empty_sites,
+        &limits,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn process_room_with_context(
     room: &mut RoomState,
     time: u32,
@@ -692,9 +727,7 @@ fn process_room_with_context(
     extra_intents: &[(UserId, Intent)],
     terminal_network: Option<&TerminalNetwork>,
     respawn_terminal_node: bool,
-    safe_mode_users: &std::collections::BTreeSet<UserId>,
-    gcl_capped_users: &std::collections::BTreeSet<UserId>,
-    site_counts: &BTreeMap<UserId, usize>,
+    limits: &RoomWorldLimits,
 ) -> (Vec<ErrorCode>, Outbox) {
     room.events.clear();
     for c in &mut room.creeps {
@@ -741,18 +774,16 @@ fn process_room_with_context(
     exec.ledger.record_start_ttl(room, time);
     exec.fatigue.init(room);
 
-    let (codes, mut table) = collect_intents(
-        room,
-        time,
-        intents,
-        terminal_network,
-        safe_mode_users,
-        gcl_capped_users,
-        site_counts,
-    );
+    let (codes, mut table) = collect_intents(room, time, intents, terminal_network, limits);
     pretick_nukes(room, time, &mut table);
     run_npc_pretick(room, time, &mut table);
-    run_invader_core_intents(room, &mut exec.id_gen, &mut exec.pending_creeps, time);
+    run_invader_core_intents(
+        room,
+        &mut exec.id_gen,
+        &mut exec.ctrl_state,
+        &mut exec.pending_creeps,
+        time,
+    );
     let mut extra_ctx = IntentValidationCtx::default();
     for (user, intent) in extra_intents {
         record_valid_intent(room, *user, intent, &mut extra_ctx, &mut table);
@@ -760,7 +791,14 @@ fn process_room_with_context(
 
     let mut outbox = Outbox::default();
     sync_spawn_and_extension_active(room);
-    execute_intents_in_user_order(room, &mut exec, &mut outbox, time, &table, gcl_capped_users);
+    execute_intents_in_user_order(
+        room,
+        &mut exec,
+        &mut outbox,
+        time,
+        &table,
+        &limits.gcl_capped_users,
+    );
 
     let safe_mode_owner = room.safe_mode_owner(time);
     exec.planner.resolve(room, safe_mode_owner);
@@ -768,9 +806,10 @@ fn process_room_with_context(
     let energy_available_snapshot = room_spawn_energy_snapshot(room);
 
     // Official `processor.js` iterates `roomObjects` in creation order: worldgen objects
-    // (controller, sources, deposits, minerals, keeper lairs) tick before player structures
-    // (spawns, roads, containers) and creeps.
-    tick_controller(room, &exec.ctrl_state, time);
+    // (controller, sources, deposits, minerals, keeper lairs) and landing nukes tick before
+    // player spawns and creeps.
+    tick_controller(room, &exec.ctrl_state, time, limits.is_novice);
+    sync_spawn_and_extension_active(room);
     tick_dropped_resources(room);
     tick_sources(room, time);
     tick_deposits(room, &exec.deposit_cooldowns, time);
@@ -782,6 +821,14 @@ fn process_room_with_context(
         &mut exec.pending_creeps,
         &mut exec.expired_keepers,
         time,
+    );
+    tick_nukes(
+        room,
+        &mut outbox,
+        &pre_tick_tombstones,
+        &pre_tick_ruins,
+        time,
+        limits.is_protected_area,
     );
     tick_spawns(
         room,
@@ -797,18 +844,18 @@ fn process_room_with_context(
         &mut exec.id_gen,
         &exec.planner,
         &exec.ledger,
+        &outbox.nuked_power_creeps,
         time,
         &mut exec.pending_pc_exits,
     );
     exec.fatigue.commit(room);
     tick_links(room);
     tick_tombstones(room, &mut exec.id_gen, time);
-    tick_nukes(room, &mut outbox, &pre_tick_tombstones, &pre_tick_ruins, time);
     flush_creep_exits(room, exec.pending_exits, &mut outbox);
     flush_power_creep_exits(room, exec.pending_pc_exits, &mut outbox);
     tick_terminal_nodes(room, &pre_tick_node_ids);
 
-    collect_gcl_gains(room, &mut outbox);
+    outbox.gcl_gains.extend(exec.ctrl_state.gcl_gains);
 
     if !exec.expired_keepers.is_empty() {
         room.creeps.retain(|c| !exec.expired_keepers.contains(&c.id));
@@ -817,23 +864,6 @@ fn process_room_with_context(
     room.structures.extend(exec.pending_structures);
 
     (codes, outbox)
-}
-
-fn collect_gcl_gains(room: &RoomState, outbox: &mut Outbox) {
-    let Some(ctrl_owner) = room.controller().and_then(|c| c.owner) else {
-        return;
-    };
-    let gained: u64 = room
-        .events
-        .iter()
-        .filter_map(|e| match e.kind {
-            EventKind::UpgradeController { amount, .. } => Some(u64::from(amount)),
-            _ => None,
-        })
-        .sum();
-    if gained > 0 {
-        outbox.gcl_gains.push((ctrl_owner, gained));
-    }
 }
 
 fn room_spawn_energy_snapshot(room: &RoomState) -> u32 {
@@ -873,20 +903,84 @@ fn advance_global_site_counts(
     }
 }
 
+fn find_last_safe_mode_rooms(
+    world: &World,
+    time: u32,
+    intents: &BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+    safe_mode_users: &std::collections::BTreeSet<UserId>,
+) -> BTreeMap<UserId, RoomName> {
+    let ctx = IntentValidationCtx::with_safe_mode_users(safe_mode_users.clone());
+    let mut winners = BTreeMap::new();
+    for (&name, room_intents) in intents {
+        let Some(room) = world.rooms.get(&name) else {
+            continue;
+        };
+        for (user, intent) in room_intents {
+            if matches!(
+                intent,
+                Intent::Controller { action: ControllerAction::ActivateSafeMode, .. }
+            ) && validate_intent_with_network(room, time, *user, intent, &ctx, None).is_ok()
+            {
+                winners.insert(*user, name);
+            }
+        }
+    }
+    winners
+}
+
+fn suppressed_safe_mode_for_room(
+    room_name: RoomName,
+    winners: &BTreeMap<UserId, RoomName>,
+) -> std::collections::BTreeSet<UserId> {
+    winners.iter().filter_map(|(&u, &w)| (w != room_name).then_some(u)).collect()
+}
+
+fn advance_global_claim_slots(
+    room: &RoomState,
+    time: u32,
+    room_intents: &[(UserId, Intent)],
+    safe_mode_users: &std::collections::BTreeSet<UserId>,
+    remaining_slots: &mut BTreeMap<UserId, u32>,
+) -> std::collections::BTreeSet<UserId> {
+    let capped: std::collections::BTreeSet<UserId> =
+        remaining_slots.iter().filter_map(|(&u, &rem)| (rem == 0).then_some(u)).collect();
+    let has_claim = room_intents
+        .iter()
+        .any(|(_, i)| matches!(i, Intent::Creep { action: CreepAction::ClaimController(_), .. }));
+    if !has_claim {
+        return capped;
+    }
+    let ctx = IntentValidationCtx::with_world_limits(
+        safe_mode_users.clone(),
+        capped.clone(),
+        BTreeMap::new(),
+    );
+    for (user, intent) in room_intents {
+        if matches!(intent, Intent::Creep { action: CreepAction::ClaimController(_), .. })
+            && validate_intent_with_network(room, time, *user, intent, &ctx, None).is_ok()
+        {
+            if let Some(rem) = remaining_slots.get_mut(user) {
+                *rem = rem.saturating_sub(1);
+            }
+            break;
+        }
+    }
+    capped
+}
+
 fn collect_intents(
     room: &RoomState,
     time: u32,
     intents: &[(UserId, Intent)],
     terminal_network: Option<&TerminalNetwork>,
-    safe_mode_users: &std::collections::BTreeSet<UserId>,
-    gcl_capped_users: &std::collections::BTreeSet<UserId>,
-    site_counts: &BTreeMap<UserId, usize>,
+    limits: &RoomWorldLimits,
 ) -> (Vec<ErrorCode>, RoomIntentTable) {
     let mut ctx = IntentValidationCtx::with_world_limits(
-        safe_mode_users.clone(),
-        gcl_capped_users.clone(),
-        site_counts.clone(),
-    );
+        limits.safe_mode_users.clone(),
+        limits.gcl_capped_users.clone(),
+        limits.site_counts.clone(),
+    )
+    .with_room_status(limits.room_status.clone());
     let mut table = RoomIntentTable::default();
     let mut codes = Vec::with_capacity(intents.len());
 
@@ -894,7 +988,13 @@ fn collect_intents(
         match validate_intent_with_network(room, time, *user, intent, &ctx, terminal_network) {
             Ok(()) => {
                 codes.push(ErrorCode::Ok);
-                record_valid_intent(room, *user, intent, &mut ctx, &mut table);
+                let suppressed = matches!(
+                    intent,
+                    Intent::Controller { action: ControllerAction::ActivateSafeMode, .. }
+                ) && limits.suppressed_safe_mode.contains(user);
+                if !suppressed {
+                    record_valid_intent(room, *user, intent, &mut ctx, &mut table);
+                }
             }
             Err(code) => codes.push(code),
         }
@@ -918,14 +1018,16 @@ fn record_valid_intent(
                 CreepAction::Transfer { target, resource: ResourceType::Energy, .. }
                     if room.structure(*target).is_some_and(|s| s.structure_type() == StructureType::Controller)
             );
-            table.record_creep(user, *actor, action, redirect);
+            let frozen = freeze_creep_action(room, *actor, action);
+            table.record_creep(user, *actor, &frozen, redirect);
         }
         Intent::Spawn { actor, action } => table.record_spawn(user, *actor, action),
         Intent::Tower { actor, action } => table.record_tower(user, *actor, action),
         Intent::Lab { actor, action } => table.record_lab(user, *actor, action),
         Intent::Controller { actor, action } => table.record_controller(user, *actor, action),
         Intent::LinkTransfer { actor, target, amount } => {
-            table.record_link_transfer(user, *actor, *target, *amount);
+            let frozen = freeze_link_transfer(room, *actor, *target, *amount);
+            table.record_link_transfer(user, *actor, *target, frozen);
         }
         Intent::TerminalSend { actor, resource, amount, target_room } => {
             table.record_terminal_send(user, *actor, *resource, *amount, *target_room);
@@ -943,9 +1045,130 @@ fn record_valid_intent(
         Intent::SetPublic { actor, is_public } => {
             table.record_rampart_public(user, *actor, *is_public);
         }
-        Intent::PowerCreep { actor, action } => table.record_power_creep(user, *actor, action),
+        Intent::PowerCreep { actor, action } => {
+            let frozen = freeze_pc_action(room, *actor, action);
+            table.record_power_creep(user, *actor, &frozen);
+        }
         Intent::Room(action) => table.record_room_action(user, action.clone()),
     }
+}
+
+fn freeze_actor_logistics(
+    room: &RoomState,
+    actor_store: Option<&overtick_types::Store>,
+    target: Option<ObjId>,
+    resource: ResourceType,
+    is_withdraw: bool,
+) -> u32 {
+    let Some(store) = actor_store else {
+        return 0;
+    };
+    let Some(tid) = target else {
+        return store.amount(resource);
+    };
+    if is_withdraw {
+        store.free_for(resource).min(pre_tick_withdraw_held(room, tid, resource))
+    } else {
+        store.amount(resource).min(pre_tick_transfer_free(room, tid, resource))
+    }
+}
+
+fn freeze_creep_action(room: &RoomState, actor: ObjId, action: &CreepAction) -> CreepAction {
+    let store = room.creep(actor).map(|c| &c.store);
+    match action {
+        CreepAction::Drop { resource, amount } if amount.unwrap_or(0) == 0 => CreepAction::Drop {
+            resource: *resource,
+            amount: Some(freeze_actor_logistics(room, store, None, *resource, false)),
+        },
+        CreepAction::Transfer { target, resource, amount } if amount.unwrap_or(0) == 0 => {
+            CreepAction::Transfer {
+                target: *target,
+                resource: *resource,
+                amount: Some(freeze_actor_logistics(room, store, Some(*target), *resource, false)),
+            }
+        }
+        CreepAction::Withdraw { target, resource, amount } if amount.unwrap_or(0) == 0 => {
+            CreepAction::Withdraw {
+                target: *target,
+                resource: *resource,
+                amount: Some(freeze_actor_logistics(room, store, Some(*target), *resource, true)),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn freeze_pc_action(room: &RoomState, actor: ObjId, action: &PowerCreepAction) -> PowerCreepAction {
+    let store = room.power_creep(actor).map(|p| &p.store);
+    match action {
+        PowerCreepAction::Drop { resource, amount } if amount.unwrap_or(0) == 0 => {
+            PowerCreepAction::Drop {
+                resource: *resource,
+                amount: Some(freeze_actor_logistics(room, store, None, *resource, false)),
+            }
+        }
+        PowerCreepAction::Transfer { target, resource, amount } if amount.unwrap_or(0) == 0 => {
+            PowerCreepAction::Transfer {
+                target: *target,
+                resource: *resource,
+                amount: Some(freeze_actor_logistics(room, store, Some(*target), *resource, false)),
+            }
+        }
+        PowerCreepAction::Withdraw { target, resource, amount } if amount.unwrap_or(0) == 0 => {
+            PowerCreepAction::Withdraw {
+                target: *target,
+                resource: *resource,
+                amount: Some(freeze_actor_logistics(room, store, Some(*target), *resource, true)),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn freeze_link_transfer(
+    room: &RoomState,
+    actor: ObjId,
+    target: ObjId,
+    amount: Option<u32>,
+) -> Option<u32> {
+    if amount.is_some_and(|a| a > 0) {
+        return amount;
+    }
+    let held = room.structure(actor).map_or(0, |s| s.store.amount(ResourceType::Energy));
+    let free = room.structure(target).map_or(0, |s| s.store.free_for(ResourceType::Energy));
+    Some(held.min(free))
+}
+
+fn pre_tick_transfer_free(room: &RoomState, target_id: ObjId, resource: ResourceType) -> u32 {
+    if let Some(c) = room.creep(target_id) {
+        return c.store.free_for(resource);
+    }
+    if let Some(pc) = room.power_creep(target_id) {
+        return pc.store.free_for(resource);
+    }
+    if let Some(s) = room.structure(target_id) {
+        if s.structure_type() == StructureType::Lab && resource != ResourceType::Energy {
+            return match crate::processor::labs::lab_mineral(&s.store) {
+                Some((cur, _)) if cur != resource => 0,
+                _ => LAB_MINERAL_CAPACITY.saturating_sub(s.store.amount(resource)),
+            };
+        }
+        return s.store.free_for(resource);
+    }
+    0
+}
+
+fn pre_tick_withdraw_held(room: &RoomState, target_id: ObjId, resource: ResourceType) -> u32 {
+    if let Some(s) = room.structure(target_id) {
+        return s.store.amount(resource);
+    }
+    if let Some(t) = room.tombstone(target_id) {
+        return t.store.amount(resource);
+    }
+    if let Some(r) = room.ruin(target_id) {
+        return r.store.amount(resource);
+    }
+    0
 }
 
 fn execute_intents_in_user_order(

@@ -1,5 +1,5 @@
 use overtick_types::{
-    BodyPartType, EffectId, ObjId, ResourceType, Store, StructureData, StructureType,
+    BodyPartType, EffectId, ObjId, PowerId, ResourceType, Store, StructureData, StructureType,
     boosts::{
         can_boost_part, reaction_product, reaction_time, reverse_reaction_reagents,
         total_reaction_time,
@@ -15,8 +15,6 @@ use crate::{
     state::{RoomIdGen, RoomState},
 };
 
-const OPERATE_LAB_BONUS: [u32; 5] = [2, 4, 6, 8, 10];
-
 pub(crate) fn lab_mineral(store: &Store) -> Option<(ResourceType, u32)> {
     store.iter().find(|&(r, amt)| r != ResourceType::Energy && amt > 0)
 }
@@ -25,7 +23,7 @@ fn lab_reaction_amount(room: &RoomState, lab_id: ObjId, time: u32) -> u32 {
     let bonus = room.effects.get(&lab_id).map_or(0, |list| {
         list.iter()
             .find(|e| e.id == EffectId::PWR_OPERATE_LAB && e.end_time > time && e.level >= 1)
-            .map_or(0, |e| OPERATE_LAB_BONUS[usize::from((e.level - 1).min(4))])
+            .map_or(0, |e| PowerId::OperateLab.info().effect_for(e.level) as u32)
     });
     LAB_REACTION_AMOUNT + bonus
 }

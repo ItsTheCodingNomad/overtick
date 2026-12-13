@@ -842,6 +842,14 @@ fn parse_store(obj: &Value, default_cap: StoreCapacity) -> Store {
             }
         }
     }
+    if obj.get("type").and_then(Value::as_str) == Some("powerBank")
+        && store.amount(ResourceType::Power) == 0
+        && let Some(pwr) = obj.get("power").and_then(json_u64)
+        && pwr > 0
+    {
+        store.set_resource_capacity(ResourceType::Power, pwr as u32);
+        store.add_unchecked(ResourceType::Power, pwr as u32);
+    }
     store
 }
 

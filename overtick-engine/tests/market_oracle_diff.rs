@@ -846,3 +846,115 @@ fn global_construction_site_limit_spans_multiple_rooms() {
     let total_sites: usize = world.rooms.values().map(|r| r.sites.len()).sum();
     assert_eq!(total_sites, 100);
 }
+
+#[test]
+fn market_order_expiration_refund_and_inactive_recipient_terminal_send() {
+    use overtick_types::{Intent, constants::MARKET_ORDER_LIFE_TIME_TICKS};
+
+    let mut world = World::new(MARKET_ORDER_LIFE_TIME_TICKS + 10);
+    world.register_user(U1, "alice");
+    world.register_user(U2, "bob");
+    let (r1, t1) = add_terminal_room(
+        &mut world,
+        "E0N0",
+        1,
+        Some(U1),
+        &[(ResourceType::Energy, 50_000), (ResourceType::Hydrogen, 2_000)],
+    );
+    // Give r1 an RCL 6 controller so t1 is active; r2 has NO controller (inactive terminal, storeCapacity 300_000)
+    world.rooms.get_mut(&r1).unwrap().structures.push(Structure {
+        id: ObjId::from_u64(50),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 6,
+            progress: 0,
+            downgrade_time: Some(MARKET_ORDER_LIFE_TIME_TICKS + 50_000),
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+    let (r2, t2) = add_terminal_room(&mut world, "E1N0", 2, Some(U2), &[]);
+    // Expired player order (created at tick 1, current tick = MARKET_ORDER_LIFE_TIME_TICKS + 10)
+    let expired_id = ObjId::from_u64(900);
+    world.orders.insert(
+        expired_id,
+        MarketOrder {
+            id: expired_id,
+            user: Some(U1),
+            order_type: OrderType::Sell,
+            resource_type: ResourceType::Hydrogen,
+            room_name: r1,
+            price_milli: 2_000,
+            total_amount: 1_000,
+            remaining_amount: 400,
+            amount: 400,
+            active: true,
+            created: 1,
+        },
+    );
+    // NPC order in a room WITHOUT a terminal must not execute deals
+    let r_empty: RoomName = "E2N0".parse().unwrap();
+    world.insert_room(RoomState::empty(r_empty, Terrain::plain()));
+    let npc_no_term = ObjId::from_u64(901);
+    world.orders.insert(
+        npc_no_term,
+        MarketOrder {
+            id: npc_no_term,
+            user: None,
+            order_type: OrderType::Sell,
+            resource_type: ResourceType::Oxygen,
+            room_name: r_empty,
+            price_milli: 100,
+            total_amount: 500,
+            remaining_amount: 500,
+            amount: 500,
+            active: true,
+            created: 1,
+        },
+    );
+
+    let mut intents = BTreeMap::new();
+    intents.insert(
+        r1,
+        vec![(
+            U1,
+            Intent::TerminalSend {
+                actor: t1,
+                resource: ResourceType::Hydrogen,
+                amount: 300,
+                target_room: r2,
+            },
+        )],
+    );
+    let globals = vec![(
+        U1,
+        GlobalIntent::Market(MarketAction::Deal {
+            order_id: npc_no_term,
+            amount: 100,
+            target_room: r1,
+        }),
+    )];
+    world.step_with_global(&intents, &globals);
+
+    assert!(!world.orders.contains_key(&expired_id), "expired order must be removed");
+    assert_eq!(world.users[&U1].credits_milli, 40_000, "5% remaining fee refunded (400*2000*0.05)");
+    assert_eq!(
+        world.rooms[&r2].structure(t2).unwrap().store.amount(ResourceType::Hydrogen),
+        300,
+        "Terminal.send delivers to recipient terminal with free store capacity even without active controller"
+    );
+    assert_eq!(
+        world.rooms[&r1].structure(t1).unwrap().store.amount(ResourceType::Oxygen),
+        0,
+        "NPC deal in room without terminal must not execute"
+    );
+}

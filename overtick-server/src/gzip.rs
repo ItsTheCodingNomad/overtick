@@ -1,4 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use overtick_types::constants::RAW_MEMORY_MAX_BYTES;
 
 /// Compresses `input` into official Screeps `"gz:<base64(gzip)>"` wire format (RFC 1952).
 #[must_use]
@@ -12,7 +13,7 @@ pub fn encode_gz_base64(input: &[u8]) -> String {
     format!("gz:{}", STANDARD.encode(&gz))
 }
 
-/// Decodes official Screeps `"gz:<base64(gzip)>"` payload back to raw bytes.
+/// Decodes official Screeps `"gz:<base64(gzip)>"` payload back to raw bytes, bounded by `RAW_MEMORY_MAX_BYTES`.
 #[must_use]
 pub fn decode_gz_base64(encoded: &str) -> Option<Vec<u8>> {
     let b64 = encoded.strip_prefix("gz:")?;
@@ -24,7 +25,14 @@ pub fn decode_gz_base64(encoded: &str) -> Option<Vec<u8>> {
     let trailer = &gz[gz.len() - 8..];
     let expected_crc = u32::from_le_bytes(trailer[0..4].try_into().ok()?);
     let expected_size = u32::from_le_bytes(trailer[4..8].try_into().ok()?);
-    let inflated = miniz_oxide::inflate::decompress_to_vec(&gz[body_start..gz.len() - 8]).ok()?;
+    if (expected_size as usize) > RAW_MEMORY_MAX_BYTES {
+        return None;
+    }
+    let inflated = miniz_oxide::inflate::decompress_to_vec_with_limit(
+        &gz[body_start..gz.len() - 8],
+        RAW_MEMORY_MAX_BYTES,
+    )
+    .ok()?;
     if crc32_ieee(&inflated) != expected_crc || (inflated.len() as u32) != expected_size {
         return None;
     }

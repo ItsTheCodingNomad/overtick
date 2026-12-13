@@ -73,7 +73,7 @@ pub(crate) fn exec_spawn_create(
     let Some(s_idx) = room.structures.iter().position(|s| s.id == spawn_id) else {
         return;
     };
-    if room.structures[s_idx].off {
+    if room.structures[s_idx].off || !room.is_structure_active(&room.structures[s_idx]) {
         return;
     }
     let Some(owner) = room.structures[s_idx].owner else {

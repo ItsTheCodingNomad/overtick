@@ -245,18 +245,20 @@ impl FromStr for RoomName {
         {
             return Err(RoomNameParseError);
         }
-        let ax: i16 = x_str.parse().map_err(|_| RoomNameParseError)?;
-        let ay: i16 = y_str.parse().map_err(|_| RoomNameParseError)?;
-        let wx = match hx {
-            b'W' => ax.checked_add(1).and_then(i16::checked_neg).ok_or(RoomNameParseError)?,
+        let ax: i32 = x_str.parse().map_err(|_| RoomNameParseError)?;
+        let ay: i32 = y_str.parse().map_err(|_| RoomNameParseError)?;
+        let wx_i32 = match hx {
+            b'W' => ax.checked_add(1).and_then(i32::checked_neg).ok_or(RoomNameParseError)?,
             b'E' => ax,
             _ => return Err(RoomNameParseError),
         };
-        let wy = match hy {
-            b'N' => ay.checked_add(1).and_then(i16::checked_neg).ok_or(RoomNameParseError)?,
+        let wy_i32 = match hy {
+            b'N' => ay.checked_add(1).and_then(i32::checked_neg).ok_or(RoomNameParseError)?,
             b'S' => ay,
             _ => return Err(RoomNameParseError),
         };
+        let wx = i16::try_from(wx_i32).map_err(|_| RoomNameParseError)?;
+        let wy = i16::try_from(wy_i32).map_err(|_| RoomNameParseError)?;
         Ok(Self { wx, wy })
     }
 }
@@ -502,7 +504,11 @@ mod tests {
     #[test]
     fn room_name_rejects_plus_and_overflow() {
         assert!("E+5N+5".parse::<RoomName>().is_err());
-        assert!("W32767N0".parse::<RoomName>().is_err());
-        assert!("E0N32767".parse::<RoomName>().is_err());
+        let min_w = "W32767N0".parse::<RoomName>().unwrap();
+        assert_eq!(min_w, RoomName::from_coords(i16::MIN, -1));
+        assert_eq!(min_w.to_string(), "W32767N0");
+        assert!("W32768N0".parse::<RoomName>().is_err());
+        assert!("E0N32768".parse::<RoomName>().is_err());
+        assert!("E32768S0".parse::<RoomName>().is_err());
     }
 }

@@ -14,8 +14,8 @@ use smallvec::SmallVec;
 
 use crate::{
     processor::{
-        combat::CombatLedger, harvest::create_dropped_resource, movement::MovementPlanner,
-        work::road_terrain_multiplier,
+        combat::CombatLedger, controller::ControllerTickState, harvest::create_dropped_resource,
+        movement::MovementPlanner, work::road_terrain_multiplier,
     },
     state::{RoomIdGen, RoomState},
 };
@@ -53,17 +53,18 @@ pub(crate) fn destroy_structure(
         room.creeps.retain(|c| !(c.owner == owner && c.name == sp.name && c.spawning));
     }
 
-    let ruin_store = if stype == StructureType::InvaderCore {
+    let mut ruin_store = if stype == StructureType::InvaderCore {
         crate::stronghold::on_core_destroyed(room, &structure, time)
     } else {
         structure.store
     };
+    ruin_store.set_general_capacity(0);
 
     let decay = if stype == StructureType::PowerBank { RUIN_DECAY_POWER_BANK } else { RUIN_DECAY };
     let collapse_end = room
         .effects
-        .get(&target_id)
-        .and_then(|list| list.iter().find(|e| e.id == EffectId::COLLAPSE_TIMER))
+        .remove(&target_id)
+        .and_then(|list| list.into_iter().find(|e| e.id == EffectId::COLLAPSE_TIMER))
         .map_or(0, |e| e.end_time);
     room.ruins.push(Ruin {
         id: id_gen.alloc(),
@@ -139,6 +140,7 @@ pub(crate) fn reset_controller_after_core(room: &mut RoomState) {
 pub(crate) fn run_invader_core_intents(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
+    ctrl_state: &mut ControllerTickState,
     pending_creeps: &mut Vec<overtick_types::Creep>,
     time: u32,
 ) {
@@ -155,7 +157,7 @@ pub(crate) fn run_invader_core_intents(
         return;
     };
 
-    invader_core_controller_action(room, core_id, core_owner, is_spawning, time);
+    invader_core_controller_action(room, ctrl_state, core_id, core_owner, is_spawning, time);
     if is_deploying {
         crate::stronghold::maybe_deploy_core(room, id_gen, time);
         return;
@@ -196,6 +198,7 @@ fn tick_invader_cores(
 
 fn invader_core_controller_action(
     room: &mut RoomState,
+    ctrl_state: &mut ControllerTickState,
     core_id: ObjId,
     core_owner: UserId,
     core_spawning: bool,
@@ -215,7 +218,7 @@ fn invader_core_controller_action(
     let StructureData::Controller {
         ref mut downgrade_time,
         ref mut reservation,
-        ref mut upgrade_blocked,
+        upgrade_blocked,
         safe_mode,
         ..
     } = room.structures[c_idx].data
@@ -253,10 +256,12 @@ fn invader_core_controller_action(
             res.end_time.saturating_sub(INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE);
     }
     if ctrl_owner.is_some() {
-        if let Some(dt) = downgrade_time.as_mut() {
-            *dt = dt.saturating_sub(INVADER_CORE_CONTROLLER_POWER * CONTROLLER_CLAIM_DOWNGRADE);
-        }
-        *upgrade_blocked = Some(time + CONTROLLER_ATTACK_BLOCKED_UPGRADE);
+        let clamped = ctrl_state.subtract_downgrade_time(
+            *downgrade_time,
+            INVADER_CORE_CONTROLLER_POWER * CONTROLLER_CLAIM_DOWNGRADE,
+        );
+        *downgrade_time = Some(clamped);
+        ctrl_state.pending_upgrade_blocked = Some(time + CONTROLLER_ATTACK_BLOCKED_UPGRADE);
     }
     room.events.push(RoomEvent { object_id: core_id, kind: EventKind::AttackController });
 }
@@ -298,11 +303,13 @@ fn invader_core_upgrade_controller(
 
 fn tick_portals(room: &mut RoomState, time: u32) {
     let mut walls_to_clear = Vec::new();
+    let mut removed_ids = Vec::new();
     room.structures.retain(|s| match s.data {
         StructureData::Portal { decay_time: Some(dt), .. } if time > dt => {
             if let Some(wall_pos) = overtick_types::Pos::new(s.pos.x() + 1, s.pos.y() + 1) {
                 walls_to_clear.push(wall_pos);
             }
+            removed_ids.push(s.id);
             false
         }
         _ => true,
@@ -313,15 +320,29 @@ fn tick_portals(room: &mut RoomState, time: u32) {
             .iter()
             .position(|s| s.structure_type() == StructureType::ConstructedWall && s.pos == pos)
         {
-            room.structures.remove(idx);
+            let w = room.structures.remove(idx);
+            removed_ids.push(w.id);
         }
+    }
+    for id in removed_ids {
+        room.effects.remove(&id);
     }
 }
 
 fn tick_power_banks(room: &mut RoomState, time: u32) {
+    let mut removed_ids = Vec::new();
     room.structures.retain(|s| {
-        !matches!(s.data, StructureData::PowerBank { decay_time } if time >= decay_time.saturating_sub(1))
+        if matches!(s.data, StructureData::PowerBank { decay_time } if time >= decay_time.saturating_sub(1))
+        {
+            removed_ids.push(s.id);
+            false
+        } else {
+            true
+        }
     });
+    for id in removed_ids {
+        room.effects.remove(&id);
+    }
 }
 
 fn tick_effects(room: &mut RoomState, time: u32) {
@@ -346,7 +367,8 @@ fn tick_roads(room: &mut RoomState, time: u32) {
         let decay = ROAD_DECAY_AMOUNT * road_terrain_multiplier(room, pos);
         room.structures[i].hits = room.structures[i].hits.saturating_sub(decay);
         if room.structures[i].hits == 0 {
-            room.structures.remove(i);
+            let dead = room.structures.remove(i);
+            room.effects.remove(&dead.id);
         } else {
             if let StructureData::Road { next_decay_time } = &mut room.structures[i].data {
                 *next_decay_time = time + ROAD_DECAY_TIME;
@@ -385,7 +407,8 @@ fn tick_ramparts(room: &mut RoomState, time: u32) {
         }
         sync_rampart_hits_max(&mut room.structures[i], ctrl_info);
         if decay_rampart(&mut room.structures[i], time) {
-            room.structures.remove(i);
+            let dead = room.structures.remove(i);
+            room.effects.remove(&dead.id);
         } else {
             i += 1;
         }
@@ -521,6 +544,7 @@ fn tick_containers(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
         room.structures[i].hits = room.structures[i].hits.saturating_sub(CONTAINER_DECAY);
         if room.structures[i].hits == 0 {
             let cont = room.structures.remove(i);
+            room.effects.remove(&cont.id);
             for (res, amt) in cont.store.iter() {
                 dropped.push((cont.pos, res, amt));
             }

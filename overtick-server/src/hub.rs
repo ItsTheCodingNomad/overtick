@@ -264,7 +264,87 @@ impl SubscriptionHub {
             }
         }
     }
+}
 
+/// Per-user room overlay fields delivered privately to a single subscriber.
+#[derive(Debug, Default, Clone)]
+pub struct UserRoomOverlay {
+    pub visual: Option<String>,
+    pub flags: Option<String>,
+    pub private_says: BTreeMap<String, Value>,
+}
+
+impl UserRoomOverlay {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.visual.is_none() && self.flags.is_none() && self.private_says.is_empty()
+    }
+}
+
+fn apply_private_says(frame: &mut Value, private_says: &BTreeMap<String, Value>) {
+    if private_says.is_empty() {
+        return;
+    }
+    let Some(objs) = frame.get_mut("objects").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (id, say_val) in private_says {
+        let entry = objs.entry(id.clone()).or_insert_with(Value::object);
+        if entry.is_null() {
+            continue;
+        }
+        if !entry.get("actionLog").is_some_and(Value::is_object) {
+            let _ = entry.insert("actionLog", Value::object());
+        }
+        if let Some(log) = entry.get_mut("actionLog") {
+            let _ = log.insert("say", say_val.clone());
+        }
+    }
+}
+
+impl SubscriptionHub {
+    /// Publishes a room diff frame with per-subscriber visual, flag, and private `say` isolation.
+    /// Returns `true` if all observers disconnected.
+    pub fn publish_room_with_overlays(
+        &mut self,
+        room: RoomName,
+        base_frame: Option<&Value>,
+        time: u32,
+        mut overlay_for_user: impl FnMut(UserId) -> UserRoomOverlay,
+    ) -> bool {
+        let Some(list) = self.room_subs.get_mut(&room) else {
+            return true;
+        };
+        let mut cache: BTreeMap<UserId, UserRoomOverlay> = BTreeMap::new();
+        list.retain(|sub| {
+            let overlay = sub.user.map_or_default(|uid| {
+                cache.entry(uid).or_insert_with(|| overlay_for_user(uid)).clone()
+            });
+            if base_frame.is_none() && overlay.is_empty() {
+                return true;
+            }
+            let mut frame = base_frame.cloned().unwrap_or_else(
+                || json!({ "objects": {}, "gameTime": time, "info": { "mode": "world" } }),
+            );
+            if let Some(vis) = overlay.visual {
+                let _ = frame.insert("visual", vis);
+            }
+            if let Some(flags) = overlay.flags {
+                let _ = frame.insert("flags", flags);
+            }
+            apply_private_says(&mut frame, &overlay.private_says);
+            let msg = json!([&sub.channel, frame]).encode();
+            sub.tx.unbounded_send(msg).is_ok()
+        });
+        if list.is_empty() {
+            self.room_subs.remove(&room);
+            return true;
+        }
+        false
+    }
+}
+
+impl SubscriptionHub {
     /// Publishes a room diff frame with per-subscriber visual isolation.
     /// Returns `true` if all observers disconnected.
     pub fn publish_room_with_visuals(
@@ -274,31 +354,11 @@ impl SubscriptionHub {
         time: u32,
         mut visual_for_user: impl FnMut(UserId) -> Option<String>,
     ) -> bool {
-        let Some(list) = self.room_subs.get_mut(&room) else {
-            return true;
-        };
-        let mut user_vis_cache: BTreeMap<UserId, Option<String>> = BTreeMap::new();
-        list.retain(|sub| {
-            let user_vis = sub.user.and_then(|uid| {
-                user_vis_cache.entry(uid).or_insert_with(|| visual_for_user(uid)).clone()
-            });
-            if base_frame.is_none() && user_vis.is_none() {
-                return true;
-            }
-            let mut frame = base_frame.cloned().unwrap_or_else(
-                || json!({ "objects": {}, "gameTime": time, "info": { "mode": "world" } }),
-            );
-            if let Some(vis) = user_vis {
-                let _ = frame.insert("visual", vis);
-            }
-            let msg = json!([&sub.channel, frame]).encode();
-            sub.tx.unbounded_send(msg).is_ok()
-        });
-        if list.is_empty() {
-            self.room_subs.remove(&room);
-            return true;
-        }
-        false
+        self.publish_room_with_overlays(room, base_frame, time, |uid| UserRoomOverlay {
+            visual: visual_for_user(uid),
+            flags: None,
+            private_says: BTreeMap::new(),
+        })
     }
 
     pub fn publish_console(&mut self, user: UserId, logs: &[String], results: &[String]) {
@@ -332,12 +392,12 @@ impl SubscriptionHub {
         broadcast_user_sub(&mut self.cpu_subs, user, &msg);
     }
 
-    pub fn publish_code(&mut self, user: UserId, timestamp: u32) {
+    pub fn publish_code(&mut self, user: UserId, timestamp_ms: u64) {
         if !self.code_subs.contains_key(&user) {
             return;
         }
         let channel = format!("user:{}/code", format_user_id(user));
-        let msg = json!([channel, { "timestamp": timestamp }]).encode();
+        let msg = json!([channel, { "timestamp": timestamp_ms }]).encode();
         broadcast_user_sub(&mut self.code_subs, user, &msg);
     }
 
@@ -348,6 +408,19 @@ impl SubscriptionHub {
         let channel = format!("user:{}/set-active-branch", format_user_id(user));
         let msg = json!([channel, { "branch": branch, "activeName": "activeWorld" }]).encode();
         broadcast_user_sub(&mut self.branch_subs, user, &msg);
+    }
+
+    pub fn unsubscribe_user_channels(&mut self, client_id: u64) {
+        retain_non_empty_tuple(&mut self.map_visual_subs, client_id);
+        retain_non_empty_pair(&mut self.console_subs, client_id);
+        retain_non_empty_pair(&mut self.cpu_subs, client_id);
+        retain_non_empty_pair(&mut self.code_subs, client_id);
+        retain_non_empty_pair(&mut self.branch_subs, client_id);
+        retain_non_empty_pair(&mut self.message_subs, client_id);
+        self.memory_subs.retain(|_, list| {
+            list.retain(|s| s.client_id != client_id);
+            !list.is_empty()
+        });
     }
 
     pub fn publish_memory(&mut self, user: UserId, raw_memory: &[u8]) {

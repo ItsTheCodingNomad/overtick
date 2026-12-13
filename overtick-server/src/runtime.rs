@@ -24,8 +24,12 @@ use simd_json::{OwnedValue as Value, ValueBuilder, owned::Object as Map};
 use thiserror::Error;
 
 use crate::{
-    diff::{RoomDiffTracker, collect_room_users, serialize_room_map2, serialize_room_objects},
-    hub::{ClientTx, SubscriptionHub},
+    auth,
+    diff::{
+        RoomDiffTracker, collect_room_users, private_says_for_user, serialize_room_flags_for_user,
+        serialize_room_map2, serialize_room_objects, serialize_room_objects_for_viewer,
+    },
+    hub::{ClientTx, SubscriptionHub, UserRoomOverlay},
     persistence::{PersistedUserSegments, StorageError, UserCodeBranches, WorldStore},
 };
 
@@ -55,6 +59,12 @@ pub enum ServerError {
     CannotDeleteActiveBranch,
     #[error("username must be 1..=32 characters")]
     InvalidUsername,
+    #[error("user already exists")]
+    UserAlreadyExists,
+    #[error("invalid username or password")]
+    InvalidCredentials,
+    #[error("password must not be empty")]
+    WeakPassword,
     #[error("memory exceeds 2 MB limit")]
     MemoryTooLarge,
     #[error("spawn name must be 1..=32 characters")]
@@ -143,6 +153,7 @@ struct BotTickBatch {
     map_visuals: BTreeMap<UserId, String>,
     updated_memories: BTreeMap<UserId, Vec<u8>>,
     updated_segments: BTreeMap<UserId, BTreeMap<u8, String>>,
+    updated_active_segments: BTreeMap<UserId, Vec<u8>>,
     updated_public_segments: BTreeMap<UserId, Vec<u8>>,
     updated_foreign_requests: BTreeMap<UserId, (String, Option<u8>)>,
 }
@@ -155,13 +166,17 @@ struct ServerInner {
     user_branches: RwLock<BTreeMap<UserId, UserCodeBranches>>,
     user_memories: RwLock<BTreeMap<UserId, Vec<u8>>>,
     user_segments: RwLock<BTreeMap<UserId, BTreeMap<u8, String>>>,
+    user_active_segments: RwLock<BTreeMap<UserId, Vec<u8>>>,
     user_public_segments: RwLock<BTreeMap<UserId, BTreeSet<u8>>>,
     user_foreign_requests: RwLock<BTreeMap<UserId, (String, Option<u8>)>>,
     room_visuals: RwLock<BTreeMap<UserId, BTreeMap<String, String>>>,
     map_visuals: RwLock<BTreeMap<UserId, String>>,
     last_user_room_visuals: Mutex<BTreeMap<(UserId, RoomName), String>>,
+    last_user_room_flags: Mutex<BTreeMap<(UserId, RoomName), String>>,
+    last_user_private_says: Mutex<BTreeMap<(UserId, RoomName), BTreeMap<String, Value>>>,
     last_user_map_visuals: Mutex<BTreeMap<UserId, String>>,
     tokens: RwLock<BTreeMap<String, UserId>>,
+    passwords: RwLock<BTreeMap<UserId, [u8; 48]>>,
     hub: Mutex<SubscriptionHub>,
     diffs: Mutex<RoomDiffTracker>,
     recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
@@ -180,10 +195,12 @@ impl ServerState {
         let wasm_engine = WasmEngine::new()?;
         let mut world = initial_world;
         let mut tokens = BTreeMap::new();
+        let mut passwords = BTreeMap::new();
         let mut bots = BTreeMap::new();
         let mut user_branches = BTreeMap::new();
         let mut user_memories = BTreeMap::new();
         let mut user_segments = BTreeMap::new();
+        let mut user_active_segments = BTreeMap::new();
         let mut user_public_segments = BTreeMap::new();
         let mut user_foreign_requests = BTreeMap::new();
 
@@ -196,16 +213,21 @@ impl ServerState {
             for (tok, uid) in db.load_tokens()? {
                 tokens.insert(tok, uid);
             }
+            for (uid, rec) in db.list_passwords()? {
+                passwords.insert(uid, rec);
+            }
             for (uid, mem) in db.list_user_memories()? {
                 user_memories.insert(uid, mem);
             }
             load_persisted_segments(
                 db,
                 &mut user_segments,
+                &mut user_active_segments,
                 &mut user_public_segments,
                 &mut user_foreign_requests,
             )?;
             reload_persisted_bots(db, &wasm_engine, &config, &mut bots, &mut user_branches)?;
+            seed_all_v8_segments(&bots, &user_segments, &user_active_segments);
         }
 
         Ok(Self {
@@ -217,13 +239,17 @@ impl ServerState {
                 user_branches: RwLock::new(user_branches),
                 user_memories: RwLock::new(user_memories),
                 user_segments: RwLock::new(user_segments),
+                user_active_segments: RwLock::new(user_active_segments),
                 user_public_segments: RwLock::new(user_public_segments),
                 user_foreign_requests: RwLock::new(user_foreign_requests),
                 room_visuals: RwLock::new(BTreeMap::new()),
                 map_visuals: RwLock::new(BTreeMap::new()),
                 last_user_room_visuals: Mutex::new(BTreeMap::new()),
+                last_user_room_flags: Mutex::new(BTreeMap::new()),
+                last_user_private_says: Mutex::new(BTreeMap::new()),
                 last_user_map_visuals: Mutex::new(BTreeMap::new()),
                 tokens: RwLock::new(tokens),
+                passwords: RwLock::new(passwords),
                 hub: Mutex::new(SubscriptionHub::default()),
                 diffs: Mutex::new(RoomDiffTracker::default()),
                 recent_logs: Mutex::new(BTreeMap::new()),
@@ -286,7 +312,10 @@ impl ServerState {
             db.save_user_wasm(user, wasm_bytes)?;
         }
         if let Ok(mut hub) = self.inner.hub.lock() {
-            hub.publish_code(user, self.time());
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| d.as_millis() as u64);
+            hub.publish_code(user, ts_ms);
         }
         Ok(())
     }
@@ -335,6 +364,7 @@ impl ServerState {
         };
         if is_active {
             let inst = V8BotWorker::spawn_bundle(modules.clone(), self.inner.config.v8_sandbox)?;
+            self.seed_worker_segments(user, &inst);
             if let Ok(mut bots) = self.inner.bots.lock() {
                 bots.insert(user, SeatedBot::V8(inst));
             }
@@ -348,7 +378,10 @@ impl ServerState {
             }
         }
         if let Ok(mut hub) = self.inner.hub.lock() {
-            hub.publish_code(user, self.time());
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| d.as_millis() as u64);
+            hub.publish_code(user, ts_ms);
         }
         Ok(())
     }
@@ -463,6 +496,7 @@ impl ServerState {
             (mods, entry.clone())
         };
         let inst = V8BotWorker::spawn_bundle(modules.clone(), self.inner.config.v8_sandbox)?;
+        self.seed_worker_segments(user, &inst);
         if let Ok(mut bots) = self.inner.bots.lock() {
             bots.insert(user, SeatedBot::V8(inst));
         }
@@ -478,7 +512,113 @@ impl ServerState {
         Ok(())
     }
 
-    /// Registers a new user (or signs in an existing username) and returns `(UserId, token)`.
+    fn seed_worker_segments(&self, user: UserId, worker: &V8BotWorker) {
+        let segs = self
+            .inner
+            .user_segments
+            .read()
+            .ok()
+            .and_then(|m| m.get(&user).cloned())
+            .unwrap_or_default();
+        let active =
+            self.inner.user_active_segments.read().ok().and_then(|m| m.get(&user).cloned());
+        if !segs.is_empty() || active.is_some() {
+            worker.sync_segments(segs, active);
+        }
+    }
+
+    fn issue_token(&self, user_id: UserId) -> Result<String, ServerError> {
+        let token = auth::generate_token();
+        if let Ok(mut tokens) = self.inner.tokens.write() {
+            tokens.insert(token.clone(), user_id);
+        }
+        if let Some(ref db_lock) = self.inner.store
+            && let Ok(db) = db_lock.lock()
+        {
+            db.save_token(&token, user_id)?;
+        }
+        Ok(token)
+    }
+
+    /// Registers a new user with a salted PBKDF2 password hash and returns `(UserId, token)`.
+    pub fn register_user_with_password(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<(UserId, String), ServerError> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() || trimmed.len() > 32 {
+            return Err(ServerError::InvalidUsername);
+        }
+        if password.is_empty() {
+            return Err(ServerError::WeakPassword);
+        }
+        let user_id = {
+            let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+            if world.users.values().any(|u| u.username.eq_ignore_ascii_case(trimmed)) {
+                return Err(ServerError::UserAlreadyExists);
+            }
+            let next_id = world.users.keys().map(|u| u.0).max().unwrap_or(9).max(9) + 1;
+            let uid = UserId(next_id);
+            world.register_user(uid, trimmed);
+            uid
+        };
+        let record = auth::hash_password(password);
+        if let Ok(mut pws) = self.inner.passwords.write() {
+            pws.insert(user_id, record);
+        }
+        if let Some(ref db_lock) = self.inner.store
+            && let Ok(db) = db_lock.lock()
+        {
+            db.save_password(user_id, &record)?;
+        }
+        let token = self.issue_token(user_id)?;
+        Ok((user_id, token))
+    }
+
+    /// Authenticates an existing user against their stored password hash and returns `(UserId, token)`.
+    pub fn signin_with_password(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<(UserId, String), ServerError> {
+        let uid =
+            self.authenticate_basic(username, password).ok_or(ServerError::InvalidCredentials)?;
+        let token = self.issue_token(uid)?;
+        Ok((uid, token))
+    }
+
+    /// Verifies HTTP Basic Auth (`username`, `password`) against stored password hashes.
+    #[must_use]
+    pub fn authenticate_basic(&self, username: &str, password: &str) -> Option<UserId> {
+        let trimmed = username.trim();
+        let uid = {
+            let world = self.inner.world.read().ok()?;
+            world.users.values().find(|u| u.username.eq_ignore_ascii_case(trimmed))?.id
+        };
+        let record = self.inner.passwords.read().ok()?.get(&uid).copied()?;
+        auth::verify_password(password, &record).then_some(uid)
+    }
+
+    /// Sets or updates a user's password hash (useful when seeding pre-registered accounts).
+    pub fn set_user_password(&self, user: UserId, password: &str) -> Result<(), ServerError> {
+        if password.is_empty() {
+            return Err(ServerError::WeakPassword);
+        }
+        let record = auth::hash_password(password);
+        if let Ok(mut pws) = self.inner.passwords.write() {
+            pws.insert(user, record);
+        }
+        if let Some(ref db_lock) = self.inner.store
+            && let Ok(db) = db_lock.lock()
+        {
+            db.save_password(user, &record)?;
+        }
+        Ok(())
+    }
+
+    /// Registers a new user (or signs in an existing username in Rust harness/test code)
+    /// and returns `(UserId, random_token)`.
     pub fn register_or_signin(&self, username: &str) -> Result<(UserId, String), ServerError> {
         let trimmed = username.trim();
         if trimmed.is_empty() || trimmed.len() > 32 {
@@ -495,21 +635,30 @@ impl ServerState {
                 uid
             }
         };
-        let token = format!("tok-{}-{trimmed}", user_id.0);
-        if let Ok(mut tokens) = self.inner.tokens.write() {
-            tokens.insert(token.clone(), user_id);
-        }
-        if let Some(ref db_lock) = self.inner.store
-            && let Ok(db) = db_lock.lock()
-        {
-            db.save_token(&token, user_id)?;
-        }
+        let token = self.issue_token(user_id)?;
         Ok((user_id, token))
     }
 
     #[must_use]
     pub fn authenticate(&self, token: &str) -> Option<UserId> {
         self.inner.tokens.read().ok()?.get(token).copied()
+    }
+
+    #[must_use]
+    pub fn authenticate_with_username(
+        &self,
+        token: &str,
+        expected_username: Option<&str>,
+    ) -> Option<UserId> {
+        let uid = self.authenticate(token)?;
+        if let Some(expected) = expected_username {
+            let world = self.inner.world.read().ok()?;
+            let actual = world.users.get(&uid)?;
+            if !actual.username.eq_ignore_ascii_case(expected.trim()) {
+                return None;
+            }
+        }
+        Some(uid)
     }
 
     #[must_use]
@@ -527,9 +676,18 @@ impl ServerState {
 
     #[must_use]
     pub fn room_objects_and_users(&self, room: RoomName) -> Option<(Vec<Value>, Map)> {
+        self.room_objects_and_users_for_viewer(room, None)
+    }
+
+    #[must_use]
+    pub fn room_objects_and_users_for_viewer(
+        &self,
+        room: RoomName,
+        viewer: Option<UserId>,
+    ) -> Option<(Vec<Value>, Map)> {
         let world = self.inner.world.read().ok()?;
         let state = world.rooms.get(&room)?;
-        let objects = serialize_room_objects(state).into_values().collect();
+        let objects = serialize_room_objects_for_viewer(state, viewer).into_values().collect();
         let users = collect_room_users(&world, state);
         Some((objects, users))
     }
@@ -576,16 +734,95 @@ impl ServerState {
         &self,
         user: UserId,
         segment: u8,
-        data: String,
+        data: Option<String>,
     ) -> Result<(), ServerError> {
-        if segment >= 100 || data.len() > 100 * 1024 {
+        if segment >= 100 || data.as_ref().is_some_and(|d| d.len() > 100 * 1024) {
             return Err(ServerError::MemoryTooLarge);
         }
-        let mut per_user = BTreeMap::new();
-        per_user.insert(segment, data);
-        let mut updates = BTreeMap::new();
-        updates.insert(user, per_user);
-        self.apply_segment_updates(updates, BTreeMap::new(), BTreeMap::new());
+        if let Some(val) = data {
+            let mut per_user = BTreeMap::new();
+            per_user.insert(segment, val);
+            if let Ok(bots) = self.inner.bots.lock()
+                && let Some(SeatedBot::V8(worker)) = bots.get(&user)
+            {
+                worker.sync_segments(per_user.clone(), None);
+            }
+            let mut updates = BTreeMap::new();
+            updates.insert(user, per_user);
+            self.apply_segment_updates(updates, BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        } else {
+            if let Ok(mut segs) = self.inner.user_segments.write()
+                && let Some(map) = segs.get_mut(&user)
+            {
+                map.remove(&segment);
+            }
+            let mut touched = BTreeSet::new();
+            touched.insert(user);
+            self.persist_touched_segments(&touched);
+        }
+        Ok(())
+    }
+
+    pub fn clear_client_user_subs(&self, client_id: u64) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_user_channels(client_id);
+        }
+    }
+
+    pub fn create_flag_direct(
+        &self,
+        user: UserId,
+        room: RoomName,
+        pos: Pos,
+        name: &str,
+        color: overtick_types::Color,
+        secondary_color: overtick_types::Color,
+    ) -> Result<String, ServerError> {
+        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        if !world.rooms.contains_key(&room) {
+            return Err(ServerError::RoomNotFound);
+        }
+        let flag_name = if name.trim().is_empty() {
+            let mut n = 1u32;
+            while world.flags.contains_key(&(user, format!("Flag{n}").into())) {
+                n += 1;
+            }
+            format!("Flag{n}")
+        } else {
+            name.trim().to_owned()
+        };
+        world.flags.insert(
+            (user, flag_name.clone().into()),
+            overtick_types::Flag {
+                name: flag_name.clone().into(),
+                owner: user,
+                room,
+                pos,
+                color,
+                secondary_color,
+            },
+        );
+        Ok(flag_name)
+    }
+
+    pub fn remove_flag_direct(&self, user: UserId, name: &str) -> Result<(), ServerError> {
+        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        world.flags.remove(&(user, name.into()));
+        Ok(())
+    }
+
+    pub fn change_flag_color_direct(
+        &self,
+        user: UserId,
+        name: &str,
+        color: overtick_types::Color,
+        secondary_color: overtick_types::Color,
+    ) -> Result<(), ServerError> {
+        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        if let Some(f) = world.flags.get_mut(&(user, name.into())) {
+            f.color = color;
+            f.secondary_color = secondary_color;
+        }
         Ok(())
     }
 
@@ -602,10 +839,24 @@ impl ServerState {
         let time = world.time;
         let spawn_id = world.alloc_global_id(time);
         let room = world.rooms.get_mut(&room_name).ok_or(ServerError::RoomNotFound)?;
+        let has_claimable = room.structures.iter().any(|s| {
+            s.structure_type() == StructureType::Controller
+                && s.owner.is_none()
+                && matches!(s.data, StructureData::Controller { reservation: None, .. })
+        });
+        if !has_claimable {
+            return Err(ServerError::NoClaimableController);
+        }
+        room.creeps.clear();
+        room.sites.clear();
+        room.structures.retain(|s| {
+            s.structure_type() == StructureType::Controller
+                || !s.structure_type().is_constructible()
+        });
         let ctrl_idx = room
             .structures
             .iter()
-            .position(|s| s.structure_type() == StructureType::Controller && s.owner.is_none())
+            .position(|s| s.structure_type() == StructureType::Controller)
             .ok_or(ServerError::NoClaimableController)?;
         room.structures[ctrl_idx].owner = Some(user);
         room.structures[ctrl_idx].data = StructureData::Controller {
@@ -682,20 +933,33 @@ impl ServerState {
             return Err("subscribe limit reached");
         }
         let vis = authed_user.map_or_default(|u| self.merged_visual_for(u, room));
-        if let Some(u) = authed_user
-            && !vis.is_empty()
-            && let Ok(mut last) = self.inner.last_user_room_visuals.lock()
-        {
-            last.insert((u, room), vis.clone());
+        if let Some(u) = authed_user {
+            if !vis.is_empty()
+                && let Ok(mut last) = self.inner.last_user_room_visuals.lock()
+            {
+                last.insert((u, room), vis.clone());
+            }
+            let cur_flags = serialize_room_flags_for_user(&world, room, Some(u));
+            if let Ok(mut lf) = self.inner.last_user_room_flags.lock() {
+                lf.insert((u, room), cur_flags);
+            }
+            if let Some(rstate) = world.rooms.get(&room)
+                && let Ok(mut ls) = self.inner.last_user_private_says.lock()
+            {
+                let says = private_says_for_user(rstate, u);
+                if !says.is_empty() {
+                    ls.insert((u, room), says);
+                }
+            }
         }
         let mut diffs = self.inner.diffs.lock().map_err(|_| "server unavailable")?;
-        diffs.snapshot_for_world_with_visual(&world, room, &vis).ok_or("room not found")
+        diffs.snapshot_for_viewer(&world, room, authed_user, &vis).ok_or("room not found")
     }
 
     pub fn unsubscribe_room(&self, client_id: u64, room: RoomName) {
         let emptied = self.inner.hub.lock().is_ok_and(|mut h| h.unsubscribe_room(client_id, room));
-        if emptied && let Ok(mut diffs) = self.inner.diffs.lock() {
-            diffs.evict(room);
+        if emptied {
+            self.evict_room_caches(&[room]);
         }
     }
 
@@ -713,9 +977,14 @@ impl ServerState {
             }
         }
         world.flags.retain(|(u, _), _| *u != user);
+        world.orders.retain(|_, o| o.user != Some(user));
+        world.observed_rooms.remove(&user);
         for pc in world.power_creeps.values_mut() {
             if pc.owner == user {
                 pc.room = None;
+                if pc.spawn_cooldown_time.is_none() {
+                    pc.spawn_cooldown_time = Some(0);
+                }
             }
         }
         for rname in &touched {
@@ -833,8 +1102,12 @@ impl ServerState {
     }
 
     pub fn unsubscribe_map_visual(&self, client_id: u64, user: UserId) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        let still_observed = self.inner.hub.lock().is_ok_and(|mut hub| {
             hub.unsubscribe_map_visual(client_id, user);
+            hub.observed_map_visual_users().contains(&user)
+        });
+        if !still_observed && let Ok(mut last) = self.inner.last_user_map_visuals.lock() {
+            last.remove(&user);
         }
     }
 
@@ -867,13 +1140,35 @@ impl ServerState {
     }
 
     pub fn disconnect_client(&self, client_id: u64) {
-        let emptied = self.inner.hub.lock().map_or_default(|mut h| h.remove_client(client_id));
-        if !emptied.is_empty()
-            && let Ok(mut diffs) = self.inner.diffs.lock()
-        {
-            for room in emptied {
+        let (emptied, active_mv_users) = self.inner.hub.lock().map_or_else(
+            |_| (Vec::new(), Vec::new()),
+            |mut h| {
+                let e = h.remove_client(client_id);
+                (e, h.observed_map_visual_users())
+            },
+        );
+        if !emptied.is_empty() {
+            self.evict_room_caches(&emptied);
+        }
+        if let Ok(mut last_mv) = self.inner.last_user_map_visuals.lock() {
+            last_mv.retain(|u, _| active_mv_users.contains(u));
+        }
+    }
+
+    fn evict_room_caches(&self, rooms: &[RoomName]) {
+        if let Ok(mut diffs) = self.inner.diffs.lock() {
+            for &room in rooms {
                 diffs.evict(room);
             }
+        }
+        if let Ok(mut last) = self.inner.last_user_room_visuals.lock() {
+            last.retain(|&(_, r), _| !rooms.contains(&r));
+        }
+        if let Ok(mut lf) = self.inner.last_user_room_flags.lock() {
+            lf.retain(|&(_, r), _| !rooms.contains(&r));
+        }
+        if let Ok(mut ls) = self.inner.last_user_private_says.lock() {
+            ls.retain(|&(_, r), _| !rooms.contains(&r));
         }
     }
 
@@ -885,12 +1180,14 @@ impl ServerState {
         let db = db_lock.lock().map_err(|_| StorageError::LockPoisoned)?;
         let already_persisted = self.inner.persisted_once.load(Ordering::Relaxed);
         if already_persisted {
-            let dirty = self
-                .inner
-                .dirty_rooms
-                .lock()
-                .map_or_else(|_| BTreeSet::new(), |mut d| std::mem::take(&mut *d));
+            let dirty =
+                self.inner.dirty_rooms.lock().map_or_else(|_| BTreeSet::new(), |d| d.clone());
             db.save_world(&world, Some(&dirty))?;
+            if let Ok(mut d) = self.inner.dirty_rooms.lock() {
+                for r in &dirty {
+                    d.remove(r);
+                }
+            }
         } else {
             db.save_world(&world, None)?;
             self.inner.persisted_once.store(true, Ordering::Relaxed);
@@ -908,13 +1205,24 @@ impl ServerState {
         self.apply_updated_memories(batch.updated_memories);
         self.apply_segment_updates(
             batch.updated_segments,
+            batch.updated_active_segments,
             batch.updated_public_segments,
             batch.updated_foreign_requests,
         );
-        let (new_time, active_snapshot) = {
+        let (new_time, stepped_rooms) = {
             let Ok(mut world) = self.inner.world.write() else {
                 return 0;
             };
+            let old_time = world.time;
+            let mut touched: BTreeSet<RoomName> = world.active_rooms.clone();
+            touched.extend(batch.room_intents.keys().copied());
+            touched.extend(
+                world
+                    .scheduled_wakes
+                    .iter()
+                    .filter(|&(_, &wake_at)| wake_at <= old_time)
+                    .map(|(&r, _)| r),
+            );
             let director = WorldDirectorMod::default();
             let s12 = Season12Mod::default();
             let mut mods: Vec<&dyn RuleMod> = Vec::new();
@@ -933,10 +1241,11 @@ impl ServerState {
                     &ChainedMod(&mods),
                 );
             }
-            (world.time, world.active_rooms.clone())
+            touched.extend(world.active_rooms.iter().copied());
+            (world.time, touched)
         };
         if let Ok(mut dirty) = self.inner.dirty_rooms.lock() {
-            dirty.extend(active_snapshot);
+            dirty.extend(stepped_rooms);
         }
 
         if let Ok(mut vis) = self.inner.room_visuals.write() {
@@ -983,38 +1292,42 @@ impl ServerState {
     fn apply_segment_updates(
         &self,
         segments: BTreeMap<UserId, BTreeMap<u8, String>>,
+        active_ids: BTreeMap<UserId, Vec<u8>>,
         public_ids: BTreeMap<UserId, Vec<u8>>,
         foreign_reqs: BTreeMap<UserId, (String, Option<u8>)>,
     ) {
         let mut touched_users = BTreeSet::new();
-        if !segments.is_empty()
-            && let Ok(mut store) = self.inner.user_segments.write()
-        {
-            for (uid, map) in segments {
-                touched_users.insert(uid);
-                store.entry(uid).or_default().extend(map);
-            }
-        }
-        if !public_ids.is_empty()
-            && let Ok(mut pubs) = self.inner.user_public_segments.write()
-        {
-            for (uid, ids) in public_ids {
-                touched_users.insert(uid);
-                pubs.insert(uid, ids.into_iter().collect());
-            }
-        }
-        if !foreign_reqs.is_empty()
-            && let Ok(mut reqs) = self.inner.user_foreign_requests.write()
-        {
-            for (uid, req) in foreign_reqs {
-                touched_users.insert(uid);
+        apply_map_updates(&self.inner.user_segments, segments, &mut touched_users, |m, u, v| {
+            m.entry(u).or_default().extend(v);
+        });
+        apply_map_updates(
+            &self.inner.user_active_segments,
+            active_ids,
+            &mut touched_users,
+            |m, u, v| {
+                m.insert(u, v);
+            },
+        );
+        apply_map_updates(
+            &self.inner.user_public_segments,
+            public_ids,
+            &mut touched_users,
+            |m, u, v| {
+                m.insert(u, v.into_iter().collect());
+            },
+        );
+        apply_map_updates(
+            &self.inner.user_foreign_requests,
+            foreign_reqs,
+            &mut touched_users,
+            |m, u, req| {
                 if req.0.is_empty() {
-                    reqs.remove(&uid);
+                    m.remove(&u);
                 } else {
-                    reqs.insert(uid, req);
+                    m.insert(u, req);
                 }
-            }
-        }
+            },
+        );
         self.persist_touched_segments(&touched_users);
     }
 
@@ -1033,6 +1346,13 @@ impl ServerState {
                 segments: self
                     .inner
                     .user_segments
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&uid).cloned())
+                    .unwrap_or_default(),
+                active_segments: self
+                    .inner
+                    .user_active_segments
                     .read()
                     .ok()
                     .and_then(|m| m.get(&uid).cloned())
@@ -1078,6 +1398,7 @@ impl ServerState {
             map_visuals: BTreeMap::new(),
             updated_memories: BTreeMap::new(),
             updated_segments: BTreeMap::new(),
+            updated_active_segments: BTreeMap::new(),
             updated_public_segments: BTreeMap::new(),
             updated_foreign_requests: BTreeMap::new(),
         };
@@ -1194,6 +1515,54 @@ impl ServerState {
         }
     }
 
+    fn take_user_room_flags_update(
+        &self,
+        world: &World,
+        user: UserId,
+        room: RoomName,
+    ) -> Option<String> {
+        let cur = serialize_room_flags_for_user(world, room, Some(user));
+        let Ok(mut last) = self.inner.last_user_room_flags.lock() else {
+            return (!cur.is_empty()).then_some(cur);
+        };
+        let changed = last.get(&(user, room)).is_none_or(|prev| prev != &cur);
+        if !changed {
+            return None;
+        }
+        last.insert((user, room), cur.clone());
+        Some(cur)
+    }
+
+    fn take_user_private_says_update(
+        &self,
+        world: &World,
+        user: UserId,
+        room: RoomName,
+    ) -> BTreeMap<String, Value> {
+        let cur = world.rooms.get(&room).map_or_default(|r| private_says_for_user(r, user));
+        let Ok(mut last) = self.inner.last_user_private_says.lock() else {
+            return cur;
+        };
+        let prev = last.get(&(user, room)).cloned().unwrap_or_default();
+        let mut patch = BTreeMap::new();
+        for (id, val) in &cur {
+            if prev.get(id) != Some(val) {
+                patch.insert(id.clone(), val.clone());
+            }
+        }
+        for id in prev.keys() {
+            if !cur.contains_key(id) {
+                patch.insert(id.clone(), Value::Static(simd_json::StaticNode::Null));
+            }
+        }
+        if cur.is_empty() {
+            last.remove(&(user, room));
+        } else {
+            last.insert((user, room), cur);
+        }
+        patch
+    }
+
     fn publish_observed_room_diffs(&self, time: u32) {
         let (observed, observed_map2) = self.inner.hub.lock().map_or_else(
             |_| (Vec::new(), Vec::new()),
@@ -1212,10 +1581,14 @@ impl ServerState {
                 .diffs
                 .lock()
                 .ok()
-                .and_then(|mut d| d.diff_and_advance_world(&world, room_name));
+                .and_then(|mut d| d.diff_and_advance_world_public(&world, room_name));
             let room_emptied = self.inner.hub.lock().is_ok_and(|mut h| {
-                h.publish_room_with_visuals(room_name, delta.as_ref(), time, |uid| {
-                    self.take_user_room_visual_update(uid, room_name)
+                h.publish_room_with_overlays(room_name, delta.as_ref(), time, |uid| {
+                    UserRoomOverlay {
+                        visual: self.take_user_room_visual_update(uid, room_name),
+                        flags: self.take_user_room_flags_update(&world, uid, room_name),
+                        private_says: self.take_user_private_says_update(&world, uid, room_name),
+                    }
                 })
             });
             if room_emptied {
@@ -1230,31 +1603,51 @@ impl ServerState {
             }
         }
         if !emptied.is_empty() {
-            if let Ok(mut diffs) = self.inner.diffs.lock() {
-                for &room in &emptied {
-                    diffs.evict(room);
-                }
-            }
-            if let Ok(mut last) = self.inner.last_user_room_visuals.lock() {
-                last.retain(|&(_, r), _| !emptied.contains(&r));
-            }
+            self.evict_room_caches(&emptied);
+        }
+    }
+}
+
+fn apply_map_updates<M, V>(
+    lock: &RwLock<M>,
+    updates: BTreeMap<UserId, V>,
+    touched: &mut BTreeSet<UserId>,
+    mut apply: impl FnMut(&mut M, UserId, V),
+) {
+    if !updates.is_empty()
+        && let Ok(mut guard) = lock.write()
+    {
+        for (uid, val) in updates {
+            touched.insert(uid);
+            apply(&mut guard, uid, val);
         }
     }
 }
 
 fn clear_user_from_room(room: &mut overtick_types::RoomState, user: UserId) -> bool {
+    let owned_room = room.controller().and_then(|c| c.owner) == Some(user);
     let before =
         room.creeps.len() + room.power_creeps.len() + room.sites.len() + room.structures.len();
     room.creeps.retain(|c| c.owner != user);
     room.power_creeps.retain(|p| p.owner != user);
     room.sites.retain(|s| s.owner != user);
-    room.structures
-        .retain(|s| s.owner != Some(user) || s.structure_type() == StructureType::Controller);
+    room.structures.retain(|s| {
+        if s.structure_type() == StructureType::Controller {
+            return true;
+        }
+        if s.owner == Some(user) {
+            return false;
+        }
+        !(owned_room && s.owner.is_none() && s.structure_type().is_constructible())
+    });
     let mut changed =
         room.creeps.len() + room.power_creeps.len() + room.sites.len() + room.structures.len()
             != before;
     for s in &mut room.structures {
-        if s.structure_type() == StructureType::Controller && s.owner == Some(user) {
+        if s.structure_type() != StructureType::Controller {
+            continue;
+        }
+        if s.owner == Some(user) {
             s.owner = None;
             s.data = StructureData::Controller {
                 level: 0,
@@ -1269,9 +1662,34 @@ fn clear_user_from_room(room: &mut overtick_types::RoomState, user: UserId) -> b
             };
             room.power_enabled = false;
             changed = true;
+        } else if let StructureData::Controller { ref mut reservation, .. } = s.data
+            && reservation.as_ref().is_some_and(|r| r.user == user)
+        {
+            *reservation = None;
+            changed = true;
         }
     }
+    if changed {
+        prune_orphaned_effects(room);
+    }
     changed
+}
+
+fn prune_orphaned_effects(room: &mut overtick_types::RoomState) {
+    if room.effects.is_empty() {
+        return;
+    }
+    let live: BTreeSet<overtick_types::ObjId> = room
+        .structures
+        .iter()
+        .map(|s| s.id)
+        .chain(room.sources.iter().map(|s| s.id))
+        .chain(room.minerals.iter().map(|m| m.id))
+        .chain(room.deposits.iter().map(|d| d.id))
+        .chain(room.creeps.iter().map(|c| c.id))
+        .chain(room.power_creeps.iter().map(|p| p.id))
+        .collect();
+    room.effects.retain(|id, _| live.contains(id));
 }
 
 fn validate_spawn_args(pos: Pos, spawn_name: &str) -> Result<&str, ServerError> {
@@ -1292,9 +1710,10 @@ fn validate_spawn_world(
     pos: Pos,
 ) -> Result<(), ServerError> {
     let has_owned = world.rooms.values().any(|r| {
-        r.structures
-            .iter()
-            .any(|s| s.owner == Some(user) && s.structure_type() == StructureType::Spawn)
+        r.creeps.iter().any(|c| c.owner == user)
+            || r.power_creeps.iter().any(|p| p.owner == user)
+            || r.sites.iter().any(|s| s.owner == user)
+            || r.structures.iter().any(|s| s.owner == Some(user))
     });
     if has_owned {
         return Err(ServerError::SpawnAlreadyExists);
@@ -1314,6 +1733,7 @@ fn validate_spawn_world(
 
 fn is_spawn_tile_occupied(room: &overtick_types::RoomState, pos: Pos) -> bool {
     room.structures.iter().any(|s| s.pos == pos)
+        || room.sites.iter().any(|s| s.pos == pos)
         || room.sources.iter().any(|s| s.pos == pos)
         || room.minerals.iter().any(|m| m.pos == pos)
         || room.deposits.iter().any(|d| d.pos == pos)
@@ -1324,12 +1744,16 @@ fn is_spawn_tile_occupied(room: &overtick_types::RoomState, pos: Pos) -> bool {
 fn load_persisted_segments(
     db: &WorldStore,
     user_segments: &mut BTreeMap<UserId, BTreeMap<u8, String>>,
+    user_active_segments: &mut BTreeMap<UserId, Vec<u8>>,
     user_public_segments: &mut BTreeMap<UserId, BTreeSet<u8>>,
     user_foreign_requests: &mut BTreeMap<UserId, (String, Option<u8>)>,
 ) -> Result<(), ServerError> {
     for (uid, segs) in db.list_user_segments()? {
         if !segs.segments.is_empty() {
             user_segments.insert(uid, segs.segments);
+        }
+        if !segs.active_segments.is_empty() {
+            user_active_segments.insert(uid, segs.active_segments);
         }
         if !segs.public_segments.is_empty() {
             user_public_segments.insert(uid, segs.public_segments);
@@ -1339,6 +1763,22 @@ fn load_persisted_segments(
         }
     }
     Ok(())
+}
+
+fn seed_all_v8_segments(
+    bots: &BTreeMap<UserId, SeatedBot>,
+    user_segments: &BTreeMap<UserId, BTreeMap<u8, String>>,
+    user_active_segments: &BTreeMap<UserId, Vec<u8>>,
+) {
+    for (&uid, bot) in bots {
+        if let SeatedBot::V8(worker) = bot {
+            let segs = user_segments.get(&uid).cloned().unwrap_or_default();
+            let active = user_active_segments.get(&uid).cloned();
+            if !segs.is_empty() || active.is_some() {
+                worker.sync_segments(segs, active);
+            }
+        }
+    }
 }
 
 fn validate_branch_name(name: &str) -> Result<&str, ServerError> {
@@ -1397,6 +1837,7 @@ struct BotRunOutcome {
     map_visual: Option<String>,
     updated_memory: Option<Vec<u8>>,
     updated_segments: BTreeMap<u8, String>,
+    active_segments: Option<Vec<u8>>,
     public_segments: Option<Vec<u8>>,
     foreign_request: Option<(String, Option<u8>)>,
 }
@@ -1432,6 +1873,9 @@ fn record_bot_outcome(batch: &mut BotTickBatch, user: UserId, outcome: BotRunOut
     }
     if !outcome.updated_segments.is_empty() {
         batch.updated_segments.insert(user, outcome.updated_segments);
+    }
+    if let Some(act_ids) = outcome.active_segments {
+        batch.updated_active_segments.insert(user, act_ids);
     }
     if let Some(pub_ids) = outcome.public_segments {
         batch.updated_public_segments.insert(user, pub_ids);
@@ -1510,6 +1954,7 @@ fn run_seated_bot(
                     map_visual: res.map_visual,
                     updated_memory: res.updated_raw_memory,
                     updated_segments: res.updated_segments,
+                    active_segments: res.active_segments,
                     public_segments: res.public_segments,
                     foreign_request: res.active_foreign_segment,
                 }

@@ -157,10 +157,11 @@ fn exec_upgrade_power_creep(world: &mut World, user: UserId, id: ObjId, power: P
             if pc.owner != user || pc.level >= POWER_CREEP_MAX_LEVEL || info.class != pc.class {
                 return None;
             }
-            let entry = pc.powers.entry(power).or_insert(PowerState { level: 0, cooldown_time: 0 });
-            if entry.level >= 5 || pc.level < info.level[usize::from(entry.level)] {
+            let cur_lvl = pc.powers.get(&power).map_or(0, |s| s.level);
+            if cur_lvl >= 5 || pc.level < info.level[usize::from(cur_lvl)] {
                 return None;
             }
+            let entry = pc.powers.entry(power).or_insert(PowerState { level: 0, cooldown_time: 0 });
             entry.level += 1;
             let p_lvl = entry.level;
             pc.level += 1;
@@ -372,6 +373,7 @@ pub(crate) fn tick_power_creeps(
     id_gen: &mut RoomIdGen,
     planner: &MovementPlanner,
     ledger: &CombatLedger,
+    nuked_pcs: &[ObjId],
     time: u32,
     pending_pc_exits: &mut Vec<(ObjId, RoomName, Pos)>,
 ) {
@@ -379,12 +381,16 @@ pub(crate) fn tick_power_creeps(
         execute_power_creep_move(room, id_gen, planner, time, i);
 
         let pc_id = room.power_creeps[i].id;
-        let dmg = ledger.damage.get(&pc_id).copied().unwrap_or(0.0);
-        let heal = ledger.heal.get(&pc_id).copied().unwrap_or(0);
-        let hits = (f64::from(room.power_creeps[i].hits) - dmg + f64::from(heal))
-            .clamp(0.0, f64::from(room.power_creeps[i].hits_max))
-            .floor() as u32;
-        room.power_creeps[i].hits = hits;
+        if nuked_pcs.contains(&pc_id) {
+            room.power_creeps[i].hits = 0;
+        } else {
+            let dmg = ledger.damage.get(&pc_id).copied().unwrap_or(0.0);
+            let heal = ledger.heal.get(&pc_id).copied().unwrap_or(0);
+            let hits = (f64::from(room.power_creeps[i].hits) - dmg + f64::from(heal))
+                .clamp(0.0, f64::from(room.power_creeps[i].hits_max))
+                .floor() as u32;
+            room.power_creeps[i].hits = hits;
+        }
 
         // Official `power-creeps/tick.js:16-67` + `global.js:35-48`: edge/portal transfer
         // runs even for dying/expiring PowerCreeps, so `_diePowerCreep` sees the destination room.

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, time::Instant};
+use std::{cell::Cell, collections::BTreeMap, sync::Arc, time::Instant};
 
 use overtick_engine::{
     GlobalValidationCtx, IntentValidationCtx, validate_global_intent_snapshot,
@@ -6,8 +6,8 @@ use overtick_engine::{
 };
 use overtick_pathfinder::{CostMatrix, Goal, RoomDecision, SearchOpts, WorldPos, search};
 use overtick_types::{
-    ErrorCode, GlobalIntent, Intent, Pos, ROOM_SIZE, RoomName, Terrain, TickSnapshot, TileTerrain,
-    UserId,
+    ControllerAction, CreepAction, ErrorCode, GlobalIntent, Intent, ObjId, Pos, PowerCreepAction,
+    ROOM_SIZE, RoomName, RoomStatusKind, Terrain, TickSnapshot, TileTerrain, UserId,
     constants::{INTENT_CPU_COST, RAW_MEMORY_MAX_BYTES},
 };
 use serde::{Deserialize, Serialize};
@@ -24,12 +24,16 @@ pub(crate) struct ActiveV8Tick {
     pub foreign_segment: Option<ForeignSegment>,
     pub public_segments: Option<Vec<u8>>,
     pub active_foreign_segment: Option<(String, Option<u8>)>,
-    pub terrains: BTreeMap<RoomName, Terrain>,
+    pub terrains: Arc<BTreeMap<RoomName, Terrain>>,
     pub validation_ctx: IntentValidationCtx,
     pub global_ctx: GlobalValidationCtx,
     pub accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     pub global_accepted: Vec<(UserId, GlobalIntent)>,
     pub accepted_count: u32,
+    pub cpu_limit: f64,
+    pub cpu_bucket: f64,
+    pub tick_limit: f64,
+    pub halt_requested: bool,
     pub logs: Vec<String>,
     pub console_results: Vec<String>,
     pub visuals: BTreeMap<String, String>,
@@ -55,6 +59,7 @@ pub(crate) fn install_host_callbacks(
 ) {
     bind_fn(scope, global, "__overtick_submit_intent", cb_submit_intent);
     bind_fn(scope, global, "__overtick_submit_global_intent", cb_submit_global_intent);
+    bind_fn(scope, global, "__overtick_cancel_order", cb_cancel_order);
     bind_fn(scope, global, "__overtick_has_terminal_connection", cb_has_terminal_connection);
     bind_fn(scope, global, "__overtick_get_room_terrain", cb_get_room_terrain);
     bind_fn(scope, global, "__overtick_room_exists", cb_room_exists);
@@ -70,6 +75,10 @@ pub(crate) fn install_host_callbacks(
     bind_fn(scope, global, "__overtick_set_public_segments", cb_set_public_segments);
     bind_fn(scope, global, "__overtick_set_active_foreign_segment", cb_set_active_foreign_segment);
     bind_fn(scope, global, "__overtick_cpu_used", cb_cpu_used);
+    bind_fn(scope, global, "__overtick_cpu_info", cb_cpu_info);
+    bind_fn(scope, global, "__overtick_tick_start", cb_tick_start);
+    bind_fn(scope, global, "__overtick_heap_stats", cb_heap_stats);
+    bind_fn(scope, global, "__overtick_cpu_halt", cb_cpu_halt);
     bind_fn(scope, global, "__overtick_log", cb_log);
     bind_fn(scope, global, "__overtick_console_result", cb_console_result);
     bind_fn(scope, global, "__overtick_save_visuals", cb_save_visuals);
@@ -117,6 +126,9 @@ fn submit_validated_intent(
 ) -> Result<(), ErrorCode> {
     let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
     let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
+    if active.cpu_used() >= active.tick_limit {
+        return Err(ErrorCode::Busy);
+    }
     let room = active.snapshot.rooms.get(&room_name).ok_or(ErrorCode::NotFound)?;
     let user = active.snapshot.user;
     validate_intent_with_network(
@@ -128,9 +140,108 @@ fn submit_validated_intent(
         active.snapshot.terminal_network.as_ref(),
     )?;
     active.validation_ctx.record_accepted_intent(room, user, &intent);
+    if matches!(intent, Intent::Controller { action: ControllerAction::ActivateSafeMode, .. }) {
+        for list in active.accepted.values_mut() {
+            list.retain(|(u, prev)| {
+                !(*u == user
+                    && matches!(
+                        prev,
+                        Intent::Controller { action: ControllerAction::ActivateSafeMode, .. }
+                    ))
+            });
+        }
+    }
     active.accepted_count += 1;
     active.accepted.entry(room_name).or_default().push((user, intent));
     Ok(())
+}
+
+fn cb_cancel_order(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let room_str = args.get(0).to_rust_string_lossy(scope);
+    let actor_str = args.get(1).to_rust_string_lossy(scope);
+    let action_name = args.get(2).to_rust_string_lossy(scope);
+    let removed = match (room_str.parse::<RoomName>(), actor_str.parse::<ObjId>()) {
+        (Ok(room_name), Ok(actor_id)) => {
+            cancel_actor_order(scope, room_name, actor_id, &action_name)
+        }
+        _ => false,
+    };
+    rv.set_int32(if removed { 0 } else { i32::from(ErrorCode::NotFound.as_i8()) });
+}
+
+fn cancel_actor_order(
+    scope: &mut v8::PinScope<'_, '_>,
+    room_name: RoomName,
+    actor_id: ObjId,
+    action_name: &str,
+) -> bool {
+    let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) else {
+        return false;
+    };
+    let Some(list) = active.accepted.get_mut(&room_name) else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|(_, intent)| !intent_matches_cancel(intent, actor_id, action_name));
+    list.len() < before
+}
+
+fn intent_matches_cancel(intent: &Intent, actor_id: ObjId, action_name: &str) -> bool {
+    match intent {
+        Intent::Creep { actor, action } if *actor == actor_id => {
+            creep_action_name(action) == action_name
+        }
+        Intent::PowerCreep { actor, action } if *actor == actor_id => {
+            power_creep_action_name(action) == action_name
+        }
+        _ => false,
+    }
+}
+
+fn creep_action_name(action: &CreepAction) -> &'static str {
+    match action {
+        CreepAction::Move(_) | CreepAction::MoveToCreep(_) => "move",
+        CreepAction::Pull(_) => "pull",
+        CreepAction::Harvest(_) => "harvest",
+        CreepAction::Attack(_) => "attack",
+        CreepAction::RangedAttack(_) => "rangedAttack",
+        CreepAction::RangedMassAttack => "rangedMassAttack",
+        CreepAction::Heal(_) => "heal",
+        CreepAction::RangedHeal(_) => "rangedHeal",
+        CreepAction::Build(_) => "build",
+        CreepAction::Repair(_) => "repair",
+        CreepAction::Dismantle(_) => "dismantle",
+        CreepAction::Transfer { .. } => "transfer",
+        CreepAction::Withdraw { .. } => "withdraw",
+        CreepAction::Drop { .. } => "drop",
+        CreepAction::Pickup(_) => "pickup",
+        CreepAction::UpgradeController(_) => "upgradeController",
+        CreepAction::ClaimController(_) => "claimController",
+        CreepAction::ReserveController(_) => "reserveController",
+        CreepAction::AttackController(_) => "attackController",
+        CreepAction::SignController { .. } => "signController",
+        CreepAction::GenerateSafeMode(_) => "generateSafeMode",
+        CreepAction::Say { .. } => "say",
+        CreepAction::Suicide => "suicide",
+    }
+}
+
+fn power_creep_action_name(action: &PowerCreepAction) -> &'static str {
+    match action {
+        PowerCreepAction::Move(_) => "move",
+        PowerCreepAction::UsePower { .. } => "usePower",
+        PowerCreepAction::EnableRoom(_) => "enableRoom",
+        PowerCreepAction::Renew(_) => "renew",
+        PowerCreepAction::Transfer { .. } => "transfer",
+        PowerCreepAction::Withdraw { .. } => "withdraw",
+        PowerCreepAction::Drop { .. } => "drop",
+        PowerCreepAction::Pickup(_) => "pickup",
+        PowerCreepAction::Say { .. } => "say",
+    }
 }
 
 fn cb_submit_global_intent(
@@ -156,6 +267,9 @@ fn submit_validated_global_intent(
 ) -> Result<(), ErrorCode> {
     let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
     let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
+    if active.cpu_used() >= active.tick_limit {
+        return Err(ErrorCode::Busy);
+    }
     validate_global_intent_snapshot(&active.snapshot, &intent, &active.global_ctx)?;
     let user = active.snapshot.user;
     active.global_ctx.record(user, &intent);
@@ -252,7 +366,7 @@ fn cb_pathfind(
 }
 
 fn run_pathfind_request(
-    scope: &mut v8::PinScope<'_, '_>,
+    scope: &v8::PinScope<'_, '_>,
     req_bytes: &mut [u8],
     room_cb: Option<v8::Local<'_, v8::Function>>,
 ) -> JsPathResp {
@@ -277,7 +391,7 @@ fn run_pathfind_request(
         .collect();
     let defaults = SearchOpts::default();
     let clamp_u8 = |v: Option<f64>, def: u8| -> u8 {
-        v.filter(|x| x.is_finite()).map_or(def, |x| x.trunc().clamp(1.0, 254.0) as u8)
+        v.filter(|x| x.is_finite() && *x > 0.0).map_or(def, |x| x.trunc().clamp(1.0, 254.0) as u8)
     };
     let clamp_u32 = |v: Option<f64>, min: f64, def: u32| -> u32 {
         v.filter(|x| x.is_finite())
@@ -291,29 +405,37 @@ fn run_pathfind_request(
         max_rooms: req
             .opts
             .max_rooms
-            .filter(|x| x.is_finite())
+            .filter(|x| x.is_finite() && *x > 0.0)
             .map_or(defaults.max_rooms, |x| x.trunc().clamp(1.0, 64.0) as usize),
         max_cost: clamp_u32(req.opts.max_cost, 0.0, defaults.max_cost),
         heuristic_weight: req
             .opts
             .heuristic_weight
-            .filter(|x| x.is_finite())
+            .filter(|x| x.is_finite() && *x > 0.0)
             .map_or(defaults.heuristic_weight, |x| x.clamp(1.0, 9.0)),
     };
     let Some(terrains) = scope
-        .get_slot_mut::<V8HostSlot>()
-        .and_then(|s| s.active.as_mut())
-        .map(|a| std::mem::take(&mut a.terrains))
+        .get_slot::<V8HostSlot>()
+        .and_then(|s| s.active.as_ref())
+        .map(|a| Arc::clone(&a.terrains))
     else {
         return empty;
     };
-    let res =
-        search(WorldPos::new(req.origin.room, origin_pos), &goals, &opts, &terrains, |room_name| {
-            room_cb.map_or(RoomDecision::Default, |cb| invoke_js_room_cb(scope, cb, room_name))
-        });
-    if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
-        active.terrains = terrains;
-    }
+    let aborted = Cell::new(false);
+    let res = search(
+        WorldPos::new(req.origin.room, origin_pos),
+        &goals,
+        &opts,
+        &*terrains,
+        |room_name| {
+            if aborted.get() {
+                return RoomDecision::Blocked;
+            }
+            room_cb.map_or(RoomDecision::Default, |cb| {
+                invoke_js_room_cb(scope, cb, room_name, &aborted)
+            })
+        },
+    );
     JsPathResp {
         path: res
             .path
@@ -330,13 +452,15 @@ fn invoke_js_room_cb(
     scope: &v8::PinScope<'_, '_>,
     cb: v8::Local<'_, v8::Function>,
     room_name: RoomName,
+    aborted: &Cell<bool>,
 ) -> RoomDecision {
     let Some(arg) = v8::String::new(scope, &room_name.to_string()) else {
         return RoomDecision::Default;
     };
     let undef = v8::undefined(scope);
     let Some(ret) = cb.call(scope, undef.into(), &[arg.into()]) else {
-        return RoomDecision::Default;
+        aborted.set(true);
+        return RoomDecision::Blocked;
     };
     if ret.is_boolean() && !ret.boolean_value(scope) {
         return RoomDecision::Blocked;
@@ -378,10 +502,69 @@ fn cb_cpu_used(
     mut rv: v8::ReturnValue<'_>,
 ) {
     let used = scope
-        .get_slot_mut::<V8HostSlot>()
+        .get_slot::<V8HostSlot>()
         .and_then(|s| s.active.as_ref())
         .map_or(0.0, ActiveV8Tick::cpu_used);
     rv.set_double(used);
+}
+
+fn cb_cpu_info(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let (limit, tick_limit, bucket) = scope
+        .get_slot::<V8HostSlot>()
+        .and_then(|s| s.active.as_ref())
+        .map_or((20.0, 500.0, 10_000.0), |a| (a.cpu_limit, a.tick_limit, a.cpu_bucket));
+    let json = format!(r#"{{"limit":{limit},"tickLimit":{tick_limit},"bucket":{bucket}}}"#);
+    if let Some(s) = v8::String::new(scope, &json) {
+        rv.set(s.into());
+    }
+}
+
+fn cb_tick_start(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
+        active.start = Instant::now();
+    }
+}
+
+fn cb_heap_stats(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let stats = scope.get_heap_statistics();
+    let json = format!(
+        r#"{{"total_heap_size":{},"total_heap_size_executable":{},"total_physical_size":{},"total_available_size":{},"used_heap_size":{},"heap_size_limit":{},"malloced_memory":{},"peak_malloced_memory":{},"does_zap_garbage":{},"externally_allocated_size":{}}}"#,
+        stats.total_heap_size(),
+        stats.total_heap_size_executable(),
+        stats.total_physical_size(),
+        stats.total_available_size(),
+        stats.used_heap_size(),
+        stats.heap_size_limit(),
+        stats.malloced_memory(),
+        stats.peak_malloced_memory(),
+        stats.does_zap_garbage(),
+        stats.external_memory(),
+    );
+    if let Some(s) = v8::String::new(scope, &json) {
+        rv.set(s.into());
+    }
+}
+
+fn cb_cpu_halt(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
+        active.halt_requested = true;
+    }
 }
 
 fn cb_get_raw_memory(
@@ -449,7 +632,8 @@ fn cb_describe_exits(
         let slot = scope.get_slot_mut::<V8HostSlot>()?;
         let active = slot.active.as_ref()?;
         let terrain = active.terrains.get(&rname)?;
-        let exits = compute_room_exits(rname, terrain, &active.terrains);
+        let exits =
+            compute_room_exits(rname, terrain, &active.terrains, &active.snapshot.room_status);
         simd_json::to_string(&exits).ok()
     });
     match exits_json.and_then(|s| v8::String::new(scope, &s)) {
@@ -462,6 +646,7 @@ fn compute_room_exits(
     room: RoomName,
     terrain: &Terrain,
     all: &BTreeMap<RoomName, Terrain>,
+    statuses: &BTreeMap<RoomName, overtick_types::RoomStatusInfo>,
 ) -> BTreeMap<&'static str, String> {
     let mut out = BTreeMap::new();
     let has_open_edge = |fixed: u8, horizontal: bool| {
@@ -471,13 +656,17 @@ fn compute_room_exits(
         })
     };
     let candidates = [
-        ("1", RoomName::from_coords(room.wx, room.wy - 1), 0, true),
-        ("3", RoomName::from_coords(room.wx + 1, room.wy), ROOM_SIZE - 1, false),
-        ("5", RoomName::from_coords(room.wx, room.wy + 1), ROOM_SIZE - 1, true),
-        ("7", RoomName::from_coords(room.wx - 1, room.wy), 0, false),
+        ("1", room.offset(0, -1), 0, true),
+        ("3", room.offset(1, 0), ROOM_SIZE - 1, false),
+        ("5", room.offset(0, 1), ROOM_SIZE - 1, true),
+        ("7", room.offset(-1, 0), 0, false),
     ];
-    for (dir_key, neighbor, fixed, horiz) in candidates {
-        if all.contains_key(&neighbor) && has_open_edge(fixed, horiz) {
+    for (dir_key, neighbor_opt, fixed, horiz) in candidates {
+        if let Some(neighbor) = neighbor_opt
+            && all.contains_key(&neighbor)
+            && statuses.get(&neighbor).is_none_or(|s| s.status != RoomStatusKind::Closed)
+            && has_open_edge(fixed, horiz)
+        {
             out.insert(dir_key, neighbor.to_string());
         }
     }
@@ -603,7 +792,15 @@ fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, msg: String, is_result:
     if dest.len() >= max_logs {
         return;
     }
-    let truncated = if msg.len() > max_bytes { msg.chars().take(max_bytes).collect() } else { msg };
+    let truncated = if msg.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        msg[..end].to_owned()
+    } else {
+        msg
+    };
     dest.push(truncated);
 }
 

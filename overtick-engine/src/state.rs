@@ -180,20 +180,38 @@ impl World {
 
     #[must_use]
     pub fn users_at_gcl_cap(&self) -> BTreeSet<UserId> {
+        self.user_remaining_gcl_slots()
+            .into_iter()
+            .filter_map(|(uid, slots)| (slots == 0).then_some(uid))
+            .collect()
+    }
+
+    /// Remaining GCL controller-claim slots per registered/claiming user (`0` = at cap).
+    #[must_use]
+    pub fn user_remaining_gcl_slots(&self) -> BTreeMap<UserId, u32> {
         let mut counts: BTreeMap<UserId, u32> = BTreeMap::new();
         for room in self.rooms.values() {
             if let Some(owner) = room.controller().and_then(|c| c.owner) {
                 *counts.entry(owner).or_default() += 1;
             }
         }
-        let mut capped = BTreeSet::new();
-        for (&uid, &claimed) in &counts {
+        let mut slots = BTreeMap::new();
+        for &uid in self.users.keys().chain(counts.keys()) {
+            let claimed = counts.get(&uid).copied().unwrap_or(0);
             let gcl = self.users.get(&uid).map_or(0, |u| u.gcl);
-            if gcl < overtick_types::constants::needed_gcl(claimed + 1) {
-                capped.insert(uid);
-            }
+            let max_rooms = overtick_types::constants::gcl_level(gcl);
+            slots.insert(uid, max_rooms.saturating_sub(claimed));
         }
-        capped
+        slots
+    }
+
+    #[must_use]
+    pub fn next_global_seq(&self) -> u32 {
+        self.next_global_seq
+    }
+
+    pub fn set_next_global_seq(&mut self, seq: u32) {
+        self.next_global_seq = seq.max(1);
     }
 
     #[must_use]

@@ -148,6 +148,7 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
         let mut min_node_h = u32::MAX;
         let mut min_node_g = u32::MAX;
 
+        self.open_closed.close(origin_idx as usize);
         self.astar(origin_idx, origin, 0);
 
         while ops_remaining > 0
@@ -158,6 +159,9 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
             let h_cost = heuristic(&self.goals, self.opts.flee, pos);
             let g_cost = f_cost.wrapping_sub(self.weighted(h_cost));
 
+            if g_cost.saturating_add(h_cost) > self.opts.max_cost {
+                break;
+            }
             if h_cost == 0 {
                 min_node = index;
                 min_node_h = 0;
@@ -167,9 +171,6 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
                 min_node = index;
                 min_node_h = h_cost;
                 min_node_g = g_cost;
-            }
-            if g_cost.wrapping_add(h_cost) > self.opts.max_cost {
-                break;
             }
 
             self.jps(index, pos, g_cost);
@@ -900,5 +901,45 @@ mod tests {
         );
         assert!(trapped.path.is_empty());
         assert_eq!((trapped.ops, trapped.cost, trapped.incomplete), (0, u32::MAX, true));
+    }
+
+    #[test]
+    fn max_cost_cutoff_and_jps_cost_transition() {
+        let r = room("E0S0");
+        let mut terrains = BTreeMap::new();
+        terrains.insert(r, Terrain::plain());
+
+        // Goal at distance 10 requires cost 10; max_cost = 5 must report incomplete!
+        let capped = search(
+            WorldPos::new(r, pos(10, 25)),
+            &[Goal { pos: WorldPos::new(r, pos(20, 25)), range: 0 }],
+            &SearchOpts { max_cost: 5, ..SearchOpts::default() },
+            &terrains,
+            |_| RoomDecision::Default,
+        );
+        assert!(capped.incomplete);
+        assert!(capped.path.is_empty());
+        assert_eq!(capped.cost, u32::MAX);
+
+        // Diagonal jump across a cost-transition stripe must notice the cheaper corridor
+        let mut cm = CostMatrix::new();
+        for x in 15..=30 {
+            for y in 15..=30 {
+                cm.set(pos(x, y), 10);
+            }
+        }
+        // Carve a cheap cost-1 road through (20, 20) -> (25, 20)
+        for x in 15..=30 {
+            cm.set(pos(x, 20), 1);
+        }
+        let res = search(
+            WorldPos::new(r, pos(15, 22)),
+            &[Goal { pos: WorldPos::new(r, pos(30, 22)), range: 0 }],
+            &SearchOpts { plain_cost: 10, swamp_cost: 10, ..SearchOpts::default() },
+            &terrains,
+            |_| RoomDecision::Matrix(cm.clone()),
+        );
+        assert!(!res.incomplete);
+        assert!(res.cost < 150, "must route through the cheap road, got cost={}", res.cost);
     }
 }

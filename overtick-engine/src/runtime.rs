@@ -216,11 +216,7 @@ impl std::fmt::Debug for IntentSink<'_> {
 impl<'a> IntentSink<'a> {
     pub fn new(snapshot: &'a WorldSnapshot<'a>, meter: &'a mut dyn CpuMeter) -> Self {
         Self {
-            ctx: IntentValidationCtx::with_world_limits(
-                snapshot.world.users_with_active_safe_mode(),
-                snapshot.world.users_at_gcl_cap(),
-                snapshot.world.user_construction_site_counts(),
-            ),
+            ctx: IntentValidationCtx::from_world(snapshot.world),
             snapshot,
             meter,
             global_ctx: GlobalValidationCtx::default(),
@@ -257,6 +253,23 @@ impl<'a> IntentSink<'a> {
             self.snapshot.world.terminal_network.as_ref(),
         )?;
         self.ctx.record_accepted_intent(room, user, &intent);
+        if matches!(
+            intent,
+            Intent::Controller { action: overtick_types::ControllerAction::ActivateSafeMode, .. }
+        ) {
+            for list in self.accepted.values_mut() {
+                list.retain(|(u, prev)| {
+                    !(*u == user
+                        && matches!(
+                            prev,
+                            Intent::Controller {
+                                action: overtick_types::ControllerAction::ActivateSafeMode,
+                                ..
+                            }
+                        ))
+                });
+            }
+        }
         self.meter.charge_intent();
         self.accepted.entry(room_name).or_default().push((user, intent));
         Ok(())

@@ -27,6 +27,51 @@ impl RoomDiffTracker {
         build_room_frame(map_to_json_obj(map), time, None, None, None)
     }
 
+    /// World-aware initial snapshot for a specific viewer (`None` = spectator).
+    /// Includes viewer-isolated `flags`, viewer-isolated private `say`, and `visual` without
+    /// polluting shared tracker state.
+    pub fn snapshot_for_viewer(
+        &mut self,
+        world: &World,
+        room_name: RoomName,
+        viewer: Option<UserId>,
+        visual: &str,
+    ) -> Option<Value> {
+        let room = world.rooms.get(&room_name)?;
+        self.baselines.entry(room_name).or_insert_with(|| serialize_room_objects_public(room));
+        let viewer_objs = serialize_room_objects_for_viewer(room, viewer);
+        let flags = serialize_room_flags_for_user(world, room_name, viewer);
+        let vis_opt = (!visual.is_empty()).then(|| visual.to_owned());
+        let users = collect_room_users(world, room);
+        Some(build_room_frame(
+            map_to_json_obj(&viewer_objs),
+            world.time,
+            Some(users),
+            Some(flags),
+            vis_opt,
+        ))
+    }
+
+    /// World-aware incremental object diff using public-safe baseline (zero private `say` leakage).
+    pub fn diff_and_advance_world_public(
+        &mut self,
+        world: &World,
+        room_name: RoomName,
+    ) -> Option<Value> {
+        let room = world.rooms.get(&room_name)?;
+        let next = serialize_room_objects_public(room);
+        let patch = match self.baselines.get(&room_name) {
+            Some(prev) => compute_object_diff(prev, &next),
+            None => map_to_json_obj(&next),
+        };
+        self.baselines.insert(room_name, next);
+        if patch.is_empty() && !room_has_active_timers(room, world.time) {
+            return None;
+        }
+        let users = (!patch.is_empty()).then(|| collect_room_users(world, room));
+        Some(build_room_frame(patch, world.time, users, None, None))
+    }
+
     /// World-aware initial snapshot including `users`, `flags`, and optional `visual`.
     pub fn snapshot_for_world(&mut self, world: &World, room_name: RoomName) -> Option<Value> {
         self.snapshot_for_world_with_visual(world, room_name, "")
@@ -203,6 +248,46 @@ fn diff_single_object(prev: &Value, next: &Value) -> Value {
 
 #[must_use]
 pub fn serialize_room_objects(room: &RoomState) -> ObjectMap {
+    serialize_room_objects_inner(room, None, true)
+}
+
+#[must_use]
+pub fn serialize_room_objects_public(room: &RoomState) -> ObjectMap {
+    serialize_room_objects_inner(room, None, false)
+}
+
+#[must_use]
+pub fn serialize_room_objects_for_viewer(room: &RoomState, viewer: Option<UserId>) -> ObjectMap {
+    serialize_room_objects_inner(room, viewer, false)
+}
+
+#[must_use]
+pub fn private_says_for_user(room: &RoomState, viewer: UserId) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for c in &room.creeps {
+        if c.owner == viewer
+            && let Some(ref s) = c.say
+            && !s.is_public
+        {
+            out.insert(c.id.to_string(), json!({ "message": s.message, "isPublic": false }));
+        }
+    }
+    for pc in &room.power_creeps {
+        if pc.owner == viewer
+            && let Some(ref s) = pc.say
+            && !s.is_public
+        {
+            out.insert(pc.id.to_string(), json!({ "message": s.message, "isPublic": false }));
+        }
+    }
+    out
+}
+
+fn serialize_room_objects_inner(
+    room: &RoomState,
+    viewer: Option<UserId>,
+    include_all_private: bool,
+) -> ObjectMap {
     let room_str = room.name.to_string();
     let mut out = ObjectMap::new();
 
@@ -240,11 +325,17 @@ pub fn serialize_room_objects(room: &RoomState) -> ObjectMap {
     }
 
     for creep in &room.creeps {
-        out.insert(creep.id.to_string(), serialize_creep(creep, &room_str));
+        out.insert(
+            creep.id.to_string(),
+            serialize_creep(creep, &room_str, viewer, include_all_private),
+        );
     }
 
     for pc in &room.power_creeps {
-        out.insert(pc.id.to_string(), serialize_power_creep(pc, &room_str));
+        out.insert(
+            pc.id.to_string(),
+            serialize_power_creep(pc, &room_str, viewer, include_all_private),
+        );
     }
 
     for dep in &room.deposits {
@@ -283,12 +374,12 @@ fn attach_effects(room: &RoomState, out: &mut ObjectMap) {
             let list: Vec<Value> = effects
                 .iter()
                 .map(|e| {
-                    json!({
-                        "effect": e.id.0,
-                        "power": e.id.0,
-                        "level": e.level,
-                        "endTime": e.end_time,
-                    })
+                    let mut entry = json!({ "effect": e.id.0, "endTime": e.end_time });
+                    if e.id.0 < 1000 {
+                        let _ = entry.insert("power", e.id.0);
+                        let _ = entry.insert("level", e.level);
+                    }
+                    entry
                 })
                 .collect();
             let _ = obj.insert("effects", Value::from(list));
@@ -296,10 +387,19 @@ fn attach_effects(room: &RoomState, out: &mut ObjectMap) {
     }
 }
 
-fn attach_say(obj: &mut Value, say: Option<&Say>) {
+fn attach_say_filtered(
+    obj: &mut Value,
+    say: Option<&Say>,
+    owner: UserId,
+    viewer: Option<UserId>,
+    include_all_private: bool,
+) {
     let Some(s) = say else {
         return;
     };
+    if !s.is_public && !include_all_private && viewer != Some(owner) {
+        return;
+    }
     if !obj.get("actionLog").is_some_and(Value::is_object) {
         let _ = obj.insert("actionLog", Value::object());
     }
@@ -308,7 +408,19 @@ fn attach_say(obj: &mut Value, say: Option<&Say>) {
     }
 }
 
-fn serialize_power_creep(pc: &PowerCreep, room_str: &str) -> Value {
+fn serialize_power_creep(
+    pc: &PowerCreep,
+    room_str: &str,
+    viewer: Option<UserId>,
+    include_all_private: bool,
+) -> Value {
+    let mut powers_map = Map::new();
+    for (&pid, st) in &pc.powers {
+        powers_map.insert(
+            (pid as u16).to_string(),
+            json!({ "level": st.level, "cooldownTime": st.cooldown_time }),
+        );
+    }
     let mut obj = json!({
         "_id": pc.id.to_string(),
         "type": "powerCreep",
@@ -322,102 +434,136 @@ fn serialize_power_creep(pc: &PowerCreep, room_str: &str) -> Value {
         "hits": pc.hits,
         "hitsMax": pc.hits_max,
         "ageTime": pc.age_time,
+        "powers": powers_map,
     });
     attach_store_fields(&mut obj, &pc.store);
-    attach_say(&mut obj, pc.say.as_ref());
+    attach_say_filtered(&mut obj, pc.say.as_ref(), pc.owner, viewer, include_all_private);
     obj
 }
 
+fn lookup_target_pos(
+    room: &RoomState,
+    out: &ObjectMap,
+    id: overtick_types::ObjId,
+) -> Option<(u8, u8)> {
+    if let Some(obj) = out.get(&id.to_string())
+        && let (Some(x), Some(y)) =
+            (obj.get("x").and_then(Value::as_u64), obj.get("y").and_then(Value::as_u64))
+    {
+        return Some((x as u8, y as u8));
+    }
+    if let Some(t) = room.tombstones.iter().find(|t| t.creep_id == id) {
+        return Some((t.pos.x(), t.pos.y()));
+    }
+    if let Some(r) = room.ruins.iter().find(|r| r.structure_id == id) {
+        return Some((r.pos.x(), r.pos.y()));
+    }
+    None
+}
+
 fn event_action_log_entry(
+    room: &RoomState,
+    actor_id: overtick_types::ObjId,
     kind: &overtick_types::EventKind,
     ctrl_pos: Option<overtick_types::Pos>,
     out: &ObjectMap,
-) -> Option<(&'static str, (u8, u8))> {
+) -> Option<(&'static str, Value)> {
     use overtick_types::{AttackType, EventKind, HealType};
-    let pos_of = |id: overtick_types::ObjId| -> Option<(u8, u8)> {
-        let obj = out.get(&id.to_string())?;
-        Some((obj.get("x")?.as_u64()? as u8, obj.get("y")?.as_u64()? as u8))
-    };
+    let xy_val = |(x, y): (u8, u8)| json!({ "x": x, "y": y });
     match *kind {
-        EventKind::Attack { target_id, attack_type, .. } => {
-            let field = match attack_type {
-                AttackType::Ranged => "rangedAttack",
-                AttackType::RangedMass => "rangedMassAttack",
-                _ => "attack",
-            };
-            pos_of(target_id).map(|p| (field, p))
-        }
+        EventKind::Attack { target_id, attack_type, .. } => match attack_type {
+            AttackType::Ranged => {
+                lookup_target_pos(room, out, target_id).map(|p| ("rangedAttack", xy_val(p)))
+            }
+            AttackType::RangedMass => Some(("rangedMassAttack", Value::object())),
+            AttackType::Melee | AttackType::Dismantle => {
+                lookup_target_pos(room, out, target_id).map(|p| ("attack", xy_val(p)))
+            }
+            AttackType::HitBack | AttackType::Nuke => None,
+        },
         EventKind::Heal { target_id, heal_type, .. } => {
             let field = match heal_type {
                 HealType::Ranged => "rangedHeal",
                 HealType::Melee => "heal",
             };
-            pos_of(target_id).map(|p| (field, p))
+            lookup_target_pos(room, out, target_id).map(|p| (field, xy_val(p)))
         }
-        EventKind::Repair { target_id, .. } => pos_of(target_id).map(|p| ("repair", p)),
-        EventKind::Build { pos, .. } => Some(("build", (pos.x(), pos.y()))),
-        EventKind::Harvest { target_id, .. } => pos_of(target_id).map(|p| ("harvest", p)),
+        EventKind::Repair { target_id, .. } => {
+            lookup_target_pos(room, out, target_id).map(|p| ("repair", xy_val(p)))
+        }
+        EventKind::Build { pos, .. } => Some(("build", xy_val((pos.x(), pos.y())))),
+        EventKind::Harvest { target_id, .. } => {
+            lookup_target_pos(room, out, target_id).map(|p| ("harvest", xy_val(p)))
+        }
         EventKind::UpgradeController { .. } => {
-            ctrl_pos.map(|p| ("upgradeController", (p.x(), p.y())))
+            ctrl_pos.map(|p| ("upgradeController", xy_val((p.x(), p.y()))))
         }
         EventKind::ReserveController { .. } => {
-            ctrl_pos.map(|p| ("reserveController", (p.x(), p.y())))
+            ctrl_pos.map(|p| ("reserveController", xy_val((p.x(), p.y()))))
         }
-        EventKind::AttackController => ctrl_pos.map(|p| ("attackController", (p.x(), p.y()))),
-        EventKind::Power { target_id: Some(tid), .. } => pos_of(tid).map(|p| ("power", p)),
+        EventKind::AttackController => ctrl_pos.map(|p| ("attack", xy_val((p.x(), p.y())))),
+        EventKind::Power { power, target_id } => {
+            let pos = target_id
+                .and_then(|tid| lookup_target_pos(room, out, tid))
+                .or_else(|| lookup_target_pos(room, out, actor_id))?;
+            Some(("power", json!({ "id": power as u16, "x": pos.0, "y": pos.1 })))
+        }
         _ => None,
     }
 }
 
 fn attach_action_logs(room: &RoomState, out: &mut ObjectMap) {
     let ctrl_pos = room.controller().map(|c| c.pos);
-    let mut updates: Vec<(String, &'static str, (u8, u8))> = Vec::new();
+    let mut updates: Vec<(String, &'static str, Value)> = Vec::new();
     for ev in &room.events {
         let actor_key = ev.object_id.to_string();
-        if let Some((field, xy)) = event_action_log_entry(&ev.kind, ctrl_pos, out) {
-            updates.push((actor_key.clone(), field, xy));
+        if let Some((field, val)) =
+            event_action_log_entry(room, ev.object_id, &ev.kind, ctrl_pos, out)
+        {
+            updates.push((actor_key.clone(), field, val));
         }
-        collect_reciprocal_action_log(&ev.kind, &actor_key, out, &mut updates);
+        collect_reciprocal_action_log(room, &ev.kind, &actor_key, out, &mut updates);
     }
-    for (obj_key, field, (x, y)) in updates {
+    for (obj_key, field, val) in updates {
         if let Some(obj) = out.get_mut(&obj_key) {
             if !obj.get("actionLog").is_some_and(Value::is_object) {
                 let _ = obj.insert("actionLog", Value::object());
             }
             if let Some(log) = obj.get_mut("actionLog") {
-                let _ = log.insert(field, json!({ "x": x, "y": y }));
+                let _ = log.insert(field, val);
             }
         }
     }
 }
 
 fn collect_reciprocal_action_log(
+    room: &RoomState,
     kind: &overtick_types::EventKind,
     actor_key: &str,
     out: &ObjectMap,
-    updates: &mut Vec<(String, &'static str, (u8, u8))>,
+    updates: &mut Vec<(String, &'static str, Value)>,
 ) {
     use overtick_types::EventKind;
-    let pos_of = |key: &str| -> Option<(u8, u8)> {
+    let pos_of_key = |key: &str| -> Option<(u8, u8)> {
         let obj = out.get(key)?;
         Some((obj.get("x")?.as_u64()? as u8, obj.get("y")?.as_u64()? as u8))
     };
     match *kind {
         EventKind::Attack { target_id, .. } => {
-            if let Some(xy) = pos_of(actor_key) {
-                updates.push((target_id.to_string(), "attacked", xy));
+            if let Some((x, y)) = pos_of_key(actor_key) {
+                updates.push((target_id.to_string(), "attacked", json!({ "x": x, "y": y })));
             }
         }
         EventKind::Heal { target_id, .. } => {
-            if let Some(xy) = pos_of(actor_key) {
-                updates.push((target_id.to_string(), "healed", xy));
+            if let Some((x, y)) = pos_of_key(actor_key) {
+                updates.push((target_id.to_string(), "healed", json!({ "x": x, "y": y })));
             }
         }
         EventKind::Transfer { target_id, .. } => {
             let is_link = out.get(actor_key).and_then(|o| o.get("type")).and_then(Value::as_str)
                 == Some("link");
-            if is_link && let Some(xy) = pos_of(&target_id.to_string()) {
-                updates.push((actor_key.to_owned(), "transferEnergy", xy));
+            if is_link && let Some((x, y)) = lookup_target_pos(room, out, target_id) {
+                updates.push((actor_key.to_owned(), "transferEnergy", json!({ "x": x, "y": y })));
             }
         }
         _ => {}
@@ -517,7 +663,12 @@ fn serialize_ephemeral_objects(room: &RoomState, room_str: &str, out: &mut Objec
     }
 }
 
-fn serialize_creep(c: &Creep, room_str: &str) -> Value {
+fn serialize_creep(
+    c: &Creep,
+    room_str: &str,
+    viewer: Option<UserId>,
+    include_all_private: bool,
+) -> Value {
     let body: Vec<Value> = c
         .body
         .iter()
@@ -552,7 +703,7 @@ fn serialize_creep(c: &Creep, room_str: &str) -> Value {
     if let Some(sh) = c.stronghold_id {
         let _ = obj.insert("strongholdId", sh.to_string());
     }
-    attach_say(&mut obj, c.say.as_ref());
+    attach_say_filtered(&mut obj, c.say.as_ref(), c.owner, viewer, include_all_private);
     obj
 }
 
@@ -632,12 +783,20 @@ fn attach_special_structure_fields(obj: &mut Value, s: &Structure) {
         StructureData::TerminalNode { active } => {
             let _ = obj.insert("active", *active);
         }
-        StructureData::InvaderCore { level, deploy_time, template_name, spawning, .. } => {
+        StructureData::InvaderCore {
+            level,
+            deploy_time,
+            template_name,
+            deposit_type,
+            spawning,
+            ..
+        } => {
             attach_invader_core_fields(
                 obj,
                 *level,
                 *deploy_time,
                 template_name.as_deref(),
+                *deposit_type,
                 spawning.as_ref(),
             );
         }
@@ -647,14 +806,16 @@ fn attach_special_structure_fields(obj: &mut Value, s: &Structure) {
 
 fn attach_spawning(obj: &mut Value, spawning: Option<&overtick_types::SpawningCreep>) {
     if let Some(sp) = spawning {
-        let _ = obj.insert(
-            "spawning",
-            json!({
-                "name": sp.name,
-                "needTime": sp.need_time,
-                "spawnTime": sp.spawn_time,
-            }),
-        );
+        let mut val = json!({
+            "name": sp.name,
+            "needTime": sp.need_time,
+            "spawnTime": sp.spawn_time,
+        });
+        if !sp.directions.is_empty() {
+            let dirs: Vec<u8> = sp.directions.iter().map(|d| *d as u8).collect();
+            let _ = val.insert("directions", dirs);
+        }
+        let _ = obj.insert("spawning", val);
     }
 }
 
@@ -663,6 +824,7 @@ fn attach_invader_core_fields(
     level: u8,
     deploy_time: Option<u32>,
     template_name: Option<&str>,
+    deposit_type: Option<ResourceType>,
     spawning: Option<&overtick_types::SpawningCreep>,
 ) {
     let _ = obj.insert("level", level);
@@ -671,6 +833,11 @@ fn attach_invader_core_fields(
     }
     if let Some(tpl) = template_name {
         let _ = obj.insert("templateName", tpl);
+    }
+    if let Some(dt) = deposit_type
+        && let Some(key) = resource_key(dt)
+    {
+        let _ = obj.insert("depositType", key);
     }
     attach_spawning(obj, spawning);
 }
@@ -774,7 +941,20 @@ fn collect_room_user_ids(room: &RoomState) -> BTreeSet<UserId> {
     ids
 }
 
-/// Collects user records (`_id`, `username`) for every user referenced in `room`.
+#[must_use]
+pub fn default_user_badge(uid: UserId) -> Value {
+    let hue = (uid.0.wrapping_mul(53) % 360) as u32;
+    json!({
+        "type": (uid.0 % 24) + 1,
+        "color1": format!("#{hue:06x}"),
+        "color2": "#ffffff",
+        "color3": "#333333",
+        "param": 0,
+        "flip": false,
+    })
+}
+
+/// Collects user records (`_id`, `username`, `badge`) for every user referenced in `room`.
 #[must_use]
 pub fn collect_room_users(world: &World, room: &RoomState) -> Map {
     let mut out = Map::new();
@@ -787,9 +967,27 @@ pub fn collect_room_users(world: &World, room: &RoomState) -> Map {
         } else {
             world.users.get(&uid).map_or("", |u| u.username.as_str())
         };
-        out.insert(key.clone(), json!({ "_id": key, "username": username }));
+        out.insert(
+            key.clone(),
+            json!({ "_id": key, "username": username, "badge": default_user_badge(uid) }),
+        );
     }
     out
+}
+
+fn escape_flag_name(name: &str) -> String {
+    name.replace('|', "$VLINE$").replace('~', "$TILDE$")
+}
+
+fn format_flag_entry(f: &overtick_types::Flag) -> String {
+    format!(
+        "{}~{}~{}~{}~{}",
+        escape_flag_name(&f.name),
+        f.color as u8,
+        f.secondary_color as u8,
+        f.pos.x(),
+        f.pos.y()
+    )
 }
 
 /// Serializes all flags in `room_name` into official Screeps `name~c1~c2~x~y|...` format.
@@ -799,18 +997,49 @@ pub fn serialize_room_flags(world: &World, room_name: RoomName) -> String {
         .flags
         .values()
         .filter(|f| f.room == room_name)
-        .map(|f| {
-            format!(
-                "{}~{}~{}~{}~{}",
-                f.name,
-                f.color as u8,
-                f.secondary_color as u8,
-                f.pos.x(),
-                f.pos.y()
-            )
-        })
+        .map(format_flag_entry)
         .collect::<Vec<_>>()
         .join("|")
+}
+
+/// Serializes only `viewer`'s flags in `room_name` (`None` -> empty string).
+#[must_use]
+pub fn serialize_room_flags_for_user(
+    world: &World,
+    room_name: RoomName,
+    viewer: Option<UserId>,
+) -> String {
+    let Some(uid) = viewer else {
+        return String::new();
+    };
+    world
+        .flags
+        .values()
+        .filter(|f| f.room == room_name && f.owner == uid)
+        .map(format_flag_entry)
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn room_has_active_timers(room: &RoomState, time: u32) -> bool {
+    if !room.creeps.is_empty()
+        || !room.power_creeps.is_empty()
+        || !room.tombstones.is_empty()
+        || !room.ruins.is_empty()
+        || !room.nukes.is_empty()
+        || !room.effects.is_empty()
+    {
+        return true;
+    }
+    room.structures.iter().any(|s| match &s.data {
+        StructureData::Spawn { spawning: Some(_), .. } => true,
+        StructureData::Controller { safe_mode: Some(end), .. } => *end > time,
+        StructureData::Lab { cooldown_time }
+        | StructureData::Terminal { cooldown_time }
+        | StructureData::Factory { cooldown_time, .. }
+        | StructureData::Nuker { cooldown_time } => *cooldown_time > time,
+        _ => false,
+    })
 }
 
 /// Builds official Screeps `roomMap2` minimap overlay coordinates for a room.
@@ -827,6 +1056,12 @@ pub fn serialize_room_map2(room: &RoomState) -> Value {
 
     for st in &room.structures {
         let pt = json!([st.pos.x(), st.pos.y()]);
+        if let Some(uid) = st.owner {
+            if !matches!(st.data, StructureData::Rampart { is_public: true, .. }) {
+                by_user.entry(format_user_id(uid)).or_default().push(pt);
+            }
+            continue;
+        }
         match st.structure_type() {
             overtick_types::StructureType::ConstructedWall => walls.push(pt),
             overtick_types::StructureType::Road => roads.push(pt),
@@ -834,15 +1069,19 @@ pub fn serialize_room_map2(room: &RoomState) -> Value {
             overtick_types::StructureType::Portal => portals.push(pt),
             overtick_types::StructureType::Controller => ctrls.push(pt),
             overtick_types::StructureType::KeeperLair => lairs.push(pt),
-            _ => {
-                if let Some(uid) = st.owner {
-                    by_user.entry(format_user_id(uid)).or_default().push(pt);
-                }
-            }
+            _ => {}
         }
     }
     for c in &room.creeps {
         by_user.entry(format_user_id(c.owner)).or_default().push(json!([c.pos.x(), c.pos.y()]));
+    }
+    for pc in &room.power_creeps {
+        by_user.entry(format_user_id(pc.owner)).or_default().push(json!([pc.pos.x(), pc.pos.y()]));
+    }
+    for res in &room.resources {
+        if res.resource_type == ResourceType::Power {
+            pbs.push(json!([res.pos.x(), res.pos.y()]));
+        }
     }
     let sources: Vec<Value> = room.sources.iter().map(|s| json!([s.pos.x(), s.pos.y()])).collect();
     let minerals: Vec<Value> = room

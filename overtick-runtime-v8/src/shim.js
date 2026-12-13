@@ -361,7 +361,12 @@ function submitIntent(roomName, intentObj) {
 }
 
 function encodePos(x, y) {
-  return y * 50 + x;
+  const xi = Math.trunc(x);
+  const yi = Math.trunc(y);
+  if (!Number.isFinite(xi) || !Number.isFinite(yi) || xi < 0 || xi > 49 || yi < 0 || yi > 49) {
+    return null;
+  }
+  return yi * 50 + xi;
 }
 
 function resolveXY(first, second, defaultRoom) {
@@ -387,11 +392,12 @@ function getOfficialDirection(dx, dy) {
   return 0;
 }
 
-function bindEntityMemory(obj, bucket, key) {
+function bindEntityMemory(obj, bucket, key, enforceOwner) {
   Object.defineProperty(obj, 'memory', {
     enumerable: true,
     configurable: true,
     get() {
+      if (enforceOwner && !this.my) return undefined;
       if (!globalThis.Memory || typeof globalThis.Memory !== 'object') globalThis.Memory = {};
       if (!globalThis.Memory[bucket] || typeof globalThis.Memory[bucket] !== 'object') {
         globalThis.Memory[bucket] = {};
@@ -402,6 +408,9 @@ function bindEntityMemory(obj, bucket, key) {
       return globalThis.Memory[bucket][key];
     },
     set(val) {
+      if (enforceOwner && !this.my) {
+        throw new Error(`Could not set memory of non-owned ${bucket}`);
+      }
       if (!globalThis.Memory || typeof globalThis.Memory !== 'object') globalThis.Memory = {};
       if (!globalThis.Memory[bucket] || typeof globalThis.Memory[bucket] !== 'object') {
         globalThis.Memory[bucket] = {};
@@ -417,13 +426,20 @@ function hydrateEffects(rawEffects, id) {
   const now = globalThis.Game.time;
   return list
     .filter((e) => e.end_time > now)
-    .map((e) => ({
-      effect: e.id,
-      power: e.id,
-      level: e.level,
-      ticksRemaining: Math.max(0, e.end_time - now),
-    }));
+    .map((e) => {
+      const out = { effect: e.id, ticksRemaining: Math.max(0, e.end_time - now) };
+      if (e.id < 1000) {
+        out.power = e.id;
+        out.level = e.level;
+      }
+      return out;
+    });
 }
+
+const INDESTRUCTIBLE_OBSTACLES = new Set([
+  'controller', 'nuker', 'factory', 'invaderCore', 'portal',
+]);
+const WALKABLE_STRUCTS = new Set(['road', 'container', 'rampart']);
 
 function buildDefaultCostMatrix(roomName, opts) {
   const cm = new CostMatrix();
@@ -433,20 +449,32 @@ function buildDefaultCostMatrix(roomName, opts) {
   const ignoreDestructible = !!(opts && opts.ignoreDestructibleStructures);
   const ignoreCreeps = !!(opts && opts.ignoreCreeps);
   const mySafeMode = !!(room.controller && room.controller.my && room.controller.safeMode);
+  for (const s of room.find(FIND_SOURCES)) cm.set(s.pos.x, s.pos.y, 255);
+  for (const m of room.find(FIND_MINERALS)) cm.set(m.pos.x, m.pos.y, 255);
+  for (const d of room.find(FIND_DEPOSITS)) cm.set(d.pos.x, d.pos.y, 255);
   for (const s of room.find(FIND_STRUCTURES)) {
     if (s.structureType === STRUCTURE_ROAD) {
       if (!ignoreRoads && cm.get(s.pos.x, s.pos.y) === 0) cm.set(s.pos.x, s.pos.y, 1);
     } else if (s.structureType === STRUCTURE_RAMPART) {
       if (!ignoreDestructible && !s.my && !s.isPublic) cm.set(s.pos.x, s.pos.y, 255);
-    } else if (s.structureType !== STRUCTURE_CONTAINER && s.structureType !== STRUCTURE_PORTAL && s.structureType !== STRUCTURE_KEEPER_LAIR && s.structureType !== STRUCTURE_EXTRACTOR && s.structureType !== STRUCTURE_TERMINAL_NODE) {
-      if (!ignoreDestructible || s.structureType === STRUCTURE_CONTROLLER || s.structureType === STRUCTURE_POWER_BANK) {
+    } else if (s.structureType === STRUCTURE_PORTAL) {
+      cm.set(s.pos.x, s.pos.y, 255);
+    } else if (
+      s.structureType !== STRUCTURE_CONTAINER
+      && s.structureType !== STRUCTURE_KEEPER_LAIR
+      && s.structureType !== STRUCTURE_EXTRACTOR
+      && s.structureType !== STRUCTURE_TERMINAL_NODE
+    ) {
+      if (!ignoreDestructible || INDESTRUCTIBLE_OBSTACLES.has(s.structureType)) {
         cm.set(s.pos.x, s.pos.y, 255);
       }
     }
   }
-  for (const si of room.find(FIND_MY_CONSTRUCTION_SITES)) {
-    if (si.structureType !== STRUCTURE_ROAD && si.structureType !== STRUCTURE_CONTAINER && si.structureType !== STRUCTURE_RAMPART && si.structureType !== STRUCTURE_EXTRACTOR) {
-      cm.set(si.pos.x, si.pos.y, 255);
+  if (!ignoreDestructible) {
+    for (const si of room.find(FIND_MY_CONSTRUCTION_SITES)) {
+      if (!WALKABLE_STRUCTS.has(si.structureType) && si.structureType !== STRUCTURE_EXTRACTOR) {
+        cm.set(si.pos.x, si.pos.y, 255);
+      }
     }
   }
   if (!ignoreCreeps) {
@@ -477,7 +505,9 @@ class RoomPosition {
   inRangeTo(first, second, third) {
     const isXY = typeof first === 'number' && typeof second === 'number';
     const range = isXY ? third : second;
-    return this.getRangeTo(first, isXY ? second : undefined) <= range;
+    const p = resolveXY(first, isXY ? second : undefined, this.roomName);
+    if (!p || p.roomName !== this.roomName) return false;
+    return Math.max(Math.abs(this.x - p.x), Math.abs(this.y - p.y)) <= range;
   }
   isNearTo(first, second) {
     return this.getRangeTo(first, second) <= 1;
@@ -526,22 +556,20 @@ class RoomPosition {
     if (onSquare) return onSquare;
     const range = opts && opts.range !== undefined ? opts.range : 1;
     const goals = list.map((o) => ({ pos: o.pos || o, range }));
-    const searchOpts = Object.assign(
-      {
-        plainCost: opts && opts.ignoreRoads ? 1 : 2,
-        swampCost: opts && opts.ignoreRoads ? 5 : 10,
-        maxRooms: 1,
-        roomCallback: (rn) => {
-          let cm = buildDefaultCostMatrix(rn, opts);
-          if (opts && typeof opts.costCallback === 'function') {
-            const ret = opts.costCallback(rn, cm);
-            if (ret instanceof CostMatrix) cm = ret;
-          }
-          return cm;
-        },
+    const searchOpts = {
+      plainCost: (opts && opts.plainCost) || (opts && opts.ignoreRoads ? 1 : 2),
+      swampCost: (opts && opts.swampCost) || (opts && opts.ignoreRoads ? 5 : 10),
+      maxOps: opts && opts.maxOps !== undefined ? opts.maxOps : 2000,
+      maxRooms: 1,
+      roomCallback: (rn) => {
+        let cm = buildDefaultCostMatrix(rn, opts);
+        if (opts && typeof opts.costCallback === 'function') {
+          const ret = opts.costCallback(rn, cm);
+          if (ret instanceof CostMatrix) cm = ret;
+        }
+        return cm;
       },
-      opts,
-    );
+    };
     const res = globalThis.PathFinder.search(this, goals, searchOpts);
     if (res.incomplete) return null;
     const endPos = res.path.length ? res.path[res.path.length - 1] : this;
@@ -573,7 +601,12 @@ class RoomPosition {
   }
   lookFor(type) {
     const room = globalThis.Game && globalThis.Game.rooms[this.roomName];
-    return room ? room.lookForAt(type, this) : [];
+    if (room) return room.lookForAt(type, this);
+    if (type === LOOK_TERRAIN) {
+      const tVal = globalThis.Game.map.getRoomTerrain(this.roomName).get(this.x, this.y);
+      return [tVal === 1 ? 'wall' : tVal === 2 ? 'swamp' : 'plain'];
+    }
+    return [];
   }
   createConstructionSite(structureType, name) {
     const room = globalThis.Game && globalThis.Game.rooms[this.roomName];
@@ -585,18 +618,31 @@ class RoomPosition {
     const ce = COLOR_TO_ENUM[c];
     const sce = COLOR_TO_ENUM[sc];
     if (!ce || !sce) return ERR_INVALID_ARGS;
-    const flagName = name ? String(name) : `Flag${globalThis.Game.time}_${this.x}_${this.y}`;
+    const encoded = encodePos(this.x, this.y);
+    if (encoded === null) return ERR_INVALID_ARGS;
+    let flagName = name ? String(name) : '';
+    if (!flagName) {
+      let n = 1;
+      while (globalThis.Game && globalThis.Game.flags && globalThis.Game.flags[`Flag${n}`]) n++;
+      flagName = `Flag${n}`;
+    }
     const code = submitGlobalIntent({
       Flag: {
         Create: {
           room: this.roomName,
-          pos: encodePos(this.x, this.y),
+          pos: encoded,
           name: flagName,
           color: ce,
           secondary_color: sce,
         },
       },
     });
+    if (code === OK && globalThis.Game && globalThis.Game.flags) {
+      globalThis.Game.flags[flagName] = wrapFlag(
+        { name: flagName, room: this.roomName, pos: encoded, color: ce, secondary_color: sce },
+        globalThis.Game.rooms,
+      );
+    }
     return code === OK ? flagName : code;
   }
 }
@@ -689,6 +735,14 @@ class CostMatrix {
   }
 }
 
+function sanitizeNumOpt(val, upperBound) {
+  if (val === undefined || val === null) return undefined;
+  const n = Number(val);
+  if (Number.isNaN(n)) return undefined;
+  if (!Number.isFinite(n)) return n > 0 ? upperBound : undefined;
+  return n;
+}
+
 globalThis.PathFinder = {
   CostMatrix,
   use() {},
@@ -700,12 +754,27 @@ globalThis.PathFinder = {
       .filter(Boolean)
       .map((g) => {
         const p = g.pos || g;
-        return { room: p.roomName, x: p.x | 0, y: p.y | 0, range: g.range || 0 };
+        return { room: p.roomName, x: p.x | 0, y: p.y | 0, range: Number(g.range) || 0 };
       });
     if (!goalList.length) return { path: [], ops: 0, cost: 0, incomplete: false };
-    const cleanOpts = opts ? Object.assign({}, opts) : {};
-    const roomCb = typeof cleanOpts.roomCallback === 'function' ? cleanOpts.roomCallback : undefined;
-    delete cleanOpts.roomCallback;
+    const cleanOpts = {};
+    let roomCb;
+    if (opts && typeof opts === 'object') {
+      if (typeof opts.roomCallback === 'function') roomCb = opts.roomCallback;
+      const pc = sanitizeNumOpt(opts.plainCost, 254);
+      const sc = sanitizeNumOpt(opts.swampCost, 254);
+      const mo = sanitizeNumOpt(opts.maxOps, 0xffffffff);
+      const mr = sanitizeNumOpt(opts.maxRooms, 64);
+      const mc = sanitizeNumOpt(opts.maxCost, 0xffffffff);
+      const hw = sanitizeNumOpt(opts.heuristicWeight, 9.0);
+      if (pc !== undefined) cleanOpts.plainCost = pc;
+      if (sc !== undefined) cleanOpts.swampCost = sc;
+      if (opts.flee !== undefined) cleanOpts.flee = !!opts.flee;
+      if (mo !== undefined) cleanOpts.maxOps = mo;
+      if (mr !== undefined) cleanOpts.maxRooms = mr;
+      if (mc !== undefined) cleanOpts.maxCost = mc;
+      if (hw !== undefined) cleanOpts.heuristicWeight = hw;
+    }
     const req = {
       origin: { room: origin.roomName, x: origin.x | 0, y: origin.y | 0 },
       goals: goalList,
@@ -719,16 +788,43 @@ globalThis.PathFinder = {
 
 function actorMoveByPath(actor, path) {
   if (typeof path === 'string') path = Room.deserializePath(path);
-  if (!Array.isArray(path) || !path.length) return ERR_NOT_FOUND;
-  const idx = path.findIndex((s) => s.x === actor.pos.x && s.y === actor.pos.y);
-  let next = idx >= 0 ? path[idx + 1] : path[0];
-  if (!next) return OK;
-  if (idx < 0 && !actor.pos.isNearTo(next.x, next.y)) return ERR_NOT_FOUND;
-  return actor.move(next.direction || actor.pos.getDirectionTo(next.x, next.y));
+  else if (!Array.isArray(path)) return ERR_INVALID_ARGS;
+  if (!path.length) return ERR_NOT_FOUND;
+  if (path[0] instanceof RoomPosition) {
+    const idx = path.findIndex((p) => p.isEqualTo(actor.pos));
+    const next = idx >= 0 ? path[idx + 1] : path[0];
+    if (!next) return ERR_NOT_FOUND;
+    if (idx < 0 && !actor.pos.isNearTo(next)) return ERR_NOT_FOUND;
+    return actor.move(actor.pos.getDirectionTo(next));
+  }
+  const step = path.find(
+    (s) =>
+      (!s.roomName || s.roomName === actor.pos.roomName)
+      && s.x - (s.dx || 0) === actor.pos.x
+      && s.y - (s.dy || 0) === actor.pos.y,
+  );
+  if (!step) return ERR_NOT_FOUND;
+  return actor.move(step.direction || actor.pos.getDirectionTo(step.x, step.y));
+}
+
+function drawMoveVisual(actor, pathSteps, style) {
+  if (!style || !actor.room || !actor.room.visual || !pathSteps.length) return;
+  const merged = Object.assign(
+    { fill: 'transparent', stroke: '#fff', lineStyle: 'dashed', strokeWidth: 0.15, opacity: 0.1 },
+    style,
+  );
+  const pts = [[actor.pos.x, actor.pos.y]];
+  for (const p of pathSteps) {
+    if (p.roomName && p.roomName !== actor.pos.roomName) break;
+    pts.push([p.x, p.y]);
+  }
+  if (pts.length > 1) actor.room.visual.poly(pts, merged);
 }
 
 function actorMoveTo(actor, firstArg, secondArg, thirdArg) {
-  if (actor.fatigue > 0) return ERR_TIRED;
+  if (!actor.my) return ERR_NOT_OWNER;
+  if (actor.spawning) return ERR_BUSY;
+  if (actor instanceof Creep && actor.getActiveBodyparts(MOVE) === 0) return ERR_NO_BODYPART;
   const isXY = typeof firstArg === 'number' && typeof secondArg === 'number';
   const targetPos = isXY
     ? new RoomPosition(firstArg, secondArg, actor.pos.roomName)
@@ -741,61 +837,68 @@ function actorMoveTo(actor, firstArg, secondArg, thirdArg) {
   }
   const destRoom = targetPos.roomName || actor.pos.roomName;
   const dest = new RoomPosition(targetPos.x, targetPos.y, destRoom);
-  const range = opts && opts.range !== undefined ? opts.range : 0;
+  const range = opts && opts.range !== undefined ? Math.max(0, Number(opts.range) || 0) : 0;
   if (actor.pos.getRangeTo(dest) <= range) return OK;
 
-  const reuse = opts && opts.reusePath !== undefined ? opts.reusePath : 5;
+  const reuse = opts && opts.reusePath !== undefined ? Number(opts.reusePath) : 5;
+  const serializeMem = !(opts && opts.serializeMemory === false);
   const mem = reuse > 0 && actor.my && actor.memory && typeof actor.memory === 'object' ? actor.memory : null;
   if (mem && mem._move) {
     const mv = mem._move;
-    if (
+    const validCache =
       mv.dest
       && mv.dest.x === dest.x
       && mv.dest.y === dest.y
       && mv.dest.room === dest.roomName
       && mv.room === actor.pos.roomName
-      && globalThis.Game.time - mv.time < reuse
-      && typeof mv.path === 'string'
-      && mv.path.length >= 5
-    ) {
-      const code = actorMoveByPath(actor, mv.path);
-      if (code === OK) return OK;
+      && globalThis.Game.time <= mv.time + reuse;
+    if (validCache) {
+      const steps = typeof mv.path === 'string' ? Room.deserializePath(mv.path) : Array.isArray(mv.path) ? mv.path : [];
+      if (steps.length) {
+        if (opts && opts.visualizePathStyle) drawMoveVisual(actor, steps, opts.visualizePathStyle);
+        if (actor.fatigue > 0) return ERR_TIRED;
+        const code = actorMoveByPath(actor, steps);
+        if (code === OK) return OK;
+      }
     }
+    delete mem._move;
   }
+  if (actor.fatigue > 0) return ERR_TIRED;
   if (opts && opts.noPathFinding) return ERR_NOT_FOUND;
 
-  const searchOpts = Object.assign(
-    {
-      plainCost: opts && opts.ignoreRoads ? 1 : 2,
-      swampCost: opts && opts.ignoreRoads ? 5 : 10,
-      maxOps:
-        opts && opts.maxOps !== undefined
-          ? opts.maxOps
-          : destRoom !== actor.pos.roomName
-            ? 20000
-            : 2000,
-      roomCallback: (rn) => {
-        let cm = buildDefaultCostMatrix(rn, opts);
-        if (opts && typeof opts.costCallback === 'function') {
-          const ret = opts.costCallback(rn, cm);
-          if (ret instanceof CostMatrix) cm = ret;
-        }
-        return cm;
-      },
+  const searchOpts = {
+    plainCost: (opts && opts.plainCost) || (opts && opts.ignoreRoads ? 1 : 2),
+    swampCost: (opts && opts.swampCost) || (opts && opts.ignoreRoads ? 5 : 10),
+    maxOps:
+      opts && opts.maxOps !== undefined
+        ? opts.maxOps
+        : destRoom !== actor.pos.roomName && (!opts || opts.maxRooms !== 1)
+          ? 20000
+          : 2000,
+    maxRooms: opts && opts.maxRooms !== undefined ? opts.maxRooms : 16,
+    roomCallback: (rn) => {
+      let cm = buildDefaultCostMatrix(rn, opts);
+      if (opts && typeof opts.costCallback === 'function') {
+        const ret = opts.costCallback(rn, cm);
+        if (ret instanceof CostMatrix) cm = ret;
+      }
+      return cm;
     },
-    opts,
-  );
-  const res = globalThis.PathFinder.search(actor.pos, { pos: dest, range }, searchOpts);
+  };
+  const searchRange = Math.max(1, range);
+  const res = globalThis.PathFinder.search(actor.pos, { pos: dest, range: searchRange }, searchOpts);
+  if (
+    !range
+    && ((res.path.length
+      && res.path[res.path.length - 1].isNearTo(dest)
+      && !res.path[res.path.length - 1].isEqualTo(dest))
+      || (!res.path.length && actor.pos.isNearTo(dest)))
+  ) {
+    res.path.push(dest);
+  }
   if (!res.path.length) return ERR_NO_PATH;
 
-  if (opts && opts.visualizePathStyle && actor.room && actor.room.visual) {
-    const pts = [[actor.pos.x, actor.pos.y]];
-    for (const p of res.path) {
-      if (p.roomName !== actor.pos.roomName) break;
-      pts.push([p.x, p.y]);
-    }
-    if (pts.length > 1) actor.room.visual.poly(pts, opts.visualizePathStyle);
-  }
+  if (opts && opts.visualizePathStyle) drawMoveVisual(actor, res.path, opts.visualizePathStyle);
   if (mem) {
     const localSteps = [];
     let prevX = actor.pos.x;
@@ -813,7 +916,7 @@ function actorMoveTo(actor, firstArg, secondArg, thirdArg) {
       mem._move = {
         dest: { x: dest.x, y: dest.y, room: dest.roomName },
         time: globalThis.Game.time,
-        path: Room.serializePath(localSteps),
+        path: serializeMem ? Room.serializePath(localSteps) : localSteps,
         room: actor.pos.roomName,
       };
     }
@@ -833,8 +936,16 @@ Object.assign(Creep.prototype, {
     }
     return n;
   },
-  notifyWhenAttacked() { return OK; },
-  cancelOrder() { return ERR_NOT_FOUND; },
+  notifyWhenAttacked(enabled) {
+    if (!this.my) return ERR_NOT_OWNER;
+    if (this.spawning) return ERR_BUSY;
+    if (typeof enabled !== 'boolean') return ERR_INVALID_ARGS;
+    return OK;
+  },
+  cancelOrder(methodName) {
+    return this.room ? __overtick_cancel_order(this.room.name, this.id, String(methodName)) : ERR_NOT_FOUND;
+  },
+  toString() { return `[creep ${this.name}]`; },
   move(target) {
     if (typeof target === 'number') {
       const d = DIR_TO_ENUM[target];
@@ -885,9 +996,245 @@ Object.assign(Creep.prototype, {
 
 Object.assign(Structure.prototype, {
   isActive() { return !this._off; },
-  notifyWhenAttacked() { return OK; },
+  notifyWhenAttacked(enabled) {
+    if (this.my === false) return ERR_NOT_OWNER;
+    if (typeof enabled !== 'boolean') return ERR_INVALID_ARGS;
+    return OK;
+  },
   destroy() { return submitIntent(this.room.name, { Room: { DestroyStructure: this.id } }); },
+  toString() { return `[structure (${this.structureType}) #${this.id}]`; },
 });
+
+function Spawning(spawn, rawSpawning, now) {
+  this.name = rawSpawning.name;
+  this.needTime = rawSpawning.need_time;
+  this.remainingTime = rawSpawning.spawn_time - now;
+  this.directions = rawSpawning.directions && rawSpawning.directions.length
+    ? rawSpawning.directions.map((d) => ENUM_TO_DIR[d] || d)
+    : undefined;
+  Object.defineProperty(this, 'spawn', { value: spawn, enumerable: false, configurable: true });
+}
+Spawning.prototype.cancel = function () {
+  return submitIntent(this.spawn.room.name, { Spawn: { actor: this.spawn.id, action: 'CancelSpawning' } });
+};
+Spawning.prototype.setDirections = function (directions) {
+  if (!Array.isArray(directions) || !directions.length) return ERR_INVALID_ARGS;
+  const dirs = [];
+  for (const d of directions) {
+    const mapped = DIR_TO_ENUM[d];
+    if (!mapped) return ERR_INVALID_ARGS;
+    dirs.push(mapped);
+  }
+  return submitIntent(this.spawn.room.name, { Spawn: { actor: this.spawn.id, action: { SetDirections: dirs } } });
+};
+StructureSpawn.Spawning = Spawning;
+
+Object.assign(StructureSpawn.prototype, {
+  toString() { return `[spawn ${this.name}]`; },
+  spawnCreep(body, name, opts) {
+    if (!Array.isArray(body) || !body.length || body.length > 50 || typeof name !== 'string' || !name || name.length > 100) {
+      if (!this.my) return ERR_NOT_OWNER;
+      return ERR_INVALID_ARGS;
+    }
+    const mapped = [];
+    for (const p of body) {
+      const m = BODY_TO_ENUM[p];
+      if (!m) return ERR_INVALID_ARGS;
+      mapped.push(m);
+    }
+    const dirs = [];
+    if (opts && opts.directions !== undefined) {
+      if (!Array.isArray(opts.directions) || !opts.directions.length) return ERR_INVALID_ARGS;
+      for (const d of opts.directions) {
+        const m = DIR_TO_ENUM[d];
+        if (!m) return ERR_INVALID_ARGS;
+        dirs.push(m);
+      }
+    }
+    let structs = [];
+    if (opts && opts.energyStructures !== undefined) {
+      if (!Array.isArray(opts.energyStructures)) return ERR_INVALID_ARGS;
+      structs = opts.energyStructures.map((e) => (e && e.id ? e.id : e)).filter(Boolean);
+    }
+    if (opts && opts.dryRun) {
+      if (!this.my) return ERR_NOT_OWNER;
+      if (this.spawning) return ERR_BUSY;
+      if (!this.isActive()) return ERR_RCL_NOT_ENOUGH;
+      if (globalThis.Game.creeps[name]) return ERR_NAME_EXISTS;
+      const cost = mapped.reduce((a, p) => a + (globalThis.BODYPART_COST[p] || 0), 0);
+      let avail = this.room.energyAvailable;
+      if (opts.energyStructures !== undefined) {
+        avail = 0;
+        const seen = new Set();
+        for (const e of opts.energyStructures) {
+          if (e && e.id && !seen.has(e.id) && e.store) {
+            seen.add(e.id);
+            avail += e.store[RESOURCE_ENERGY] || 0;
+          }
+        }
+      }
+      return avail >= cost ? OK : ERR_NOT_ENOUGH_ENERGY;
+    }
+    const code = submitIntent(this.room.name, {
+      Spawn: {
+        actor: this.id,
+        action: {
+          SpawnCreep: { name, body: mapped, directions: dirs, energy_structures: structs },
+        },
+      },
+    });
+    if (code === OK) {
+      if (!globalThis.Memory.creeps) globalThis.Memory.creeps = {};
+      if (opts && opts.memory && typeof opts.memory === 'object') {
+        globalThis.Memory.creeps[name] = opts.memory;
+      } else if (!globalThis.Memory.creeps[name]) {
+        globalThis.Memory.creeps[name] = {};
+      }
+      const placeholder = Object.create(Creep.prototype);
+      const cap = mapped.filter((p) => p === CARRY).length * 50;
+      const pStore = makeStore({ held: [], capacity: { General: cap } }, false);
+      Object.assign(placeholder, {
+        name,
+        spawning: true,
+        my: true,
+        owner: this.owner,
+        pos: this.pos,
+        room: this.room,
+        body: mapped.map((type) => ({ type, hits: 100 })),
+        ticksToLive: globalThis.CREEP_LIFE_TIME || 1500,
+        hits: mapped.length * 100,
+        hitsMax: mapped.length * 100,
+        fatigue: 0,
+        store: pStore,
+        carry: pStore,
+        carryCapacity: cap,
+        saying: undefined,
+        effects: [],
+      });
+      bindEntityMemory(placeholder, 'creeps', name, true);
+      globalThis.Game.creeps[name] = placeholder;
+    }
+    return code;
+  },
+  canCreateCreep(body, name) {
+    return this.spawnCreep(body, name || `Creep_${globalThis.Game.time}`, { dryRun: true });
+  },
+  createCreep(body, name, memory) {
+    const cname = name || `Creep_${globalThis.Game.time}_${Math.floor(Math.random() * 10000)}`;
+    const code = this.spawnCreep(body, cname, { memory });
+    return code === OK ? cname : code;
+  },
+  renewCreep(t) {
+    return t && t.id
+      ? submitIntent(this.room.name, { Spawn: { actor: this.id, action: { RenewCreep: t.id } } })
+      : ERR_INVALID_TARGET;
+  },
+  recycleCreep(t) {
+    return t && t.id
+      ? submitIntent(this.room.name, { Spawn: { actor: this.id, action: { RecycleCreep: t.id } } })
+      : ERR_INVALID_TARGET;
+  },
+});
+
+Object.assign(StructureController.prototype, {
+  unclaim() { return submitIntent(this.room.name, { Controller: { actor: this.id, action: 'Unclaim' } }); },
+  activateSafeMode() { return submitIntent(this.room.name, { Controller: { actor: this.id, action: 'ActivateSafeMode' } }); },
+});
+Object.assign(StructureTower.prototype, {
+  attack(t) { return t && t.id ? submitIntent(this.room.name, { Tower: { actor: this.id, action: { Attack: t.id } } }) : ERR_INVALID_TARGET; },
+  heal(t) { return t && t.id ? submitIntent(this.room.name, { Tower: { actor: this.id, action: { Heal: t.id } } }) : ERR_INVALID_TARGET; },
+  repair(t) { return t && t.id ? submitIntent(this.room.name, { Tower: { actor: this.id, action: { Repair: t.id } } }) : ERR_INVALID_TARGET; },
+});
+Object.assign(StructureLink.prototype, {
+  transferEnergy(t, amount) {
+    return t && t.id
+      ? submitIntent(this.room.name, { LinkTransfer: { actor: this.id, target: t.id, amount: amount === undefined ? null : amount } })
+      : ERR_INVALID_TARGET;
+  },
+});
+Object.assign(StructureRampart.prototype, {
+  setPublic(isPublic) { return submitIntent(this.room.name, { SetPublic: { actor: this.id, is_public: !!isPublic } }); },
+});
+Object.assign(StructureTerminal.prototype, {
+  send(resource, amount, targetRoom, description) {
+    if (description !== undefined && (typeof description !== 'string' || description.length > 100)) return ERR_INVALID_ARGS;
+    return submitIntent(this.room.name, { TerminalSend: { actor: this.id, resource, amount, target_room: String(targetRoom) } });
+  },
+});
+Object.assign(StructureObserver.prototype, {
+  observeRoom(targetRoom) { return submitIntent(this.room.name, { ObserveRoom: { actor: this.id, target_room: String(targetRoom) } }); },
+});
+Object.assign(StructurePowerSpawn.prototype, {
+  processPower() { return submitIntent(this.room.name, { ProcessPower: { actor: this.id } }); },
+});
+Object.assign(StructureNuker.prototype, {
+  launchNuke(pos) {
+    if (!pos) return ERR_INVALID_ARGS;
+    const encoded = encodePos(pos.x, pos.y);
+    if (encoded === null) return ERR_INVALID_ARGS;
+    return submitIntent(this.room.name, { LaunchNuke: { actor: this.id, target_room: pos.roomName, target_pos: encoded } });
+  },
+});
+Object.assign(StructureLab.prototype, {
+  runReaction(l1, l2) {
+    return l1 && l1.id && l2 && l2.id
+      ? submitIntent(this.room.name, { Lab: { actor: this.id, action: { RunReaction: { lab1: l1.id, lab2: l2.id } } } })
+      : ERR_INVALID_TARGET;
+  },
+  reverseReaction(l1, l2) {
+    return l1 && l1.id && l2 && l2.id
+      ? submitIntent(this.room.name, { Lab: { actor: this.id, action: { ReverseReaction: { lab1: l1.id, lab2: l2.id } } } })
+      : ERR_INVALID_TARGET;
+  },
+  boostCreep(creep, bodyPartsCount) {
+    return creep && creep.id
+      ? submitIntent(this.room.name, { Lab: { actor: this.id, action: { BoostCreep: { target: creep.id, body_parts_count: bodyPartsCount === undefined ? null : bodyPartsCount } } } })
+      : ERR_INVALID_TARGET;
+  },
+  unboostCreep(creep) {
+    return creep && creep.id
+      ? submitIntent(this.room.name, { Lab: { actor: this.id, action: { UnboostCreep: creep.id } } })
+      : ERR_INVALID_TARGET;
+  },
+});
+Object.assign(StructureFactory.prototype, {
+  produce(resource) { return submitIntent(this.room.name, { FactoryProduce: { actor: this.id, resource } }); },
+});
+Object.assign(StructureTerminalNode.prototype, {
+  isActive() { return !!this._nodeActive; },
+});
+Object.assign(ConstructionSite.prototype, {
+  remove() { return submitIntent(this.room.name, { Room: { RemoveConstructionSite: this.id } }); },
+  toString() { return `[construction site (${this.structureType}) #${this.id}]`; },
+});
+Object.assign(Source.prototype, { toString() { return `[source #${this.id}]`; } });
+Object.assign(Mineral.prototype, { toString() { return `[mineral (${this.mineralType}) #${this.id}]`; } });
+Object.assign(Deposit.prototype, { toString() { return `[deposit (${this.depositType}) #${this.id}]`; } });
+Object.assign(Resource.prototype, { toString() { return `[resource (${this.resourceType}) #${this.id}]`; } });
+Object.assign(Tombstone.prototype, { toString() { return `[tombstone #${this.id}]`; } });
+Object.assign(Ruin.prototype, { toString() { return `[ruin (${this.structure && this.structure.structureType}) #${this.id}]`; } });
+Object.assign(Nuke.prototype, { toString() { return `[nuke #${this.id}]`; } });
+Object.assign(Store.prototype, { toString() { return '[store]'; } });
+Object.assign(Flag.prototype, {
+  toString() { return `[flag ${this.name}]`; },
+  remove() { return submitGlobalIntent({ Flag: { Remove: { name: this.name } } }); },
+  setPosition(first, second) {
+    const p = typeof first === 'object' ? (first.pos || first) : new RoomPosition(first, second, this.pos.roomName);
+    const encoded = encodePos(p.x, p.y);
+    if (encoded === null) return ERR_INVALID_ARGS;
+    return submitGlobalIntent({ Flag: { SetPosition: { name: this.name, room: p.roomName, pos: encoded } } });
+  },
+  setColor(c, sc) {
+    const ce = COLOR_TO_ENUM[c];
+    const sce = COLOR_TO_ENUM[sc === undefined ? c : sc];
+    if (!ce || !sce) return ERR_INVALID_ARGS;
+    return submitGlobalIntent({ Flag: { SetColor: { name: this.name, color: ce, secondary_color: sce } } });
+  },
+});
+
+const STORE_STRUCTURE_TYPES = new Set([
+  'container', 'extension', 'lab', 'link', 'powerSpawn', 'storage', 'terminal', 'tower', 'spawn', 'nuker', 'factory',
+]);
 
 function wrapCreep(raw, room, myUserId, rawEffects) {
   const c = Object.create(Creep.prototype);
@@ -912,11 +1259,11 @@ function wrapCreep(raw, room, myUserId, rawEffects) {
     store,
     carry: store,
     carryCapacity: store.getCapacity() || 0,
-    saying: raw.say ? raw.say.message : undefined,
+    saying: raw.say && (raw.say.is_public || raw.owner === myUserId) ? raw.say.message : undefined,
     effects: hydrateEffects(rawEffects, raw.id),
     ticksToLive: raw.age_time != null ? raw.age_time - globalThis.Game.time : undefined,
   });
-  bindEntityMemory(c, 'creeps', raw.name);
+  bindEntityMemory(c, 'creeps', raw.name, true);
   return c;
 }
 
@@ -957,8 +1304,10 @@ function structureTypeFromData(data) {
 function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
   const stype = structureTypeFromData(raw.data);
   const s = Object.create(STRUCTURE_PROTOTYPES[stype] || Structure.prototype);
+  const hasStore = STORE_STRUCTURE_TYPES.has(stype);
   const store = makeStore(raw.store, stype === 'lab');
   const now = globalThis.Game.time;
+  const indestructible = stype === 'controller' || stype === 'keeperLair' || stype === 'portal';
   Object.assign(s, {
     id: raw.id,
     structureType: stype,
@@ -966,117 +1315,28 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
     owner: raw.owner != null ? { username: usernameOf(raw.owner) } : undefined,
     pos: posFromPacked(raw.pos, room.name),
     room,
-    hits: raw.hits,
-    hitsMax: raw.hits_max,
-    store,
+    hits: indestructible ? undefined : raw.hits,
+    hitsMax: indestructible ? undefined : raw.hits_max,
     effects: hydrateEffects(rawEffects, raw.id),
   });
+  if (hasStore) s.store = store;
   Object.defineProperty(s, '_off', { value: !!raw.off, enumerable: false, configurable: true });
   if (raw.data && raw.data.Spawn) {
     s.name = raw.data.Spawn.name;
     s.energy = store[RESOURCE_ENERGY] || 0;
     s.energyCapacity = store.getCapacity(RESOURCE_ENERGY) || 0;
-    bindEntityMemory(s, 'spawns', s.name);
-    s.spawning = raw.data.Spawn.spawning
-      ? {
-          name: raw.data.Spawn.spawning.name,
-          needTime: raw.data.Spawn.spawning.need_time,
-          remainingTime: raw.data.Spawn.spawning.spawn_time - now,
-          directions: (raw.data.Spawn.spawning.directions || []).map((d) => ENUM_TO_DIR[d] || d),
-          spawn: s,
-          cancel: () =>
-            submitIntent(room.name, { Spawn: { actor: s.id, action: 'CancelSpawning' } }),
-          setDirections: (directions) => {
-            const dirs = Array.isArray(directions)
-              ? directions.map((d) => DIR_TO_ENUM[d]).filter(Boolean)
-              : [];
-            return submitIntent(room.name, {
-              Spawn: { actor: s.id, action: { SetDirections: dirs } },
-            });
-          },
-        }
-      : null;
-    s.spawnCreep = (body, name, opts) => {
-      const mapped = Array.isArray(body) ? body.map((p) => BODY_TO_ENUM[p]).filter(Boolean) : [];
-      const dirs = (opts && opts.directions ? opts.directions : [])
-        .map((d) => DIR_TO_ENUM[d])
-        .filter(Boolean);
-      const structs = (opts && opts.energyStructures ? opts.energyStructures : [])
-        .map((e) => (e && e.id ? e.id : e))
-        .filter(Boolean);
-      if (opts && opts.dryRun) {
-        if (!s.my) return ERR_NOT_OWNER;
-        if (s.spawning) return ERR_BUSY;
-        if (!mapped.length || mapped.length > 50 || !name) return ERR_INVALID_ARGS;
-        if (globalThis.Game.creeps[String(name)]) return ERR_NAME_EXISTS;
-        const cost = mapped.reduce((a, p) => a + (globalThis.BODYPART_COST[p] || 0), 0);
-        return room.energyAvailable >= cost ? OK : ERR_NOT_ENOUGH_ENERGY;
-      }
-      const code = submitIntent(room.name, {
-        Spawn: {
-          actor: s.id,
-          action: {
-            SpawnCreep: {
-              name: String(name),
-              body: mapped,
-              directions: dirs,
-              energy_structures: structs,
-            },
-          },
-        },
-      });
-      if (code === OK) {
-        const cname = String(name);
-        if (!globalThis.Memory.creeps) globalThis.Memory.creeps = {};
-        if (opts && opts.memory && typeof opts.memory === 'object') {
-          globalThis.Memory.creeps[cname] = opts.memory;
-        } else if (!globalThis.Memory.creeps[cname]) {
-          globalThis.Memory.creeps[cname] = {};
-        }
-        const placeholder = Object.create(Creep.prototype);
-        const cap = mapped.filter((p) => p === CARRY).length * 50;
-        const pStore = makeStore({ held: [], capacity: { General: cap } }, false);
-        Object.assign(placeholder, {
-          name: cname,
-          spawning: true,
-          my: true,
-          owner: s.owner,
-          pos: s.pos,
-          room,
-          body: mapped.map((type) => ({ type, hits: 100 })),
-          ticksToLive: globalThis.CREEP_LIFE_TIME || 1500,
-          hits: mapped.length * 100,
-          hitsMax: mapped.length * 100,
-          fatigue: 0,
-          store: pStore,
-          carry: pStore,
-          carryCapacity: cap,
-          saying: undefined,
-          effects: [],
-        });
-        bindEntityMemory(placeholder, 'creeps', cname);
-        globalThis.Game.creeps[cname] = placeholder;
-      }
-      return code;
-    };
-    s.renewCreep = (t) =>
-      t && t.id
-        ? submitIntent(room.name, { Spawn: { actor: s.id, action: { RenewCreep: t.id } } })
-        : ERR_INVALID_TARGET;
-    s.recycleCreep = (t) =>
-      t && t.id
-        ? submitIntent(room.name, { Spawn: { actor: s.id, action: { RecycleCreep: t.id } } })
-        : ERR_INVALID_TARGET;
+    bindEntityMemory(s, 'spawns', s.name, true);
+    s.spawning = raw.data.Spawn.spawning ? new Spawning(s, raw.data.Spawn.spawning, now) : null;
   } else if (raw.data && raw.data.Controller) {
     const c = raw.data.Controller;
     s.level = c.level;
-    s.progress = c.progress;
+    s.progress = c.level > 0 ? c.progress : undefined;
     s.progressTotal = globalThis.CONTROLLER_LEVELS && globalThis.CONTROLLER_LEVELS[c.level];
     s.ticksToDowngrade = c.downgrade_time != null ? Math.max(0, c.downgrade_time - now) : undefined;
-    s.safeMode = c.safe_mode != null ? Math.max(0, c.safe_mode - now) : undefined;
+    s.safeMode = c.safe_mode != null && c.safe_mode > now ? c.safe_mode - now : undefined;
     s.safeModeAvailable = c.safe_mode_available;
-    s.safeModeCooldown = c.safe_mode_cooldown != null ? Math.max(0, c.safe_mode_cooldown - now) : undefined;
-    s.upgradeBlocked = c.upgrade_blocked != null ? Math.max(0, c.upgrade_blocked - now) : undefined;
+    s.safeModeCooldown = c.safe_mode_cooldown != null && c.safe_mode_cooldown > now ? c.safe_mode_cooldown - now : undefined;
+    s.upgradeBlocked = c.upgrade_blocked != null && c.upgrade_blocked > now ? c.upgrade_blocked - now : undefined;
     s.reservation = c.reservation
       ? { username: usernameOf(c.reservation.user), ticksToEnd: Math.max(0, c.reservation.end_time - now) }
       : undefined;
@@ -1084,74 +1344,37 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
       ? { username: usernameOf(c.sign.user), text: c.sign.text, time: c.sign.time, datetime: new Date(c.sign.time * 1000) }
       : undefined;
     s.isPowerEnabled = !!powerEnabled;
-    s.unclaim = () => submitIntent(room.name, { Controller: { actor: s.id, action: 'Unclaim' } });
-    s.activateSafeMode = () =>
-      submitIntent(room.name, { Controller: { actor: s.id, action: 'ActivateSafeMode' } });
   } else if (stype === 'tower') {
     s.energy = store[RESOURCE_ENERGY] || 0;
     s.energyCapacity = store.getCapacity(RESOURCE_ENERGY) || 0;
-    s.attack = (t) =>
-      t && t.id
-        ? submitIntent(room.name, { Tower: { actor: s.id, action: { Attack: t.id } } })
-        : ERR_INVALID_TARGET;
-    s.heal = (t) =>
-      t && t.id
-        ? submitIntent(room.name, { Tower: { actor: s.id, action: { Heal: t.id } } })
-        : ERR_INVALID_TARGET;
-    s.repair = (t) =>
-      t && t.id
-        ? submitIntent(room.name, { Tower: { actor: s.id, action: { Repair: t.id } } })
-        : ERR_INVALID_TARGET;
   } else if (raw.data && raw.data.Link) {
     s.energy = store[RESOURCE_ENERGY] || 0;
     s.energyCapacity = store.getCapacity(RESOURCE_ENERGY) || 0;
     s.cooldown = raw.data.Link.cooldown;
-    s.transferEnergy = (t, amount) =>
-      t && t.id
-        ? submitIntent(room.name, {
-            LinkTransfer: { actor: s.id, target: t.id, amount: amount === undefined ? null : amount },
-          })
-        : ERR_INVALID_TARGET;
   } else if (raw.data && raw.data.Rampart) {
     s.isPublic = raw.data.Rampart.is_public;
     s.ticksToDecay = Math.max(0, raw.data.Rampart.next_decay_time - now);
-    s.setPublic = (isPublic) =>
-      submitIntent(room.name, { SetPublic: { actor: s.id, is_public: !!isPublic } });
   } else if (raw.data && raw.data.Road) {
     s.ticksToDecay = Math.max(0, raw.data.Road.next_decay_time - now);
   } else if (raw.data && raw.data.Container) {
     s.ticksToDecay = Math.max(0, raw.data.Container.next_decay_time - now);
+    s.storeCapacity = store.getCapacity() || 0;
+  } else if (stype === 'storage') {
+    s.storeCapacity = store.getCapacity() || 0;
   } else if (raw.data && raw.data.Terminal) {
     s.cooldown = Math.max(0, raw.data.Terminal.cooldown_time - now);
-    s.send = (resource, amount, targetRoom) =>
-      submitIntent(room.name, {
-        TerminalSend: { actor: s.id, resource, amount, target_room: String(targetRoom) },
-      });
-  } else if (stype === 'observer') {
-    s.observeRoom = (targetRoom) =>
-      submitIntent(room.name, { ObserveRoom: { actor: s.id, target_room: String(targetRoom) } });
+    s.storeCapacity = store.getCapacity() || 0;
   } else if (stype === 'powerSpawn') {
     s.energy = store[RESOURCE_ENERGY] || 0;
     s.energyCapacity = store.getCapacity(RESOURCE_ENERGY) || 0;
     s.power = store[RESOURCE_POWER] || 0;
     s.powerCapacity = store.getCapacity(RESOURCE_POWER) || 0;
-    s.processPower = () => submitIntent(room.name, { ProcessPower: { actor: s.id } });
   } else if (raw.data && raw.data.Nuker) {
     s.cooldown = Math.max(0, raw.data.Nuker.cooldown_time - now);
     s.energy = store[RESOURCE_ENERGY] || 0;
     s.energyCapacity = store.getCapacity(RESOURCE_ENERGY) || 0;
     s.ghodium = store[RESOURCE_GHODIUM] || 0;
     s.ghodiumCapacity = store.getCapacity(RESOURCE_GHODIUM) || 0;
-    s.launchNuke = (pos) =>
-      pos
-        ? submitIntent(room.name, {
-            LaunchNuke: {
-              actor: s.id,
-              target_room: pos.roomName,
-              target_pos: encodePos(pos.x, pos.y),
-            },
-          })
-        : ERR_INVALID_ARGS;
   } else if (raw.data && raw.data.Lab) {
     const heldMineral = (raw.store && Array.isArray(raw.store.held) ? raw.store.held : []).find(
       ([r, a]) => r !== RESOURCE_ENERGY && a > 0,
@@ -1162,55 +1385,36 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
     s.mineralCapacity = LAB_MINERAL_CAPACITY || 3000;
     s.energy = store[RESOURCE_ENERGY] || 0;
     s.energyCapacity = store.getCapacity(RESOURCE_ENERGY) || 0;
-    s.runReaction = (l1, l2) =>
-      l1 && l1.id && l2 && l2.id
-        ? submitIntent(room.name, {
-            Lab: { actor: s.id, action: { RunReaction: { lab1: l1.id, lab2: l2.id } } },
-          })
-        : ERR_INVALID_TARGET;
-    s.reverseReaction = (l1, l2) =>
-      l1 && l1.id && l2 && l2.id
-        ? submitIntent(room.name, {
-            Lab: { actor: s.id, action: { ReverseReaction: { lab1: l1.id, lab2: l2.id } } },
-          })
-        : ERR_INVALID_TARGET;
-    s.boostCreep = (creep, bodyPartsCount) =>
-      creep && creep.id
-        ? submitIntent(room.name, {
-            Lab: {
-              actor: s.id,
-              action: {
-                BoostCreep: {
-                  target: creep.id,
-                  body_parts_count: bodyPartsCount === undefined ? null : bodyPartsCount,
-                },
-              },
-            },
-          })
-        : ERR_INVALID_TARGET;
-    s.unboostCreep = (creep) =>
-      creep && creep.id
-        ? submitIntent(room.name, { Lab: { actor: s.id, action: { UnboostCreep: creep.id } } })
-        : ERR_INVALID_TARGET;
   } else if (raw.data && raw.data.Factory) {
-    s.level = raw.data.Factory.level;
+    s.level = raw.data.Factory.level > 0 ? raw.data.Factory.level : undefined;
     s.cooldown = Math.max(0, raw.data.Factory.cooldown_time - now);
-    s.produce = (resource) => submitIntent(room.name, { FactoryProduce: { actor: s.id, resource } });
+    s.storeCapacity = store.getCapacity() || 0;
   } else if (raw.data && raw.data.Extractor) {
     s.cooldown = raw.data.Extractor.cooldown || 0;
   } else if (raw.data && raw.data.PowerBank) {
-    s.power = raw.data.PowerBank.power || 0;
+    s.my = false;
+    s.owner = { username: 'Power Bank' };
+    s.power = store[RESOURCE_POWER] || 0;
     s.ticksToDecay = Math.max(0, raw.data.PowerBank.decay_time - now);
   } else if (raw.data && raw.data.Portal) {
     s.destination = posFromPacked(raw.data.Portal.destination_pos, raw.data.Portal.destination_room);
     s.ticksToDecay = raw.data.Portal.decay_time != null ? Math.max(0, raw.data.Portal.decay_time - now) : undefined;
   } else if (raw.data && raw.data.KeeperLair) {
+    s.my = false;
+    s.owner = { username: 'Source Keeper' };
     s.ticksToSpawn = raw.data.KeeperLair.next_spawn_time != null ? Math.max(0, raw.data.KeeperLair.next_spawn_time - now) : undefined;
   } else if (raw.data && raw.data.InvaderCore) {
     s.level = raw.data.InvaderCore.level;
     s.ticksToDeploy = raw.data.InvaderCore.deploy_time != null ? Math.max(0, raw.data.InvaderCore.deploy_time - now) : undefined;
+    s.spawning = raw.data.InvaderCore.spawning
+      ? {
+          name: raw.data.InvaderCore.spawning.name,
+          needTime: raw.data.InvaderCore.spawning.need_time,
+          remainingTime: raw.data.InvaderCore.spawning.spawn_time - now,
+        }
+      : null;
   } else if (raw.data && raw.data.TerminalNode) {
-    s.isActive = () => !!raw.data.TerminalNode.active;
+    Object.defineProperty(s, '_nodeActive', { value: !!raw.data.TerminalNode.active, enumerable: false, configurable: true });
   } else if (stype === 'extension') {
     s.energy = store[RESOURCE_ENERGY] || 0;
     s.energyCapacity = store.getCapacity(RESOURCE_ENERGY) || 0;
@@ -1247,7 +1451,7 @@ function hydrateEventLog(rawEvents) {
       out.push({ event: globalThis.EVENT_OBJECT_DESTROYED || 2, objectId: oid, data: { type: typeStr } });
     } else if (k && k.Build) {
       const b = k.Build;
-      const xy = typeof b.pos === 'number' ? { x: b.pos & 63, y: (b.pos >> 6) & 63 } : { x: 0, y: 0 };
+      const xy = typeof b.pos === 'number' ? { x: b.pos % 50, y: Math.floor(b.pos / 50) } : { x: 0, y: 0 };
       out.push({
         event: globalThis.EVENT_BUILD || 4,
         objectId: oid,
@@ -1302,7 +1506,7 @@ function hydrateEventLog(rawEvents) {
         },
       });
     } else if (k && k.Exit) {
-      const xy = typeof k.Exit.pos === 'number' ? { x: k.Exit.pos & 63, y: (k.Exit.pos >> 6) & 63 } : { x: 0, y: 0 };
+      const xy = typeof k.Exit.pos === 'number' ? { x: k.Exit.pos % 50, y: Math.floor(k.Exit.pos / 50) } : { x: 0, y: 0 };
       out.push({
         event: globalThis.EVENT_EXIT || 10,
         objectId: oid,
@@ -1386,7 +1590,6 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
       progress: si.progress,
       progressTotal: si.progress_total,
       name: si.name || undefined,
-      remove: () => submitIntent(roomName, { Room: { RemoveConstructionSite: si.id } }),
     });
     objById[o.id] = o;
     if (o.my && sitesMap) sitesMap[o.id] = o;
@@ -1399,6 +1602,7 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
       room,
       resourceType: r.resource_type,
       amount: r.amount,
+      energy: r.resource_type === RESOURCE_ENERGY ? r.amount : undefined,
     });
     objById[o.id] = o;
     return o;
@@ -1410,7 +1614,14 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
       room,
       deathTime: t.death_time,
       ticksToDecay: Math.max(0, t.decay_time - now),
-      creep: { id: t.creep_id, name: t.creep_name, my: t.creep_owner === myUserId },
+      creep: {
+        id: t.creep_id,
+        name: t.creep_name,
+        my: t.creep_owner === myUserId,
+        owner: { username: usernameOf(t.creep_owner) },
+        ticksToLive: t.creep_ticks_to_live,
+        body: (t.creep_body || []).map((kind) => ({ type: kind, hits: 0 })),
+      },
       store: makeStore(t.store, false),
     });
     objById[o.id] = o;
@@ -1423,7 +1634,12 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
       room,
       destroyTime: r.destroy_time,
       ticksToDecay: Math.max(0, r.decay_time - now),
-      structure: { id: r.structure_id, structureType: r.structure_type },
+      structure: {
+        id: r.structure_id,
+        structureType: r.structure_type,
+        my: r.structure_owner == null ? undefined : r.structure_owner === myUserId,
+        owner: r.structure_owner != null ? { username: usernameOf(r.structure_owner) } : undefined,
+      },
       store: makeStore(r.store, false),
     });
     objById[o.id] = o;
@@ -1472,84 +1688,129 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
     objById[o.id] = o;
     return o;
   });
-  const roomFlags = () =>
-    Object.values(globalThis.Game.flags || {}).filter((f) => f.pos.roomName === roomName);
-  const findExits = (dir) => {
-    const terr = room.getTerrain();
-    const out = [];
-    const pushIfOpen = (x, y) => { if (terr.get(x, y) !== 1) out.push(new RoomPosition(x, y, roomName)); };
-    if (dir === FIND_EXIT_TOP || dir === FIND_EXIT) for (let x = 0; x < 50; x++) pushIfOpen(x, 0);
-    if (dir === FIND_EXIT_RIGHT || dir === FIND_EXIT) for (let y = 0; y < 50; y++) pushIfOpen(49, y);
-    if (dir === FIND_EXIT_BOTTOM || dir === FIND_EXIT) for (let x = 0; x < 50; x++) pushIfOpen(x, 49);
-    if (dir === FIND_EXIT_LEFT || dir === FIND_EXIT) for (let y = 0; y < 50; y++) pushIfOpen(0, y);
-    return out;
-  };
-
   room.visual = new RoomVisual(roomName);
-  const hydratedEvents = hydrateEventLog(raw.events);
-  room.getEventLog = (asRaw) => (asRaw ? JSON.stringify(hydratedEvents) : hydratedEvents);
-  room.getTerrain = () => globalThis.Game.map.getRoomTerrain(roomName);
-  room.getPositionAt = (x, y) =>
-    x >= 0 && x <= 49 && y >= 0 && y <= 49 ? new RoomPosition(x, y, roomName) : null;
-  room.find = (type, opts) => {
+  Object.defineProperty(room, '_data', {
+    enumerable: false,
+    configurable: true,
+    value: {
+      sources,
+      structures,
+      creeps,
+      powerCreeps,
+      sites,
+      resources,
+      tombstones,
+      ruins,
+      minerals,
+      deposits,
+      nukes,
+      events: hydrateEventLog(raw.events),
+    },
+  });
+  return room;
+}
+
+const VALID_LOOK_TYPES = new Set([
+  'creep', 'resource', 'source', 'mineral', 'deposit', 'structure', 'flag',
+  'constructionSite', 'terrain', 'tombstone', 'powerCreep', 'ruin', 'nuke', 'energy',
+]);
+
+Object.assign(Room.prototype, {
+  toString() { return `[room ${this.name}]`; },
+  toJSON() {
+    return {
+      name: this.name,
+      energyAvailable: this.energyAvailable,
+      energyCapacityAvailable: this.energyCapacityAvailable,
+    };
+  },
+  getEventLog(asRaw) {
+    const ev = (this._data && this._data.events) || [];
+    return asRaw ? JSON.stringify(ev) : ev.slice();
+  },
+  getTerrain() { return globalThis.Game.map.getRoomTerrain(this.name); },
+  getPositionAt(x, y) {
+    return x >= 0 && x <= 49 && y >= 0 && y <= 49 ? new RoomPosition(x, y, this.name) : null;
+  },
+  findExitTo(room) {
+    return globalThis.Game.map.findExit(this.name, room && room.name ? room.name : room);
+  },
+  find(type, opts) {
+    const d = this._data || {};
+    const roomName = this.name;
     let list = [];
     if (type === FIND_EXIT_TOP || type === FIND_EXIT_RIGHT || type === FIND_EXIT_BOTTOM || type === FIND_EXIT_LEFT || type === FIND_EXIT) {
-      list = findExits(type);
-    } else if (type === FIND_SOURCES) list = sources;
-    else if (type === FIND_SOURCES_ACTIVE) list = sources.filter((s) => s.energy > 0);
-    else if (type === FIND_CREEPS) list = creeps.filter((c) => !c.spawning);
-    else if (type === FIND_MY_CREEPS) list = creeps.filter((c) => c.my && !c.spawning);
-    else if (type === FIND_HOSTILE_CREEPS) list = creeps.filter((c) => !c.my && !c.spawning);
-    else if (type === FIND_POWER_CREEPS) list = powerCreeps;
-    else if (type === FIND_MY_POWER_CREEPS) list = powerCreeps.filter((c) => c.my);
-    else if (type === FIND_HOSTILE_POWER_CREEPS) list = powerCreeps.filter((c) => !c.my);
-    else if (type === FIND_STRUCTURES) list = structures;
-    else if (type === FIND_MY_STRUCTURES) list = structures.filter((s) => s.my);
-    else if (type === FIND_HOSTILE_STRUCTURES) list = structures.filter((s) => s.my === false && s.owner);
-    else if (type === FIND_MY_SPAWNS) list = structures.filter((s) => s.my && s.structureType === 'spawn');
-    else if (type === FIND_HOSTILE_SPAWNS) list = structures.filter((s) => s.my === false && s.structureType === 'spawn');
-    else if (type === FIND_CONSTRUCTION_SITES) list = sites;
-    else if (type === FIND_MY_CONSTRUCTION_SITES) list = sites.filter((s) => s.my);
-    else if (type === FIND_HOSTILE_CONSTRUCTION_SITES) list = sites.filter((s) => !s.my);
-    else if (type === FIND_DROPPED_RESOURCES) list = resources;
-    else if (type === FIND_TOMBSTONES) list = tombstones;
-    else if (type === FIND_RUINS) list = ruins;
-    else if (type === FIND_MINERALS) list = minerals;
-    else if (type === FIND_DEPOSITS) list = deposits;
-    else if (type === FIND_NUKES) list = nukes;
-    else if (type === FIND_FLAGS) list = roomFlags();
+      const terr = this.getTerrain();
+      const pushIfOpen = (x, y) => { if (!(terr.get(x, y) & 1)) list.push(new RoomPosition(x, y, roomName)); };
+      if (type === FIND_EXIT_TOP || type === FIND_EXIT) for (let x = 0; x < 50; x++) pushIfOpen(x, 0);
+      if (type === FIND_EXIT_BOTTOM || type === FIND_EXIT) for (let x = 0; x < 50; x++) pushIfOpen(x, 49);
+      if (type === FIND_EXIT_RIGHT || type === FIND_EXIT) for (let y = 0; y < 50; y++) pushIfOpen(49, y);
+      if (type === FIND_EXIT_LEFT || type === FIND_EXIT) for (let y = 0; y < 50; y++) pushIfOpen(0, y);
+    } else if (type === FIND_SOURCES) list = (d.sources || []).slice();
+    else if (type === FIND_SOURCES_ACTIVE) list = (d.sources || []).filter((s) => s.energy > 0);
+    else if (type === FIND_CREEPS) list = (d.creeps || []).filter((c) => !c.spawning);
+    else if (type === FIND_MY_CREEPS) list = (d.creeps || []).filter((c) => c.my && !c.spawning);
+    else if (type === FIND_HOSTILE_CREEPS) list = (d.creeps || []).filter((c) => !c.my && !c.spawning);
+    else if (type === FIND_POWER_CREEPS) list = (d.powerCreeps || []).slice();
+    else if (type === FIND_MY_POWER_CREEPS) list = (d.powerCreeps || []).filter((c) => c.my);
+    else if (type === FIND_HOSTILE_POWER_CREEPS) list = (d.powerCreeps || []).filter((c) => !c.my);
+    else if (type === FIND_STRUCTURES) list = (d.structures || []).slice();
+    else if (type === FIND_MY_STRUCTURES) list = (d.structures || []).filter((s) => s.my);
+    else if (type === FIND_HOSTILE_STRUCTURES) list = (d.structures || []).filter((s) => s.my === false && s.owner);
+    else if (type === FIND_MY_SPAWNS) list = (d.structures || []).filter((s) => s.my && s.structureType === 'spawn');
+    else if (type === FIND_HOSTILE_SPAWNS) list = (d.structures || []).filter((s) => s.my === false && s.structureType === 'spawn');
+    else if (type === FIND_CONSTRUCTION_SITES) list = (d.sites || []).slice();
+    else if (type === FIND_MY_CONSTRUCTION_SITES) list = (d.sites || []).filter((s) => s.my);
+    else if (type === FIND_HOSTILE_CONSTRUCTION_SITES) list = (d.sites || []).filter((s) => !s.my);
+    else if (type === FIND_DROPPED_RESOURCES) list = (d.resources || []).slice();
+    else if (type === FIND_TOMBSTONES) list = (d.tombstones || []).slice();
+    else if (type === FIND_RUINS) list = (d.ruins || []).slice();
+    else if (type === FIND_MINERALS) list = (d.minerals || []).slice();
+    else if (type === FIND_DEPOSITS) list = (d.deposits || []).slice();
+    else if (type === FIND_NUKES) list = (d.nukes || []).slice();
+    else if (type === FIND_FLAGS) list = Object.values(globalThis.Game.flags || {}).filter((f) => f.pos.roomName === roomName);
     if (opts && opts.filter !== undefined) return globalThis._.filter(list, opts.filter);
     return list;
-  };
-  room.lookAt = (first, second) => {
+  },
+  lookAt(first, second) {
     const x = typeof first === 'object' ? (first.pos ? first.pos.x : first.x) : first;
     const y = typeof first === 'object' ? (first.pos ? first.pos.y : first.y) : second;
+    const d = this._data || {};
     const out = [];
     const at = (o) => o.pos.x === x && o.pos.y === y;
-    for (const c of creeps) if (at(c)) out.push({ type: LOOK_CREEPS, creep: c });
-    for (const p of powerCreeps) if (at(p)) out.push({ type: LOOK_POWER_CREEPS, powerCreep: p });
-    for (const s of structures) if (at(s)) out.push({ type: LOOK_STRUCTURES, structure: s });
-    for (const s of sources) if (at(s)) out.push({ type: LOOK_SOURCES, source: s });
-    for (const m of minerals) if (at(m)) out.push({ type: LOOK_MINERALS, mineral: m });
-    for (const d of deposits) if (at(d)) out.push({ type: LOOK_DEPOSITS, deposit: d });
-    for (const r of resources) if (at(r)) out.push({ type: LOOK_RESOURCES, resource: r });
-    for (const si of sites) if (at(si)) out.push({ type: LOOK_CONSTRUCTION_SITES, constructionSite: si });
-    for (const t of tombstones) if (at(t)) out.push({ type: LOOK_TOMBSTONES, tombstone: t });
-    for (const r of ruins) if (at(r)) out.push({ type: LOOK_RUINS, ruin: r });
-    for (const n of nukes) if (at(n)) out.push({ type: LOOK_NUKES, nuke: n });
-    for (const f of roomFlags()) if (at(f)) out.push({ type: LOOK_FLAGS, flag: f });
-    const tVal = room.getTerrain().get(x, y);
-    out.push({ type: LOOK_TERRAIN, terrain: tVal === 1 || tVal === 3 ? 'wall' : tVal === 2 ? 'swamp' : 'plain' });
+    for (const c of d.creeps || []) if (at(c)) out.push({ type: LOOK_CREEPS, creep: c });
+    for (const p of d.powerCreeps || []) if (at(p)) out.push({ type: LOOK_POWER_CREEPS, powerCreep: p });
+    for (const s of d.structures || []) if (at(s)) out.push({ type: LOOK_STRUCTURES, structure: s });
+    for (const s of d.sources || []) if (at(s)) out.push({ type: LOOK_SOURCES, source: s });
+    for (const m of d.minerals || []) if (at(m)) out.push({ type: LOOK_MINERALS, mineral: m });
+    for (const dp of d.deposits || []) if (at(dp)) out.push({ type: LOOK_DEPOSITS, deposit: dp });
+    for (const r of d.resources || []) {
+      if (at(r)) {
+        out.push({ type: LOOK_RESOURCES, resource: r });
+        if (r.resourceType === RESOURCE_ENERGY) out.push({ type: LOOK_ENERGY, energy: r });
+      }
+    }
+    for (const si of d.sites || []) if (at(si)) out.push({ type: LOOK_CONSTRUCTION_SITES, constructionSite: si });
+    for (const t of d.tombstones || []) if (at(t)) out.push({ type: LOOK_TOMBSTONES, tombstone: t });
+    for (const r of d.ruins || []) if (at(r)) out.push({ type: LOOK_RUINS, ruin: r });
+    for (const n of d.nukes || []) if (at(n)) out.push({ type: LOOK_NUKES, nuke: n });
+    for (const f of Object.values(globalThis.Game.flags || {})) {
+      if (f.pos.roomName === this.name && at(f)) out.push({ type: LOOK_FLAGS, flag: f });
+    }
+    const tVal = this.getTerrain().get(x, y);
+    out.push({ type: LOOK_TERRAIN, terrain: tVal === 1 ? 'wall' : tVal === 2 ? 'swamp' : 'plain' });
     return out;
-  };
-  room.lookForAt = (type, first, second) =>
-    room.lookAt(first, second).filter((e) => e.type === type).map((e) => e[type]);
-  room.lookAtArea = (top, left, bottom, right, asArray) => {
+  },
+  lookForAt(type, first, second) {
+    if (!VALID_LOOK_TYPES.has(type)) return ERR_INVALID_ARGS;
+    return this.lookAt(first, second).filter((e) => e.type === type).map((e) => e[type]);
+  },
+  lookAtArea(top, left, bottom, right, asArray) {
     if (asArray) {
       const arr = [];
       for (let y = top; y <= bottom; y++) {
         for (let x = left; x <= right; x++) {
-          for (const item of room.lookAt(x, y)) arr.push(Object.assign({ x, y }, item));
+          for (const item of this.lookAt(x, y)) arr.push(Object.assign({ x, y }, item));
         }
       }
       return arr;
@@ -1557,16 +1818,17 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
     const grid = {};
     for (let y = top; y <= bottom; y++) {
       grid[y] = {};
-      for (let x = left; x <= right; x++) grid[y][x] = room.lookAt(x, y);
+      for (let x = left; x <= right; x++) grid[y][x] = this.lookAt(x, y);
     }
     return grid;
-  };
-  room.lookForAtArea = (type, top, left, bottom, right, asArray) => {
+  },
+  lookForAtArea(type, top, left, bottom, right, asArray) {
+    if (!VALID_LOOK_TYPES.has(type)) return ERR_INVALID_ARGS;
     if (asArray) {
       const arr = [];
       for (let y = top; y <= bottom; y++) {
         for (let x = left; x <= right; x++) {
-          for (const v of room.lookForAt(type, x, y)) arr.push({ type, x, y, [type]: v });
+          for (const v of this.lookForAt(type, x, y)) arr.push({ type, x, y, [type]: v });
         }
       }
       return arr;
@@ -1574,36 +1836,38 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
     const grid = {};
     for (let y = top; y <= bottom; y++) {
       grid[y] = {};
-      for (let x = left; x <= right; x++) grid[y][x] = room.lookForAt(type, x, y);
+      for (let x = left; x <= right; x++) {
+        const found = this.lookForAt(type, x, y);
+        if (found.length) grid[y][x] = found;
+      }
     }
     return grid;
-  };
-  room.findPath = (fromPos, toPos, opts) => {
+  },
+  findPath(fromPos, toPos, opts) {
     const fp = fromPos.pos || fromPos;
     const tp = toPos.pos || toPos;
-    if (fp.roomName !== roomName || fp.isEqualTo(tp)) return opts && opts.serialize ? '' : [];
+    if (fp.roomName !== this.name || fp.isEqualTo(tp)) return opts && opts.serialize ? '' : [];
     const range = opts && opts.range !== undefined ? opts.range : 0;
-    const searchOpts = Object.assign(
-      {
-        plainCost: opts && opts.ignoreRoads ? 1 : 2,
-        swampCost: opts && opts.ignoreRoads ? 5 : 10,
-        maxOps:
-          opts && opts.maxOps !== undefined
-            ? opts.maxOps
-            : fp.roomName !== tp.roomName
-              ? 20000
-              : 2000,
-        roomCallback: (rn) => {
-          let cm = buildDefaultCostMatrix(rn, opts);
-          if (opts && typeof opts.costCallback === 'function') {
-            const ret = opts.costCallback(rn, cm);
-            if (ret instanceof CostMatrix) cm = ret;
-          }
-          return cm;
-        },
+    const maxRooms = opts && opts.maxRooms !== undefined ? opts.maxRooms : 16;
+    const searchOpts = {
+      plainCost: (opts && opts.plainCost) || (opts && opts.ignoreRoads ? 1 : 2),
+      swampCost: (opts && opts.swampCost) || (opts && opts.ignoreRoads ? 5 : 10),
+      maxOps:
+        opts && opts.maxOps !== undefined
+          ? opts.maxOps
+          : fp.roomName !== tp.roomName && maxRooms !== 1
+            ? 20000
+            : 2000,
+      maxRooms,
+      roomCallback: (rn) => {
+        let cm = buildDefaultCostMatrix(rn, opts);
+        if (opts && typeof opts.costCallback === 'function') {
+          const ret = opts.costCallback(rn, cm);
+          if (ret instanceof CostMatrix) cm = ret;
+        }
+        return cm;
       },
-      opts,
-    );
+    };
     const res = globalThis.PathFinder.search(fp, { pos: tp, range: Math.max(1, range) }, searchOpts);
     if (!range && ((res.path.length && res.path[res.path.length - 1].isNearTo(tp) && !res.path[res.path.length - 1].isEqualTo(tp)) || (!res.path.length && fp.isNearTo(tp)))) {
       res.path.push(tp);
@@ -1611,7 +1875,7 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
     const out = [];
     let prev = fp;
     for (const step of res.path) {
-      if (step.roomName !== roomName) break;
+      if (step.roomName !== this.name) break;
       out.push({
         x: step.x,
         y: step.y,
@@ -1622,34 +1886,34 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
       prev = step;
     }
     return opts && opts.serialize ? Room.serializePath(out) : out;
-  };
-  room.createFlag = (first, second, name, color, secondaryColor) => {
+  },
+  createFlag(first, second, name, color, secondaryColor) {
     if (first && typeof first === 'object') {
       const p = first.pos || first;
-      return new RoomPosition(p.x, p.y, roomName).createFlag(second, name, color);
+      return new RoomPosition(p.x, p.y, this.name).createFlag(second, name, color);
     }
-    return new RoomPosition(first, second, roomName).createFlag(name, color, secondaryColor);
-  };
-  room.createConstructionSite = (first, second, third, fourth) => {
+    return new RoomPosition(first, second, this.name).createFlag(name, color, secondaryColor);
+  },
+  createConstructionSite(first, second, third, fourth) {
     const isPos = first && typeof first === 'object';
     const x = isPos ? (first.pos ? first.pos.x : first.x) : first;
     const y = isPos ? (first.pos ? first.pos.y : first.y) : second;
     const structureType = isPos ? second : third;
     const name = isPos ? third : fourth;
     const st = STRUCT_TO_ENUM[structureType];
-    if (!st) return ERR_INVALID_ARGS;
-    return submitIntent(roomName, {
+    const encoded = encodePos(x, y);
+    if (!st || encoded === null) return ERR_INVALID_ARGS;
+    return submitIntent(this.name, {
       Room: {
         CreateConstructionSite: {
-          pos: encodePos(x, y),
+          pos: encoded,
           structure_type: st,
           name: name === undefined ? null : String(name),
         },
       },
     });
-  };
-  return room;
-}
+  },
+});
 
 Room.serializePath = function (path) {
   if (!Array.isArray(path) || !path.length) return '';
@@ -1711,12 +1975,29 @@ globalThis.RawMemory = {
   },
   setActiveSegments(ids) {
     if (!Array.isArray(ids) || ids.length > 10) throw new Error('At most 10 active segments allowed');
-    __overtick_set_active_segments(JSON.stringify(ids.map((n) => Number(n))));
+    const parsed = ids.map((n) => {
+      const num = Number(n);
+      if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${n}`);
+      return num;
+    });
+    __overtick_set_active_segments(JSON.stringify(parsed));
   },
   setPublicSegments(ids) {
     if (!Array.isArray(ids) || ids.length > 10) throw new Error('At most 10 public segments allowed');
-    __overtick_set_public_segments(JSON.stringify(ids.map((n) => Number(n))));
+    const parsed = ids.map((n) => {
+      const num = Number(n);
+      if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${n}`);
+      return num;
+    });
+    __overtick_set_public_segments(JSON.stringify(parsed));
   },
+  setDefaultPublicSegment(id) {
+    if (id === null || id === undefined) return;
+    const num = Number(id);
+    if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${id}`);
+  },
+  get interShardSegment() { return globalThis.InterShardMemory.getLocal(); },
+  set interShardSegment(v) { globalThis.InterShardMemory.setLocal(v); },
   setActiveForeignSegment(username, id) {
     if (username === null || username === undefined) {
       __overtick_set_active_foreign_segment('', undefined);
@@ -1725,10 +2006,25 @@ globalThis.RawMemory = {
     }
   },
 };
+
+function formatConsoleArg(a) {
+  if (a === undefined) return 'undefined';
+  if (a === null) return 'null';
+  if (typeof a === 'string') return a;
+  if (typeof a === 'object') {
+    if (typeof a.toString === 'function' && a.toString !== Object.prototype.toString && a.toString !== Array.prototype.toString) {
+      return a.toString();
+    }
+    try { return JSON.stringify(a); } catch (_) { return String(a); }
+  }
+  return String(a);
+}
+
 globalThis.console = {
-  log(...args) {
-    __overtick_log(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
-  },
+  log(...args) { __overtick_log(args.map(formatConsoleArg).join(' ')); },
+  logUnsafe(...args) { __overtick_log(args.map(formatConsoleArg).join(' ')); },
+  warn(...args) { __overtick_log(args.map(formatConsoleArg).join(' ')); },
+  error(...args) { __overtick_log(args.map(formatConsoleArg).join(' ')); },
 };
 
 const __modules = Object.create(null);
@@ -1769,7 +2065,9 @@ globalThis.__overtick_register_binary_module = function (name, base64) {
 };
 
 globalThis.require = function (name) {
-  const clean = name.replace(/^\.\//, '').replace(/\.js$/, '');
+  const clean = __modules[name] !== undefined || __binaryModules[name] !== undefined
+    ? name
+    : name.replace(/^\.\//, '').replace(/\.js$/, '');
   if (__binaryModules[clean]) return __binaryModules[clean];
   if (__moduleCache[clean]) return __moduleCache[clean].exports;
   const src = __modules[clean];
@@ -1785,6 +2083,7 @@ globalThis.require = function (name) {
   }
   return mod.exports;
 };
+globalThis.require.cache = __moduleCache;
 
 globalThis.STRUCTURE_TERMINAL_NODE = 'terminalNode';
 globalThis.TERMINAL_NODE_HITS = 2000000;
@@ -1870,7 +2169,8 @@ class RoomTerrain {
   }
   get(x, y) {
     if (x < 0 || x > 49 || y < 0 || y > 49) return 0;
-    return this._raw.charCodeAt(y * 50 + x) - 48;
+    const v = this._raw.charCodeAt(y * 50 + x) - 48;
+    return (v & 1) || (v & 2) || 0;
   }
   getRawBuffer(dest) {
     const out = dest || new Uint8Array(2500);
@@ -1961,6 +2261,94 @@ function hydratePowerMap(rawPowers) {
   return out;
 }
 
+Object.assign(PowerCreep.prototype, {
+  toString() { return `[powerCreep ${this.name}]`; },
+  notifyWhenAttacked(enabled) {
+    if (!this.my) return ERR_NOT_OWNER;
+    if (!this.room) return ERR_BUSY;
+    if (typeof enabled !== 'boolean') return ERR_INVALID_ARGS;
+    return OK;
+  },
+  cancelOrder(methodName) {
+    if (!this.room) return ERR_BUSY;
+    return __overtick_cancel_order(this.room.name, this.id, String(methodName));
+  },
+  move(dir) {
+    if (!this.room) return ERR_BUSY;
+    const d = DIR_TO_ENUM[dir];
+    return d ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Move: d } } }) : ERR_INVALID_ARGS;
+  },
+  moveTo(first, second, third) {
+    if (!this.room) return ERR_BUSY;
+    return actorMoveTo(this, first, second, third);
+  },
+  moveByPath(path) {
+    if (!this.room) return ERR_BUSY;
+    return actorMoveByPath(this, path);
+  },
+  enableRoom(ctrl) {
+    if (!this.room) return ERR_BUSY;
+    return ctrl && ctrl.id
+      ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { EnableRoom: ctrl.id } } })
+      : ERR_INVALID_TARGET;
+  },
+  renew(target) {
+    if (!this.room) return ERR_BUSY;
+    return target && target.id
+      ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Renew: target.id } } })
+      : ERR_INVALID_TARGET;
+  },
+  usePower(power, target) {
+    if (!this.room) return ERR_BUSY;
+    const pEnum = POWER_TO_ENUM[power];
+    if (!pEnum) return ERR_INVALID_ARGS;
+    return submitIntent(this.room.name, {
+      PowerCreep: { actor: this.id, action: { UsePower: { power: pEnum, target: target && target.id ? target.id : null } } },
+    });
+  },
+  transfer(t, resource, amount) {
+    if (!this.room) return ERR_BUSY;
+    return t && t.id
+      ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Transfer: { target: t.id, resource, amount: amount === undefined ? null : amount } } } })
+      : ERR_INVALID_TARGET;
+  },
+  withdraw(t, resource, amount) {
+    if (!this.room) return ERR_BUSY;
+    return t && t.id
+      ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Withdraw: { target: t.id, resource, amount: amount === undefined ? null : amount } } } })
+      : ERR_INVALID_TARGET;
+  },
+  pickup(t) {
+    if (!this.room) return ERR_BUSY;
+    return t && t.id
+      ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Pickup: t.id } } })
+      : ERR_INVALID_TARGET;
+  },
+  drop(resource, amount) {
+    if (!this.room) return ERR_BUSY;
+    return submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Drop: { resource, amount: amount === undefined ? null : amount } } } });
+  },
+  say(msg, isPublic) {
+    if (!this.room) return ERR_BUSY;
+    return submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Say: { message: String(msg), is_public: !!isPublic } } } });
+  },
+  upgrade(power) {
+    const pEnum = POWER_TO_ENUM[power];
+    if (!pEnum) return ERR_INVALID_ARGS;
+    return submitGlobalIntent({ PowerCreep: { Upgrade: { id: this.id, power: pEnum } } });
+  },
+  spawn(powerSpawn) {
+    return powerSpawn && powerSpawn.id && powerSpawn.pos
+      ? submitGlobalIntent({ PowerCreep: { Spawn: { name: this.name, power_spawn_id: powerSpawn.id, room: powerSpawn.pos.roomName } } })
+      : ERR_INVALID_TARGET;
+  },
+  suicide() { return submitGlobalIntent({ PowerCreep: { Suicide: this.id } }); },
+  delete(cancel) {
+    return submitGlobalIntent({ PowerCreep: cancel ? { CancelDelete: { id: this.id } } : { Delete: { id: this.id } } });
+  },
+  rename(name) { return submitGlobalIntent({ PowerCreep: { Rename: { id: this.id, name: String(name) } } }); },
+});
+
 function wrapRoomPowerCreep(raw, room, myUserId, rawEffects) {
   const store = makeStore(raw.store, false);
   const pc = Object.assign(Object.create(PowerCreep.prototype), {
@@ -1979,63 +2367,12 @@ function wrapRoomPowerCreep(raw, room, myUserId, rawEffects) {
     store,
     carry: store,
     carryCapacity: store.getCapacity() || 0,
-    saying: raw.say ? raw.say.message : undefined,
+    saying: raw.say && (raw.say.is_public || raw.owner === myUserId) ? raw.say.message : undefined,
     effects: hydrateEffects(rawEffects, raw.id),
     powers: hydratePowerMap(raw.powers),
   });
-  bindEntityMemory(pc, 'powerCreeps', raw.name);
-  const act = (action) => submitIntent(room.name, { PowerCreep: { actor: pc.id, action } });
-  pc.notifyWhenAttacked = () => OK;
-  pc.cancelOrder = () => ERR_NOT_FOUND;
-  pc.move = (dir) => {
-    const d = DIR_TO_ENUM[dir];
-    return d ? act({ Move: d }) : ERR_INVALID_ARGS;
-  };
-  pc.moveTo = (first, second, third) => actorMoveTo(pc, first, second, third);
-  pc.moveByPath = (path) => actorMoveByPath(pc, path);
-  pc.enableRoom = (ctrl) => (ctrl && ctrl.id ? act({ EnableRoom: ctrl.id }) : ERR_INVALID_TARGET);
-  pc.renew = (target) => (target && target.id ? act({ Renew: target.id }) : ERR_INVALID_TARGET);
-  pc.usePower = (power, target) => {
-    const pEnum = POWER_TO_ENUM[power];
-    if (!pEnum) return ERR_INVALID_ARGS;
-    return act({ UsePower: { power: pEnum, target: target && target.id ? target.id : null } });
-  };
-  pc.transfer = (t, resource, amount) =>
-    t && t.id
-      ? act({ Transfer: { target: t.id, resource, amount: amount === undefined ? null : amount } })
-      : ERR_INVALID_TARGET;
-  pc.withdraw = (t, resource, amount) =>
-    t && t.id
-      ? act({ Withdraw: { target: t.id, resource, amount: amount === undefined ? null : amount } })
-      : ERR_INVALID_TARGET;
-  pc.pickup = (t) => (t && t.id ? act({ Pickup: t.id }) : ERR_INVALID_TARGET);
-  pc.drop = (resource, amount) =>
-    act({ Drop: { resource, amount: amount === undefined ? null : amount } });
-  pc.say = (msg, isPublic) => act({ Say: { message: String(msg), is_public: !!isPublic } });
-  attachPowerCreepGlobalMethods(pc);
+  bindEntityMemory(pc, 'powerCreeps', raw.name, true);
   return pc;
-}
-
-function attachPowerCreepGlobalMethods(pc) {
-  pc.upgrade = (power) => {
-    const pEnum = POWER_TO_ENUM[power];
-    if (!pEnum) return ERR_INVALID_ARGS;
-    return submitGlobalIntent({ PowerCreep: { Upgrade: { id: pc.id, power: pEnum } } });
-  };
-  pc.spawn = (powerSpawn) =>
-    powerSpawn && powerSpawn.id && powerSpawn.pos
-      ? submitGlobalIntent({
-          PowerCreep: {
-            Spawn: { name: pc.name, power_spawn_id: powerSpawn.id, room: powerSpawn.pos.roomName },
-          },
-        })
-      : ERR_INVALID_TARGET;
-  pc.suicide = () => submitGlobalIntent({ PowerCreep: { Suicide: pc.id } });
-  pc.delete = (cancel) =>
-    submitGlobalIntent({
-      PowerCreep: cancel ? { CancelDelete: { id: pc.id } } : { Delete: { id: pc.id } },
-    });
-  pc.rename = (name) => submitGlobalIntent({ PowerCreep: { Rename: { id: pc.id, name: String(name) } } });
 }
 
 PowerCreep.create = function (name, className) {
@@ -2054,39 +2391,33 @@ function wrapFlag(raw, rooms) {
     secondaryColor,
     pos,
     room: rooms[raw.room],
-    remove: () => submitGlobalIntent({ Flag: { Remove: { name: raw.name } } }),
-    setPosition(first, second) {
-      const p = typeof first === 'object' ? (first.pos || first) : new RoomPosition(first, second, pos.roomName);
-      return submitGlobalIntent({
-        Flag: { SetPosition: { name: raw.name, room: p.roomName, pos: encodePos(p.x, p.y) } },
-      });
-    },
-    setColor(c, sc) {
-      const ce = COLOR_TO_ENUM[c];
-      const sce = COLOR_TO_ENUM[sc === undefined ? c : sc];
-      if (!ce || !sce) return ERR_INVALID_ARGS;
-      return submitGlobalIntent({
-        Flag: { SetColor: { name: raw.name, color: ce, secondary_color: sce } },
-      });
-    },
   });
-  bindEntityMemory(f, 'flags', raw.name);
+  bindEntityMemory(f, 'flags', raw.name, false);
   return f;
 }
 
 function findRoomRoute(fromRoom, toRoom, opts) {
   const start = fromRoom && fromRoom.name ? String(fromRoom.name) : String(fromRoom);
   const goal = toRoom && toRoom.name ? String(toRoom.name) : String(toRoom);
+  const startXY = parseRoomXY(start);
+  const goalXY = parseRoomXY(goal);
+  if (!startXY || !goalXY) return ERR_NO_PATH;
   if (start === goal) return [];
   const dist = Object.create(null);
+  const fScore = Object.create(null);
   const prev = Object.create(null);
   const visited = Object.create(null);
+  const h = (rn) => {
+    const xy = parseRoomXY(rn);
+    return xy ? Math.abs(xy[0] - goalXY[0]) + Math.abs(xy[1] - goalXY[1]) : 0;
+  };
   dist[start] = 0;
+  fScore[start] = h(start);
   const open = [start];
   while (open.length) {
     let bestIdx = 0;
     for (let i = 1; i < open.length; i++) {
-      if (dist[open[i]] < dist[open[bestIdx]]) bestIdx = i;
+      if (fScore[open[i]] < fScore[open[bestIdx]]) bestIdx = i;
     }
     const cur = open.splice(bestIdx, 1)[0];
     if (visited[cur]) continue;
@@ -2104,15 +2435,18 @@ function findRoomRoute(fromRoom, toRoom, opts) {
     if (!exits) continue;
     for (const [dirStr, next] of Object.entries(exits)) {
       if (visited[next]) continue;
+      const nxy = parseRoomXY(next);
+      if (!nxy || Math.abs(nxy[0] - startXY[0]) > 30 || Math.abs(nxy[1] - startXY[1]) > 30) continue;
       let weight = 1;
       if (opts && typeof opts.routeCallback === 'function') {
         const w = opts.routeCallback(next, cur);
-        if (w === Infinity || w === false) continue;
-        if (typeof w === 'number' && w > 0) weight = w;
+        if (w === Infinity) continue;
+        weight = Number(w) || 1;
       }
       const nd = dist[cur] + weight;
       if (dist[next] === undefined || nd < dist[next]) {
         dist[next] = nd;
+        fScore[next] = nd + h(next);
         prev[next] = { from: cur, exit: Number(dirStr) };
         open.push(next);
       }
@@ -2126,7 +2460,8 @@ function submitGlobalIntent(intent) {
 }
 
 function hydrateMarket(snap) {
-  const allOrders = (snap.orders || []).map((o) => ({
+  const rawOrders = snap.orders || [];
+  const cloneOrder = (o) => ({
     id: o.id,
     created: o.created,
     active: o.active,
@@ -2137,11 +2472,10 @@ function hydrateMarket(snap) {
     remainingAmount: o.remaining_amount,
     totalAmount: o.total_amount,
     price: o.price_milli / 1000,
-    _owner: o.user,
-  }));
-  const myOrders = Object.create(null);
-  for (const o of allOrders) {
-    if (o._owner === snap.user) myOrders[o.id] = o;
+  });
+  const myOrders = {};
+  for (const o of rawOrders) {
+    if (o.user === snap.user) myOrders[o.id] = cloneOrder(o);
   }
   const txs = (snap.transactions || []).map((t, idx) => ({
     transactionId: `${t.time}_${idx}`,
@@ -2169,12 +2503,12 @@ function hydrateMarket(snap) {
     },
     getHistory(resourceType) {
       const grouped = Object.create(null);
-      for (const o of allOrders) {
-        if (!o.active || (resourceType && o.resourceType !== resourceType)) continue;
-        const entry = grouped[o.resourceType] || (grouped[o.resourceType] = { sum: 0, count: 0, vol: 0 });
-        entry.sum += o.price;
+      for (const o of rawOrders) {
+        if (!o.active || (resourceType && o.resource_type !== resourceType)) continue;
+        const entry = grouped[o.resource_type] || (grouped[o.resource_type] = { sum: 0, count: 0, vol: 0 });
+        entry.sum += o.price_milli / 1000;
         entry.count += 1;
-        entry.vol += o.remainingAmount;
+        entry.vol += o.remaining_amount;
       }
       return Object.entries(grouped).map(([res, g]) => ({
         resourceType: res,
@@ -2186,20 +2520,18 @@ function hydrateMarket(snap) {
       }));
     },
     getAllOrders(filter, roomName) {
-      let active = allOrders.filter((o) => o.active);
+      let active = rawOrders.filter((o) => o.active).map(cloneOrder);
       if (filter) {
-        active =
-          typeof filter === 'function'
-            ? active.filter(filter)
-            : active.filter((o) => Object.entries(filter).every(([k, v]) => o[k] === v));
+        active = globalThis._.filter(active, filter);
       }
       if (roomName !== undefined && roomName !== null) {
-        active = active.filter((o) => __overtick_has_terminal_connection(String(roomName), o.roomName));
+        active = active.filter((o) => !o.roomName || __overtick_has_terminal_connection(String(roomName), o.roomName));
       }
       return active;
     },
     getOrderById(id) {
-      return allOrders.find((o) => o.id === id) || null;
+      const found = rawOrders.find((o) => o.id === id);
+      return found ? cloneOrder(found) : null;
     },
     createOrder(params, resourceType, price, totalAmount, roomName) {
       const p =
@@ -2284,16 +2616,17 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
   const snap = JSON.parse(snapshotJson);
   __usernames = snap.usernames || Object.create(null);
   const objById = Object.create(null);
-  const rooms = Object.create(null);
-  const creeps = Object.create(null);
-  const spawns = Object.create(null);
-  const structures = Object.create(null);
-  const constructionSites = Object.create(null);
-  const flags = Object.create(null);
-  const powerCreeps = Object.create(null);
+  const rooms = {};
+  const creeps = {};
+  const spawns = {};
+  const structures = {};
+  const constructionSites = {};
+  const flags = {};
+  const powerCreeps = {};
   for (const k of Object.keys(__visualStore)) delete __visualStore[k];
   __mapVisualStore = [];
 
+  const cpuInfo = JSON.parse(__overtick_cpu_info());
   const gclTotal = snap.user_state ? snap.user_state.gcl || 0 : 0;
   const gclLevel = Math.floor(Math.pow(gclTotal / 1000000, 1 / 2.4)) + 1;
   const gclBase = gclLevel <= 1 ? 0 : Math.pow(gclLevel - 1, 2.4) * 1000000;
@@ -2305,23 +2638,18 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
   globalThis.Game = {
     time: snap.time,
     shard: { name: 'shard0', type: 'normal', ptr: false },
+    cpuLimit: cpuInfo.limit,
     cpu: {
-      limit: cpuLimit,
-      tickLimit: Math.max(cpuLimit, 500),
-      bucket: 10000,
+      limit: cpuInfo.limit,
+      tickLimit: cpuInfo.tickLimit,
+      bucket: Math.floor(cpuInfo.bucket),
+      shardLimits: { shard0: cpuInfo.limit },
+      unlocked: false,
+      unlockedTime: undefined,
       getUsed: () => __overtick_cpu_used(),
-      getHeapStatistics: () => ({
-        total_heap_size: 16777216,
-        total_heap_size_executable: 1048576,
-        total_physical_size: 16777216,
-        total_available_size: 251658240,
-        used_heap_size: 8388608,
-        heap_size_limit: 268435456,
-        malloced_memory: 0,
-        peak_malloced_memory: 0,
-        externally_allocated_size: 0,
-      }),
-      halt: () => {},
+      getHeapStatistics: () => JSON.parse(__overtick_heap_stats()),
+      halt: () => __overtick_cpu_halt(),
+      setShardLimits: () => OK,
       generatePixel: () => ERR_NOT_ENOUGH_RESOURCES,
     },
     gcl: {
@@ -2342,17 +2670,29 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
     structures,
     constructionSites,
     flags,
-    notify: () => {},
+    notify: () => OK,
     map: {
       hasTerminalConnection: (r1, r2) => __overtick_has_terminal_connection(String(r1), String(r2)),
       getRoomTerrain: (roomName) => new RoomTerrain(roomName),
+      getTerrainAt(x, y, roomName) {
+        const p = typeof x === 'object' ? (x.pos || x) : { x, y, roomName };
+        const v = new RoomTerrain(p.roomName).get(p.x, p.y);
+        return v === 1 ? 'wall' : v === 2 ? 'swamp' : 'plain';
+      },
+      isRoomAvailable(roomName) {
+        const st = globalThis.Game.map.getRoomStatus(roomName);
+        return !!st && st.status !== 'closed';
+      },
       describeExits: (roomName) => {
         const raw = __overtick_describe_exits(String(roomName));
         return raw ? JSON.parse(raw) : null;
       },
       findRoute: (fromRoom, toRoom, opts) => findRoomRoute(fromRoom, toRoom, opts),
       findExit(fromRoom, toRoom, opts) {
-        const route = findRoomRoute(fromRoom, toRoom, opts);
+        const s = fromRoom && fromRoom.name ? String(fromRoom.name) : String(fromRoom);
+        const g = toRoom && toRoom.name ? String(toRoom.name) : String(toRoom);
+        if (s === g) return ERR_INVALID_ARGS;
+        const route = findRoomRoute(s, g, opts);
         if (!Array.isArray(route)) return route;
         return route.length ? route[0].exit : ERR_NO_PATH;
       },
@@ -2363,6 +2703,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
       },
       getRoomStatus: (roomName) => {
         const rn = String(roomName);
+        if (!parseRoomXY(rn)) return undefined;
         const info = snap.room_status && snap.room_status[rn];
         if (info) {
           return { status: info.status, timestamp: info.end_time != null ? info.end_time : null };
@@ -2399,74 +2740,88 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
     if (spawned) {
       powerCreeps[acc.name] = spawned;
     } else {
+      const store = makeStore({ held: [], capacity: { General: acc.store_capacity || 0 } }, false);
       const unspawned = Object.assign(Object.create(PowerCreep.prototype), {
         id: acc.id,
         name: acc.name,
         className: acc.class,
         my: true,
+        owner: { username: usernameOf(snap.user) },
         level: acc.level,
         hitsMax: acc.hits_max,
-        store: makeStore({ held: [], capacity: { General: acc.store_capacity || 0 } }, false),
+        store,
+        carry: store,
+        carryCapacity: acc.store_capacity || 0,
         powers: hydratePowerMap(acc.powers),
-        spawnCooldownTime: acc.spawn_cooldown_time,
+        spawnCooldownTime: acc.spawn_cooldown_time != null && acc.spawn_cooldown_time > snap.time
+          ? acc.spawn_cooldown_time
+          : undefined,
         deleteTime: acc.delete_time != null ? acc.delete_time : undefined,
         room: undefined,
         pos: undefined,
       });
-      bindEntityMemory(unspawned, 'powerCreeps', acc.name);
-      attachPowerCreepGlobalMethods(unspawned);
+      bindEntityMemory(unspawned, 'powerCreeps', acc.name, true);
       powerCreeps[acc.name] = unspawned;
     }
   }
 
-  const mainMod = globalThis.require('main');
-  if (mainMod && typeof mainMod.loop === 'function') {
-    mainMod.loop();
-  }
-
-  const consoleCmds = consoleJson ? JSON.parse(consoleJson) : [];
-  for (const expr of consoleCmds) {
-    try {
-      const val = (0, eval)(expr);
-      if (val !== undefined) {
-        __overtick_console_result(typeof val === 'string' ? val : JSON.stringify(val));
+  __overtick_tick_start();
+  let loopErr;
+  try {
+    const mainMod = globalThis.require('main');
+    if (mainMod && typeof mainMod.loop === 'function') {
+      mainMod.loop();
+    }
+  } catch (e) {
+    loopErr = e;
+  } finally {
+    const consoleCmds = consoleJson ? JSON.parse(consoleJson) : [];
+    for (const expr of consoleCmds) {
+      try {
+        const val = (0, eval)(expr);
+        if (val !== undefined) {
+          __overtick_console_result(formatConsoleArg(val));
+        }
+      } catch (e) {
+        __overtick_console_result(`ConsoleError: ${e && e.message ? e.message : e}`);
       }
-    } catch (e) {
-      __overtick_console_result(`ConsoleError: ${e && e.message ? e.message : e}`);
+    }
+
+    const visOut = {};
+    for (const [rn, list] of Object.entries(__visualStore)) {
+      if (Array.isArray(list) && list.length > 0) {
+        visOut[rn] = list.map((v) => JSON.stringify(v)).join('\n');
+      }
+    }
+    if (Object.keys(visOut).length > 0) {
+      __overtick_save_visuals(JSON.stringify(visOut));
+    }
+    if (__mapVisualStore.length > 0) {
+      __overtick_save_map_visual(__mapVisualStore.map((v) => JSON.stringify(v)).join('\n'));
+    }
+
+    const segsOut = {};
+    for (const [k, v] of Object.entries(globalThis.RawMemory.segments || {})) {
+      if (typeof v === 'string') {
+        if (v.length > 100 * 1024) throw new RangeError(`RawMemory segment ${k} exceeds 100 KB limit`);
+        segsOut[k] = v;
+      }
+    }
+    if (Object.keys(segsOut).length > 0) {
+      __overtick_save_segments(JSON.stringify(segsOut));
+    }
+
+    if (!__rawMemoryWrittenThisTick) {
+      try {
+        const targetMem = globalThis.RawMemory._parsed !== undefined ? globalThis.RawMemory._parsed : globalThis.Memory;
+        const serialized = JSON.stringify(targetMem);
+        if (serialized !== undefined && __overtick_set_raw_memory(serialized) === 0) {
+          __lastSavedRawMemory = serialized;
+        }
+      } catch (_) {}
+    } else {
+      __lastSavedRawMemory = __overtick_get_raw_memory();
     }
   }
-
-  const visOut = {};
-  for (const [rn, list] of Object.entries(__visualStore)) {
-    if (Array.isArray(list) && list.length > 0) {
-      visOut[rn] = list.map((v) => JSON.stringify(v)).join('\n');
-    }
-  }
-  if (Object.keys(visOut).length > 0) {
-    __overtick_save_visuals(JSON.stringify(visOut));
-  }
-  if (__mapVisualStore.length > 0) {
-    __overtick_save_map_visual(__mapVisualStore.map((v) => JSON.stringify(v)).join('\n'));
-  }
-
-  const segsOut = {};
-  for (const [k, v] of Object.entries(globalThis.RawMemory.segments || {})) {
-    if (typeof v === 'string') {
-      if (v.length > 100 * 1024) throw new RangeError(`RawMemory segment ${k} exceeds 100 KB limit`);
-      segsOut[k] = v;
-    }
-  }
-  if (Object.keys(segsOut).length > 0) {
-    __overtick_save_segments(JSON.stringify(segsOut));
-  }
-
-  if (!__rawMemoryWrittenThisTick) {
-    try {
-      const serialized = JSON.stringify(globalThis.Memory);
-      __lastSavedRawMemory = serialized;
-      __overtick_set_raw_memory(serialized);
-    } catch (_) {}
-  } else {
-    __lastSavedRawMemory = __overtick_get_raw_memory();
-  }
+  if (loopErr !== undefined) throw loopErr;
 };

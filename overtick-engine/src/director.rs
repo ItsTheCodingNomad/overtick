@@ -2,8 +2,9 @@ use overtick_types::{
     BodyPart, BodyPartType, Creep, Deposit, MarketOrder, ObjId, OrderType, Pos, ROOM_SIZE,
     ResourceType, RoomName, Store, Structure, StructureData, StructureType, TileTerrain, UserId,
     constants::{
-        BODYPART_HITS, CARRY_CAPACITY, DEPOSIT_DECAY_TIME, POWER_BANK_CAPACITY_MAX,
-        POWER_BANK_CAPACITY_MIN, POWER_BANK_DECAY, POWER_BANK_HITS,
+        BODYPART_HITS, CARRY_CAPACITY, CREEP_LIFE_TIME, DEPOSIT_DECAY_TIME,
+        POWER_BANK_CAPACITY_CRIT, POWER_BANK_CAPACITY_MAX, POWER_BANK_CAPACITY_MIN,
+        POWER_BANK_DECAY, POWER_BANK_HITS,
     },
 };
 
@@ -195,7 +196,7 @@ pub fn spawn_invader_wave(
                 hits: hits_max,
                 hits_max,
                 fatigue: 0,
-                age_time: None,
+                age_time: Some(time + CREEP_LIFE_TIME),
                 spawning: false,
                 store: Store::with_general_capacity(carry_cap),
                 say: None,
@@ -447,7 +448,11 @@ fn spawn_highway_power_bank(world: &mut World, seed: u64, time: u32) {
     };
     let id = world.alloc_global_id(time);
     let span = u64::from(POWER_BANK_CAPACITY_MAX - POWER_BANK_CAPACITY_MIN + 1);
-    let power_amt = POWER_BANK_CAPACITY_MIN + (mix64(seed ^ u64::from(time)) % span) as u32;
+    let mut power_amt = POWER_BANK_CAPACITY_MIN + (mix64(seed ^ u64::from(time)) % span) as u32;
+    let crit_roll = (mix64(seed ^ 0x1113 ^ u64::from(time)) as f64) / ((u64::MAX as f64) + 1.0);
+    if crit_roll < POWER_BANK_CAPACITY_CRIT {
+        power_amt = power_amt.saturating_add(POWER_BANK_CAPACITY_MAX);
+    }
     let mut store = Store::with_resource_capacity(ResourceType::Power, power_amt);
     store.add(ResourceType::Power, power_amt);
     if let Some(room) = world.rooms.get_mut(&rname) {
@@ -491,14 +496,27 @@ fn spawn_highway_deposit(world: &mut World, seed: u64, time: u32) {
     }
 }
 
+fn room_sector_key(room: RoomName) -> (i16, i16) {
+    (room.wx.div_euclid(10), room.wy.div_euclid(10))
+}
+
 fn spawn_sk_stronghold(world: &mut World, seed: u64, time: u32) {
+    let busy_sectors: std::collections::BTreeSet<(i16, i16)> = world
+        .rooms
+        .iter()
+        .filter(|(_, r)| {
+            r.structures.iter().any(|s| s.structure_type() == StructureType::InvaderCore)
+        })
+        .map(|(&name, _)| room_sector_key(name))
+        .collect();
     let Some(rname) = pick_candidate_room(world, seed ^ 0x3333, time, |name, room| {
         classify_room(name) == RoomKind::SourceKeeper
+            && !busy_sectors.contains(&room_sector_key(name))
             && !room.structures.iter().any(|s| s.structure_type() == StructureType::InvaderCore)
     }) else {
         return;
     };
-    let level = 1 + (mix64(seed ^ u64::from(time)) % 3) as u8;
+    let level = 1 + (mix64(seed ^ u64::from(time)) % 5) as u8;
     // Official `genStrongholds` spawns strongholds with a 5000-tick deploy countdown.
     let _ = spawn_stronghold(world, rname, level, Some(5_000), seed ^ 0x3334);
 }

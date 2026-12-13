@@ -163,6 +163,8 @@ pub const MARKET_FEE: f64 = 0.05;
 pub const MARKET_MAX_ORDERS: usize = 300;
 pub const MARKET_MAX_DEALS_PER_TICK: usize = 10;
 pub const MARKET_ORDER_LIFE_TIME: u64 = 2_592_000_000;
+/// Deterministic tick equivalent of official 30-day `MARKET_ORDER_LIFE_TIME` (at ~3s/tick).
+pub const MARKET_ORDER_LIFE_TIME_TICKS: u32 = 864_000;
 pub const PIXEL_CPU_COST: u32 = 10_000;
 pub const POWER_LEVEL_MULTIPLY: u32 = 1000;
 pub const POWER_LEVEL_POW: u32 = 2;

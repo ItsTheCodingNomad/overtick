@@ -151,8 +151,10 @@ impl RuleMod for Season12Mod {
             let mut refunds: Vec<(UserId, u64)> = Vec::new();
             world.orders.retain(|_, order| {
                 if let Some(uid) = order.user {
-                    let fee = ((u128::from(order.price_milli) * u128::from(order.total_amount))
-                        / 20) as u64;
+                    let fee = overtick_types::constants::market_fee_milli(
+                        order.price_milli,
+                        order.total_amount,
+                    );
                     refunds.push((uid, fee));
                     false
                 } else {
@@ -311,22 +313,8 @@ fn push_highway_keeper_intents(
     node_pos: Pos,
     out: &mut Vec<(UserId, Intent)>,
 ) {
-    let melee_hostile = room
-        .creeps
-        .iter()
-        .find(|c| {
-            !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-                && creep.pos.range_to(c.pos) <= 1
-        })
-        .map(|c| c.id);
-    let ranged_hostile = room
-        .creeps
-        .iter()
-        .find(|c| {
-            !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-                && creep.pos.range_to(c.pos) <= 3
-        })
-        .map(|c| c.id);
+    let melee_hostile = find_hostile_in_range(room, creep.pos, 1);
+    let ranged_hostile = find_hostile_in_range(room, creep.pos, 3);
     let dist = creep.pos.range_to(node_pos);
     if dist > 1
         && let Some(dir) = step_toward_node(room, creep.pos, node_pos)
@@ -348,6 +336,25 @@ fn push_highway_keeper_intents(
             Intent::Creep { actor: creep.id, action: CreepAction::RangedAttack(target) },
         ));
     }
+}
+
+fn find_hostile_in_range(room: &RoomState, from: Pos, range: u8) -> Option<overtick_types::ObjId> {
+    room.creeps
+        .iter()
+        .find(|c| {
+            !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
+                && from.range_to(c.pos) <= range
+        })
+        .map(|c| c.id)
+        .or_else(|| {
+            room.power_creeps
+                .iter()
+                .find(|p| {
+                    !matches!(p.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
+                        && from.range_to(p.pos) <= range
+                })
+                .map(|p| p.id)
+        })
 }
 
 struct RoomTerrainOnly<'a>(&'a RoomState);

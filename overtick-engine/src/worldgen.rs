@@ -2,8 +2,8 @@ use overtick_types::{
     Mineral, Pos, ROOM_SIZE, ResourceType, RoomName, Source, Store, Structure, StructureData,
     Terrain, TileTerrain,
     constants::{
-        MINERAL_DENSITY, SOURCE_ENERGY_KEEPER_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY,
-        TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
+        MINERAL_DENSITY, MINERAL_DENSITY_PROBABILITY, SOURCE_ENERGY_KEEPER_CAPACITY,
+        SOURCE_ENERGY_NEUTRAL_CAPACITY, TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
     },
 };
 
@@ -70,27 +70,31 @@ impl Default for SectorConfig {
     }
 }
 
+const fn room_axis_abs(coord: i16) -> u16 {
+    if coord < 0 { -(coord as i32 + 1) as u16 } else { coord as u16 }
+}
+
 /// True for highway rooms excluding crossroads (`(x%10==0) != (y%10==0)`).
 #[must_use]
 pub const fn is_highway_corridor(room: RoomName) -> bool {
-    let rx = if room.wx < 0 { (-room.wx - 1) as u16 } else { room.wx as u16 };
-    let ry = if room.wy < 0 { (-room.wy - 1) as u16 } else { room.wy as u16 };
-    (rx % 10 == 0) != (ry % 10 == 0)
+    let rx = room_axis_abs(room.wx);
+    let ry = room_axis_abs(room.wy);
+    rx.is_multiple_of(10) != ry.is_multiple_of(10)
 }
 
 /// True for highway crossroads rooms (`x%10==0 && y%10==0`), which host NPC market terminals.
 #[must_use]
 pub const fn is_highway_crossroads(room: RoomName) -> bool {
-    let rx = if room.wx < 0 { (-room.wx - 1) as u16 } else { room.wx as u16 };
-    let ry = if room.wy < 0 { (-room.wy - 1) as u16 } else { room.wy as u16 };
-    rx % 10 == 0 && ry % 10 == 0
+    let rx = room_axis_abs(room.wx);
+    let ry = room_axis_abs(room.wy);
+    rx.is_multiple_of(10) && ry.is_multiple_of(10)
 }
 
 /// Classifies a room by official Screeps 10×10 sector coordinate rules.
 #[must_use]
 pub const fn classify_room(room: RoomName) -> RoomKind {
-    let rx = if room.wx < 0 { (-room.wx - 1) as u16 } else { room.wx as u16 };
-    let ry = if room.wy < 0 { (-room.wy - 1) as u16 } else { room.wy as u16 };
+    let rx = room_axis_abs(room.wx);
+    let ry = room_axis_abs(room.wy);
     let mx = rx % 10;
     let my = ry % 10;
     if mx == 0 || my == 0 {
@@ -548,7 +552,9 @@ fn spawn_room_mineral(
     let pos = pick_poi_pos(terrain, used, rng)?;
     used.push(pos);
     let mtype = MINERALS[usize::from(rng.next_u8(7))];
-    let density = 1 + rng.next_u8(4);
+    let roll = (rng.next_u64() as f64) / ((u64::MAX as f64) + 1.0);
+    let density =
+        (1u8..=4).find(|&d| roll < MINERAL_DENSITY_PROBABILITY[usize::from(d)]).unwrap_or(4);
     room.minerals.push(Mineral {
         id: id_gen.alloc(),
         pos,

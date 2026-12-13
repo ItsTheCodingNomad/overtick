@@ -215,7 +215,12 @@ pub(crate) fn exec_link_transfer(
     if held == 0 || free == 0 {
         return;
     }
-    let amount = requested.unwrap_or(held).min(held).min(free);
+    // Official `links/transfer-energy.js:15` aborts when `store.energy < intent.amount`.
+    let amount = match requested.filter(|&r| r > 0) {
+        Some(req) if req > held => return,
+        Some(req) => req.min(free),
+        None => held.min(free),
+    };
     if amount == 0 {
         return;
     }

@@ -2102,3 +2102,154 @@ fn structure_dedup_terminal_clamp_and_nuke_power_creep() {
     assert!(world.power_creeps[&pc_id].room.is_none());
     assert!(world.power_creeps[&pc_id].spawn_cooldown_time.is_some());
 }
+
+#[test]
+fn phase4_pc_upgrade_no_zero_pollution_and_cross_room_claim_and_safemode() {
+    use overtick_types::{ControllerAction, CreepAction, ErrorCode};
+
+    let mut world = World::new(100);
+    world.register_user(U1, "alice");
+    world.users.get_mut(&U1).unwrap().power = 1_000_000;
+    // GCL 1 -> 1 room claim slot total
+    let pc_id = ObjId::from_u64(500);
+    world.power_creeps.insert(
+        pc_id,
+        PowerCreepAccount {
+            id: pc_id,
+            name: "op1".into(),
+            owner: U1,
+            class: PowerClass::Operator,
+            level: 0,
+            hits_max: 1000,
+            store_capacity: 100,
+            powers: BTreeMap::new(),
+            spawn_cooldown_time: Some(0),
+            delete_time: None,
+            room: None,
+        },
+    );
+
+    // Attempt to upgrade OperateController (requires PC level 20) while PC is level 0 -> must reject cleanly
+    let rep = world.step_with_global(
+        &BTreeMap::new(),
+        &[(
+            U1,
+            GlobalIntent::PowerCreep(PowerCreepGlobalAction::Upgrade {
+                id: pc_id,
+                power: PowerId::OperateController,
+            }),
+        )],
+    );
+    assert_eq!(rep.global_codes, vec![ErrorCode::Full]);
+    assert!(
+        !world.power_creeps[&pc_id].powers.contains_key(&PowerId::OperateController),
+        "rejected upgrade must not leave level-0 entry in powers"
+    );
+
+    // Cross-room GCL claim cap: 2 unowned rooms claimed on same tick with 1 GCL slot -> only 1 succeeds
+    let r1: RoomName = "E0N0".parse().unwrap();
+    let r2: RoomName = "E1N0".parse().unwrap();
+    let mut room1 = RoomState::empty(r1, Terrain::plain());
+    let mut room2 = RoomState::empty(r2, Terrain::plain());
+    let c1 = ObjId::from_u64(1);
+    let c2 = ObjId::from_u64(2);
+    for (rm, cid, crid) in
+        [(&mut room1, c1, ObjId::from_u64(11)), (&mut room2, c2, ObjId::from_u64(12))]
+    {
+        rm.structures.push(Structure {
+            id: cid,
+            pos: Pos::new(10, 10).unwrap(),
+            owner: None,
+            hits: 0,
+            hits_max: 0,
+            store: Store::default(),
+            off: false,
+            data: StructureData::Controller {
+                level: 0,
+                progress: 0,
+                downgrade_time: None,
+                safe_mode: None,
+                safe_mode_available: 0,
+                safe_mode_cooldown: None,
+                upgrade_blocked: None,
+                reservation: None,
+                sign: None,
+            },
+        });
+        rm.creeps.push(Creep::new(
+            crid,
+            format!("cl_{}", crid.raw()),
+            U1,
+            Pos::new(11, 10).unwrap(),
+            &[BodyPartType::Claim, BodyPartType::Move],
+        ));
+    }
+    world.insert_room(room1);
+    world.insert_room(room2);
+
+    let mut intents = BTreeMap::new();
+    intents.insert(
+        r1,
+        vec![(
+            U1,
+            Intent::Creep { actor: ObjId::from_u64(11), action: CreepAction::ClaimController(c1) },
+        )],
+    );
+    intents.insert(
+        r2,
+        vec![(
+            U1,
+            Intent::Creep { actor: ObjId::from_u64(12), action: CreepAction::ClaimController(c2) },
+        )],
+    );
+    let rep_claim = world.step(&intents);
+    assert_eq!(rep_claim.codes.get(&r1), Some(&vec![ErrorCode::Ok]));
+    assert_eq!(rep_claim.codes.get(&r2), Some(&vec![ErrorCode::GclNotEnough]));
+    let owned = [r1, r2]
+        .iter()
+        .filter(|r| world.rooms[r].controller().and_then(|c| c.owner) == Some(U1))
+        .count();
+    assert_eq!(owned, 1, "only 1 room may be claimed at GCL 1");
+
+    // Cross-room activateSafeMode last-call-wins: give U1 both rooms with safeModeAvailable=1
+    world.users.get_mut(&U1).unwrap().gcl = 10_000_000;
+    for r in [r1, r2] {
+        let ctrl = world
+            .rooms
+            .get_mut(&r)
+            .unwrap()
+            .structures
+            .iter_mut()
+            .find(|s| s.structure_type() == StructureType::Controller)
+            .unwrap();
+        ctrl.owner = Some(U1);
+        if let StructureData::Controller {
+            ref mut level,
+            ref mut safe_mode_available,
+            ref mut downgrade_time,
+            ..
+        } = ctrl.data
+        {
+            *level = 2;
+            *safe_mode_available = 1;
+            *downgrade_time = Some(20_000);
+        }
+    }
+    let mut sm_intents = BTreeMap::new();
+    sm_intents.insert(
+        r1,
+        vec![(U1, Intent::Controller { actor: c1, action: ControllerAction::ActivateSafeMode })],
+    );
+    sm_intents.insert(
+        r2,
+        vec![(U1, Intent::Controller { actor: c2, action: ControllerAction::ActivateSafeMode })],
+    );
+    let rep_sm = world.step(&sm_intents);
+    assert_eq!(rep_sm.codes.get(&r1), Some(&vec![ErrorCode::Ok]));
+    assert_eq!(rep_sm.codes.get(&r2), Some(&vec![ErrorCode::Ok]));
+    let active_sm: Vec<RoomName> = [r1, r2]
+        .into_iter()
+        .filter(|r| world.rooms[r].safe_mode_owner(world.time) == Some(U1))
+        .collect();
+    assert_eq!(active_sm, vec![r2], "only the last room's activateSafeMode must activate");
+}

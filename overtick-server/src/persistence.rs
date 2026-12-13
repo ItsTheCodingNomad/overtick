@@ -23,6 +23,7 @@ const BRANCHES_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("us
 const MEMORY_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_memory");
 const SEGMENTS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_segments");
 const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_tokens");
+const PASSWORD_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_passwords");
 
 const META_KEY: &str = "latest";
 
@@ -51,6 +52,8 @@ pub struct PersistedUserSegments {
     #[serde(default)]
     pub segments: BTreeMap<u8, String>,
     #[serde(default)]
+    pub active_segments: Vec<u8>,
+    #[serde(default)]
     pub public_segments: BTreeSet<u8>,
     #[serde(default)]
     pub foreign_request: Option<(String, Option<u8>)>,
@@ -76,6 +79,8 @@ struct WorldMeta {
     room_status: BTreeMap<RoomName, RoomStatusInfo>,
     #[serde(default)]
     season12_scores: BTreeMap<UserId, u64>,
+    #[serde(default)]
+    next_global_seq: u32,
 }
 
 const fn pack_room_key(name: RoomName) -> i32 {
@@ -126,6 +131,7 @@ impl WorldStore {
             let _ = tx.open_table(MEMORY_TABLE)?;
             let _ = tx.open_table(SEGMENTS_TABLE)?;
             let _ = tx.open_table(TOKEN_TABLE)?;
+            let _ = tx.open_table(PASSWORD_TABLE)?;
         }
         tx.commit()?;
         Ok(Self { db })
@@ -151,12 +157,20 @@ impl WorldStore {
             terminal_nodes_enabled: world.terminal_nodes_enabled,
             room_status: world.room_status.clone(),
             season12_scores: world.season12_scores.clone(),
+            next_global_seq: world.next_global_seq(),
         };
         let meta_bytes = postcard::to_allocvec(&meta)?;
 
-        let rooms_to_write: Vec<(i32, Vec<u8>)> = match dirty_rooms {
-            Some(dirty) => encode_selected_rooms(world, dirty.iter().copied())?,
-            None => encode_selected_rooms(world, world.rooms.keys().copied())?,
+        let (rooms_to_write, rooms_to_delete) = match dirty_rooms {
+            Some(dirty) => (
+                encode_selected_rooms(world, dirty.iter().copied())?,
+                dirty
+                    .iter()
+                    .filter(|r| !world.rooms.contains_key(r))
+                    .map(|&r| pack_room_key(r))
+                    .collect::<Vec<_>>(),
+            ),
+            None => (encode_selected_rooms(world, world.rooms.keys().copied())?, Vec::new()),
         };
 
         let tx = self.db.begin_write()?;
@@ -165,6 +179,21 @@ impl WorldStore {
             mtbl.insert(META_KEY, meta_bytes.as_slice())?;
 
             let mut rtbl = tx.open_table(ROOMS_TABLE)?;
+            if dirty_rooms.is_none() {
+                let live_keys: BTreeSet<i32> =
+                    world.rooms.keys().map(|&r| pack_room_key(r)).collect();
+                let stale: Vec<i32> = rtbl
+                    .iter()?
+                    .filter_map(|e| e.ok().map(|(k, _)| k.value()))
+                    .filter(|k| !live_keys.contains(k))
+                    .collect();
+                for k in stale {
+                    let _ = rtbl.remove(k)?;
+                }
+            }
+            for k in &rooms_to_delete {
+                let _ = rtbl.remove(*k)?;
+            }
             for (key, bytes) in &rooms_to_write {
                 rtbl.insert(*key, bytes.as_slice())?;
             }
@@ -201,6 +230,7 @@ impl WorldStore {
         world.flags = meta.flags.into_iter().map(|f| ((f.owner, f.name.clone()), f)).collect();
         world.room_status = meta.room_status;
         world.season12_scores = meta.season12_scores;
+        world.set_next_global_seq(meta.next_global_seq);
         if meta.terminal_nodes_enabled {
             world.enable_terminal_nodes();
         } else {
@@ -256,6 +286,8 @@ impl WorldStore {
             let _ = jtbl.remove(user.0)?;
             let mut btbl = tx.open_table(JS_BIN_TABLE)?;
             let _ = btbl.remove(user.0)?;
+            let mut brtbl = tx.open_table(BRANCHES_TABLE)?;
+            let _ = brtbl.remove(user.0)?;
         }
         tx.commit()?;
         Ok(())
@@ -410,6 +442,21 @@ impl WorldStore {
 
     pub fn load_tokens(&self) -> Result<Vec<(String, UserId)>, StorageError> {
         self.scan_entries(TOKEN_TABLE, |k, v| (k.to_owned(), UserId(v)))
+    }
+
+    pub fn save_password(&self, user: UserId, record: &[u8; 48]) -> Result<(), StorageError> {
+        self.put_entry(PASSWORD_TABLE, user.0, record.as_slice())
+    }
+
+    pub fn list_passwords(&self) -> Result<Vec<(UserId, [u8; 48])>, StorageError> {
+        let rows = self.scan_entries(PASSWORD_TABLE, |k, v| (UserId(k), v.to_vec()))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (uid, bytes) in rows {
+            if let Ok(arr) = <[u8; 48]>::try_from(bytes.as_slice()) {
+                out.push((uid, arr));
+            }
+        }
+        Ok(out)
     }
 }
 

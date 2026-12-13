@@ -1266,7 +1266,7 @@ fn js_runtime_global_constants_memhack_segments_and_lodash_parity() {
     world.time = 2;
     let r2 = bot.run_tick(&world, user).unwrap();
     assert_eq!(r2.outcome, V8TickOutcome::Ok, "tick2 logs: {:?}", r2.logs);
-    assert_eq!(r2.logs, vec!["seg0=\"\""]);
+    assert_eq!(r2.logs, vec!["seg0=undefined"]);
 }
 
 #[test]
@@ -1376,4 +1376,139 @@ fn js_room_object_find_closest_by_path_global_site_cap_and_map_visual() {
     );
     let mv = res.map_visual.as_deref().unwrap_or("");
     assert!(mv.contains(r#""t":"c""#) && mv.contains("#00ff00"), "map_visual={mv}");
+}
+
+#[test]
+fn js_phase2_pathfinder_callback_terrain_events_cpu_and_api_parity() {
+    use overtick_types::{
+        DroppedResource, EventKind, RoomEvent, Structure, StructureData, StructureType,
+    };
+
+    let user = UserId(8);
+    let mut world = World::new(25);
+    world.register_user(user, "v8parity");
+
+    let r0: RoomName = "W0N0".parse().unwrap();
+    let mut room = RoomState::empty(r0, Terrain::plain());
+    room.creeps.push(Creep::new(
+        ObjId::from_u64(1),
+        "c1",
+        user,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Move, BodyPartType::Work],
+    ));
+    let mut pb_store = Store::with_resource_capacity(ResourceType::Power, 3_500);
+    pb_store.add(ResourceType::Power, 3_500);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(15, 15).unwrap(),
+        owner: None,
+        hits: 2_000_000,
+        hits_max: 2_000_000,
+        store: pb_store,
+        off: false,
+        data: StructureData::PowerBank { decay_time: 5000 },
+    });
+    room.resources.push(DroppedResource {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(11, 10).unwrap(),
+        resource_type: ResourceType::Energy,
+        amount: 250,
+    });
+    room.events.push(RoomEvent {
+        object_id: ObjId::from_u64(1),
+        kind: EventKind::Build {
+            target_id: ObjId::from_u64(9),
+            amount: 5,
+            structure_type: StructureType::Road,
+            pos: Pos::new(12, 34).unwrap(),
+            incomplete: true,
+        },
+    });
+    room.events.push(RoomEvent {
+        object_id: ObjId::from_u64(1),
+        kind: EventKind::Exit { room: "W1N0".parse().unwrap(), pos: Pos::new(49, 27).unwrap() },
+    });
+    world.insert_room(room);
+
+    let script = r#"
+    module.exports.loop = function() {
+      const c = Game.creeps.c1;
+      const room = Game.rooms.W0N0;
+      let cbTerrainOk = false;
+      const pf = PathFinder.search(new RoomPosition(5, 5, 'W0N0'), { pos: new RoomPosition(8, 5, 'W0N0'), range: 0 }, {
+        roomCallback(rn) {
+          const t = Game.map.getRoomTerrain(rn);
+          cbTerrainOk = (t.get(5, 5) === 0);
+          return new PathFinder.CostMatrix();
+        }
+      });
+      const crossRange = new RoomPosition(10, 10, 'W0N0').getRangeTo(new RoomPosition(10, 10, 'W1N0'));
+      const pb = room.find(FIND_STRUCTURES, { filter: s => s.structureType === STRUCTURE_POWER_BANK })[0];
+      const lookE = room.lookForAt(LOOK_ENERGY, 11, 10);
+      const evs = room.getEventLog();
+      const buildEv = evs.find(e => e.event === EVENT_BUILD);
+      const exitEv = evs.find(e => e.event === EVENT_EXIT);
+      const mvOk = c.move(RIGHT);
+      const cancelOk = c.cancelOrder('move');
+      const cancelMiss = c.cancelOrder('move');
+      const flagName = room.createFlag(20, 20);
+      const flagImmediate = Boolean(Game.flags[flagName] && Game.flags[flagName].pos.x === 20);
+      const heap = Game.cpu.getHeapStatistics();
+      const hasReqCache = typeof require.cache === 'object' && require.cache !== null;
+      console.log(JSON.stringify({
+        cbTerrainOk,
+        pfLen: pf.path.length,
+        crossInf: crossRange === Infinity,
+        pbPower: pb.power,
+        pbMy: pb.my,
+        pbOwner: pb.owner && pb.owner.username,
+        lookELen: lookE.length,
+        lookEAmount: lookE[0] && lookE[0].energy,
+        buildXY: [buildEv.data.x, buildEv.data.y],
+        exitXY: [exitEv.data.x, exitEv.data.y],
+        mvOk,
+        cancelOk,
+        cancelMiss,
+        flagImmediate,
+        bucketOk: Game.cpu.bucket >= 0 && Game.cpu.tickLimit > 0,
+        heapOk: heap && heap.heap_size_limit > 0,
+        hasReqCache,
+      }));
+    };
+    "#;
+
+    let modules = BTreeMap::from([("main".to_owned(), script.to_owned())]);
+    let mut bot = V8BotInstance::new(&modules, V8SandboxConfig::default()).unwrap();
+    let res = bot.run_tick(&world, user).unwrap();
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.logs);
+    let mut raw = res.logs[0].as_bytes().to_vec();
+    let val = simd_json::to_owned_value(&mut raw).unwrap();
+    assert_eq!(
+        val,
+        simd_json::json!({
+            "cbTerrainOk": true,
+            "pfLen": 3u64,
+            "crossInf": true,
+            "pbPower": 3500u64,
+            "pbMy": false,
+            "pbOwner": "Power Bank",
+            "lookELen": 1u64,
+            "lookEAmount": 250u64,
+            "buildXY": [12u64, 34u64],
+            "exitXY": [49u64, 27u64],
+            "mvOk": 0i64,
+            "cancelOk": 0i64,
+            "cancelMiss": -5i64,
+            "flagImmediate": true,
+            "bucketOk": true,
+            "heapOk": true,
+            "hasReqCache": true,
+        })
+    );
+    // Cancelled move must NOT be emitted in intents
+    assert!(
+        res.intents.get(&r0).is_none_or(Vec::is_empty),
+        "cancelOrder must remove queued move intent"
+    );
 }
