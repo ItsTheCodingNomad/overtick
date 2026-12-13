@@ -50,6 +50,7 @@ const tickHandlers = {
   factory: require(path.join(engineSrc, 'processor/intents/factories/tick')),
   keeperLair: require(path.join(engineSrc, 'processor/intents/keeper-lairs/tick')),
   portal: require(path.join(engineSrc, 'processor/intents/portals/tick')),
+  invaderCore: require(path.join(engineSrc, 'processor/intents/invader-core/tick')),
   nuke: require(path.join(engineSrc, 'processor/intents/nukes/tick')),
 };
 

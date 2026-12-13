@@ -146,6 +146,38 @@ pub(crate) fn run_npc_pretick(room: &RoomState, table: &mut RoomIntentTable) {
             run_invader(room, creep, table);
         }
     }
+    run_stronghold_towers(room, table);
+}
+
+fn run_stronghold_towers(room: &RoomState, table: &mut RoomIntentTable) {
+    let has_core = room
+        .structures
+        .iter()
+        .any(|s| matches!(s.data, StructureData::InvaderCore { deploy_time: None, .. }));
+    if !has_core {
+        return;
+    }
+    let hostiles: Vec<(ObjId, Pos)> = room
+        .creeps
+        .iter()
+        .filter(|c| !c.spawning && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
+        .map(|c| (c.id, c.pos))
+        .collect();
+    if hostiles.is_empty() {
+        return;
+    }
+    for tower in &room.structures {
+        if tower.structure_type() != StructureType::Tower
+            || tower.owner != Some(UserId::INVADER)
+            || tower.store.amount(overtick_types::ResourceType::Energy)
+                < overtick_types::constants::TOWER_ENERGY_COST
+        {
+            continue;
+        }
+        if let Some(&(tid, _)) = hostiles.iter().min_by_key(|&&(_, pos)| tower.pos.range_to(pos)) {
+            table.record_tower(tower.id, &overtick_types::TowerAction::Attack(tid));
+        }
+    }
 }
 
 fn run_keeper(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {

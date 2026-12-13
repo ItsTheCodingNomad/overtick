@@ -1,6 +1,6 @@
 use overtick_types::{
     AttackType, EventKind, HealType, ObjId, PowerId, ResourceType, RoomEvent, RoomName,
-    StructureData, StructureType, TowerAction,
+    StructureData, StructureType, TowerAction, UserId,
     constants::{
         LINK_COOLDOWN, LINK_LOSS_RATIO, OBSERVER_RANGE, TOWER_ENERGY_COST, TOWER_POWER_ATTACK,
         TOWER_POWER_HEAL, TOWER_POWER_REPAIR, terminal_energy_cost, tower_effectiveness,
@@ -25,7 +25,8 @@ pub(crate) fn exec_tower_action(
     };
     if room.structures[t_idx].structure_type() != StructureType::Tower
         || room.structures[t_idx].store.amount(ResourceType::Energy) < TOWER_ENERGY_COST
-        || !room.is_structure_active(&room.structures[t_idx])
+        || (room.structures[t_idx].owner != Some(UserId::INVADER)
+            && !room.is_structure_active(&room.structures[t_idx]))
     {
         return;
     }

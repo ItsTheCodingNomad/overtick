@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub struct EffectId(pub u16);
 
 impl EffectId {
+    pub const COLLAPSE_TIMER: Self = Self(1002);
     pub const INVULNERABILITY: Self = Self(1001);
     pub const PWR_FORTIFY: Self = Self(17);
     pub const PWR_OPERATE_FACTORY: Self = Self(19);

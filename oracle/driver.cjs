@@ -87,6 +87,7 @@ let PathRoomPosition = null;
 module.exports = {
   constants,
   terminalNodes,
+  strongholds: { templates: {}, coreRewards: {}, coreAmounts: {}, coreDensities: [] },
   config: new EventEmitter(),
   pathFinder: {
     make(runtime) {

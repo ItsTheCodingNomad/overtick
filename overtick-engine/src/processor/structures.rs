@@ -1,8 +1,10 @@
 use overtick_types::{
-    DestroyedObjectType, EffectId, EventKind, ObjId, PowerId, RoomEvent, Ruin, StructureData,
-    StructureType,
+    DestroyedObjectType, EffectId, EventKind, ObjId, PowerId, Reservation, RoomEvent, Ruin,
+    StructureData, StructureType, UserId,
     constants::{
-        CONTAINER_DECAY, CONTAINER_DECAY_TIME, CONTAINER_DECAY_TIME_OWNED, RAMPART_DECAY_AMOUNT,
+        CONTAINER_DECAY, CONTAINER_DECAY_TIME, CONTAINER_DECAY_TIME_OWNED,
+        CONTROLLER_ATTACK_BLOCKED_UPGRADE, CONTROLLER_CLAIM_DOWNGRADE, CONTROLLER_RESERVE,
+        CONTROLLER_RESERVE_MAX, INVADER_CORE_CONTROLLER_POWER, RAMPART_DECAY_AMOUNT,
         RAMPART_DECAY_TIME, RAMPART_HITS_MAX, ROAD_DECAY_AMOUNT, ROAD_DECAY_TIME, RUIN_DECAY,
         RUIN_DECAY_POWER_BANK, STORAGE_CAPACITY, controller_structures,
     },
@@ -34,7 +36,16 @@ pub(crate) fn destroy_structure(
         room.creeps.retain(|c| !(c.owner == owner && c.name == sp.name && c.spawning));
     }
 
+    if stype == StructureType::InvaderCore {
+        reset_controller_after_core(room);
+    }
+
     let decay = if stype == StructureType::PowerBank { RUIN_DECAY_POWER_BANK } else { RUIN_DECAY };
+    let collapse_end = room
+        .effects
+        .get(&target_id)
+        .and_then(|list| list.iter().find(|e| e.id == EffectId::COLLAPSE_TIMER))
+        .map_or(0, |e| e.end_time);
     room.ruins.push(Ruin {
         id: id_gen.alloc(),
         pos: structure.pos,
@@ -42,7 +53,7 @@ pub(crate) fn destroy_structure(
         structure_type: stype,
         structure_owner: structure.owner,
         destroy_time: time,
-        decay_time: time + decay,
+        decay_time: (time + decay).max(collapse_end),
         store: structure.store,
     });
 
@@ -61,8 +72,115 @@ pub(crate) fn tick_structures_decay(room: &mut RoomState, id_gen: &mut RoomIdGen
     tick_containers(room, id_gen, time);
     tick_portals(room, time);
     tick_power_banks(room, time);
+    tick_invader_cores(room, time);
     tick_ruins(room, id_gen, time);
     tick_effects(room, time);
+}
+
+fn reset_controller_after_core(room: &mut RoomState) {
+    room.power_enabled = false;
+    if let Some(ctrl) =
+        room.structures.iter_mut().find(|s| s.structure_type() == StructureType::Controller)
+    {
+        let cid = ctrl.id;
+        ctrl.owner = None;
+        ctrl.data = StructureData::Controller {
+            level: 0,
+            progress: 0,
+            downgrade_time: None,
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            reservation: None,
+            upgrade_blocked: None,
+            sign: None,
+        };
+        room.effects.remove(&cid);
+    }
+}
+
+fn tick_invader_cores(room: &mut RoomState, time: u32) {
+    let collapsed: Vec<(ObjId, bool)> = room
+        .structures
+        .iter()
+        .filter(|s| {
+            room.effects.get(&s.id).is_some_and(|l| {
+                l.iter().any(|e| e.id == EffectId::COLLAPSE_TIMER && e.end_time <= time)
+            })
+        })
+        .map(|s| (s.id, s.structure_type() == StructureType::InvaderCore))
+        .collect();
+    if !collapsed.is_empty() {
+        if collapsed.iter().any(|&(_, is_core)| is_core) {
+            reset_controller_after_core(room);
+        }
+        for (id, _) in &collapsed {
+            room.structures.retain(|s| s.id != *id);
+            room.effects.remove(id);
+        }
+    }
+
+    let active_core = room.structures.iter().find_map(|s| match s.data {
+        StructureData::InvaderCore { deploy_time: None, .. } => {
+            Some((s.id, s.owner.unwrap_or(UserId::INVADER)))
+        }
+        _ => None,
+    });
+    if let Some((core_id, core_owner)) = active_core {
+        invader_core_controller_action(room, core_id, core_owner, time);
+    }
+}
+
+fn invader_core_controller_action(
+    room: &mut RoomState,
+    core_id: ObjId,
+    core_owner: UserId,
+    time: u32,
+) {
+    let Some(c_idx) =
+        room.structures.iter().position(|s| s.structure_type() == StructureType::Controller)
+    else {
+        return;
+    };
+    let ctrl_owner = room.structures[c_idx].owner;
+    let StructureData::Controller {
+        ref mut downgrade_time,
+        ref mut reservation,
+        ref mut upgrade_blocked,
+        safe_mode,
+        ..
+    } = room.structures[c_idx].data
+    else {
+        return;
+    };
+    if ctrl_owner.is_none() && reservation.as_ref().is_none_or(|r| r.user == core_owner) {
+        let res = reservation.get_or_insert(Reservation { user: core_owner, end_time: time + 1 });
+        let effect = INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE;
+        if res.end_time + effect <= time + CONTROLLER_RESERVE_MAX {
+            res.end_time += effect;
+            room.events.push(RoomEvent {
+                object_id: core_id,
+                kind: EventKind::ReserveController { amount: effect },
+            });
+        }
+        return;
+    }
+    let blocked = safe_mode.is_some_and(|sm| sm > time && ctrl_owner != Some(core_owner))
+        || upgrade_blocked.is_some_and(|ub| ub > time);
+    if blocked {
+        return;
+    }
+    if let Some(res) = reservation.as_mut() {
+        res.end_time =
+            res.end_time.saturating_sub(INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE);
+    }
+    if ctrl_owner.is_some() {
+        if let Some(dt) = downgrade_time.as_mut() {
+            *dt = dt.saturating_sub(INVADER_CORE_CONTROLLER_POWER * CONTROLLER_CLAIM_DOWNGRADE);
+        }
+        *upgrade_blocked = Some(time + CONTROLLER_ATTACK_BLOCKED_UPGRADE);
+    }
+    room.events.push(RoomEvent { object_id: core_id, kind: EventKind::AttackController });
 }
 
 fn tick_portals(room: &mut RoomState, time: u32) {

@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use overtick_engine::{Bot, IntentSink, RoomState, SimRunner, World, WorldSnapshot};
 use overtick_pathfinder::{Goal, RoomDecision, SearchOpts, WorldPos};
 use overtick_types::{
-    BodyPartType, CreepAction, ErrorCode, Intent, ObjId, Pos, ResourceType, RoomName, Source,
-    SpawnAction, Store, Structure, StructureData, Terrain, UserId,
+    BodyPartType, Creep, CreepAction, Effect, EffectId, ErrorCode, Intent, ObjId, Pos,
+    ResourceType, RoomName, Source, SpawnAction, Store, Structure, StructureData, Terrain, UserId,
     constants::{
-        OBSERVER_HITS, SPAWN_ENERGY_CAPACITY, SPAWN_HITS, TERMINAL_CAPACITY, TERMINAL_COOLDOWN,
-        TERMINAL_HITS, terminal_energy_cost,
+        INVADER_CORE_HITS, OBSERVER_HITS, SPAWN_ENERGY_CAPACITY, SPAWN_HITS, TERMINAL_CAPACITY,
+        TERMINAL_COOLDOWN, TERMINAL_HITS, TOWER_CAPACITY, TOWER_HITS, terminal_energy_cost,
     },
 };
 use smallvec::SmallVec;
@@ -272,4 +272,127 @@ fn native_bot_full_colony_loop_is_deterministic_and_levels_rcl2() {
     };
     assert!(level >= 2, "expected colony bot to reach RCL 2, got RCL {level}");
     assert!(sim_a.world().users[&U1].gcl >= 200);
+}
+
+#[test]
+fn invader_core_reserve_tower_defense_destroy_and_collapse() {
+    let rname: RoomName = "E4N4".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(U1, "alice");
+
+    let mut room = RoomState::empty(rname, Terrain::plain());
+    let ctrl_id = ObjId::from_u64(1);
+    room.structures.push(Structure {
+        id: ctrl_id,
+        pos: Pos::new(20, 20).unwrap(),
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 0,
+            progress: 0,
+            downgrade_time: None,
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            reservation: None,
+            upgrade_blocked: None,
+            sign: None,
+        },
+    });
+    let core_id = ObjId::from_u64(2);
+    room.structures.push(Structure {
+        id: core_id,
+        pos: Pos::new(25, 25).unwrap(),
+        owner: Some(UserId::INVADER),
+        hits: 30,
+        hits_max: INVADER_CORE_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::InvaderCore { level: 1, deploy_time: None },
+    });
+    room.effects.insert(
+        core_id,
+        SmallVec::from_slice(&[Effect { id: EffectId::COLLAPSE_TIMER, level: 1, end_time: 5000 }]),
+    );
+    let tower_id = ObjId::from_u64(3);
+    let mut tower_store = Store::with_resource_capacity(ResourceType::Energy, TOWER_CAPACITY);
+    tower_store.add(ResourceType::Energy, 500);
+    room.structures.push(Structure {
+        id: tower_id,
+        pos: Pos::new(24, 25).unwrap(),
+        owner: Some(UserId::INVADER),
+        hits: TOWER_HITS,
+        hits_max: TOWER_HITS,
+        store: tower_store,
+        off: false,
+        data: StructureData::Tower,
+    });
+    let raider_id = ObjId::from_u64(4);
+    room.creeps.push(Creep::new(
+        raider_id,
+        "raider",
+        U1,
+        Pos::new(26, 25).unwrap(),
+        &[BodyPartType::Tough; 10],
+    ));
+    world.insert_room(room);
+
+    // Tick 100: InvaderCore reserves controller (+2 ticks) and stronghold tower shoots raider!
+    world.step(&BTreeMap::new());
+    let r = &world.rooms[&rname];
+    assert!(r.creep(raider_id).unwrap().hits < 1000, "stronghold tower should fire on raider");
+    match &r.controller().unwrap().data {
+        StructureData::Controller { reservation: Some(res), .. } => {
+            assert_eq!(res.user, UserId::INVADER);
+            assert!(res.end_time > 100);
+        }
+        other => panic!("expected invader reservation, got {other:?}"),
+    }
+
+    // Tick 101: melee attacker kills core -> controller reset & Ruin decay extended to 5000!
+    let killer_id = ObjId::from_u64(5);
+    world.rooms.get_mut(&rname).unwrap().creeps.push(Creep::new(
+        killer_id,
+        "killer",
+        U1,
+        Pos::new(25, 24).unwrap(),
+        &[BodyPartType::Attack],
+    ));
+    let mut intents = BTreeMap::new();
+    intents.insert(
+        rname,
+        vec![(U1, Intent::Creep { actor: killer_id, action: CreepAction::Attack(core_id) })],
+    );
+    world.step(&intents);
+    let r = &world.rooms[&rname];
+    assert!(r.structure(core_id).is_none());
+    assert_eq!(r.ruins.len(), 1);
+    assert_eq!(r.ruins[0].decay_time, 5000);
+    assert!(matches!(
+        r.controller().unwrap().data,
+        StructureData::Controller { level: 0, reservation: None, .. }
+    ));
+
+    // Collapse timer expiry clears InvaderCore cleanly without player intervention
+    let core2_id = ObjId::from_u64(6);
+    let rm = world.rooms.get_mut(&rname).unwrap();
+    rm.structures.push(Structure {
+        id: core2_id,
+        pos: Pos::new(25, 25).unwrap(),
+        owner: Some(UserId::INVADER),
+        hits: INVADER_CORE_HITS,
+        hits_max: INVADER_CORE_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::InvaderCore { level: 1, deploy_time: None },
+    });
+    rm.effects.insert(
+        core2_id,
+        SmallVec::from_slice(&[Effect { id: EffectId::COLLAPSE_TIMER, level: 1, end_time: 102 }]),
+    );
+    world.step(&BTreeMap::new());
+    assert!(world.rooms[&rname].structure(core2_id).is_none());
 }
