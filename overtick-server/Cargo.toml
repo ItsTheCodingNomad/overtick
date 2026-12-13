@@ -7,10 +7,12 @@ publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 compio.workspace = true
 cyper-axum.workspace = true
 futures-channel.workspace = true
 futures-util.workspace = true
+miniz_oxide.workspace = true
 overtick-engine.workspace = true
 overtick-runtime-v8.workspace = true
 overtick-runtime-wasm.workspace = true

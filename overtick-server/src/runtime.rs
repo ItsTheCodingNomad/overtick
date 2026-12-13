@@ -26,7 +26,7 @@ use thiserror::Error;
 use crate::{
     diff::{RoomDiffTracker, collect_room_users, serialize_room_map2, serialize_room_objects},
     hub::{ClientTx, SubscriptionHub},
-    persistence::{PersistedUserSegments, StorageError, WorldStore},
+    persistence::{PersistedUserSegments, StorageError, UserCodeBranches, WorldStore},
 };
 
 #[derive(Debug, Error)]
@@ -47,6 +47,12 @@ pub enum ServerError {
     },
     #[error("JS modules bundle must contain a `main` module")]
     MissingMainModule,
+    #[error("invalid branch name")]
+    InvalidBranchName,
+    #[error("branch not found")]
+    BranchNotFound,
+    #[error("cannot delete active branch")]
+    CannotDeleteActiveBranch,
     #[error("username must be 1..=32 characters")]
     InvalidUsername,
     #[error("memory exceeds 2 MB limit")]
@@ -145,7 +151,7 @@ struct ServerInner {
     wasm_engine: WasmEngine,
     world: RwLock<World>,
     bots: Mutex<BTreeMap<UserId, SeatedBot>>,
-    user_js_modules: RwLock<BTreeMap<UserId, BTreeMap<String, JsModule>>>,
+    user_branches: RwLock<BTreeMap<UserId, UserCodeBranches>>,
     user_memories: RwLock<BTreeMap<UserId, Vec<u8>>>,
     user_segments: RwLock<BTreeMap<UserId, BTreeMap<u8, String>>>,
     user_public_segments: RwLock<BTreeMap<UserId, BTreeSet<u8>>>,
@@ -171,7 +177,7 @@ impl ServerState {
         let mut world = initial_world;
         let mut tokens = BTreeMap::new();
         let mut bots = BTreeMap::new();
-        let mut user_js_modules = BTreeMap::new();
+        let mut user_branches = BTreeMap::new();
         let mut user_memories = BTreeMap::new();
         let mut user_segments = BTreeMap::new();
         let mut user_public_segments = BTreeMap::new();
@@ -195,7 +201,7 @@ impl ServerState {
                 &mut user_public_segments,
                 &mut user_foreign_requests,
             )?;
-            reload_persisted_bots(db, &wasm_engine, &config, &mut bots, &mut user_js_modules)?;
+            reload_persisted_bots(db, &wasm_engine, &config, &mut bots, &mut user_branches)?;
         }
 
         Ok(Self {
@@ -204,7 +210,7 @@ impl ServerState {
                 wasm_engine,
                 world: RwLock::new(world),
                 bots: Mutex::new(bots),
-                user_js_modules: RwLock::new(user_js_modules),
+                user_branches: RwLock::new(user_branches),
                 user_memories: RwLock::new(user_memories),
                 user_segments: RwLock::new(user_segments),
                 user_public_segments: RwLock::new(user_public_segments),
@@ -290,20 +296,168 @@ impl ServerState {
         user: UserId,
         modules: &BTreeMap<String, JsModule>,
     ) -> Result<(), ServerError> {
+        let active = self.active_branch_name(user);
+        self.upload_user_js_branch(user, &active, modules)
+    }
+
+    pub fn upload_user_js_branch(
+        &self,
+        user: UserId,
+        branch: &str,
+        modules: &BTreeMap<String, JsModule>,
+    ) -> Result<(), ServerError> {
+        let bname = validate_branch_name(branch)?;
         if !matches!(modules.get("main"), Some(JsModule::Text(_))) {
             return Err(ServerError::MissingMainModule);
         }
-        let inst = V8BotWorker::spawn_bundle(modules.clone(), self.inner.config.v8_sandbox)?;
-        if let Ok(mut bots) = self.inner.bots.lock() {
-            bots.insert(user, SeatedBot::V8(inst));
-        }
-        if let Ok(mut mods) = self.inner.user_js_modules.write() {
-            mods.insert(user, modules.clone());
+        let (is_active, snapshot) = {
+            let mut map =
+                self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
+            let entry = map.entry(user).or_insert_with(|| UserCodeBranches {
+                active_branch: bname.to_owned(),
+                branches: BTreeMap::new(),
+            });
+            if entry.active_branch.is_empty() {
+                entry.active_branch = bname.to_owned();
+            }
+            entry.branches.insert(bname.to_owned(), modules.clone());
+            (entry.active_branch == bname, entry.clone())
+        };
+        if is_active {
+            let inst = V8BotWorker::spawn_bundle(modules.clone(), self.inner.config.v8_sandbox)?;
+            if let Ok(mut bots) = self.inner.bots.lock() {
+                bots.insert(user, SeatedBot::V8(inst));
+            }
         }
         if let Some(ref db_lock) = self.inner.store
             && let Ok(db) = db_lock.lock()
         {
-            db.save_user_js(user, modules)?;
+            db.save_user_branches(user, &snapshot)?;
+            if is_active {
+                db.save_user_js(user, modules)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn active_branch_name(&self, user: UserId) -> String {
+        self.inner
+            .user_branches
+            .read()
+            .ok()
+            .and_then(|m| m.get(&user).map(|b| b.active_branch.clone()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_owned())
+    }
+
+    #[must_use]
+    pub fn user_branches_info(&self, user: UserId) -> (String, Vec<String>) {
+        let Ok(map) = self.inner.user_branches.read() else {
+            return ("default".to_owned(), vec!["default".to_owned()]);
+        };
+        match map.get(&user) {
+            Some(entry) if !entry.branches.is_empty() => {
+                (entry.active_branch.clone(), entry.branches.keys().cloned().collect())
+            }
+            _ => ("default".to_owned(), vec!["default".to_owned()]),
+        }
+    }
+
+    #[must_use]
+    pub fn user_js_branch_modules(
+        &self,
+        user: UserId,
+        branch: Option<&str>,
+    ) -> (String, BTreeMap<String, JsModule>) {
+        let Ok(map) = self.inner.user_branches.read() else {
+            return ("default".to_owned(), BTreeMap::new());
+        };
+        let Some(entry) = map.get(&user) else {
+            return (branch.unwrap_or("default").to_owned(), BTreeMap::new());
+        };
+        let target = branch.unwrap_or(&entry.active_branch);
+        let mods = entry.branches.get(target).cloned().unwrap_or_default();
+        (target.to_owned(), mods)
+    }
+
+    pub fn clone_user_branch(
+        &self,
+        user: UserId,
+        src_branch: Option<&str>,
+        new_name: &str,
+        default_modules: Option<BTreeMap<String, JsModule>>,
+    ) -> Result<(), ServerError> {
+        let dst = validate_branch_name(new_name)?.to_owned();
+        let snapshot = {
+            let mut map =
+                self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
+            let entry = map.entry(user).or_insert_with(|| UserCodeBranches {
+                active_branch: "default".to_owned(),
+                branches: BTreeMap::new(),
+            });
+            let mods = if let Some(src) = src_branch {
+                entry.branches.get(src).cloned().ok_or(ServerError::BranchNotFound)?
+            } else {
+                default_modules.unwrap_or_else(|| {
+                    let mut m = BTreeMap::new();
+                    m.insert(
+                        "main".to_owned(),
+                        JsModule::Text("module.exports.loop = function() {};".to_owned()),
+                    );
+                    m
+                })
+            };
+            entry.branches.insert(dst, mods);
+            entry.clone()
+        };
+        if let Some(ref db_lock) = self.inner.store
+            && let Ok(db) = db_lock.lock()
+        {
+            db.save_user_branches(user, &snapshot)?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_user_branch(&self, user: UserId, branch: &str) -> Result<(), ServerError> {
+        let snapshot = {
+            let mut map =
+                self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
+            let entry = map.get_mut(&user).ok_or(ServerError::BranchNotFound)?;
+            if entry.active_branch == branch {
+                return Err(ServerError::CannotDeleteActiveBranch);
+            }
+            if entry.branches.remove(branch).is_none() {
+                return Err(ServerError::BranchNotFound);
+            }
+            entry.clone()
+        };
+        if let Some(ref db_lock) = self.inner.store
+            && let Ok(db) = db_lock.lock()
+        {
+            db.save_user_branches(user, &snapshot)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_active_branch(&self, user: UserId, branch: &str) -> Result<(), ServerError> {
+        let (modules, snapshot) = {
+            let mut map =
+                self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
+            let entry = map.get_mut(&user).ok_or(ServerError::BranchNotFound)?;
+            let mods = entry.branches.get(branch).cloned().ok_or(ServerError::BranchNotFound)?;
+            entry.active_branch = branch.to_owned();
+            (mods, entry.clone())
+        };
+        let inst = V8BotWorker::spawn_bundle(modules.clone(), self.inner.config.v8_sandbox)?;
+        if let Ok(mut bots) = self.inner.bots.lock() {
+            bots.insert(user, SeatedBot::V8(inst));
+        }
+        if let Some(ref db_lock) = self.inner.store
+            && let Ok(db) = db_lock.lock()
+        {
+            db.save_user_branches(user, &snapshot)?;
+            db.save_user_js(user, &modules)?;
         }
         Ok(())
     }
@@ -509,12 +663,7 @@ impl ServerState {
 
     #[must_use]
     pub fn user_js_modules(&self, user: UserId) -> BTreeMap<String, JsModule> {
-        self.inner
-            .user_js_modules
-            .read()
-            .ok()
-            .and_then(|m| m.get(&user).cloned())
-            .unwrap_or_default()
+        self.user_js_branch_modules(user, None).1
     }
 
     pub fn respawn_user(&self, user: UserId) -> Result<(), ServerError> {
@@ -998,12 +1147,20 @@ fn load_persisted_segments(
     Ok(())
 }
 
+fn validate_branch_name(name: &str) -> Result<&str, ServerError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(ServerError::InvalidBranchName);
+    }
+    Ok(trimmed)
+}
+
 fn reload_persisted_bots(
     db: &WorldStore,
     wasm_engine: &WasmEngine,
     config: &ServerConfig,
     bots: &mut BTreeMap<UserId, SeatedBot>,
-    js_modules: &mut BTreeMap<UserId, BTreeMap<String, JsModule>>,
+    user_branches: &mut BTreeMap<UserId, UserCodeBranches>,
 ) -> Result<(), ServerError> {
     for (uid, wasm) in db.list_user_wasms()? {
         if let Ok(module) = wasm_engine.compile(&wasm)
@@ -1012,8 +1169,22 @@ fn reload_persisted_bots(
             bots.insert(uid, SeatedBot::Wasm(Box::new(inst)));
         }
     }
+    for (uid, branch_state) in db.list_user_branches()? {
+        if let Some(active_mods) = branch_state.branches.get(&branch_state.active_branch)
+            && let Ok(inst) = V8BotWorker::spawn_bundle(active_mods.clone(), config.v8_sandbox)
+        {
+            bots.insert(uid, SeatedBot::V8(inst));
+        }
+        user_branches.insert(uid, branch_state);
+    }
     for (uid, modules) in db.list_user_js()? {
-        js_modules.insert(uid, modules.clone());
+        if user_branches.contains_key(&uid) {
+            continue;
+        }
+        let mut branches = BTreeMap::new();
+        branches.insert("default".to_owned(), modules.clone());
+        user_branches
+            .insert(uid, UserCodeBranches { active_branch: "default".to_owned(), branches });
         if let Ok(inst) = V8BotWorker::spawn_bundle(modules, config.v8_sandbox) {
             bots.insert(uid, SeatedBot::V8(inst));
         }

@@ -19,6 +19,7 @@ const ROOMS_TABLE: TableDefinition<'_, i32, &[u8]> = TableDefinition::new("world
 const WASM_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_wasm");
 const JS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_js");
 const JS_BIN_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_js_bin");
+const BRANCHES_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_branches");
 const MEMORY_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_memory");
 const SEGMENTS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_segments");
 const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_tokens");
@@ -26,6 +27,24 @@ const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_t
 const META_KEY: &str = "latest";
 
 pub type JsModuleBundle = BTreeMap<String, JsModule>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum StoredModule {
+    Text(String),
+    Binary(String),
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct StoredUserBranches {
+    active_branch: String,
+    branches: BTreeMap<String, BTreeMap<String, StoredModule>>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct UserCodeBranches {
+    pub active_branch: String,
+    pub branches: BTreeMap<String, JsModuleBundle>,
+}
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct PersistedUserSegments {
@@ -101,6 +120,7 @@ impl WorldStore {
             let _ = tx.open_table(WASM_TABLE)?;
             let _ = tx.open_table(JS_TABLE)?;
             let _ = tx.open_table(JS_BIN_TABLE)?;
+            let _ = tx.open_table(BRANCHES_TABLE)?;
             let _ = tx.open_table(MEMORY_TABLE)?;
             let _ = tx.open_table(SEGMENTS_TABLE)?;
             let _ = tx.open_table(TOKEN_TABLE)?;
@@ -301,6 +321,62 @@ impl WorldStore {
             out.push((uid, bundle));
         }
         Ok(out)
+    }
+
+    pub fn save_user_branches(
+        &self,
+        user: UserId,
+        data: &UserCodeBranches,
+    ) -> Result<(), StorageError> {
+        let stored = StoredUserBranches {
+            active_branch: data.active_branch.clone(),
+            branches: data
+                .branches
+                .iter()
+                .map(|(bname, mods)| {
+                    let converted = mods
+                        .iter()
+                        .map(|(k, m)| {
+                            let sm = match m {
+                                JsModule::Text(s) => StoredModule::Text(s.clone()),
+                                JsModule::Binary { binary } => StoredModule::Binary(binary.clone()),
+                            };
+                            (k.clone(), sm)
+                        })
+                        .collect();
+                    (bname.clone(), converted)
+                })
+                .collect(),
+        };
+        let bytes = postcard::to_allocvec(&stored)?;
+        self.put_entry(BRANCHES_TABLE, user.0, bytes.as_slice())
+    }
+
+    pub fn list_user_branches(&self) -> Result<Vec<(UserId, UserCodeBranches)>, StorageError> {
+        let rows: Vec<(UserId, StoredUserBranches)> = self.scan_decoded(BRANCHES_TABLE)?;
+        Ok(rows
+            .into_iter()
+            .map(|(uid, s)| {
+                let branches = s
+                    .branches
+                    .into_iter()
+                    .map(|(bname, mods)| {
+                        let converted = mods
+                            .into_iter()
+                            .map(|(k, m)| {
+                                let jm = match m {
+                                    StoredModule::Text(t) => JsModule::Text(t),
+                                    StoredModule::Binary(b) => JsModule::Binary { binary: b },
+                                };
+                                (k, jm)
+                            })
+                            .collect();
+                        (bname, converted)
+                    })
+                    .collect();
+                (uid, UserCodeBranches { active_branch: s.active_branch, branches })
+            })
+            .collect())
     }
 
     pub fn save_user_memory(&self, user: UserId, bytes: &[u8]) -> Result<(), StorageError> {

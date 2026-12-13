@@ -15,7 +15,11 @@ use overtick_types::{Pos, RoomName, RoomStatusKind, StructureData, StructureType
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 
-use crate::{diff::format_user_id, runtime::ServerState};
+use crate::{
+    diff::format_user_id,
+    gzip::{decode_gz_base64, encode_gz_base64},
+    runtime::ServerState,
+};
 
 struct Json<T>(T);
 
@@ -69,6 +73,9 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/user/world-start-room", get(api_world_start_room))
         .route("/api/user/respawn", post(api_user_respawn))
         .route("/api/user/branches", get(api_user_branches))
+        .route("/api/user/clone-branch", post(api_clone_branch))
+        .route("/api/user/delete-branch", post(api_delete_branch))
+        .route("/api/user/set-active-branch", post(api_set_active_branch))
         .route("/api/user/memory", get(api_get_memory).post(api_set_memory))
         .route("/api/user/memory-segment", get(api_get_memory_segment).post(api_set_memory_segment))
         .route("/api/user/code", get(api_get_user_code).post(api_user_code))
@@ -223,33 +230,96 @@ async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> im
 
 #[derive(Deserialize)]
 struct JsCodeUpload {
+    branch: Option<String>,
     modules: std::collections::BTreeMap<String, overtick_runtime_v8::JsModule>,
+}
+
+#[derive(Deserialize)]
+struct CodeQuery {
+    branch: Option<String>,
 }
 
 async fn api_get_user_code(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    Query(q): Query<CodeQuery>,
 ) -> impl IntoResponse {
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    (
-        StatusCode::OK,
-        Json(json!({ "ok": 1, "branch": "default", "modules": state.user_js_modules(uid) })),
-    )
+    let (branch, modules) = state.user_js_branch_modules(uid, q.branch.as_deref());
+    (StatusCode::OK, Json(json!({ "ok": 1, "branch": branch, "modules": modules })))
 }
 
 async fn api_user_branches(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if extract_auth_user(&state, &headers).is_none() {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    let (active, names) = state.user_branches_info(uid);
+    let list: Vec<Value> = names
+        .into_iter()
+        .map(|b| json!({ "branch": b, "activeWorld": b == active, "activeSim": false }))
+        .collect();
+    (StatusCode::OK, Json(json!({ "ok": 1, "list": list })))
+}
+
+#[derive(Deserialize)]
+struct CloneBranchRequest {
+    branch: Option<String>,
+    #[serde(rename = "newName")]
+    new_name: String,
+    #[serde(rename = "defaultModules")]
+    default_modules: Option<std::collections::BTreeMap<String, overtick_runtime_v8::JsModule>>,
+}
+
+async fn api_clone_branch(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<CloneBranchRequest>,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    match state.clone_user_branch(uid, req.branch.as_deref(), &req.new_name, req.default_modules) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
     }
-    (
-        StatusCode::OK,
-        Json(json!({ "ok": 1, "list": [{ "branch": "default", "activeWorld": true }] })),
-    )
+}
+
+#[derive(Deserialize)]
+struct BranchNameRequest {
+    branch: String,
+}
+
+async fn api_delete_branch(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<BranchNameRequest>,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    match state.delete_user_branch(uid, &req.branch) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_set_active_branch(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<BranchNameRequest>,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    match state.set_active_branch(uid, &req.branch) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
 }
 
 async fn api_user_respawn(
@@ -279,8 +349,11 @@ async fn api_user_code(
         let mut raw = body.to_vec();
         simd_json::from_slice::<JsCodeUpload>(&mut raw)
             .map_err(|e| format!("expected raw .wasm or JSON {{ modules }}: {e}"))
-            .and_then(|req| {
-                state.upload_user_js_bundle(uid, &req.modules).map_err(|e| e.to_string())
+            .and_then(|req| match req.branch.as_deref() {
+                Some(b) => {
+                    state.upload_user_js_branch(uid, b, &req.modules).map_err(|e| e.to_string())
+                }
+                None => state.upload_user_js_bundle(uid, &req.modules).map_err(|e| e.to_string()),
             })
     };
     match result {
@@ -512,6 +585,7 @@ async fn api_world_start_room(
 #[derive(Deserialize)]
 struct MemoryQuery {
     path: Option<String>,
+    raw: Option<String>,
 }
 
 async fn api_get_memory(
@@ -523,16 +597,21 @@ async fn api_get_memory(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
     let raw = state.raw_memory(uid);
-    if let Some(path) = q.path.as_deref().filter(|p| !p.is_empty()) {
+    let payload: Vec<u8> = if let Some(path) = q.path.as_deref().filter(|p| !p.is_empty()) {
         let mut buf = raw;
-        let sub = simd_json::to_owned_value(&mut buf)
+        simd_json::to_owned_value(&mut buf)
             .ok()
             .and_then(|v| get_json_path(&v, path).cloned())
-            .map_or_default(|v| v.encode());
-        return (StatusCode::OK, Json(json!({ "ok": 1, "data": sub })));
-    }
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    (StatusCode::OK, Json(json!({ "ok": 1, "data": text })))
+            .map_or_default(|v| v.encode().into_bytes())
+    } else {
+        raw
+    };
+    let data = if q.raw.as_deref() == Some("1") {
+        String::from_utf8_lossy(&payload).into_owned()
+    } else {
+        encode_gz_base64(&payload)
+    };
+    (StatusCode::OK, Json(json!({ "ok": 1, "data": data })))
 }
 
 #[derive(Deserialize)]
@@ -549,21 +628,30 @@ async fn api_set_memory(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let encoded = if let Some(path) = req.path.as_deref().filter(|p| !p.is_empty()) {
+    let bytes = if let Some(path) = req.path.as_deref().filter(|p| !p.is_empty()) {
         let mut buf = state.raw_memory(uid);
         let mut root = simd_json::to_owned_value(&mut buf).unwrap_or_else(|_| Value::object());
         if !root.is_object() {
             root = Value::object();
         }
         set_json_path(&mut root, path, req.value);
-        root.encode()
+        root.encode().into_bytes()
     } else {
         match req.value {
-            Value::String(s) => s,
-            other => other.encode(),
+            Value::String(s) if s.starts_with("gz:") => match decode_gz_base64(&s) {
+                Some(raw) => raw,
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "invalid gz payload" })),
+                    );
+                }
+            },
+            Value::String(s) => s.into_bytes(),
+            other => other.encode().into_bytes(),
         }
     };
-    match state.set_raw_memory(uid, encoded.into_bytes()) {
+    match state.set_raw_memory(uid, bytes) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
     }
@@ -768,8 +856,19 @@ async fn ws_sockjs(ws: WebSocketUpgrade, State(state): State<ServerState>) -> im
     ws.on_upgrade(move |socket| handle_socket(socket, state, true))
 }
 
-fn format_outbound(msg: &str, sockjs: bool) -> String {
-    if sockjs { format!("a[{}]", json!(msg).encode()) } else { msg.to_owned() }
+fn format_outbound(msg: &str, sockjs: bool, gzip: bool) -> String {
+    let payload = if gzip && msg.starts_with('[') {
+        std::borrow::Cow::Owned(encode_gz_base64(msg.as_bytes()))
+    } else {
+        std::borrow::Cow::Borrowed(msg)
+    };
+    if sockjs { format!("a[{}]", json!(payload.as_ref()).encode()) } else { payload.into_owned() }
+}
+
+#[derive(Default)]
+struct WsConnState {
+    authed_user: Option<UserId>,
+    gzip_enabled: bool,
 }
 
 fn parse_inbound_commands(raw: &str, sockjs: bool) -> Vec<String> {
@@ -792,7 +891,7 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
     }
     let client_id = state.alloc_client_id();
     let (tx, mut rx) = mpsc::unbounded::<String>();
-    let mut authed_user: Option<UserId> = None;
+    let mut conn = WsConnState::default();
 
     enum WsEvent {
         Outbound(Option<String>),
@@ -809,13 +908,14 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
         };
         let keep_open = match event {
             WsEvent::Outbound(Some(outbound)) => {
-                socket.send(Message::Text(format_outbound(&outbound, sockjs).into())).await.is_ok()
+                let framed = format_outbound(&outbound, sockjs, conn.gzip_enabled);
+                socket.send(Message::Text(framed.into())).await.is_ok()
             }
             WsEvent::Outbound(None)
             | WsEvent::Inbound(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => false,
             WsEvent::Inbound(Some(Ok(Message::Text(text)))) => {
                 for cmd in parse_inbound_commands(&text, sockjs) {
-                    handle_ws_command(&state, client_id, &mut authed_user, &tx, &cmd);
+                    handle_ws_command(&state, client_id, &mut conn, &tx, &cmd);
                 }
                 true
             }
@@ -833,7 +933,7 @@ async fn send_sockjs_handshake(socket: &mut WebSocket) -> Result<(), axum::Error
     socket.send(Message::Text("o".into())).await?;
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
     for frame in [format!("time {now_ms}"), "protocol 14".to_owned(), "package 4.0.0".to_owned()] {
-        socket.send(Message::Text(format_outbound(&frame, true).into())).await?;
+        socket.send(Message::Text(format_outbound(&frame, true, false).into())).await?;
     }
     Ok(())
 }
@@ -846,17 +946,22 @@ fn parse_channel_room(channel_tail: &str) -> Option<RoomName> {
 fn handle_ws_command(
     state: &ServerState,
     client_id: u64,
-    authed_user: &mut Option<UserId>,
+    conn: &mut WsConnState,
     tx: &mpsc::UnboundedSender<String>,
     cmd: &str,
 ) {
     let trimmed = cmd.trim();
-    if trimmed == "gzip on" || trimmed == "gzip off" {
+    if trimmed == "gzip on" {
+        conn.gzip_enabled = true;
+        return;
+    }
+    if trimmed == "gzip off" {
+        conn.gzip_enabled = false;
         return;
     }
     if let Some(token) = trimmed.strip_prefix("auth ") {
         if let Some(uid) = state.authenticate(token.trim()) {
-            *authed_user = Some(uid);
+            conn.authed_user = Some(uid);
             let _ = tx.unbounded_send(format!("auth ok {token}"));
         } else {
             let _ = tx.unbounded_send("auth failed".to_owned());
@@ -864,11 +969,11 @@ fn handle_ws_command(
         return;
     }
     if let Some(channel) = trimmed.strip_prefix("subscribe ") {
-        handle_subscribe(state, client_id, *authed_user, tx, channel.trim());
+        handle_subscribe(state, client_id, conn.authed_user, tx, channel.trim());
         return;
     }
     if let Some(channel) = trimmed.strip_prefix("unsubscribe ") {
-        handle_unsubscribe(state, client_id, *authed_user, channel.trim());
+        handle_unsubscribe(state, client_id, conn.authed_user, channel.trim());
     }
 }
 

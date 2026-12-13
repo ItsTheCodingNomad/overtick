@@ -27,11 +27,13 @@ overtick-runtime-wasm = { path = "overtick-runtime-wasm" }
 overtick-runtime-v8 = { path = "overtick-runtime-v8" }
 overtick-server = { path = "overtick-server" }
 axum = { version = "0.8", default-features = false, features = ["http1", "matched-path", "original-uri", "query"] }
+base64 = "0.22"
 compio = { version = "0.19", features = ["io", "macros", "net", "runtime", "signal", "time"] }
 cyper-axum = { version = "0.9", features = ["ws"] }
 futures-channel = "0.3"
 futures-util = "0.3"
 mimalloc = "0.1"
+miniz_oxide = "0.8"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 rayon = "1"
 redb = "5"

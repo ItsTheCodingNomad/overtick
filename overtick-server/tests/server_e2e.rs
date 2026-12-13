@@ -504,7 +504,10 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(mem["data"].as_str().unwrap().contains("\"phase\":1"));
+    let gz_data = mem["data"].as_str().unwrap();
+    assert!(gz_data.starts_with("gz:"));
+    let decoded = overtick_server::gzip::decode_gz_base64(gz_data).unwrap();
+    assert!(String::from_utf8(decoded).unwrap().contains("\"phase\":1"));
 
     // 5. Upload JS bot creating a Flag via GlobalIntent -> verify step_once executes global intents!
     let js_src = format!(
@@ -742,7 +745,36 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(sub["data"], "99");
+    assert_eq!(
+        overtick_server::gzip::decode_gz_base64(sub["data"].as_str().unwrap()).unwrap(),
+        b"99"
+    );
+
+    // 4b. POST gz:-compressed memory payload and read back with ?raw=1
+    let gz_in = overtick_server::gzip::encode_gz_base64(br#"{"fromGz":true}"#);
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/memory")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "value": gz_in }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, raw_mem) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/memory?raw=1")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(raw_mem["data"], r#"{"fromGz":true}"#);
 
     // 5. Shard-prefixed room subscription echoes exact channel name, streams RoomVisuals, and publishes user/cpu
     let cid = state.alloc_client_id();
@@ -846,6 +878,90 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     state.step_once();
     assert!(state.recent_logs(uid).iter().any(|l| l == "bin=42"));
 
+    // 6b. Multi-branch lifecycle: clone -> dev, upload v2 on dev, switch active branch, delete default
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/clone-branch")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "branch": "default", "newName": "dev" }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/code")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "branch": "dev",
+                    "modules": {
+                        "main": "const inst = new WebAssembly.Instance(new WebAssembly.Module(require('adder'))); module.exports.loop = function() { console.log('dev-bin=' + inst.exports.add(20, 22)); };",
+                        "adder": { "binary": "AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=" }
+                    }
+                })
+                .encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/set-active-branch")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "branch": "dev" }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st_del_active, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/delete-branch")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "branch": "dev" }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_del_active, StatusCode::BAD_REQUEST);
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/delete-branch")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "branch": "default" }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, br_list) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/branches")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(br_list["list"].as_array().unwrap().len(), 1);
+    assert_eq!(br_list["list"][0]["branch"], "dev");
+    assert_eq!(br_list["list"][0]["activeWorld"], true);
+
     let mut w = state.world_clone();
     w.season12_scores.insert(uid, 777);
     state.sync_world_snapshot(w);
@@ -871,7 +987,7 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     recovered.upload_user_js(reader, &r_mods).unwrap();
     recovered.step_once();
     recovered.step_once();
-    assert!(recovered.recent_logs(uid).iter().any(|l| l == "bin=42"));
+    assert!(recovered.recent_logs(uid).iter().any(|l| l == "dev-bin=42"));
     assert!(recovered.recent_logs(reader).iter().any(|l| l == "got:persisted-seg"));
 
     let _ = std::fs::remove_file(&tmp_db);

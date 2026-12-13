@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod diff;
+pub mod gzip;
 pub mod http;
 pub mod hub;
 pub mod persistence;

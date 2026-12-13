@@ -1704,10 +1704,12 @@ name = "overtick-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
  "compio",
  "cyper-axum",
  "futures-channel",
  "futures-util",
+ "miniz_oxide",
  "overtick-engine",
  "overtick-runtime-v8",
  "overtick-runtime-wasm",
