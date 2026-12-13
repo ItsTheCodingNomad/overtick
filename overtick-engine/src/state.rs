@@ -143,7 +143,7 @@ impl World {
         self.rooms.values().filter_map(|r| r.safe_mode_owner(self.time)).collect()
     }
 
-    pub(crate) fn alloc_global_id(&mut self, time: u32) -> ObjId {
+    pub fn alloc_global_id(&mut self, time: u32) -> ObjId {
         let seq = self.next_global_seq.max(1);
         self.next_global_seq = seq.wrapping_add(1);
         ObjId::from_u128((0x4D4B_u128 << 80) | (u128::from(time) << 32) | u128::from(seq))

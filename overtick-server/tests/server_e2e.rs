@@ -354,3 +354,144 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
 
     let _ = std::fs::remove_file(&tmp_db);
 }
+
+#[tokio::test]
+async fn sector_place_spawn_map_stats_memory_and_global_intents() {
+    let world = overtick_engine::generate_sector_world(overtick_engine::SectorConfig {
+        seed: 7,
+        origin_wx: 0,
+        origin_wy: -4,
+        width: 4,
+        height: 4,
+        enable_terminal_nodes: true,
+    });
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let app = build_router(state.clone());
+
+    let (st, auth) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/signin")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "username": "newcomer" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = auth["token"].as_str().unwrap().to_owned();
+    let uid = state.authenticate(&token).unwrap();
+
+    // 1. Fresh user world-status is "empty"; fetch claimable start room
+    let (st, ws) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/world-status")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ws["status"], "empty");
+
+    let (st, start_rm) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/world-start-room")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let room_str = start_rm["room"][0].as_str().unwrap().to_owned();
+
+    // 2. Place initial spawn on the guaranteed plain center corridor (25, 25)
+    let (st, ps) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/place-spawn")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "room": room_str, "name": "Home1", "x": 25, "y": 25 }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ps["ok"], 1);
+
+    // 3. world-status is now "normal" and map-stats + room-overview report owner
+    let (st, ws2) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/world-status")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ws2["status"], "normal");
+
+    let (st, ms) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/map-stats")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "rooms": [room_str] }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ms["rooms"][&room_str]["own"]["level"], 1);
+
+    // 4. Write & read user memory via HTTP
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/memory")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "value": { "phase": 1 } }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, mem) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/memory")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(mem["data"].as_str().unwrap().contains("\"phase\":1"));
+
+    // 5. Upload JS bot creating a Flag via GlobalIntent -> verify step_once executes global intents!
+    let js_src = format!(
+        "module.exports.loop = function() {{ Game.rooms['{room_str}'].createFlag(24, 24, 'Base', COLOR_GREEN); }};"
+    );
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/code")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "modules": { "main": js_src } }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    state.step_once();
+    assert!(state.world_clone().flags.contains_key(&(uid, "Base".into())));
+}

@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use overtick_engine::SimRunner;
+use overtick_engine::{SectorConfig, SimRunner, generate_sector_world};
 use overtick_runtime_wasm::{SandboxConfig, WasmEngine};
 use overtick_sdk::NativeBotAdapter;
 use overtick_server::{ServerConfig, ServerState, WorldStore};
@@ -49,7 +49,7 @@ fn print_usage() {
          USAGE:\n\
          \tovertick sim   [--ticks N] [--rooms N] [--wasm PATH]\n\
          \tovertick bench [--ticks N] [--rooms N]\n\
-         \tovertick serve [--bind ADDR] [--db PATH] [--tick-ms MS] [--rooms N]"
+         \tovertick serve [--bind ADDR] [--db PATH] [--tick-ms MS] [--rooms N] [--sector] [--terminal-nodes]"
     );
 }
 
@@ -138,14 +138,36 @@ struct ServeArgs {
     db_path: Option<PathBuf>,
     tick_ms: u64,
     rooms: usize,
+    sector: bool,
+    terminal_nodes: bool,
 }
 
 fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
     let default_bind = SocketAddr::from(([127, 0, 0, 1], 21025));
-    let mut cfg = ServeArgs { bind: default_bind, db_path: None, tick_ms: 200, rooms: 4 };
+    let mut cfg = ServeArgs {
+        bind: default_bind,
+        db_path: None,
+        tick_ms: 200,
+        rooms: 4,
+        sector: false,
+        terminal_nodes: false,
+    };
     let mut i = 0;
     while i < raw.len() {
         let flag = raw[i].as_str();
+        match flag {
+            "--sector" => {
+                cfg.sector = true;
+                i += 1;
+                continue;
+            }
+            "--terminal-nodes" => {
+                cfg.terminal_nodes = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
         let val = raw.get(i + 1).ok_or_else(|| format!("missing value for `{flag}`"))?;
         match flag {
             "--bind" => cfg.bind = val.parse().map_err(|_| format!("invalid --bind `{val}`"))?,
@@ -181,7 +203,19 @@ fn run_serve_command(raw: &[String]) -> ExitCode {
         },
         None => None,
     };
-    let world = build_colony_world(cfg.rooms, UserId(1));
+    let world = if cfg.sector {
+        generate_sector_world(SectorConfig {
+            enable_terminal_nodes: cfg.terminal_nodes,
+            ..SectorConfig::default()
+        })
+    } else {
+        let mut w = build_colony_world(cfg.rooms, UserId(1));
+        if cfg.terminal_nodes {
+            w.enable_terminal_nodes();
+        }
+        w
+    };
+    let room_count = world.rooms.len();
     let state = match ServerState::new(world, store, ServerConfig::default()) {
         Ok(s) => s,
         Err(e) => {
@@ -190,8 +224,8 @@ fn run_serve_command(raw: &[String]) -> ExitCode {
         }
     };
     println!(
-        "overtick server listening on http://{} (tick={}ms, rooms={})",
-        cfg.bind, cfg.tick_ms, cfg.rooms
+        "overtick server listening on http://{} (tick={}ms, rooms={}, terminal_nodes={})",
+        cfg.bind, cfg.tick_ms, room_count, cfg.terminal_nodes
     );
     let rt = match tokio::runtime::Runtime::new() {
         Ok(r) => r,

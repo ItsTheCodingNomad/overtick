@@ -9,7 +9,14 @@ use std::{
 use overtick_engine::{IntentSink, UnlimitedMeter, World, WorldSnapshot};
 use overtick_runtime_v8::{V8BotWorker, V8SandboxConfig};
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
-use overtick_types::{Intent, RoomName, UserId};
+use overtick_types::{
+    GlobalIntent, Intent, Pos, ResourceType, RoomName, Store, Structure, StructureData,
+    StructureType, TileTerrain, UserId,
+    constants::{
+        CONTROLLER_DOWNGRADE, RAW_MEMORY_MAX_BYTES, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY,
+        SPAWN_HITS,
+    },
+};
 use serde_json::Value;
 
 use crate::{
@@ -68,7 +75,13 @@ impl std::fmt::Debug for ServerState {
 }
 
 type RoomIntentsMap = BTreeMap<RoomName, Vec<(UserId, Intent)>>;
-type BotTickBatch = (RoomIntentsMap, BTreeMap<UserId, Vec<String>>, BTreeMap<UserId, Vec<u8>>);
+type GlobalIntentsVec = Vec<(UserId, GlobalIntent)>;
+struct BotTickBatch {
+    room_intents: RoomIntentsMap,
+    global_intents: GlobalIntentsVec,
+    logs_by_user: BTreeMap<UserId, Vec<String>>,
+    updated_memories: BTreeMap<UserId, Vec<u8>>,
+}
 
 struct ServerInner {
     config: ServerConfig,
@@ -252,6 +265,81 @@ impl ServerState {
         self.inner.user_memories.read().ok().and_then(|m| m.get(&user).cloned()).unwrap_or_default()
     }
 
+    pub fn set_raw_memory(&self, user: UserId, bytes: Vec<u8>) -> Result<(), String> {
+        if bytes.len() > RAW_MEMORY_MAX_BYTES {
+            return Err("memory exceeds 2 MB limit".to_owned());
+        }
+        let mut updates = BTreeMap::new();
+        updates.insert(user, bytes);
+        self.apply_updated_memories(updates);
+        Ok(())
+    }
+
+    pub fn place_spawn(
+        &self,
+        user: UserId,
+        room_name: RoomName,
+        pos: Pos,
+        spawn_name: &str,
+    ) -> Result<(), String> {
+        let trimmed = spawn_name.trim();
+        if trimmed.is_empty() || trimmed.len() > 32 {
+            return Err("spawn name must be 1..=32 characters".to_owned());
+        }
+        if pos.x() == 0 || pos.y() == 0 || pos.x() >= 49 || pos.y() >= 49 {
+            return Err("spawn position must be inside 1..=48".to_owned());
+        }
+        let mut world = self.inner.world.write().map_err(|_| "world lock poisoned".to_owned())?;
+        let has_owned = world.rooms.values().any(|r| {
+            r.structures
+                .iter()
+                .any(|s| s.owner == Some(user) && s.structure_type() == StructureType::Spawn)
+        });
+        if has_owned {
+            return Err("user already has a spawn".to_owned());
+        }
+        let time = world.time;
+        let spawn_id = world.alloc_global_id(time);
+        let room = world.rooms.get_mut(&room_name).ok_or_else(|| "room not found".to_owned())?;
+        if room.terrain.get(pos) == TileTerrain::Wall {
+            return Err("cannot place spawn on wall".to_owned());
+        }
+        let ctrl_idx = room
+            .structures
+            .iter()
+            .position(|s| s.structure_type() == StructureType::Controller && s.owner.is_none())
+            .ok_or_else(|| "room has no claimable controller".to_owned())?;
+        room.structures[ctrl_idx].owner = Some(user);
+        room.structures[ctrl_idx].data = StructureData::Controller {
+            level: 1,
+            progress: 0,
+            downgrade_time: Some(time + CONTROLLER_DOWNGRADE[1]),
+            safe_mode: Some(time + SAFE_MODE_DURATION),
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            reservation: None,
+            upgrade_blocked: None,
+            sign: None,
+        };
+        let mut store = Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+        store.add(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+        room.structures.push(Structure {
+            id: spawn_id,
+            pos,
+            owner: Some(user),
+            hits: SPAWN_HITS,
+            hits_max: SPAWN_HITS,
+            store,
+            off: false,
+            data: StructureData::Spawn { name: trimmed.into(), spawning: None },
+        });
+        world.active_rooms.insert(room_name);
+        if let Ok(mut dirty) = self.inner.dirty_rooms.lock() {
+            dirty.insert(room_name);
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn tracked_diff_rooms(&self) -> usize {
         self.inner.diffs.lock().map_or(0, |d| d.tracked_rooms())
@@ -322,20 +410,20 @@ impl ServerState {
     /// Advances the simulation by one tick, runs all seated bots, pushes diffs ONLY for
     /// observed rooms, and persists periodic snapshots. Returns the new `world.time`.
     pub fn step_once(&self) -> u32 {
-        let (combined, logs_by_user, updated_memories) = self.run_all_bots();
-        self.apply_updated_memories(updated_memories);
+        let batch = self.run_all_bots();
+        self.apply_updated_memories(batch.updated_memories);
         let (new_time, active_snapshot) = {
             let Ok(mut world) = self.inner.world.write() else {
                 return 0;
             };
-            world.step(&combined);
+            world.step_with_global(&batch.room_intents, &batch.global_intents);
             (world.time, world.active_rooms.clone())
         };
         if let Ok(mut dirty) = self.inner.dirty_rooms.lock() {
             dirty.extend(active_snapshot);
         }
 
-        self.publish_logs(logs_by_user);
+        self.publish_logs(batch.logs_by_user);
         self.publish_observed_room_diffs(new_time);
 
         let interval = self.inner.config.snapshot_interval;
@@ -364,31 +452,35 @@ impl ServerState {
     }
 
     fn run_all_bots(&self) -> BotTickBatch {
-        let mut combined: RoomIntentsMap = BTreeMap::new();
-        let mut logs_by_user: BTreeMap<UserId, Vec<String>> = BTreeMap::new();
-        let mut updated_memories: BTreeMap<UserId, Vec<u8>> = BTreeMap::new();
+        let mut batch = BotTickBatch {
+            room_intents: BTreeMap::new(),
+            global_intents: Vec::new(),
+            logs_by_user: BTreeMap::new(),
+            updated_memories: BTreeMap::new(),
+        };
 
         let Ok(world) = self.inner.world.read() else {
-            return (combined, logs_by_user, updated_memories);
+            return batch;
         };
         let Ok(mut bots) = self.inner.bots.lock() else {
-            return (combined, logs_by_user, updated_memories);
+            return batch;
         };
 
         for (&user, seated) in &mut *bots {
             let mem = self.raw_memory(user);
-            let (intents, logs, new_mem) = run_seated_bot(&world, user, &mem, seated);
+            let (intents, globals, logs, new_mem) = run_seated_bot(&world, user, &mem, seated);
             if !logs.is_empty() {
-                logs_by_user.insert(user, logs);
+                batch.logs_by_user.insert(user, logs);
             }
             if let Some(bytes) = new_mem {
-                updated_memories.insert(user, bytes);
+                batch.updated_memories.insert(user, bytes);
             }
             for (room_name, list) in intents {
-                combined.entry(room_name).or_default().extend(list);
+                batch.room_intents.entry(room_name).or_default().extend(list);
             }
+            batch.global_intents.extend(globals);
         }
-        (combined, logs_by_user, updated_memories)
+        batch
     }
 
     fn publish_logs(&self, logs_by_user: BTreeMap<UserId, Vec<String>>) {
@@ -464,23 +556,24 @@ fn run_seated_bot(
     user: UserId,
     raw_memory: &[u8],
     seated: &mut SeatedBot,
-) -> (RoomIntentsMap, Vec<String>, Option<Vec<u8>>) {
+) -> (RoomIntentsMap, GlobalIntentsVec, Vec<String>, Option<Vec<u8>>) {
     let snapshot = WorldSnapshot::for_user_with_memory(world, user, raw_memory);
     match seated {
         SeatedBot::Wasm(inst) => match inst.run_snapshot(&snapshot) {
-            Ok(res) => (res.intents, res.logs, res.updated_raw_memory),
-            Err(_) => (BTreeMap::new(), Vec::new(), None),
+            Ok(res) => (res.intents, res.global_intents, res.logs, res.updated_raw_memory),
+            Err(_) => (BTreeMap::new(), Vec::new(), Vec::new(), None),
         },
         SeatedBot::V8(inst) => match inst.run_snapshot(&snapshot) {
-            Ok(res) => (res.intents, res.logs, res.updated_raw_memory),
-            Err(_) => (BTreeMap::new(), Vec::new(), None),
+            Ok(res) => (res.intents, res.global_intents, res.logs, res.updated_raw_memory),
+            Err(_) => (BTreeMap::new(), Vec::new(), Vec::new(), None),
         },
         SeatedBot::Native(bot) => {
             let mut meter = UnlimitedMeter::default();
             let mut sink = IntentSink::new(&snapshot, &mut meter);
             bot.tick(&snapshot, &mut sink);
             let mem = sink.take_raw_memory();
-            (sink.into_intents(), Vec::new(), mem)
+            let (intents, globals) = sink.into_parts();
+            (intents, globals, Vec::new(), mem)
         }
     }
 }

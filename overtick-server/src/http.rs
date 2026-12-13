@@ -9,7 +9,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use overtick_types::{RoomName, UserId};
+use overtick_types::{Pos, RoomName, StructureData, StructureType, UserId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -24,9 +24,18 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/game/world-size", get(api_world_size))
         .route("/api/game/room-terrain", get(api_room_terrain))
         .route("/api/game/room-objects", get(api_room_objects))
+        .route("/api/game/room-status", get(api_room_status))
+        .route("/api/game/room-overview", get(api_room_overview))
+        .route("/api/game/map-stats", post(api_map_stats))
+        .route("/api/game/place-spawn", post(api_place_spawn))
+        .route("/api/game/market/orders", get(api_market_orders))
+        .route("/api/game/market/my-orders", get(api_market_my_orders))
         .route("/api/register/submit", post(api_auth_submit))
         .route("/api/auth/signin", post(api_auth_submit))
         .route("/api/auth/me", get(api_auth_me))
+        .route("/api/user/world-status", get(api_world_status))
+        .route("/api/user/world-start-room", get(api_world_start_room))
+        .route("/api/user/memory", get(api_get_memory).post(api_set_memory))
         .route("/api/user/code", post(api_user_code))
         .route("/api/user/console", get(api_user_console))
         .route("/socket/info", get(sockjs_info))
@@ -185,6 +194,224 @@ async fn api_user_console(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
     (StatusCode::OK, Json(json!({ "ok": 1, "log": state.recent_logs(uid) })))
+}
+
+async fn api_room_status(
+    State(state): State<ServerState>,
+    Query(q): Query<RoomQuery>,
+) -> impl IntoResponse {
+    let Ok(name) = q.room.parse::<RoomName>() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid room" })));
+    };
+    let exists = state.world_clone().rooms.contains_key(&name);
+    if !exists {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "room not found" })));
+    }
+    (StatusCode::OK, Json(json!({ "ok": 1, "room": { "_id": q.room, "status": "normal" } })))
+}
+
+async fn api_room_overview(
+    State(state): State<ServerState>,
+    Query(q): Query<RoomQuery>,
+) -> impl IntoResponse {
+    let Ok(name) = q.room.parse::<RoomName>() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid room" })));
+    };
+    let world = state.world_clone();
+    let Some(room) = world.rooms.get(&name) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "room not found" })));
+    };
+    let owner = room.controller().and_then(|c| c.owner).and_then(|uid| {
+        world.users.get(&uid).map(|u| json!({ "_id": format_user_id(uid), "username": u.username }))
+    });
+    (StatusCode::OK, Json(json!({ "ok": 1, "owner": owner, "stats": {} })))
+}
+
+#[derive(Deserialize)]
+struct MapStatsRequest {
+    rooms: Vec<String>,
+}
+
+async fn api_map_stats(
+    State(state): State<ServerState>,
+    Json(req): Json<MapStatsRequest>,
+) -> Json<Value> {
+    let world = state.world_clone();
+    let mut rooms_out = serde_json::Map::new();
+    let mut users_out = serde_json::Map::new();
+    for rstr in req.rooms {
+        if let Ok(rname) = rstr.parse::<RoomName>()
+            && let Some(room) = world.rooms.get(&rname)
+        {
+            let mut info = json!({ "status": "normal" });
+            if let Some(ctrl) = room.controller()
+                && let Some(uid) = ctrl.owner
+            {
+                let level = match ctrl.data {
+                    StructureData::Controller { level, .. } => level,
+                    _ => 0,
+                };
+                info["own"] = json!({ "user": format_user_id(uid), "level": level });
+                if let Some(u) = world.users.get(&uid) {
+                    users_out.insert(
+                        format_user_id(uid),
+                        json!({ "_id": format_user_id(uid), "username": u.username }),
+                    );
+                }
+            }
+            rooms_out.insert(rstr, info);
+        }
+    }
+    Json(json!({ "ok": 1, "rooms": rooms_out, "users": users_out }))
+}
+
+#[derive(Deserialize)]
+struct PlaceSpawnRequest {
+    room: String,
+    name: String,
+    x: u8,
+    y: u8,
+}
+
+async fn api_place_spawn(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<PlaceSpawnRequest>,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    let (Ok(room), Some(pos)) = (req.room.parse::<RoomName>(), Pos::new(req.x, req.y)) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid room or position" })));
+    };
+    match state.place_spawn(uid, room, pos, &req.name) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn api_world_status(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    let world = state.world_clone();
+    let has_spawn = world.rooms.values().any(|r| {
+        r.structures
+            .iter()
+            .any(|s| s.owner == Some(uid) && s.structure_type() == StructureType::Spawn)
+    });
+    let status = if has_spawn { "normal" } else { "empty" };
+    (StatusCode::OK, Json(json!({ "ok": 1, "status": status })))
+}
+
+async fn api_world_start_room(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if extract_auth_user(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    }
+    let world = state.world_clone();
+    let room = world
+        .rooms
+        .values()
+        .find(|r| r.controller().is_some_and(|c| c.owner.is_none()))
+        .map(|r| r.name.to_string());
+    match room {
+        Some(name) => (StatusCode::OK, Json(json!({ "ok": 1, "room": [name] }))),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "no claimable room available" }))),
+    }
+}
+
+async fn api_get_memory(State(state): State<ServerState>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    let text = String::from_utf8_lossy(&state.raw_memory(uid)).into_owned();
+    (StatusCode::OK, Json(json!({ "ok": 1, "data": text })))
+}
+
+#[derive(Deserialize)]
+struct SetMemoryRequest {
+    value: Value,
+}
+
+async fn api_set_memory(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<SetMemoryRequest>,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    let encoded = match req.value {
+        Value::String(s) => s,
+        other => other.to_string(),
+    };
+    match state.set_raw_memory(uid, encoded.into_bytes()) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct MarketQuery {
+    #[serde(rename = "resourceType")]
+    resource_type: Option<String>,
+}
+
+fn order_to_json(o: &overtick_types::MarketOrder) -> Value {
+    json!({
+        "_id": o.id.to_string(),
+        "created": o.created,
+        "active": o.active,
+        "type": o.order_type,
+        "resourceType": o.resource_type,
+        "roomName": o.room_name.to_string(),
+        "amount": o.amount,
+        "remainingAmount": o.remaining_amount,
+        "totalAmount": o.total_amount,
+        "price": (o.price_milli as f64) / 1000.0,
+    })
+}
+
+async fn api_market_orders(
+    State(state): State<ServerState>,
+    Query(q): Query<MarketQuery>,
+) -> Json<Value> {
+    let world = state.world_clone();
+    let list: Vec<Value> = world
+        .orders
+        .values()
+        .filter(|o| {
+            o.active
+                && q.resource_type.as_deref().is_none_or(|rt| {
+                    serde_json::to_value(o.resource_type)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .as_deref()
+                        == Some(rt)
+                })
+        })
+        .map(order_to_json)
+        .collect();
+    Json(json!({ "ok": 1, "list": list }))
+}
+
+async fn api_market_my_orders(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    let world = state.world_clone();
+    let list: Vec<Value> =
+        world.orders.values().filter(|o| o.user == Some(uid)).map(order_to_json).collect();
+    (StatusCode::OK, Json(json!({ "ok": 1, "list": list })))
 }
 
 async fn sockjs_info() -> Json<Value> {
