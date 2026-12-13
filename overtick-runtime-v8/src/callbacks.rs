@@ -1,0 +1,248 @@
+use std::{collections::BTreeMap, time::Instant};
+
+use overtick_engine::{IntentValidationCtx, validate_intent};
+use overtick_pathfinder::{Goal, RoomDecision, SearchOpts, WorldPos, search};
+use overtick_types::{
+    ErrorCode, Intent, Pos, RoomName, SpawnAction, Terrain, TickSnapshot, UserId,
+    constants::INTENT_CPU_COST,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::config::V8SandboxConfig;
+
+pub(crate) struct ActiveV8Tick {
+    pub snapshot: TickSnapshot,
+    pub terrains: BTreeMap<RoomName, Terrain>,
+    pub validation_ctx: IntentValidationCtx,
+    pub accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+    pub accepted_count: u32,
+    pub logs: Vec<String>,
+    pub start: Instant,
+}
+
+impl ActiveV8Tick {
+    pub(crate) fn cpu_used(&self) -> f64 {
+        let compute_ms = self.start.elapsed().as_secs_f64() * 1000.0;
+        compute_ms + f64::from(self.accepted_count) * INTENT_CPU_COST
+    }
+}
+
+pub(crate) struct V8HostSlot {
+    pub config: V8SandboxConfig,
+    pub active: Option<ActiveV8Tick>,
+}
+
+pub(crate) fn install_host_callbacks(
+    scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>,
+    global: v8::Local<'_, v8::Object>,
+) {
+    bind_fn(scope, global, "__overtick_submit_intent", cb_submit_intent);
+    bind_fn(scope, global, "__overtick_pathfind", cb_pathfind);
+    bind_fn(scope, global, "__overtick_cpu_used", cb_cpu_used);
+    bind_fn(scope, global, "__overtick_log", cb_log);
+}
+
+fn bind_fn(
+    scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>,
+    global: v8::Local<'_, v8::Object>,
+    name: &str,
+    callback: impl v8::MapFnTo<v8::FunctionCallback>,
+) {
+    let Some(key) = v8::String::new(scope, name) else {
+        return;
+    };
+    if let Some(func) = v8::Function::new(scope, callback) {
+        let _ = global.set(scope, key.into(), func.into());
+    }
+}
+
+fn cb_submit_intent(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let room_str = args.get(0).to_rust_string_lossy(scope);
+    let intent_str = args.get(1).to_rust_string_lossy(scope);
+
+    let code = match (room_str.parse::<RoomName>(), serde_json::from_str::<Intent>(&intent_str)) {
+        (Ok(room_name), Ok(intent)) => submit_validated_intent(scope, room_name, intent),
+        _ => Err(ErrorCode::InvalidArgs),
+    };
+    let ret = match code {
+        Ok(()) => 0,
+        Err(err) => i32::from(err.as_i8()),
+    };
+    rv.set_int32(ret);
+}
+
+fn submit_validated_intent(
+    scope: &mut v8::PinScope<'_, '_>,
+    room_name: RoomName,
+    intent: Intent,
+) -> Result<(), ErrorCode> {
+    let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
+    let limit = slot.config.cpu_limit;
+    let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
+    if active.cpu_used() + INTENT_CPU_COST > limit {
+        return Err(ErrorCode::Busy);
+    }
+    let room = active.snapshot.rooms.get(&room_name).ok_or(ErrorCode::NotFound)?;
+    let user = active.snapshot.user;
+    validate_intent(room, active.snapshot.time, user, &intent, &active.validation_ctx)?;
+    if let Intent::Spawn { action: SpawnAction::SpawnCreep { ref name, .. }, .. } = intent {
+        active.validation_ctx.record_spawn_name(user, name);
+    }
+    active.accepted_count += 1;
+    active.accepted.entry(room_name).or_default().push((user, intent));
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct JsPos {
+    room: RoomName,
+    x: u8,
+    y: u8,
+}
+
+#[derive(Deserialize)]
+struct JsGoal {
+    room: RoomName,
+    x: u8,
+    y: u8,
+    #[serde(default)]
+    range: u32,
+}
+
+#[derive(Deserialize, Default)]
+struct JsSearchOpts {
+    #[serde(rename = "plainCost")]
+    plain_cost: Option<u8>,
+    #[serde(rename = "swampCost")]
+    swamp_cost: Option<u8>,
+    flee: Option<bool>,
+    #[serde(rename = "maxOps")]
+    max_ops: Option<u32>,
+    #[serde(rename = "maxRooms")]
+    max_rooms: Option<usize>,
+    #[serde(rename = "maxCost")]
+    max_cost: Option<u32>,
+    #[serde(rename = "heuristicWeight")]
+    heuristic_weight: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct JsPathReq {
+    origin: JsPos,
+    goals: Vec<JsGoal>,
+    #[serde(default)]
+    opts: JsSearchOpts,
+}
+
+#[derive(Serialize)]
+struct JsPathStep {
+    room: RoomName,
+    x: u8,
+    y: u8,
+}
+
+#[derive(Serialize)]
+struct JsPathResp {
+    path: Vec<JsPathStep>,
+    ops: u32,
+    cost: u32,
+    incomplete: bool,
+}
+
+fn cb_pathfind(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let req_str = args.get(0).to_rust_string_lossy(scope);
+    let resp = run_pathfind_request(scope, &req_str);
+    let json = serde_json::to_string(&resp)
+        .unwrap_or_else(|_| r#"{"path":[],"ops":0,"cost":0,"incomplete":true}"#.to_owned());
+    if let Some(s) = v8::String::new(scope, &json) {
+        rv.set(s.into());
+    }
+}
+
+fn run_pathfind_request(scope: &mut v8::PinScope<'_, '_>, req_str: &str) -> JsPathResp {
+    let empty = JsPathResp { path: Vec::new(), ops: 0, cost: 0, incomplete: true };
+    let Ok(req) = serde_json::from_str::<JsPathReq>(req_str) else {
+        return empty;
+    };
+    let Some(origin_pos) = Pos::new(req.origin.x, req.origin.y) else {
+        return empty;
+    };
+    let goals: Vec<Goal> = req
+        .goals
+        .iter()
+        .filter_map(|g| {
+            Pos::new(g.x, g.y).map(|pos| Goal { pos: WorldPos::new(g.room, pos), range: g.range })
+        })
+        .collect();
+    let defaults = SearchOpts::default();
+    let opts = SearchOpts {
+        plain_cost: req.opts.plain_cost.unwrap_or(defaults.plain_cost),
+        swamp_cost: req.opts.swamp_cost.unwrap_or(defaults.swamp_cost),
+        flee: req.opts.flee.unwrap_or(defaults.flee),
+        max_ops: req.opts.max_ops.unwrap_or(defaults.max_ops),
+        max_rooms: req.opts.max_rooms.unwrap_or(defaults.max_rooms),
+        max_cost: req.opts.max_cost.unwrap_or(defaults.max_cost),
+        heuristic_weight: req.opts.heuristic_weight.unwrap_or(defaults.heuristic_weight),
+    };
+    let Some(slot) = scope.get_slot_mut::<V8HostSlot>() else {
+        return empty;
+    };
+    let Some(active) = slot.active.as_ref() else {
+        return empty;
+    };
+    let res =
+        search(WorldPos::new(req.origin.room, origin_pos), &goals, &opts, &active.terrains, |_| {
+            RoomDecision::Default
+        });
+    JsPathResp {
+        path: res
+            .path
+            .into_iter()
+            .map(|wp| JsPathStep { room: wp.room, x: wp.pos.x(), y: wp.pos.y() })
+            .collect(),
+        ops: res.ops,
+        cost: res.cost,
+        incomplete: res.incomplete,
+    }
+}
+
+fn cb_cpu_used(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let used = scope
+        .get_slot_mut::<V8HostSlot>()
+        .and_then(|s| s.active.as_ref())
+        .map_or(0.0, ActiveV8Tick::cpu_used);
+    rv.set_double(used);
+}
+
+fn cb_log(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    let msg = args.get(0).to_rust_string_lossy(scope);
+    let Some(slot) = scope.get_slot_mut::<V8HostSlot>() else {
+        return;
+    };
+    let max_logs = slot.config.max_logs_per_tick;
+    let max_bytes = slot.config.max_log_bytes;
+    let Some(active) = slot.active.as_mut() else {
+        return;
+    };
+    if active.logs.len() >= max_logs {
+        return;
+    }
+    let truncated = if msg.len() > max_bytes { msg.chars().take(max_bytes).collect() } else { msg };
+    active.logs.push(truncated);
+}

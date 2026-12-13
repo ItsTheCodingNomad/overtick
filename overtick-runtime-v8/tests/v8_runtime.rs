@@ -1,0 +1,342 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{collections::BTreeMap, path::Path, process::Command, sync::OnceLock, time::Instant};
+
+use overtick_engine::{RoomState, SimRunner, World};
+use overtick_runtime_v8::{V8BotInstance, V8SandboxConfig, V8TickOutcome};
+use overtick_runtime_wasm::{SandboxConfig, WasmEngine};
+use overtick_sdk::{
+    BodyPartType, ErrorCode, GameCtx, NativeBotAdapter, ObjId, Pos, ResourceType, RoomName, SdkBot,
+    StructureData,
+};
+use overtick_types::{
+    Creep, Source, Store, Structure, Terrain, TileTerrain, UserId,
+    constants::{CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS},
+};
+
+const JS_WORKER_MODULE: &str = r#"
+module.exports.run = function(creep) {
+  if (!Memory.creeps[creep.name]) Memory.creeps[creep.name] = { working: false };
+  const mem = Memory.creeps[creep.name];
+  if (mem.working && creep.store.getUsedCapacity(RESOURCE_ENERGY) === 0) mem.working = false;
+  if (!mem.working && creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) mem.working = true;
+
+  if (!mem.working) {
+    const sources = creep.room.find(FIND_SOURCES);
+    if (sources.length && creep.harvest(sources[0]) === ERR_NOT_IN_RANGE) {
+      creep.moveTo(sources[0], { range: 1 });
+    }
+    return;
+  }
+  const spawns = creep.room.find(FIND_MY_SPAWNS).filter(s => s.store.getFreeCapacity(RESOURCE_ENERGY) > 0);
+  if (spawns.length) {
+    if (creep.transfer(spawns[0], RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+      creep.moveTo(spawns[0], { range: 1 });
+    }
+    return;
+  }
+  const ctrl = creep.room.controller;
+  if (ctrl && creep.upgradeController(ctrl) === ERR_NOT_IN_RANGE) {
+    creep.moveTo(ctrl, { range: 3 });
+  }
+};
+"#;
+
+const JS_MAIN_MODULE: &str = r#"
+const worker = require('worker');
+module.exports.loop = function() {
+  Memory.ticks = (Memory.ticks || 0) + 1;
+  if (Memory.ticks === 1) {
+    console.log('js colony online');
+  }
+  const spawns = Object.values(Game.spawns);
+  const creeps = Object.values(Game.creeps);
+  if (spawns.length && creeps.length < 2 && !spawns[0].spawning && spawns[0].room.energyAvailable >= 200) {
+    Memory.seq = (Memory.seq || 0) + 1;
+    spawns[0].spawnCreep([WORK, CARRY, MOVE], 'js' + Memory.seq);
+  }
+  for (const creep of creeps) {
+    if (!creep.spawning) worker.run(creep);
+  }
+};
+"#;
+
+fn colony_wasm_bytes() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let manifest = workspace_root.join("overtick-runtime-wasm/fixtures/colony-bot/Cargo.toml");
+        let target_dir = workspace_root.join("target/wasm-fixtures");
+
+        let status = Command::new("cargo")
+            .args([
+                "build",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--target-dir",
+                target_dir.to_str().unwrap(),
+            ])
+            .status()
+            .expect("spawn cargo build for colony-bot");
+        assert!(status.success(), "building colony-bot.wasm failed");
+        std::fs::read(target_dir.join("wasm32-unknown-unknown/release/colony_bot.wasm")).unwrap()
+    })
+}
+
+fn make_colony_room(name: RoomName, base_id: u64, owner: UserId) -> RoomState {
+    let mut terrain = Terrain::plain();
+    for y in 18..=22 {
+        terrain.set(Pos::new(22, y).unwrap(), TileTerrain::Wall);
+    }
+    let mut room = RoomState::empty(name, terrain);
+    room.sources.push(Source {
+        id: ObjId::from_u64(base_id + 1),
+        pos: Pos::new(20, 20).unwrap(),
+        energy: SOURCE_ENERGY_CAPACITY,
+        energy_capacity: SOURCE_ENERGY_CAPACITY,
+        next_regeneration_time: None,
+    });
+    let mut spawn_store =
+        Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+    spawn_store.add_unchecked(ResourceType::Energy, 300);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(base_id + 2),
+        pos: Pos::new(25, 20).unwrap(),
+        owner: Some(owner),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store: spawn_store,
+        off: false,
+        data: StructureData::Spawn { name: format!("Spawn{base_id}").into(), spawning: None },
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(base_id + 3),
+        pos: Pos::new(29, 20).unwrap(),
+        owner: Some(owner),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 1,
+            progress: 0,
+            downgrade_time: Some(100 + CONTROLLER_DOWNGRADE[1]),
+            safe_mode: None,
+            safe_mode_available: 1,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+    room
+}
+
+#[test]
+fn js_colony_bot_levels_rcl2_and_persists_memory() {
+    let user = UserId(1);
+    let home: RoomName = "W0N0".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(user, "js_player");
+    world.insert_room(make_colony_room(home, 100, user));
+
+    let mut modules = BTreeMap::new();
+    modules.insert("main".to_owned(), JS_MAIN_MODULE.to_owned());
+    modules.insert("worker".to_owned(), JS_WORKER_MODULE.to_owned());
+    let mut bot = V8BotInstance::new(&modules, V8SandboxConfig::default()).unwrap();
+
+    // First tick checks log capture & initial spawn intent
+    let first = bot.run_tick(&world, user).unwrap();
+    assert_eq!(first.outcome, V8TickOutcome::Ok);
+    assert_eq!(first.logs, vec!["js colony online"]);
+    assert_eq!(first.accepted_intents, 1);
+
+    // Re-seat a fresh JS bot in SimRunner for 450 ticks -> must reach RCL 2!
+    let bot2 = V8BotInstance::new(&modules, V8SandboxConfig::default()).unwrap();
+    let mut runner = SimRunner::new(world);
+    runner.seat_bot(user, "js_player", Box::new(bot2));
+    runner.run_ticks(450);
+
+    let ctrl = runner.world().rooms[&home].controller().unwrap();
+    match ctrl.data {
+        StructureData::Controller { level, .. } => {
+            assert_eq!(level, 2, "JS bot should reach RCL 2")
+        }
+        _ => panic!("expected controller"),
+    }
+    assert!(runner.world().users[&user].gcl >= 200);
+}
+
+#[test]
+fn js_infinite_loop_halted_by_terminate_execution_and_recovers() {
+    let user = UserId(1);
+    let home: RoomName = "W0N0".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(user, "rogue");
+    world.insert_room(make_colony_room(home, 100, user));
+
+    let src = r#"
+    module.exports.loop = function() {
+      if (Game.time === 100) {
+        while (true) {}
+      }
+      console.log('recovered at ' + Game.time);
+    };
+    "#;
+    let cfg = V8SandboxConfig { timeout_ms: 40, ..V8SandboxConfig::default() };
+    let mut bot = V8BotInstance::from_main_js(src, cfg).unwrap();
+
+    let t0 = Instant::now();
+    let r1 = bot.run_tick(&world, user).unwrap();
+    assert_eq!(r1.outcome, V8TickOutcome::TimedOut);
+    assert!(t0.elapsed().as_millis() < 1000, "watchdog should halt runaway JS promptly");
+
+    // Advance time -> same V8 isolate recovers cleanly after cancel_terminate_execution!
+    world.time = 101;
+    let r2 = bot.run_tick(&world, user).unwrap();
+    assert_eq!(r2.outcome, V8TickOutcome::Ok);
+    assert_eq!(r2.logs, vec!["recovered at 101"]);
+}
+
+#[test]
+fn js_vision_isolation_hides_enemy_room_and_rejects_blind_intent() {
+    let user = UserId(1);
+    let enemy = UserId(2);
+    let home: RoomName = "W0N0".parse().unwrap();
+    let hidden: RoomName = "E0N0".parse().unwrap();
+
+    let mut world = World::new(100);
+    world.register_user(user, "p1");
+    world.register_user(enemy, "enemy");
+    world.insert_room(make_colony_room(home, 100, user));
+    let mut enemy_room = RoomState::empty(hidden, Terrain::plain());
+    enemy_room.creeps.push(Creep::new(
+        ObjId::from_u64(999),
+        "secret",
+        enemy,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Move],
+    ));
+    world.insert_room(enemy_room);
+
+    let src = r#"
+    module.exports.loop = function() {
+      const seen = Object.keys(Game.rooms).join(',');
+      const code = __overtick_submit_intent('E0N0', JSON.stringify({
+        Creep: { actor: '0000000000000000000003e7', action: 'Suicide' }
+      }));
+      console.log(seen + '|' + code);
+    };
+    "#;
+    let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
+    let res = bot.run_tick(&world, user).unwrap();
+    assert_eq!(res.outcome, V8TickOutcome::Ok);
+    assert_eq!(res.logs, vec!["W0N0|-5"]);
+    assert_eq!(res.accepted_intents, 0);
+}
+
+#[derive(Default)]
+struct SimpleNativeBot {
+    seq: u32,
+    working: BTreeMap<ObjId, bool>,
+}
+
+impl SdkBot for SimpleNativeBot {
+    fn tick(&mut self, ctx: &mut GameCtx<'_>) {
+        let Some(&home) = ctx.room_names().first() else {
+            return;
+        };
+        if ctx.my_creeps().len() < 2
+            && let Some((sid, _)) = ctx.my_spawns().first().map(|(_, s)| (s.id, s.pos))
+        {
+            self.seq += 1;
+            let _ = ctx.spawn_creep(
+                home,
+                sid,
+                format!("nat{}", self.seq),
+                vec![BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
+            );
+        }
+        let creeps: Vec<_> = ctx.room(home).map_or_default(|r| {
+            r.creeps
+                .iter()
+                .filter(|c| c.owner == ctx.user_id() && !c.spawning)
+                .map(|c| {
+                    (
+                        c.id,
+                        c.pos,
+                        c.store.amount(ResourceType::Energy),
+                        c.store.free_for(ResourceType::Energy),
+                    )
+                })
+                .collect()
+        });
+        for (id, pos, energy, free) in creeps {
+            let w = self.working.entry(id).or_insert(false);
+            if *w && energy == 0 {
+                *w = false;
+            } else if !*w && free == 0 {
+                *w = true;
+            }
+            if !*w {
+                if let Some((sid, spos)) = ctx.sources(home).first().map(|s| (s.id, s.pos))
+                    && ctx.creep_harvest(home, id, sid) == Err(ErrorCode::NotInRange)
+                {
+                    let _ = ctx.move_towards(home, id, pos, spos, 1);
+                }
+            } else if let Some((cid, cpos)) = ctx.controller(home).map(|c| (c.id, c.pos))
+                && ctx.creep_upgrade_controller(home, id, cid) == Err(ErrorCode::NotInRange)
+            {
+                let _ = ctx.move_towards(home, id, pos, cpos, 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_native_wasm_and_js_bots_coexist_in_one_world() {
+    let u_native = UserId(10);
+    let u_wasm = UserId(11);
+    let u_js = UserId(12);
+    let r_native: RoomName = "W0N0".parse().unwrap();
+    let r_wasm: RoomName = "E0N0".parse().unwrap();
+    let r_js: RoomName = "E1N0".parse().unwrap();
+
+    let mut world = World::new(100);
+    world.insert_room(make_colony_room(r_native, 100, u_native));
+    world.insert_room(make_colony_room(r_wasm, 200, u_wasm));
+    world.insert_room(make_colony_room(r_js, 300, u_js));
+
+    let wasm_engine = WasmEngine::new().unwrap();
+    let wasm_mod = wasm_engine.compile(colony_wasm_bytes()).unwrap();
+    let wasm_bot = wasm_mod.instantiate(SandboxConfig::default()).unwrap();
+
+    let mut js_mods = BTreeMap::new();
+    js_mods.insert("main".to_owned(), JS_MAIN_MODULE.to_owned());
+    js_mods.insert("worker".to_owned(), JS_WORKER_MODULE.to_owned());
+    let js_bot = V8BotInstance::new(&js_mods, V8SandboxConfig::default()).unwrap();
+
+    let mut runner = SimRunner::new(world);
+    runner.seat_bot(
+        u_native,
+        "native_bot",
+        Box::new(NativeBotAdapter::new(SimpleNativeBot::default())),
+    );
+    runner.seat_bot(u_wasm, "wasm_bot", Box::new(wasm_bot));
+    runner.seat_bot(u_js, "js_bot", Box::new(js_bot));
+
+    runner.run_ticks(450);
+
+    for (label, room_name) in [("native", r_native), ("wasm", r_wasm), ("js", r_js)] {
+        let ctrl = runner.world().rooms[&room_name].controller().unwrap();
+        match ctrl.data {
+            StructureData::Controller { level, .. } => {
+                assert_eq!(level, 2, "{label} colony in {room_name} did not reach RCL 2");
+            }
+            _ => panic!("expected controller"),
+        }
+    }
+}
