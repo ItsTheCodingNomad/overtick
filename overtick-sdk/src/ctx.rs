@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use overtick_pathfinder::{
-    Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
+    CostMatrix, Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
 };
 use overtick_types::{
     BodyPartType, Color, Creep, CreepAction, Direction, ErrorCode, Flag, FlagAction, GlobalIntent,
@@ -670,11 +670,23 @@ impl<'a> GameCtx<'a> {
         target_pos: Pos,
         range: u32,
     ) -> Result<(), ErrorCode> {
+        let user = self.user_id();
         let res = self.pathfind(
             WorldPos::new(room, from),
             &[Goal { pos: WorldPos::new(room, target_pos), range }],
             &SearchOpts::default(),
-            |_| RoomDecision::Default,
+            |rn| {
+                let Some(r) = self.backend.room(rn) else {
+                    return RoomDecision::Default;
+                };
+                let mut cm = CostMatrix::new();
+                for s in &r.structures {
+                    if !s.is_walkable_for(user) {
+                        cm.set(s.pos, CostMatrix::IMPASSABLE);
+                    }
+                }
+                RoomDecision::Matrix(cm)
+            },
         );
         let Some(first) = res.path.first() else {
             return Err(ErrorCode::NoPath);
