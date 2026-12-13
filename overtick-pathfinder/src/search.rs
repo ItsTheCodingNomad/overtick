@@ -136,8 +136,8 @@ impl<'a> RoomSlot<'a> {
             }
         }
         match self.terrain.get(pos) {
-            TileTerrain::Plain => Some(u32::from(plain_cost.max(1))),
-            TileTerrain::Swamp => Some(u32::from(swamp_cost.max(1))),
+            TileTerrain::Plain => Some(u32::from(plain_cost.clamp(1, 254))),
+            TileTerrain::Swamp => Some(u32::from(swamp_cost.clamp(1, 254))),
             TileTerrain::Wall => None,
         }
     }
@@ -203,7 +203,7 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
     }
 
     fn weighted_h(&self, h: u32) -> u32 {
-        (f64::from(h) * self.opts.heuristic_weight).round() as u32
+        (f64::from(h) * self.opts.heuristic_weight).floor() as u32
     }
 
     fn push_node(&mut self, room_idx: u8, tile: Pos, parent: Option<u32>, g: u32) -> u32 {
@@ -214,10 +214,6 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
         self.nodes.push(NodeRecord { room_idx, tile, parent, g });
         self.rooms[usize::from(room_idx)].best_g[tile.index()] = g;
         self.open.push(Reverse(OpenEntry { f, h, node_idx }));
-        if h < self.best_h {
-            self.best_h = h;
-            self.best_node = node_idx;
-        }
         node_idx
     }
 
@@ -226,7 +222,25 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
         let room_name = self.rooms[usize::from(rec.room_idx)].name;
 
         if rec.tile.is_edge() {
-            self.expand_exit_jump(node_idx, room_name, rec);
+            let arrived_from_same_room =
+                rec.parent.is_some_and(|p| self.nodes[p as usize].room_idx == rec.room_idx);
+            if arrived_from_same_room {
+                // Stepping onto an exit tile teleports out of this room; disallow walking along
+                // the exit edge or bouncing back into the same room.
+                self.expand_exit_jump(node_idx, room_name, rec);
+                return;
+            }
+            if rec.parent.is_none() {
+                self.expand_exit_jump(node_idx, room_name, rec);
+            }
+            for dir in Direction::ALL {
+                if let Some(next_tile) = rec.tile.step(dir)
+                    && !next_tile.is_edge()
+                {
+                    self.relax_neighbor(node_idx, rec.room_idx, next_tile, rec.g);
+                }
+            }
+            return;
         }
 
         for dir in Direction::ALL {
@@ -311,6 +325,10 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
                 let (path, cost) = self.reconstruct(entry.node_idx);
                 return SearchResult { path, ops: self.ops, cost, incomplete: false };
             }
+            if entry.h < self.best_h {
+                self.best_h = entry.h;
+                self.best_node = entry.node_idx;
+            }
             if self.ops >= self.opts.max_ops {
                 break;
             }
@@ -336,9 +354,22 @@ where
     F: FnMut(RoomName) -> RoomDecision,
 {
     let room_limit = opts.max_rooms.clamp(1, MAX_ROOMS_HARD_CAP);
+    let clamped_opts = SearchOpts {
+        plain_cost: opts.plain_cost.clamp(1, 254),
+        swamp_cost: opts.swamp_cost.clamp(1, 254),
+        flee: opts.flee,
+        max_ops: opts.max_ops.max(1),
+        max_rooms: room_limit,
+        max_cost: opts.max_cost,
+        heuristic_weight: if opts.heuristic_weight.is_finite() {
+            opts.heuristic_weight.clamp(1.0, 9.0)
+        } else {
+            1.2
+        },
+    };
     let state = SearchState {
         goals,
-        opts: *opts,
+        opts: clamped_opts,
         terrains,
         room_callback,
         room_limit,
@@ -481,5 +512,34 @@ mod tests {
         assert!(res.incomplete);
         assert_eq!(res.ops, 5);
         assert!(!res.path.is_empty());
+    }
+
+    #[test]
+    fn forbids_sliding_along_exit_edges_and_clamps_costs() {
+        let r = room("W1N1");
+        let mut terrain = Terrain::plain();
+        // Wall at x=48 from y=20..=30 blocks interior passage; open exit edge at x=49 must NOT
+        // let a creep walk along (49,25) -> (49,26) -> ... to bypass the wall!
+        for y in 20..=30 {
+            terrain.set(pos(48, y), TileTerrain::Wall);
+        }
+        let mut terrains = BTreeMap::new();
+        terrains.insert(r, terrain);
+
+        let res = search(
+            WorldPos::new(r, pos(47, 24)),
+            &[Goal { pos: WorldPos::new(r, pos(47, 27)), range: 0 }],
+            &SearchOpts {
+                plain_cost: 255,
+                swamp_cost: 0,
+                heuristic_weight: f64::NAN,
+                max_rooms: 1,
+                ..SearchOpts::default()
+            },
+            &terrains,
+            |_| RoomDecision::Default,
+        );
+        assert!(!res.incomplete);
+        assert!(res.path.iter().all(|wp| !wp.pos.is_edge()));
     }
 }
