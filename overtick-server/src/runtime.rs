@@ -6,7 +6,10 @@ use std::{
     },
 };
 
-use overtick_engine::{IntentSink, UnlimitedMeter, World, WorldDirectorMod, WorldSnapshot};
+use overtick_engine::{
+    ChainedMod, IntentSink, RuleMod, Season12Mod, UnlimitedMeter, World, WorldDirectorMod,
+    WorldSnapshot,
+};
 use overtick_runtime_v8::{V8BotWorker, V8SandboxConfig};
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
 use overtick_types::{
@@ -33,6 +36,8 @@ pub struct ServerConfig {
     pub snapshot_interval: u32,
     /// Enable the deterministic ecosystem spawner (`PowerBank`, `Deposit`, `InvaderCore`, `Invader`).
     pub enable_director: bool,
+    /// Enable optional Season 12 rules (`no_portals`, `npc_market_only`, `own_terminals_only`, `highway_keepers`).
+    pub enable_season12: bool,
     pub welcome_text: String,
 }
 
@@ -43,6 +48,7 @@ impl Default for ServerConfig {
             v8_sandbox: V8SandboxConfig::default(),
             snapshot_interval: 20,
             enable_director: false,
+            enable_season12: false,
             welcome_text: "Welcome to overtick Screeps server".to_owned(),
         }
     }
@@ -498,14 +504,23 @@ impl ServerState {
             let Ok(mut world) = self.inner.world.write() else {
                 return 0;
             };
+            let director = WorldDirectorMod::default();
+            let s12 = Season12Mod::default();
+            let mut mods: Vec<&dyn RuleMod> = Vec::new();
             if self.inner.config.enable_director {
+                mods.push(&director);
+            }
+            if self.inner.config.enable_season12 {
+                mods.push(&s12);
+            }
+            if mods.is_empty() {
+                world.step_with_global(&batch.room_intents, &batch.global_intents);
+            } else {
                 world.step_with_global_and_mod(
                     &batch.room_intents,
                     &batch.global_intents,
-                    &WorldDirectorMod::default(),
+                    &ChainedMod(&mods),
                 );
-            } else {
-                world.step_with_global(&batch.room_intents, &batch.global_intents);
             }
             (world.time, world.active_rooms.clone())
         };

@@ -49,7 +49,7 @@ fn print_usage() {
          USAGE:\n\
          \tovertick sim   [--ticks N] [--rooms N] [--wasm PATH]\n\
          \tovertick bench [--ticks N] [--rooms N]\n\
-         \tovertick serve [--bind ADDR] [--db PATH] [--tick-ms MS] [--rooms N] [--sector] [--director] [--terminal-nodes]"
+         \tovertick serve [--bind ADDR] [--db PATH] [--tick-ms MS] [--rooms N] [--sector] [--sectors WxH] [--director] [--terminal-nodes] [--season12]"
     );
 }
 
@@ -139,8 +139,10 @@ struct ServeArgs {
     tick_ms: u64,
     rooms: usize,
     sector: bool,
+    sectors: Option<(u8, u8)>,
     director: bool,
     terminal_nodes: bool,
+    season12: bool,
 }
 
 fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
@@ -151,8 +153,10 @@ fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
         tick_ms: 200,
         rooms: 4,
         sector: false,
+        sectors: None,
         director: false,
         terminal_nodes: false,
+        season12: false,
     };
     let mut i = 0;
     while i < raw.len() {
@@ -173,6 +177,12 @@ fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
                 i += 1;
                 continue;
             }
+            "--season12" => {
+                cfg.season12 = true;
+                cfg.terminal_nodes = true;
+                i += 1;
+                continue;
+            }
             _ => {}
         }
         let val = raw.get(i + 1).ok_or_else(|| format!("missing value for `{flag}`"))?;
@@ -184,6 +194,15 @@ fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
             }
             "--rooms" => {
                 cfg.rooms = val.parse().map_err(|_| format!("invalid --rooms `{val}`"))?;
+            }
+            "--sectors" => {
+                let (w, h) = val
+                    .split_once('x')
+                    .ok_or_else(|| format!("invalid --sectors `{val}`, expected WxH"))?;
+                let sx: u8 = w.parse().map_err(|_| format!("invalid --sectors width `{w}`"))?;
+                let sy: u8 = h.parse().map_err(|_| format!("invalid --sectors height `{h}`"))?;
+                cfg.sectors = Some((sx, sy));
+                cfg.sector = true;
             }
             _ => return Err(format!("unknown flag `{flag}`")),
         }
@@ -211,10 +230,14 @@ fn run_serve_command(raw: &[String]) -> ExitCode {
         None => None,
     };
     let world = if cfg.sector {
-        generate_sector_world(SectorConfig {
-            enable_terminal_nodes: cfg.terminal_nodes,
-            ..SectorConfig::default()
-        })
+        let mut sc = match cfg.sectors {
+            Some((sx, sy)) => SectorConfig::multi_sector(sx, sy, SectorConfig::default().seed),
+            None => SectorConfig::default(),
+        };
+        sc.enable_terminal_nodes = cfg.terminal_nodes;
+        sc.enable_highway_lairs = cfg.season12;
+        sc.enable_portals = !cfg.season12;
+        generate_sector_world(sc)
     } else {
         let mut w = build_colony_world(cfg.rooms, UserId(1));
         if cfg.terminal_nodes {
@@ -223,7 +246,11 @@ fn run_serve_command(raw: &[String]) -> ExitCode {
         w
     };
     let room_count = world.rooms.len();
-    let server_cfg = ServerConfig { enable_director: cfg.director, ..ServerConfig::default() };
+    let server_cfg = ServerConfig {
+        enable_director: cfg.director,
+        enable_season12: cfg.season12,
+        ..ServerConfig::default()
+    };
     let state = match ServerState::new(world, store, server_cfg) {
         Ok(s) => s,
         Err(e) => {
@@ -232,8 +259,8 @@ fn run_serve_command(raw: &[String]) -> ExitCode {
         }
     };
     println!(
-        "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, terminal_nodes={})",
-        cfg.bind, cfg.tick_ms, room_count, cfg.director, cfg.terminal_nodes
+        "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, terminal_nodes={}, season12={})",
+        cfg.bind, cfg.tick_ms, room_count, cfg.director, cfg.terminal_nodes, cfg.season12
     );
     let rt = match tokio::runtime::Runtime::new() {
         Ok(r) => r,

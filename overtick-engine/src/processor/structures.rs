@@ -1,14 +1,16 @@
 use overtick_types::{
-    DestroyedObjectType, EffectId, EventKind, ObjId, PowerId, Reservation, RoomEvent, Ruin,
+    DestroyedObjectType, Effect, EffectId, EventKind, ObjId, PowerId, Reservation, RoomEvent, Ruin,
     StructureData, StructureType, UserId,
     constants::{
         CONTAINER_DECAY, CONTAINER_DECAY_TIME, CONTAINER_DECAY_TIME_OWNED,
         CONTROLLER_ATTACK_BLOCKED_UPGRADE, CONTROLLER_CLAIM_DOWNGRADE, CONTROLLER_RESERVE,
-        CONTROLLER_RESERVE_MAX, INVADER_CORE_CONTROLLER_POWER, RAMPART_DECAY_AMOUNT,
-        RAMPART_DECAY_TIME, RAMPART_HITS_MAX, ROAD_DECAY_AMOUNT, ROAD_DECAY_TIME, RUIN_DECAY,
-        RUIN_DECAY_POWER_BANK, STORAGE_CAPACITY, controller_structures,
+        CONTROLLER_RESERVE_MAX, INVADER_CORE_CONTROLLER_DOWNGRADE, INVADER_CORE_CONTROLLER_POWER,
+        RAMPART_DECAY_AMOUNT, RAMPART_DECAY_TIME, RAMPART_HITS_MAX, ROAD_DECAY_AMOUNT,
+        ROAD_DECAY_TIME, RUIN_DECAY, RUIN_DECAY_POWER_BANK, STORAGE_CAPACITY,
+        controller_structures,
     },
 };
+use smallvec::SmallVec;
 
 use crate::{
     processor::{harvest::create_dropped_resource, work::road_terrain_multiplier},
@@ -160,7 +162,12 @@ fn invader_core_controller_action(
     else {
         return;
     };
+    let ctrl_id = room.structures[c_idx].id;
     let ctrl_owner = room.structures[c_idx].owner;
+    if ctrl_owner == Some(core_owner) {
+        invader_core_upgrade_controller(room, c_idx, ctrl_id, core_id, time);
+        return;
+    }
     let StructureData::Controller {
         ref mut downgrade_time,
         ref mut reservation,
@@ -199,6 +206,38 @@ fn invader_core_controller_action(
         *upgrade_blocked = Some(time + CONTROLLER_ATTACK_BLOCKED_UPGRADE);
     }
     room.events.push(RoomEvent { object_id: core_id, kind: EventKind::AttackController });
+}
+
+fn invader_core_upgrade_controller(
+    room: &mut RoomState,
+    c_idx: usize,
+    ctrl_id: ObjId,
+    core_id: ObjId,
+    time: u32,
+) {
+    let StructureData::Controller { level, ref mut downgrade_time, upgrade_blocked, .. } =
+        room.structures[c_idx].data
+    else {
+        return;
+    };
+    if level == 0 || upgrade_blocked.is_some_and(|ub| ub > time) {
+        return;
+    }
+    let needs_refresh = downgrade_time
+        .is_none_or(|dt| dt.saturating_sub(time) < INVADER_CORE_CONTROLLER_DOWNGRADE - 25);
+    if !needs_refresh {
+        return;
+    }
+    let end_time = time + INVADER_CORE_CONTROLLER_DOWNGRADE;
+    *downgrade_time = Some(end_time);
+    room.effects.insert(
+        ctrl_id,
+        SmallVec::from_slice(&[Effect { id: EffectId::INVULNERABILITY, level: 0, end_time }]),
+    );
+    room.events.push(RoomEvent {
+        object_id: core_id,
+        kind: EventKind::UpgradeController { amount: 1, energy_spent: 0 },
+    });
 }
 
 fn tick_portals(room: &mut RoomState, time: u32) {

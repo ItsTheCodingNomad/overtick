@@ -878,6 +878,7 @@ fn diff_power_creep_enable_room_renew_and_operator_powers() {
         energy: 1000,
         energy_capacity: SOURCE_ENERGY_CAPACITY,
         next_regeneration_time: Some(350),
+        invader_harvested: 0,
     });
 
     let enemy_id = ObjId::from_u64(40);
@@ -1103,6 +1104,7 @@ fn diff_power_creep_regen_source_and_logistics() {
         energy: 1000,
         energy_capacity: SOURCE_ENERGY_CAPACITY,
         next_regeneration_time: Some(450),
+        invader_harvested: 0,
     });
 
     let pc_id = ObjId::from_u64(601);

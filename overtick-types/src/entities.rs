@@ -296,6 +296,8 @@ pub struct Source {
     pub energy: u32,
     pub energy_capacity: u32,
     pub next_regeneration_time: Option<u32>,
+    #[serde(default)]
+    pub invader_harvested: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

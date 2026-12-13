@@ -113,10 +113,13 @@ pub(crate) fn step_world(
         .into_par_iter()
         .map(|(name, mut room, room_intents)| {
             rule_mod.pre_room_tick(&mut room, time);
+            let mut extra = Vec::new();
+            rule_mod.extra_room_intents(&room, time, &mut extra);
             let (codes, outbox) = process_room_with_context(
                 &mut room,
                 time,
                 &room_intents,
+                &extra,
                 terminal_network.as_ref(),
                 respawn_nodes,
                 &safe_mode_users,
@@ -126,7 +129,7 @@ pub(crate) fn step_world(
         })
         .collect();
 
-    let mut report = install_room_results(world, time, results);
+    let mut report = install_room_results(world, time, results, rule_mod);
     report.global_codes = global_codes;
     process_global_power_creeps(world, time, &accepted_global);
     process_global_market(world, time, &accepted_global);
@@ -204,6 +207,7 @@ fn install_room_results(
     world: &mut World,
     time: u32,
     results: Vec<(RoomName, RoomState, Vec<ErrorCode>, Outbox)>,
+    rule_mod: &dyn RuleMod,
 ) -> TickReport {
     world.observed_rooms.clear();
     let nodes_enabled = world.terminal_nodes_enabled;
@@ -223,7 +227,7 @@ fn install_room_results(
 
     outboxes.sort_by_key(|(name, _)| *name);
     for (_, outbox) in outboxes {
-        drain_outbox(world, time, outbox);
+        drain_outbox(world, time, outbox, rule_mod);
     }
     report
 }
@@ -280,7 +284,7 @@ fn structure_needs_tick(s: &Structure) -> bool {
     }
 }
 
-fn drain_outbox(world: &mut World, time: u32, outbox: Outbox) {
+fn drain_outbox(world: &mut World, time: u32, outbox: Outbox, rule_mod: &dyn RuleMod) {
     for exit in outbox.exits {
         deliver_exit(world, exit);
     }
@@ -288,7 +292,9 @@ fn drain_outbox(world: &mut World, time: u32, outbox: Outbox) {
         deliver_power_creep_exit(world, pc_exit);
     }
     for send in outbox.terminal_sends {
-        deliver_terminal_send(world, time, &send);
+        if rule_mod.allow_terminal_send(world, &send) {
+            deliver_terminal_send(world, time, &send);
+        }
     }
     for (user, room_name) in outbox.observed_rooms {
         world.observed_rooms.entry(user).or_default().insert(room_name);
@@ -423,13 +429,22 @@ pub fn process_room_with_network(
     respawn_terminal_node: bool,
 ) -> (Vec<ErrorCode>, Outbox) {
     let empty = std::collections::BTreeSet::new();
-    process_room_with_context(room, time, intents, terminal_network, respawn_terminal_node, &empty)
+    process_room_with_context(
+        room,
+        time,
+        intents,
+        &[],
+        terminal_network,
+        respawn_terminal_node,
+        &empty,
+    )
 }
 
 fn process_room_with_context(
     room: &mut RoomState,
     time: u32,
     intents: &[(UserId, Intent)],
+    extra_intents: &[(UserId, Intent)],
     terminal_network: Option<&TerminalNetwork>,
     respawn_terminal_node: bool,
     safe_mode_users: &std::collections::BTreeSet<UserId>,
@@ -464,6 +479,10 @@ fn process_room_with_context(
         collect_intents(room, time, intents, terminal_network, safe_mode_users);
     pretick_nukes(room, time, &mut table);
     run_npc_pretick(room, &mut table);
+    let mut extra_ctx = IntentValidationCtx::default();
+    for (user, intent) in extra_intents {
+        record_valid_intent(room, *user, intent, &mut extra_ctx, &mut table);
+    }
 
     let mut outbox = Outbox::default();
     sync_spawn_and_extension_active(room);

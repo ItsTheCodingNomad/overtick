@@ -20,15 +20,39 @@ pub enum RoomKind {
     Normal,
 }
 
-/// Configuration for deterministic Screeps sector generation.
+/// Configuration for deterministic Screeps sector generation (single or `WxH` multi-sector).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SectorConfig {
     pub seed: u64,
     pub origin_wx: i16,
     pub origin_wy: i16,
-    pub width: u8,
-    pub height: u8,
+    pub width: u16,
+    pub height: u16,
     pub enable_terminal_nodes: bool,
+    /// Link Center rooms (`x%10==5, y%10==5`) across sectors with bidirectional `Portal`s.
+    pub enable_portals: bool,
+    /// Spawn a `KeeperLair` on non-crossroads Highway rooms (Season 12 highway keepers).
+    pub enable_highway_lairs: bool,
+}
+
+impl SectorConfig {
+    /// Builds a `sectors_x × sectors_y` multi-sector world bounded on all 4 sides by highways
+    /// (`(sectors_x * 10 + 1) × (sectors_y * 10 + 1)` rooms, e.g. `1×1 => 121`, `2×2 => 441`).
+    #[must_use]
+    pub fn multi_sector(sectors_x: u8, sectors_y: u8, seed: u64) -> Self {
+        let sx = u16::from(sectors_x.max(1));
+        let sy = u16::from(sectors_y.max(1));
+        Self {
+            seed,
+            origin_wx: 0,
+            origin_wy: -i16::try_from(sy * 10 + 1).unwrap_or(11),
+            width: sx * 10 + 1,
+            height: sy * 10 + 1,
+            enable_terminal_nodes: false,
+            enable_portals: true,
+            enable_highway_lairs: false,
+        }
+    }
 }
 
 impl Default for SectorConfig {
@@ -40,8 +64,18 @@ impl Default for SectorConfig {
             width: 10,
             height: 10,
             enable_terminal_nodes: false,
+            enable_portals: true,
+            enable_highway_lairs: false,
         }
     }
+}
+
+/// True for highway rooms excluding crossroads (`(x%10==0) != (y%10==0)`).
+#[must_use]
+pub const fn is_highway_corridor(room: RoomName) -> bool {
+    let rx = if room.wx < 0 { (-room.wx - 1) as u16 } else { room.wx as u16 };
+    let ry = if room.wy < 0 { (-room.wy - 1) as u16 } else { room.wy as u16 };
+    (rx % 10 == 0) != (ry % 10 == 0)
 }
 
 /// Classifies a room by official Screeps 10×10 sector coordinate rules.
@@ -68,17 +102,66 @@ pub const fn classify_room(room: RoomName) -> RoomKind {
 #[must_use]
 pub fn generate_sector_world(cfg: SectorConfig) -> World {
     let mut world = World::new(1);
-    for dy in 0..i16::from(cfg.height) {
-        for dx in 0..i16::from(cfg.width) {
-            let name = RoomName::from_coords(cfg.origin_wx + dx, cfg.origin_wy + dy);
+    let mut centers = Vec::new();
+    for dy in 0..i32::from(cfg.height) {
+        for dx in 0..i32::from(cfg.width) {
+            let name = RoomName::from_coords(cfg.origin_wx + dx as i16, cfg.origin_wy + dy as i16);
+            if classify_room(name) == RoomKind::Center {
+                centers.push(name);
+            }
             let room = generate_room(name, cfg);
             world.insert_room(room);
         }
+    }
+    if cfg.enable_portals && centers.len() >= 2 {
+        wire_center_portals(&mut world, &centers, cfg.seed);
     }
     if cfg.enable_terminal_nodes {
         world.enable_terminal_nodes();
     }
     world
+}
+
+fn wire_center_portals(world: &mut World, centers: &[RoomName], seed: u64) {
+    let mut order = centers.to_vec();
+    let n = order.len();
+    let mut h = mix64(seed ^ 0x9087_A100);
+    for i in (1..n).rev() {
+        h = mix64(h);
+        let j = (h as usize) % (i + 1);
+        order.swap(i, j);
+    }
+    for &[a, b] in order.as_chunks::<2>().0 {
+        place_portal_cluster(world, a, b);
+        place_portal_cluster(world, b, a);
+    }
+}
+
+fn place_portal_cluster(world: &mut World, from: RoomName, to: RoomName) {
+    let offsets: [(i8, i8); 5] = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)];
+    for (dx, dy) in offsets {
+        let Some(pos) = Pos::new((25 + dx) as u8, (25 + dy) as u8) else {
+            continue;
+        };
+        let id = world.alloc_global_id(0);
+        if let Some(room) = world.rooms.get_mut(&from) {
+            room.terrain.set(pos, TileTerrain::Plain);
+            room.structures.push(Structure {
+                id,
+                pos,
+                owner: None,
+                hits: 0,
+                hits_max: 0,
+                store: Store::default(),
+                off: false,
+                data: StructureData::Portal {
+                    destination_room: to,
+                    destination_pos: pos,
+                    decay_time: None,
+                },
+            });
+        }
+    }
 }
 
 fn generate_room(name: RoomName, cfg: SectorConfig) -> RoomState {
@@ -89,7 +172,11 @@ fn generate_room(name: RoomName, cfg: SectorConfig) -> RoomState {
     let mut id_gen = RoomIdGen::new(name, 0);
 
     match kind {
-        RoomKind::Highway => {}
+        RoomKind::Highway => {
+            if cfg.enable_highway_lairs && is_highway_corridor(name) {
+                populate_highway_lair(&mut room, &mut terrain, &mut id_gen, &mut rng);
+            }
+        }
         RoomKind::Normal => populate_normal_room(&mut room, &mut terrain, &mut id_gen, &mut rng),
         RoomKind::SourceKeeper => populate_sk_room(&mut room, &mut terrain, &mut id_gen, &mut rng),
         RoomKind::Center => populate_center_room(&mut room, &mut terrain, &mut id_gen, &mut rng),
@@ -143,10 +230,10 @@ fn build_room_terrain(
 
 fn carve_border_exits(terrain: &mut Terrain, name: RoomName, cfg: SectorConfig) {
     let in_bounds = |n: RoomName| {
-        n.wx >= cfg.origin_wx
-            && n.wx < cfg.origin_wx + i16::from(cfg.width)
-            && n.wy >= cfg.origin_wy
-            && n.wy < cfg.origin_wy + i16::from(cfg.height)
+        i32::from(n.wx) >= i32::from(cfg.origin_wx)
+            && i32::from(n.wx) < i32::from(cfg.origin_wx) + i32::from(cfg.width)
+            && i32::from(n.wy) >= i32::from(cfg.origin_wy)
+            && i32::from(n.wy) < i32::from(cfg.origin_wy) + i32::from(cfg.height)
     };
     let north = RoomName::from_coords(name.wx, name.wy - 1);
     if in_bounds(north) {
@@ -286,6 +373,27 @@ fn paint_disc(terrain: &mut Terrain, cx: u8, cy: u8, rx: u8, ry: u8, tile: TileT
     }
 }
 
+fn populate_highway_lair(
+    room: &mut RoomState,
+    terrain: &mut Terrain,
+    id_gen: &mut RoomIdGen,
+    rng: &mut SplitMix64,
+) {
+    let used = Vec::new();
+    if let Some(pos) = pick_poi_pos(terrain, &used, rng) {
+        room.structures.push(Structure {
+            id: id_gen.alloc(),
+            pos,
+            owner: Some(overtick_types::UserId::SOURCE_KEEPER),
+            hits: 0,
+            hits_max: 0,
+            store: Store::default(),
+            off: false,
+            data: StructureData::KeeperLair { next_spawn_time: Some(1) },
+        });
+    }
+}
+
 fn populate_normal_room(
     room: &mut RoomState,
     terrain: &mut Terrain,
@@ -303,6 +411,7 @@ fn populate_normal_room(
                 energy: SOURCE_ENERGY_NEUTRAL_CAPACITY,
                 energy_capacity: SOURCE_ENERGY_NEUTRAL_CAPACITY,
                 next_regeneration_time: None,
+                invader_harvested: 0,
             });
         }
     }
@@ -348,6 +457,7 @@ fn populate_sk_room(
                 energy: SOURCE_ENERGY_KEEPER_CAPACITY,
                 energy_capacity: SOURCE_ENERGY_KEEPER_CAPACITY,
                 next_regeneration_time: None,
+                invader_harvested: 0,
             });
             spawn_keeper_lair_near(room, terrain, pos, &mut used, id_gen);
         }
@@ -376,6 +486,7 @@ fn populate_center_room(
                 energy: SOURCE_ENERGY_KEEPER_CAPACITY,
                 energy_capacity: SOURCE_ENERGY_KEEPER_CAPACITY,
                 next_regeneration_time: None,
+                invader_harvested: 0,
             });
         }
     }
@@ -591,5 +702,36 @@ mod tests {
         assert!(
             w1.has_terminal_connection(RoomName::from_coords(0, -10), RoomName::from_coords(9, -1))
         );
+    }
+
+    #[test]
+    fn multi_sector_generates_2x1_sectors_with_bidirectional_center_portals() {
+        let cfg = SectorConfig::multi_sector(2, 1, 77);
+        let world = generate_sector_world(cfg);
+        assert_eq!(world.rooms.len(), 21 * 11);
+
+        let centers: Vec<RoomName> =
+            world.rooms.keys().copied().filter(|&r| classify_room(r) == RoomKind::Center).collect();
+        assert_eq!(centers.len(), 2);
+        let portals_a: Vec<RoomName> = world.rooms[&centers[0]]
+            .structures
+            .iter()
+            .filter_map(|s| match s.data {
+                StructureData::Portal { destination_room, .. } => Some(destination_room),
+                _ => None,
+            })
+            .collect();
+        let portals_b: Vec<RoomName> = world.rooms[&centers[1]]
+            .structures
+            .iter()
+            .filter_map(|s| match s.data {
+                StructureData::Portal { destination_room, .. } => Some(destination_room),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(portals_a.len(), 5);
+        assert!(portals_a.iter().all(|&d| d == centers[1]));
+        assert_eq!(portals_b.len(), 5);
+        assert!(portals_b.iter().all(|&d| d == centers[0]));
     }
 }

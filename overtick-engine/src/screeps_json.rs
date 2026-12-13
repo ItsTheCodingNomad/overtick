@@ -426,7 +426,8 @@ fn parse_source(id: ObjId, pos: Pos, obj: &Value) -> Source {
     let energy = obj.get("energy").and_then(Value::as_u64).map_or(cap, |v| v as u32);
     let next_regeneration_time =
         obj.get("nextRegenerationTime").and_then(Value::as_u64).map(|v| v as u32);
-    Source { id, pos, energy, energy_capacity: cap, next_regeneration_time }
+    let invader_harvested = obj.get("invaderHarvested").and_then(Value::as_u64).unwrap_or(0) as u32;
+    Source { id, pos, energy, energy_capacity: cap, next_regeneration_time, invader_harvested }
 }
 
 fn parse_mineral(id: ObjId, pos: Pos, obj: &Value) -> Option<Mineral> {

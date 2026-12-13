@@ -1,6 +1,6 @@
-use overtick_types::constants::INTENT_CPU_COST;
+use overtick_types::{Intent, UserId, constants::INTENT_CPU_COST};
 
-use crate::state::{RoomState, World};
+use crate::state::{RoomState, TerminalTransfer, World};
 
 /// Pluggable CPU accounting interface shared across Native, Wasmtime, and V8 runtimes.
 pub trait CpuMeter {
@@ -76,7 +76,13 @@ impl CpuMeter for IntentBudgetMeter {
 /// Lifecycle hook for Season rules and custom mods.
 pub trait RuleMod: Send + Sync {
     fn pre_room_tick(&self, _room: &mut RoomState, _time: u32) {}
+    /// Optional extra room-level intents injected by a mod (e.g. Season 12 Highway Keepers).
+    fn extra_room_intents(&self, _room: &RoomState, _time: u32, _out: &mut Vec<(UserId, Intent)>) {}
     fn post_room_tick(&self, _room: &mut RoomState, _time: u32) {}
+    /// Optional cross-room terminal send filter (e.g. Season 12 `ownTerminalsOnly`).
+    fn allow_terminal_send(&self, _world: &World, _send: &TerminalTransfer) -> bool {
+        true
+    }
     fn post_global_tick(&self, _world: &mut World) {}
 }
 
@@ -101,10 +107,20 @@ impl RuleMod for ChainedMod<'_> {
         }
     }
 
+    fn extra_room_intents(&self, room: &RoomState, time: u32, out: &mut Vec<(UserId, Intent)>) {
+        for m in self.0 {
+            m.extra_room_intents(room, time, out);
+        }
+    }
+
     fn post_room_tick(&self, room: &mut RoomState, time: u32) {
         for m in self.0 {
             m.post_room_tick(room, time);
         }
+    }
+
+    fn allow_terminal_send(&self, world: &World, send: &TerminalTransfer) -> bool {
+        self.0.iter().all(|m| m.allow_terminal_send(world, send))
     }
 
     fn post_global_tick(&self, world: &mut World) {

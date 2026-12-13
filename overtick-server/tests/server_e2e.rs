@@ -55,6 +55,7 @@ fn make_server_world(user: UserId) -> (World, RoomName, RoomName) {
         energy: SOURCE_ENERGY_CAPACITY,
         energy_capacity: SOURCE_ENERGY_CAPACITY,
         next_regeneration_time: None,
+        invader_harvested: 0,
     });
     let mut spawn_store =
         Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
@@ -364,6 +365,7 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
         width: 4,
         height: 4,
         enable_terminal_nodes: true,
+        ..overtick_engine::SectorConfig::default()
     });
     let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
     let app = build_router(state.clone());

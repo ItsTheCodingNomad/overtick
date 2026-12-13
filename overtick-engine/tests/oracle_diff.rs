@@ -1609,6 +1609,7 @@ fn diff_harvest_overflow_drop_and_source_regen() {
         energy: 3000,
         energy_capacity: 3000,
         next_regeneration_time: None,
+        invader_harvested: 0,
     });
     // Nearly-empty source with regeneration right around the corner (tick 101 triggers regen at 102 -> 101 >= 102-1)
     room.sources.push(Source {
@@ -1617,6 +1618,7 @@ fn diff_harvest_overflow_drop_and_source_regen() {
         energy: 3,
         energy_capacity: 3000,
         next_regeneration_time: Some(102),
+        invader_harvested: 0,
     });
 
     // Harvester with 3 WORK (6 energy/tick) and 48/50 energy -> overflows 4 energy onto ground!
@@ -3356,6 +3358,7 @@ fn diff_randomized_multi_tick_fuzzing() {
             energy: 3000,
             energy_capacity: 3000,
             next_regeneration_time: None,
+            invader_harvested: 0,
         });
         room.structures.push(Structure {
             id: ObjId::from_u64(2),
@@ -3493,6 +3496,7 @@ fn diff_keeper_lair_and_source_keeper_ai() {
         energy: 4000,
         energy_capacity: 4000,
         next_regeneration_time: None,
+        invader_harvested: 0,
     });
     // Lair with next_spawn_time = 102 -> spawns exact 50-part Source Keeper at tick 101!
     room.structures.push(Structure {

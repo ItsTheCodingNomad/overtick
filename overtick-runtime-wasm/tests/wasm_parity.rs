@@ -71,6 +71,7 @@ fn make_test_world() -> (World, RoomName, RoomName, UserId) {
         energy: SOURCE_ENERGY_CAPACITY,
         energy_capacity: SOURCE_ENERGY_CAPACITY,
         next_regeneration_time: None,
+        invader_harvested: 0,
     });
     let mut spawn_store =
         Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);

@@ -638,6 +638,7 @@ fn diff_terminal_node_repair_activation_nuke_and_respawn() {
         energy: SOURCE_ENERGY_CAPACITY,
         energy_capacity: SOURCE_ENERGY_CAPACITY,
         next_regeneration_time: Some(100 + ENERGY_REGEN_TIME),
+        invader_harvested: 0,
     });
     room0.nukes.push(Nuke {
         id: ObjId::from_u64(103),

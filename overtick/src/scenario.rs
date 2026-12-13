@@ -35,6 +35,7 @@ fn build_single_colony_room(name: RoomName, base_id: u64, user: UserId) -> RoomS
             energy: SOURCE_ENERGY_CAPACITY,
             energy_capacity: SOURCE_ENERGY_CAPACITY,
             next_regeneration_time: None,
+            invader_harvested: 0,
         });
     }
     let mut spawn_store =

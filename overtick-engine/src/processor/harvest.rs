@@ -122,6 +122,8 @@ fn exec_harvest_source(room: &mut RoomState, id_gen: &mut RoomIdGen, c_idx: usiz
     }
     let amount = room.sources[s_idx].energy.min(power);
     room.sources[s_idx].energy -= amount;
+    room.sources[s_idx].invader_harvested =
+        room.sources[s_idx].invader_harvested.saturating_add(amount);
     deposit_harvested(room, id_gen, c_idx, ResourceType::Energy, amount);
     room.events
         .push(RoomEvent { object_id: creep_id, kind: EventKind::Harvest { target_id, amount } });

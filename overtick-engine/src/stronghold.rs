@@ -7,9 +7,9 @@ use overtick_types::{
     TowerAction, UserId,
     constants::{
         BODYPART_HITS, CARRY_CAPACITY, CONTAINER_HITS, INVADER_CORE_CREEP_SPAWN_TIME,
-        INVADER_CORE_HITS, NUKE_DAMAGE_CENTER, NUKE_DAMAGE_SPLASH, RAMPART_HITS_MAX, ROAD_HITS,
-        STRONGHOLD_DECAY_TICKS, STRONGHOLD_RAMPART_HITS, TOWER_CAPACITY, TOWER_ENERGY_COST,
-        TOWER_HITS, TOWER_POWER_ATTACK, tower_effectiveness,
+        INVADER_CORE_EXPAND_TIME, INVADER_CORE_HITS, NUKE_DAMAGE_CENTER, NUKE_DAMAGE_SPLASH,
+        RAMPART_HITS_MAX, ROAD_HITS, STRONGHOLD_DECAY_TICKS, STRONGHOLD_RAMPART_HITS,
+        TOWER_CAPACITY, TOWER_ENERGY_COST, TOWER_HITS, TOWER_POWER_ATTACK, tower_effectiveness,
     },
 };
 use smallvec::SmallVec;
@@ -20,7 +20,7 @@ use crate::{
         structures::{destroy_structure, reset_controller_after_core},
     },
     state::{RoomIdGen, RoomState, World},
-    worldgen::mix64,
+    worldgen::{RoomKind, classify_room, mix64},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -959,6 +959,8 @@ pub(crate) fn run_stronghold_ai(room: &RoomState, table: &mut RoomIntentTable) {
         .collect();
 
     run_fortifiers(room, level, &defenders, &ramparts, table);
+    let busy_tower =
+        if level >= 4 { run_towers_maintenance(room, &defenders, &ramparts, table) } else { None };
     if hostiles.is_empty() {
         return;
     }
@@ -971,8 +973,44 @@ pub(crate) fn run_stronghold_ai(room: &RoomState, table: &mut RoomIntentTable) {
     let Some(target) = target else {
         return;
     };
-    run_stronghold_towers_on_target(room, target.id, table);
+    run_stronghold_towers_on_target(room, target.id, busy_tower, table);
     run_stronghold_defenders(room, &defenders, &ramparts, target, table);
+}
+
+/// Official `bunker4`/`bunker5` `towersMaintenance`: dedicates one tower to heal a damaged
+/// defender under a rampart, or else repair a damaged road under a rampart.
+fn run_towers_maintenance(
+    room: &RoomState,
+    defenders: &[&Creep],
+    ramparts: &[&Structure],
+    table: &mut RoomIntentTable,
+) -> Option<ObjId> {
+    let tower_id = room
+        .structures
+        .iter()
+        .find(|s| {
+            s.structure_type() == StructureType::Tower
+                && s.owner == Some(UserId::INVADER)
+                && s.store.amount(ResourceType::Energy) >= TOWER_ENERGY_COST
+        })
+        .map(|s| s.id)?;
+    if let Some(def) = defenders
+        .iter()
+        .copied()
+        .find(|d| d.hits < d.hits_max && ramparts.iter().any(|r| r.pos == d.pos))
+    {
+        table.record_tower(tower_id, &TowerAction::Heal(def.id));
+        return Some(tower_id);
+    }
+    if let Some(road) = room.structures.iter().find(|s| {
+        s.structure_type() == StructureType::Road
+            && s.hits < s.hits_max
+            && ramparts.iter().any(|r| r.pos == s.pos)
+    }) {
+        table.record_tower(tower_id, &TowerAction::Repair(road.id));
+        return Some(tower_id);
+    }
+    None
 }
 
 fn pick_focus_max_target<'a>(room: &RoomState, hostiles: &[&'a Creep]) -> Option<&'a Creep> {
@@ -997,10 +1035,12 @@ fn pick_focus_max_target<'a>(room: &RoomState, hostiles: &[&'a Creep]) -> Option
 fn run_stronghold_towers_on_target(
     room: &RoomState,
     target_id: ObjId,
+    skip_tower: Option<ObjId>,
     table: &mut RoomIntentTable,
 ) {
     for tower in &room.structures {
-        if tower.structure_type() == StructureType::Tower
+        if Some(tower.id) != skip_tower
+            && tower.structure_type() == StructureType::Tower
             && tower.owner == Some(UserId::INVADER)
             && tower.store.amount(ResourceType::Energy) >= TOWER_ENERGY_COST
         {
@@ -1131,6 +1171,119 @@ fn step_inside_ramparts(
     });
     let first = res.path.first()?;
     from.direction_to(first.pos)
+}
+
+/// Spawns a level-0 satellite `InvaderCore` near a Normal room's controller.
+pub fn spawn_satellite_core(world: &mut World, room_name: RoomName, seed: u64) -> Option<ObjId> {
+    let time = world.time;
+    let pos = {
+        let room = world.rooms.get(&room_name)?;
+        if room.structures.iter().any(|s| s.structure_type() == StructureType::InvaderCore) {
+            return None;
+        }
+        let ctrl_pos = room.controller()?.pos;
+        find_satellite_core_pos(room, ctrl_pos, seed ^ u64::from(time))?
+    };
+    let id = world.alloc_global_id(time);
+    let room = world.rooms.get_mut(&room_name)?;
+    room.structures.push(Structure {
+        id,
+        pos,
+        owner: Some(UserId::INVADER),
+        hits: INVADER_CORE_HITS,
+        hits_max: INVADER_CORE_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::InvaderCore {
+            level: 0,
+            deploy_time: None,
+            template_name: None,
+            deposit_type: None,
+            spawning: None,
+        },
+    });
+    world.active_rooms.insert(room_name);
+    Some(id)
+}
+
+/// Official `expandStrongholds`: deployed level 1..=5 Strongholds periodically spawn a
+/// level-0 satellite `InvaderCore` in a neighboring Normal room within the same 10×10 sector.
+pub fn expand_strongholds(world: &mut World, seed: u64) -> Vec<(RoomName, ObjId)> {
+    let time = world.time;
+    if time == 0 {
+        return Vec::new();
+    }
+    let active_strongholds: Vec<(RoomName, u8)> = world
+        .rooms
+        .iter()
+        .filter_map(|(&rname, room)| {
+            room.structures.iter().find_map(|s| match s.data {
+                StructureData::InvaderCore { level, deploy_time: None, .. }
+                    if (1..=5).contains(&level)
+                        && time.is_multiple_of(INVADER_CORE_EXPAND_TIME[usize::from(level)]) =>
+                {
+                    Some((rname, level))
+                }
+                _ => None,
+            })
+        })
+        .collect();
+
+    let mut spawned = Vec::new();
+    for (sh_room, level) in active_strongholds {
+        let sector = sector_key(sh_room);
+        let candidates: Vec<RoomName> = world
+            .rooms
+            .iter()
+            .filter(|(rname, room)| {
+                sector_key(**rname) == sector
+                    && classify_room(**rname) == RoomKind::Normal
+                    && room.safe_mode_owner(time).is_none()
+                    && !room
+                        .structures
+                        .iter()
+                        .any(|s| s.structure_type() == StructureType::InvaderCore)
+            })
+            .map(|(&rname, _)| rname)
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        let h = mix64(seed ^ u64::from(time) ^ u64::from(level));
+        let target = candidates[(h as usize) % candidates.len()];
+        if let Some(id) = spawn_satellite_core(world, target, h) {
+            spawned.push((target, id));
+        }
+    }
+    spawned
+}
+
+const fn sector_key(room: RoomName) -> (i16, i16) {
+    (room.wx.div_euclid(10), room.wy.div_euclid(10))
+}
+
+fn find_satellite_core_pos(room: &RoomState, ctrl_pos: Pos, seed: u64) -> Option<Pos> {
+    let x_lo = ctrl_pos.x().saturating_sub(5).max(2);
+    let x_hi = (ctrl_pos.x() + 5).min(47);
+    let y_lo = ctrl_pos.y().saturating_sub(5).max(2);
+    let y_hi = (ctrl_pos.y() + 5).min(47);
+    let mut candidates = Vec::new();
+    for y in y_lo..=y_hi {
+        for x in x_lo..=x_hi {
+            if let Some(pos) = Pos::new(x, y)
+                && pos != ctrl_pos
+                && room.terrain.get(pos) != TileTerrain::Wall
+                && !room.structures.iter().any(|s| s.pos == pos && s.structure_type().is_obstacle())
+            {
+                candidates.push(pos);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let idx = (mix64(seed) as usize) % candidates.len();
+    Some(candidates[idx])
 }
 
 /// Helper used by `structures::destroy_structure` when an `InvaderCore` is destroyed.

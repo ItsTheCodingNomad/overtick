@@ -101,6 +101,7 @@ fn make_colony_room(name: RoomName, base_id: u64, owner: UserId) -> RoomState {
         energy: SOURCE_ENERGY_CAPACITY,
         energy_capacity: SOURCE_ENERGY_CAPACITY,
         next_regeneration_time: None,
+        invader_harvested: 0,
     });
     let mut spawn_store =
         Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
@@ -487,6 +488,7 @@ fn js_power_creep_flag_visual_look_and_map_apis_end_to_end() {
         width: 3,
         height: 1,
         enable_terminal_nodes: false,
+        ..overtick_engine::SectorConfig::default()
     });
     world.register_user(user, "p1");
     world.users.get_mut(&user).unwrap().power = 4_000; // GPL 2

@@ -247,6 +247,7 @@ fn build_starter_world() -> World {
         energy: 3000,
         energy_capacity: 3000,
         next_regeneration_time: None,
+        invader_harvested: 0,
     });
     world.insert_room(room);
     world
