@@ -321,6 +321,9 @@ pub struct TickSnapshot {
     /// Season 12 score accumulated by this user (`0` in standard worlds).
     #[serde(default)]
     pub season12_score: u64,
+    /// Usernames keyed by `UserId` (including NPCs `Invader` and `Source Keeper`).
+    #[serde(default)]
+    pub usernames: BTreeMap<UserId, SmolStr>,
 }
 
 /// Single intent envelope sent from a sandboxed guest to the host validation layer.

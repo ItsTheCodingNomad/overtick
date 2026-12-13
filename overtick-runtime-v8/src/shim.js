@@ -185,9 +185,23 @@ const CONSTANTS = {
   EVENT_TRANSFER: 12,
 };
 Object.assign(globalThis, CONSTANTS);
-globalThis.RESOURCES_ALL = Object.entries(CONSTANTS)
-  .filter(([k]) => k.startsWith('RESOURCE_'))
-  .map(([, v]) => v);
+// Official `@screeps/common` RESOURCES_ALL ordering.
+globalThis.RESOURCES_ALL = [
+  'energy', 'power',
+  'H', 'O', 'U', 'K', 'L', 'Z', 'X', 'G',
+  'OH', 'ZK', 'UL', 'UH', 'UO', 'KH', 'KO', 'LH', 'LO', 'ZH', 'ZO', 'GH', 'GO',
+  'UH2O', 'UHO2', 'KH2O', 'KHO2', 'LH2O', 'LHO2', 'ZH2O', 'ZHO2', 'GH2O', 'GHO2',
+  'XUH2O', 'XUHO2', 'XKH2O', 'XKHO2', 'XLH2O', 'XLHO2', 'XZH2O', 'XZHO2', 'XGH2O', 'XGHO2',
+  'ops',
+  'silicon', 'metal', 'biomass', 'mist',
+  'utrium_bar', 'lemergium_bar', 'zynthium_bar', 'keanium_bar', 'ghodium_melt',
+  'oxidant', 'reductant', 'purifier', 'battery',
+  'composite', 'crystal', 'liquid',
+  'wire', 'switch', 'transistor', 'microchip', 'circuit', 'device',
+  'cell', 'phlegm', 'tissue', 'muscle', 'organoid', 'organism',
+  'alloy', 'tube', 'fixtures', 'frame', 'hydraulics', 'machine',
+  'condensate', 'concentrate', 'extract', 'spirit', 'emanation', 'essence',
+];
 const RESOURCES_SET = new Set(globalThis.RESOURCES_ALL);
 
 globalThis.__overtick_init_constants = function (jsonStr) {
@@ -273,466 +287,6 @@ const STRUCTURE_PROTOTYPES = {
   terminalNode: StructureTerminalNode.prototype,
 };
 
-// Callable lodash 3.10 compat (`_(col).filter(...).value()` + `require('lodash')`)
-(function installLodashCompat() {
-  const getPath = (o, path) => {
-    if (o == null) return undefined;
-    if (typeof path === 'string' && !path.includes('.') && !path.includes('[')) return o[path];
-    const parts = Array.isArray(path) ? path : String(path).replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
-    let cur = o;
-    for (let i = 0; i < parts.length; i++) {
-      if (cur == null) return undefined;
-      cur = cur[parts[i]];
-    }
-    return cur;
-  };
-  const isMatch = (o, src) => {
-    if (o === src) return true;
-    if (o == null || src == null || typeof src !== 'object') return false;
-    for (const k of Object.keys(src)) {
-      const sv = src[k], ov = o[k];
-      if (sv && typeof sv === 'object') {
-        if (!isMatch(ov, sv)) return false;
-      } else if (ov !== sv) {
-        return false;
-      }
-    }
-    return true;
-  };
-  const toIter = (pred) => {
-    if (typeof pred === 'function') return pred;
-    if (typeof pred === 'string') {
-      if (!pred.includes('.') && !pred.includes('[')) return (o) => (o != null ? o[pred] : undefined);
-      const parts = pred.replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
-      return (o) => {
-        let cur = o;
-        for (let i = 0; i < parts.length; i++) {
-          if (cur == null) return undefined;
-          cur = cur[parts[i]];
-        }
-        return cur;
-      };
-    }
-    if (Array.isArray(pred)) {
-      const [k, v] = pred;
-      return (o) => getPath(o, k) === v;
-    }
-    if (pred && typeof pred === 'object') {
-      return (o) => isMatch(o, pred);
-    }
-    return (x) => x;
-  };
-  const vals = (c) => (Array.isArray(c) ? c : c && typeof c === 'object' ? Object.values(c) : []);
-  function deepEqual(a, b) {
-    if (a === b) return true;
-    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
-    if (Array.isArray(a) !== Array.isArray(b)) return false;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    if (ka.length !== kb.length) return false;
-    return ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && deepEqual(a[k], b[k]));
-  }
-  function LodashChain(val) {
-    this._v = val;
-  }
-  LodashChain.prototype.value = function () { return this._v; };
-
-  function _(val) {
-    return new LodashChain(val);
-  }
-  const methods = {
-    isUndefined: (v) => v === undefined,
-    isNull: (v) => v === null,
-    isBoolean: (v) => typeof v === 'boolean',
-    isArray: Array.isArray,
-    isString: (v) => typeof v === 'string',
-    isNumber: (v) => typeof v === 'number',
-    isFunction: (v) => typeof v === 'function',
-    isObject: (v) => v !== null && (typeof v === 'object' || typeof v === 'function'),
-    isPlainObject: (v) => v !== null && typeof v === 'object' && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null),
-    isEqual: deepEqual,
-    isEmpty: (c) => (c == null ? true : Array.isArray(c) || typeof c === 'string' ? c.length === 0 : Object.keys(c).length === 0),
-    size: (c) => (c == null ? 0 : Array.isArray(c) || typeof c === 'string' ? c.length : Object.keys(c).length),
-    keys: (o) => (o ? Object.keys(o) : []),
-    values: vals,
-    pairs: (o) => (o ? Object.entries(o) : []),
-    forEach(c, fn) {
-      if (Array.isArray(c)) {
-        for (let i = 0; i < c.length; i++) if (fn(c[i], i, c) === false) break;
-      } else if (c && typeof c === 'object') {
-        for (const [k, v] of Object.entries(c)) if (fn(v, k, c) === false) break;
-      }
-      return c;
-    },
-    map(c, p) {
-      const fn = toIter(p), out = [];
-      if (Array.isArray(c)) {
-        for (let i = 0; i < c.length; i++) out.push(fn(c[i], i, c));
-      } else if (c && typeof c === 'object') {
-        for (const k of Object.keys(c)) out.push(fn(c[k], k, c));
-      }
-      return out;
-    },
-    mapValues(o, p) {
-      const fn = toIter(p), out = {};
-      if (o && typeof o === 'object') for (const k of Object.keys(o)) out[k] = fn(o[k], k, o);
-      return out;
-    },
-    filter(c, p) {
-      const fn = toIter(p), out = [];
-      if (Array.isArray(c)) {
-        for (let i = 0; i < c.length; i++) if (fn(c[i], i, c)) out.push(c[i]);
-      } else if (c && typeof c === 'object') {
-        for (const k of Object.keys(c)) if (fn(c[k], k, c)) out.push(c[k]);
-      }
-      return out;
-    },
-    reject(c, p) {
-      const fn = toIter(p), out = [];
-      if (Array.isArray(c)) {
-        for (let i = 0; i < c.length; i++) if (!fn(c[i], i, c)) out.push(c[i]);
-      } else if (c && typeof c === 'object') {
-        for (const k of Object.keys(c)) if (!fn(c[k], k, c)) out.push(c[k]);
-      }
-      return out;
-    },
-    find(c, p) {
-      const fn = toIter(p);
-      if (Array.isArray(c)) {
-        for (let i = 0; i < c.length; i++) if (fn(c[i], i, c)) return c[i];
-      } else if (c && typeof c === 'object') {
-        for (const k of Object.keys(c)) if (fn(c[k], k, c)) return c[k];
-      }
-      return undefined;
-    },
-    findIndex: (c, p) => vals(c).findIndex(toIter(p)),
-    some(c, p) {
-      const fn = toIter(p);
-      if (Array.isArray(c)) {
-        for (let i = 0; i < c.length; i++) if (fn(c[i], i, c)) return true;
-      } else if (c && typeof c === 'object') {
-        for (const k of Object.keys(c)) if (fn(c[k], k, c)) return true;
-      }
-      return false;
-    },
-    every(c, p) {
-      const fn = toIter(p);
-      if (Array.isArray(c)) {
-        for (let i = 0; i < c.length; i++) if (!fn(c[i], i, c)) return false;
-      } else if (c && typeof c === 'object') {
-        for (const k of Object.keys(c)) if (!fn(c[k], k, c)) return false;
-      }
-      return true;
-    },
-    includes: (c, v) => (typeof c === 'string' ? c.includes(v) : vals(c).includes(v)),
-    reduce(c, fn, acc) {
-      let hasAcc = arguments.length >= 3;
-      let res = acc;
-      if (Array.isArray(c)) {
-        for (let i = 0; i < c.length; i++) {
-          if (!hasAcc) { res = c[i]; hasAcc = true; } else { res = fn(res, c[i], i, c); }
-        }
-      } else if (c && typeof c === 'object') {
-        for (const k of Object.keys(c)) {
-          if (!hasAcc) { res = c[k]; hasAcc = true; } else { res = fn(res, c[k], k, c); }
-        }
-      }
-      return res;
-    },
-    sum(c, p) {
-      const fn = p ? toIter(p) : null;
-      let total = 0;
-      if (Array.isArray(c)) {
-        for (let i = 0; i < c.length; i++) total += Number(fn ? fn(c[i], i, c) : c[i]) || 0;
-      } else if (c && typeof c === 'object') {
-        for (const k of Object.keys(c)) total += Number(fn ? fn(c[k], k, c) : c[k]) || 0;
-      }
-      return total;
-    },
-    min(c, p) {
-      const fn = p ? toIter(p) : (x) => x;
-      let best = Infinity, bestVal = Infinity;
-      for (const x of vals(c)) {
-        const v = fn(x);
-        if (v < bestVal) { bestVal = v; best = x; }
-      }
-      return best;
-    },
-    max(c, p) {
-      const fn = p ? toIter(p) : (x) => x;
-      let best = -Infinity, bestVal = -Infinity;
-      for (const x of vals(c)) {
-        const v = fn(x);
-        if (v > bestVal) { bestVal = v; best = x; }
-      }
-      return best;
-    },
-    sortBy(c, p) {
-      const fn = toIter(p);
-      return vals(c).slice().sort((a, b) => {
-        const va = fn(a), vb = fn(b);
-        return va < vb ? -1 : va > vb ? 1 : 0;
-      });
-    },
-    groupBy(c, p) {
-      const fn = toIter(p), out = {};
-      for (const x of vals(c)) {
-        const k = fn(x);
-        (out[k] = out[k] || []).push(x);
-      }
-      return out;
-    },
-    countBy(c, p) {
-      const fn = toIter(p), out = {};
-      for (const x of vals(c)) {
-        const k = fn(x);
-        out[k] = (out[k] || 0) + 1;
-      }
-      return out;
-    },
-    partition(c, p) {
-      const fn = toIter(p), a = [], b = [];
-      for (const x of vals(c)) (fn(x) ? a : b).push(x);
-      return [a, b];
-    },
-    keyBy(c, p) {
-      const fn = toIter(p), out = {};
-      for (const x of vals(c)) out[fn(x)] = x;
-      return out;
-    },
-    uniq: (a) => Array.from(new Set(vals(a))),
-    without: (a, ...rm) => vals(a).filter((x) => !rm.includes(x)),
-    difference: (a, ...other) => {
-      const skip = new Set(other.flatMap(vals));
-      return vals(a).filter((x) => !skip.has(x));
-    },
-    intersection: (a, ...other) => {
-      const sets = other.map((arr) => new Set(vals(arr)));
-      return Array.from(new Set(vals(a).filter((x) => sets.every((s) => s.has(x)))));
-    },
-    union: (...arrs) => Array.from(new Set(arrs.flatMap(vals))),
-    compact: (a) => vals(a).filter(Boolean),
-    flatten: (a) => vals(a).flat(),
-    flattenDeep: (a) => vals(a).flat(Infinity),
-    first: (a) => vals(a)[0],
-    last: (a) => { const arr = vals(a); return arr[arr.length - 1]; },
-    take: (a, n = 1) => vals(a).slice(0, n),
-    drop: (a, n = 1) => vals(a).slice(n),
-    sample: (c) => { const arr = vals(c); return arr.length ? arr[Math.floor(Math.random() * arr.length)] : undefined; },
-    clamp: (n, lo, hi) => Math.min(Math.max(n, lo), hi),
-    clone: (o) => (Array.isArray(o) ? o.slice() : o && typeof o === 'object' ? Object.assign({}, o) : o),
-    cloneDeep: (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o))),
-    assign: Object.assign,
-    defaults(o, ...srcs) {
-      if (!o) return o;
-      for (const s of srcs) if (s) for (const [k, v] of Object.entries(s)) if (o[k] === undefined) o[k] = v;
-      return o;
-    },
-    merge(o, ...srcs) {
-      if (!o) return o;
-      for (const s of srcs) {
-        if (!s || typeof s !== 'object') continue;
-        for (const [k, v] of Object.entries(s)) {
-          if (v && typeof v === 'object' && !Array.isArray(v) && o[k] && typeof o[k] === 'object' && !Array.isArray(o[k])) {
-            methods.merge(o[k], v);
-          } else if (v !== undefined) {
-            o[k] = v;
-          }
-        }
-      }
-      return o;
-    },
-    get(o, path, def) {
-      const parts = Array.isArray(path) ? path : String(path).replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
-      let cur = o;
-      for (const k of parts) {
-        if (cur == null) return def;
-        cur = cur[k];
-      }
-      return cur === undefined ? def : cur;
-    },
-    set(o, path, val) {
-      if (!o) return o;
-      const parts = Array.isArray(path) ? path : String(path).replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
-      let cur = o;
-      for (let i = 0; i < parts.length - 1; i++) {
-        if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
-        cur = cur[parts[i]];
-      }
-      if (parts.length) cur[parts[parts.length - 1]] = val;
-      return o;
-    },
-    pick(o, ...ks) {
-      const flat = ks.flat(), out = {};
-      if (o) for (const k of flat) if (k in o) out[k] = o[k];
-      return out;
-    },
-    omit(o, ...ks) {
-      const skip = new Set(ks.flat()), out = {};
-      if (o) for (const [k, v] of Object.entries(o)) if (!skip.has(k)) out[k] = v;
-      return out;
-    },
-    zipObject(keys, values) {
-      const out = {};
-      const ks = vals(keys), vs = vals(values);
-      for (let i = 0; i < ks.length; i++) out[ks[i]] = vs[i];
-      return out;
-    },
-    invert(o) {
-      const out = {};
-      if (o) for (const [k, v] of Object.entries(o)) out[v] = k;
-      return out;
-    },
-    times(n, fn) {
-      const out = [];
-      for (let i = 0; i < n; i++) out.push(fn ? fn(i) : i);
-      return out;
-    },
-    noop: () => {},
-    identity: (x) => x,
-    constant: (x) => () => x,
-    once(fn) {
-      let called = false, res;
-      return function (...args) {
-        if (!called) { called = true; res = fn.apply(this, args); }
-        return res;
-      };
-    },
-    range(start, end, step) {
-      if (end === undefined) { end = start; start = 0; }
-      const s = step === undefined ? (start < end ? 1 : -1) : step;
-      if (s === 0) return [];
-      const out = [];
-      for (let i = start; s > 0 ? i < end : i > end; i += s) out.push(i);
-      return out;
-    },
-    escape(str) {
-      return str == null ? '' : String(str).replace(/[&<>"'`]/g, (c) => (
-        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' }[c]
-      ));
-    },
-    unescape(str) {
-      return str == null ? '' : String(str).replace(/&(?:amp|lt|gt|quot|#39|#96);/g, (m) => (
-        { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&#96;': '`' }[m]
-      ));
-    },
-    padLeft(str, len = 0, chars = ' ') {
-      return String(str == null ? '' : str).padStart(len, chars);
-    },
-    padRight(str, len = 0, chars = ' ') {
-      return String(str == null ? '' : str).padEnd(len, chars);
-    },
-    pad(str, len = 0, chars = ' ') {
-      const s = String(str == null ? '' : str);
-      if (s.length >= len) return s;
-      const total = len - s.length;
-      const left = Math.floor(total / 2);
-      return s.padStart(s.length + left, chars).padEnd(len, chars);
-    },
-    capitalize(str) {
-      const s = str == null ? '' : String(str);
-      // Official Screeps ships lodash 3.10.1 where `_.capitalize` only uppercases the first char.
-      return s ? s[0].toUpperCase() + s.slice(1) : '';
-    },
-    startsWith: (s, t, pos = 0) => String(s == null ? '' : s).startsWith(String(t), pos),
-    endsWith: (s, t, pos) => String(s == null ? '' : s).endsWith(String(t), pos),
-    trim: (s) => (s == null ? '' : String(s).trim()),
-    repeat: (s, n = 1) => (s == null || n < 1 ? '' : String(s).repeat(n)),
-    round(n, precision = 0) {
-      const f = Math.pow(10, precision);
-      return Math.round(Number(n) * f) / f;
-    },
-    random(lower = 0, upper, floating) {
-      if (typeof upper === 'boolean') { floating = upper; upper = undefined; }
-      if (upper === undefined) { upper = lower; lower = 0; }
-      if (lower > upper) { const t = lower; lower = upper; upper = t; }
-      const fl = floating || !Number.isInteger(lower) || !Number.isInteger(upper);
-      return fl ? lower + Math.random() * (upper - lower) : lower + Math.floor(Math.random() * (upper - lower + 1));
-    },
-    slice: (a, start = 0, end) => vals(a).slice(start, end),
-    sortByOrder(c, iteratees, orders) {
-      const iters = (Array.isArray(iteratees) ? iteratees : [iteratees]).map(toIter);
-      const ords = Array.isArray(orders) ? orders : [orders];
-      return vals(c).slice().sort((a, b) => {
-        for (let i = 0; i < iters.length; i++) {
-          const va = iters[i](a), vb = iters[i](b);
-          if (va !== vb) {
-            const desc = ords[i] === false || ords[i] === 'desc';
-            return (va < vb ? -1 : 1) * (desc ? -1 : 1);
-          }
-        }
-        return 0;
-      });
-    },
-    sortByAll(c, ...iteratees) {
-      return methods.sortByOrder(c, iteratees.flat(), []);
-    },
-    where: (c, props) => methods.filter(c, props),
-    findWhere: (c, props) => methods.find(c, props),
-    has: (o, path) => {
-      if (!o) return false;
-      const parts = Array.isArray(path) ? path : String(path).replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
-      let cur = o;
-      for (const k of parts) {
-        if (cur == null || !Object.prototype.hasOwnProperty.call(cur, k)) return false;
-        cur = cur[k];
-      }
-      return parts.length > 0;
-    },
-    toArray: vals,
-    isFinite: Number.isFinite,
-    isNaN: Number.isNaN,
-    isNil: (v) => v == null,
-    transform(c, fn, acc) {
-      const out = acc !== undefined ? acc : (Array.isArray(c) ? [] : {});
-      if (Array.isArray(c)) {
-        for (let i = 0; i < c.length; i++) if (fn(out, c[i], i, c) === false) break;
-      } else if (c && typeof c === 'object') {
-        for (const [k, v] of Object.entries(c)) if (fn(out, v, k, c) === false) break;
-      }
-      return out;
-    },
-    chunk(a, size = 1) {
-      const arr = vals(a), out = [], n = Math.max(1, Math.trunc(size));
-      for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
-      return out;
-    },
-    uniqBy(a, p) {
-      const fn = toIter(p), seen = new Set(), out = [];
-      for (const x of vals(a)) {
-        const k = fn(x);
-        if (!seen.has(k)) { seen.add(k); out.push(x); }
-      }
-      return out;
-    },
-  };
-  methods.each = methods.forEach;
-  methods.any = methods.some;
-  methods.all = methods.every;
-  methods.contains = methods.includes;
-  methods.indexBy = methods.keyBy;
-  methods.pluck = methods.map;
-  methods.extend = methods.assign;
-  methods.sumBy = methods.sum;
-  methods.minBy = methods.min;
-  methods.maxBy = methods.max;
-  methods.orderBy = methods.sortByOrder;
-  methods.head = methods.first;
-  methods.tail = methods.drop;
-  methods.rest = methods.drop;
-  methods.padStart = methods.padLeft;
-  methods.padEnd = methods.padRight;
-  methods.minBy = methods.min;
-  methods.maxBy = methods.max;
-  methods.head = methods.first;
-  Object.assign(_, methods);
-  for (const [k, fn] of Object.entries(methods)) {
-    LodashChain.prototype[k] = function (...args) {
-      return new LodashChain(fn(this._v, ...args));
-    };
-  }
-  globalThis._ = _;
-})();
-
 const BODY_TO_ENUM = {
   move: 'move',
   work: 'work',
@@ -754,6 +308,16 @@ const DIR_TO_ENUM = {
   7: 'Left',
   8: 'TopLeft',
 };
+const ENUM_TO_DIR = Object.fromEntries(Object.entries(DIR_TO_ENUM).map(([k, v]) => [v, Number(k)]));
+let __usernames = Object.create(null);
+function usernameOf(uid) {
+  if (uid == null) return undefined;
+  const key = String(uid);
+  if (__usernames[key]) return __usernames[key];
+  if (uid === 2) return 'Invader';
+  if (uid === 3) return 'Source Keeper';
+  return key;
+}
 
 const STRUCT_TO_ENUM = {
   spawn: 'spawn',
@@ -1231,6 +795,74 @@ function actorMoveTo(actor, firstArg, secondArg, thirdArg) {
   return actor.move(actor.pos.getDirectionTo(res.path[0]));
 }
 
+function creepAct(creep, action) {
+  return submitIntent(creep.room.name, { Creep: { actor: creep.id, action } });
+}
+
+Object.assign(Creep.prototype, {
+  getActiveBodyparts(type) {
+    let n = 0;
+    for (let i = 0; i < this.body.length; i++) {
+      if (this.body[i].type === type && this.body[i].hits > 0) n++;
+    }
+    return n;
+  },
+  notifyWhenAttacked() { return OK; },
+  cancelOrder() { return ERR_NOT_FOUND; },
+  move(target) {
+    if (typeof target === 'number') {
+      const d = DIR_TO_ENUM[target];
+      return d ? creepAct(this, { Move: d }) : ERR_INVALID_ARGS;
+    }
+    if (target && target.id) return creepAct(this, { MoveToCreep: target.id });
+    return ERR_INVALID_ARGS;
+  },
+  moveTo(first, second, third) { return actorMoveTo(this, first, second, third); },
+  moveByPath(path) { return actorMoveByPath(this, path); },
+  pull(t) { return t && t.id ? creepAct(this, { Pull: t.id }) : ERR_INVALID_TARGET; },
+  harvest(t) { return t && t.id ? creepAct(this, { Harvest: t.id }) : ERR_INVALID_TARGET; },
+  attack(t) { return t && t.id ? creepAct(this, { Attack: t.id }) : ERR_INVALID_TARGET; },
+  rangedAttack(t) { return t && t.id ? creepAct(this, { RangedAttack: t.id }) : ERR_INVALID_TARGET; },
+  rangedMassAttack() { return creepAct(this, 'RangedMassAttack'); },
+  heal(t) { return t && t.id ? creepAct(this, { Heal: t.id }) : ERR_INVALID_TARGET; },
+  rangedHeal(t) { return t && t.id ? creepAct(this, { RangedHeal: t.id }) : ERR_INVALID_TARGET; },
+  build(t) { return t && t.id ? creepAct(this, { Build: t.id }) : ERR_INVALID_TARGET; },
+  repair(t) { return t && t.id ? creepAct(this, { Repair: t.id }) : ERR_INVALID_TARGET; },
+  dismantle(t) { return t && t.id ? creepAct(this, { Dismantle: t.id }) : ERR_INVALID_TARGET; },
+  claimController(t) { return t && t.id ? creepAct(this, { ClaimController: t.id }) : ERR_INVALID_TARGET; },
+  upgradeController(t) { return t && t.id ? creepAct(this, { UpgradeController: t.id }) : ERR_INVALID_TARGET; },
+  reserveController(t) { return t && t.id ? creepAct(this, { ReserveController: t.id }) : ERR_INVALID_TARGET; },
+  attackController(t) { return t && t.id ? creepAct(this, { AttackController: t.id }) : ERR_INVALID_TARGET; },
+  generateSafeMode(t) { return t && t.id ? creepAct(this, { GenerateSafeMode: t.id }) : ERR_INVALID_TARGET; },
+  signController(t, text) {
+    return t && t.id
+      ? creepAct(this, { SignController: { target: t.id, text: String(text) } })
+      : ERR_INVALID_TARGET;
+  },
+  drop(resource, amount) {
+    return creepAct(this, { Drop: { resource, amount: amount === undefined ? null : amount } });
+  },
+  pickup(t) { return t && t.id ? creepAct(this, { Pickup: t.id }) : ERR_INVALID_TARGET; },
+  transfer(t, resource, amount) {
+    return t && t.id
+      ? creepAct(this, { Transfer: { target: t.id, resource, amount: amount === undefined ? null : amount } })
+      : ERR_INVALID_TARGET;
+  },
+  withdraw(t, resource, amount) {
+    return t && t.id
+      ? creepAct(this, { Withdraw: { target: t.id, resource, amount: amount === undefined ? null : amount } })
+      : ERR_INVALID_TARGET;
+  },
+  say(msg, isPublic) { return creepAct(this, { Say: { message: String(msg), is_public: !!isPublic } }); },
+  suicide() { return creepAct(this, 'Suicide'); },
+});
+
+Object.assign(Structure.prototype, {
+  isActive() { return !this._off; },
+  notifyWhenAttacked() { return OK; },
+  destroy() { return submitIntent(this.room.name, { Room: { DestroyStructure: this.id } }); },
+});
+
 function wrapCreep(raw, room, myUserId, rawEffects) {
   const c = Object.create(Creep.prototype);
   const store = makeStore(raw.store, false);
@@ -1243,7 +875,7 @@ function wrapCreep(raw, room, myUserId, rawEffects) {
     id: raw.id,
     name: raw.name,
     my: raw.owner === myUserId,
-    owner: { username: String(raw.owner) },
+    owner: { username: usernameOf(raw.owner) },
     pos: posFromPacked(raw.pos, room.name),
     room,
     body,
@@ -1259,50 +891,6 @@ function wrapCreep(raw, room, myUserId, rawEffects) {
     ticksToLive: raw.age_time != null ? raw.age_time - globalThis.Game.time : undefined,
   });
   bindEntityMemory(c, 'creeps', raw.name);
-  const act = (action) => submitIntent(room.name, { Creep: { actor: c.id, action } });
-  c.getActiveBodyparts = (type) => body.filter((p) => p.type === type && p.hits > 0).length;
-  c.notifyWhenAttacked = () => OK;
-  c.cancelOrder = () => ERR_NOT_FOUND;
-  c.move = (target) => {
-    if (typeof target === 'number') {
-      const d = DIR_TO_ENUM[target];
-      return d ? act({ Move: d }) : ERR_INVALID_ARGS;
-    }
-    if (target && target.id) return act({ MoveToCreep: target.id });
-    return ERR_INVALID_ARGS;
-  };
-  c.moveTo = (first, second, third) => actorMoveTo(c, first, second, third);
-  c.moveByPath = (path) => actorMoveByPath(c, path);
-  c.pull = (t) => (t && t.id ? act({ Pull: t.id }) : ERR_INVALID_TARGET);
-  c.harvest = (t) => (t && t.id ? act({ Harvest: t.id }) : ERR_INVALID_TARGET);
-  c.attack = (t) => (t && t.id ? act({ Attack: t.id }) : ERR_INVALID_TARGET);
-  c.rangedAttack = (t) => (t && t.id ? act({ RangedAttack: t.id }) : ERR_INVALID_TARGET);
-  c.rangedMassAttack = () => act('RangedMassAttack');
-  c.heal = (t) => (t && t.id ? act({ Heal: t.id }) : ERR_INVALID_TARGET);
-  c.rangedHeal = (t) => (t && t.id ? act({ RangedHeal: t.id }) : ERR_INVALID_TARGET);
-  c.build = (t) => (t && t.id ? act({ Build: t.id }) : ERR_INVALID_TARGET);
-  c.repair = (t) => (t && t.id ? act({ Repair: t.id }) : ERR_INVALID_TARGET);
-  c.dismantle = (t) => (t && t.id ? act({ Dismantle: t.id }) : ERR_INVALID_TARGET);
-  c.claimController = (t) => (t && t.id ? act({ ClaimController: t.id }) : ERR_INVALID_TARGET);
-  c.upgradeController = (t) => (t && t.id ? act({ UpgradeController: t.id }) : ERR_INVALID_TARGET);
-  c.reserveController = (t) => (t && t.id ? act({ ReserveController: t.id }) : ERR_INVALID_TARGET);
-  c.attackController = (t) => (t && t.id ? act({ AttackController: t.id }) : ERR_INVALID_TARGET);
-  c.generateSafeMode = (t) => (t && t.id ? act({ GenerateSafeMode: t.id }) : ERR_INVALID_TARGET);
-  c.signController = (t, text) =>
-    t && t.id ? act({ SignController: { target: t.id, text: String(text) } }) : ERR_INVALID_TARGET;
-  c.drop = (resource, amount) =>
-    act({ Drop: { resource, amount: amount === undefined ? null : amount } });
-  c.pickup = (t) => (t && t.id ? act({ Pickup: t.id }) : ERR_INVALID_TARGET);
-  c.transfer = (t, resource, amount) =>
-    t && t.id
-      ? act({ Transfer: { target: t.id, resource, amount: amount === undefined ? null : amount } })
-      : ERR_INVALID_TARGET;
-  c.withdraw = (t, resource, amount) =>
-    t && t.id
-      ? act({ Withdraw: { target: t.id, resource, amount: amount === undefined ? null : amount } })
-      : ERR_INVALID_TARGET;
-  c.say = (msg, isPublic) => act({ Say: { message: String(msg), is_public: !!isPublic } });
-  c.suicide = () => act('Suicide');
   return c;
 }
 
@@ -1349,17 +937,15 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
     id: raw.id,
     structureType: stype,
     my: raw.owner == null ? undefined : raw.owner === myUserId,
-    owner: raw.owner != null ? { username: String(raw.owner) } : undefined,
+    owner: raw.owner != null ? { username: usernameOf(raw.owner) } : undefined,
     pos: posFromPacked(raw.pos, room.name),
     room,
     hits: raw.hits,
     hitsMax: raw.hits_max,
     store,
     effects: hydrateEffects(rawEffects, raw.id),
-    isActive: () => !raw.off,
-    notifyWhenAttacked: () => OK,
-    destroy: () => submitIntent(room.name, { Room: { DestroyStructure: raw.id } }),
   });
+  Object.defineProperty(s, '_off', { value: !!raw.off, enumerable: false, configurable: true });
   if (raw.data && raw.data.Spawn) {
     s.name = raw.data.Spawn.name;
     s.energy = store[RESOURCE_ENERGY] || 0;
@@ -1370,7 +956,7 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
           name: raw.data.Spawn.spawning.name,
           needTime: raw.data.Spawn.spawning.need_time,
           remainingTime: raw.data.Spawn.spawning.spawn_time - now,
-          directions: raw.data.Spawn.spawning.directions || [],
+          directions: (raw.data.Spawn.spawning.directions || []).map((d) => ENUM_TO_DIR[d] || d),
           spawn: s,
           cancel: () =>
             submitIntent(room.name, { Spawn: { actor: s.id, action: 'CancelSpawning' } }),
@@ -1466,10 +1052,10 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
     s.safeModeCooldown = c.safe_mode_cooldown != null ? Math.max(0, c.safe_mode_cooldown - now) : undefined;
     s.upgradeBlocked = c.upgrade_blocked != null ? Math.max(0, c.upgrade_blocked - now) : undefined;
     s.reservation = c.reservation
-      ? { username: String(c.reservation.user), ticksToEnd: Math.max(0, c.reservation.end_time - now) }
+      ? { username: usernameOf(c.reservation.user), ticksToEnd: Math.max(0, c.reservation.end_time - now) }
       : undefined;
     s.sign = c.sign
-      ? { username: String(c.sign.user), text: c.sign.text, time: c.sign.time, datetime: new Date(c.sign.time * 1000) }
+      ? { username: usernameOf(c.sign.user), text: c.sign.text, time: c.sign.time, datetime: new Date(c.sign.time * 1000) }
       : undefined;
     s.isPowerEnabled = !!powerEnabled;
     s.unclaim = () => submitIntent(room.name, { Controller: { actor: s.id, action: 'Unclaim' } });
@@ -1769,7 +1355,7 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
       pos: posFromPacked(si.pos, roomName),
       room,
       my: si.owner === myUserId,
-      owner: { username: String(si.owner) },
+      owner: { username: usernameOf(si.owner) },
       structureType: si.structure_type,
       progress: si.progress,
       progressTotal: si.progress_total,
@@ -2074,7 +1660,12 @@ globalThis.Memory = { creeps: {}, rooms: {}, spawns: {}, flags: {} };
 globalThis.InterShardMemory = {
   _local: null,
   getLocal() { return this._local; },
-  setLocal(v) { this._local = v == null ? null : String(v); },
+  setLocal(v) {
+    if (v == null) { this._local = null; return; }
+    const str = String(v);
+    if (str.length > 100 * 1024) throw new RangeError('InterShardMemory exceeds 100 KB limit');
+    this._local = str;
+  },
   getRemote() { return null; },
 };
 globalThis.RawMemory = {
@@ -2265,6 +1856,7 @@ globalThis.RoomTerrain = RoomTerrain;
 Room.Terrain = RoomTerrain;
 
 const __visualStore = Object.create(null);
+let __mapVisualStore = [];
 class RoomVisual {
   constructor(roomName) {
     this.roomName = roomName ? String(roomName) : '';
@@ -2274,11 +1866,28 @@ class RoomVisual {
     __visualStore[this.roomName].push(obj);
     return this;
   }
-  circle(x, y, style) { return this._push({ t: 'c', x, y, s: style }); }
-  line(x1, y1, x2, y2, style) { return this._push({ t: 'l', x1, y1, x2, y2, s: style }); }
-  rect(x, y, w, h, style) { return this._push({ t: 'r', x, y, w, h, s: style }); }
-  poly(points, style) { return this._push({ t: 'p', points, s: style }); }
-  text(text, x, y, style) { return this._push({ t: 't', text: String(text), x, y, s: style }); }
+  circle(x, y, style) {
+    if (x && typeof x === 'object') return this._push({ t: 'c', x: x.x, y: x.y, s: y });
+    return this._push({ t: 'c', x, y, s: style });
+  }
+  line(x1, y1, x2, y2, style) {
+    if (x1 && typeof x1 === 'object' && y1 && typeof y1 === 'object') {
+      return this._push({ t: 'l', x1: x1.x, y1: x1.y, x2: y1.x, y2: y1.y, s: x2 });
+    }
+    return this._push({ t: 'l', x1, y1, x2, y2, s: style });
+  }
+  rect(x, y, w, h, style) {
+    if (x && typeof x === 'object') return this._push({ t: 'r', x: x.x, y: x.y, w: y, h: w, s: h });
+    return this._push({ t: 'r', x, y, w, h, s: style });
+  }
+  poly(points, style) {
+    const pts = Array.isArray(points) ? points.map((p) => (Array.isArray(p) ? p : [p.x, p.y])) : points;
+    return this._push({ t: 'p', points: pts, s: style });
+  }
+  text(text, x, y, style) {
+    if (x && typeof x === 'object') return this._push({ t: 't', text: String(text), x: x.x, y: x.y, s: y });
+    return this._push({ t: 't', text: String(text), x, y, s: style });
+  }
   clear() { __visualStore[this.roomName] = []; return this; }
   export() { return (__visualStore[this.roomName] || []).map((v) => JSON.stringify(v)).join('\n'); }
   import(val) {
@@ -2290,6 +1899,24 @@ class RoomVisual {
   getSize() { return this.export().length; }
 }
 globalThis.RoomVisual = RoomVisual;
+
+const MapVisual = {
+  _push(obj) { __mapVisualStore.push(obj); return this; },
+  circle(pos, style) { return this._push({ t: 'c', p: pos, s: style }); },
+  line(pos1, pos2, style) { return this._push({ t: 'l', p1: pos1, p2: pos2, s: style }); },
+  rect(topLeftPos, width, height, style) { return this._push({ t: 'r', p: topLeftPos, w: width, h: height, s: style }); },
+  poly(points, style) { return this._push({ t: 'p', points, s: style }); },
+  text(text, pos, style) { return this._push({ t: 't', text: String(text), p: pos, s: style }); },
+  clear() { __mapVisualStore = []; return this; },
+  export() { return __mapVisualStore.map((v) => JSON.stringify(v)).join('\n'); },
+  import(val) {
+    if (typeof val === 'string' && val.length) {
+      for (const line of val.split('\n')) if (line) __mapVisualStore.push(JSON.parse(line));
+    }
+    return this;
+  },
+  getSize() { return this.export().length; },
+};
 
 function parseRoomXY(roomName) {
   const m = /^([WE])(\d+)([NS])(\d+)$/.exec(String(roomName));
@@ -2315,7 +1942,7 @@ function wrapRoomPowerCreep(raw, room, myUserId, rawEffects) {
     name: raw.name,
     className: raw.class,
     my: raw.owner === myUserId,
-    owner: { username: String(raw.owner) },
+    owner: { username: usernameOf(raw.owner) },
     pos: posFromPacked(raw.pos, room.name),
     room,
     shard: 'shard0',
@@ -2493,16 +2120,17 @@ function hydrateMarket(snap) {
   const txs = (snap.transactions || []).map((t, idx) => ({
     transactionId: `${t.time}_${idx}`,
     time: t.time,
-    sender: t.sender != null ? { username: String(t.sender) } : undefined,
-    recipient: t.recipient != null ? { username: String(t.recipient) } : undefined,
+    sender: t.sender != null ? { username: usernameOf(t.sender) } : undefined,
+    recipient: t.recipient != null ? { username: usernameOf(t.recipient) } : undefined,
     resourceType: t.resource_type,
     amount: t.amount,
     from: t.from,
     to: t.to,
     order: t.order_id ? { id: t.order_id } : undefined,
   }));
-  const incomingTransactions = txs.filter((t) => t.recipient && t.recipient.username === String(snap.user));
-  const outgoingTransactions = txs.filter((t) => t.sender && t.sender.username === String(snap.user));
+  const myUsername = usernameOf(snap.user);
+  const incomingTransactions = txs.filter((t) => t.recipient && t.recipient.username === myUsername);
+  const outgoingTransactions = txs.filter((t) => t.sender && t.sender.username === myUsername);
   return {
     credits: snap.user_state ? (snap.user_state.credits_milli || 0) / 1000 : 0,
     orders: myOrders,
@@ -2628,6 +2256,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
   __lastIncomingRawMemory = rawMemNow;
 
   const snap = JSON.parse(snapshotJson);
+  __usernames = snap.usernames || Object.create(null);
   const objById = Object.create(null);
   const rooms = Object.create(null);
   const creeps = Object.create(null);
@@ -2637,6 +2266,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
   const flags = Object.create(null);
   const powerCreeps = Object.create(null);
   for (const k of Object.keys(__visualStore)) delete __visualStore[k];
+  __mapVisualStore = [];
 
   const gclTotal = snap.user_state ? snap.user_state.gcl || 0 : 0;
   const gclLevel = Math.floor(Math.pow(gclTotal / 1000000, 1 / 2.4)) + 1;
@@ -2706,11 +2336,17 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
         return a && b ? Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])) : Infinity;
       },
       getRoomStatus: (roomName) => {
-        const info = snap.room_status && snap.room_status[String(roomName)];
-        return info
-          ? { status: info.status, timestamp: info.end_time != null ? info.end_time : null }
-          : { status: 'normal', timestamp: null };
+        const rn = String(roomName);
+        const info = snap.room_status && snap.room_status[rn];
+        if (info) {
+          return { status: info.status, timestamp: info.end_time != null ? info.end_time : null };
+        }
+        return __overtick_room_exists(rn)
+          ? { status: 'normal', timestamp: null }
+          : { status: 'closed', timestamp: null };
       },
+      getWorldSize: () => __overtick_world_size(),
+      visual: MapVisual,
     },
     season12: { score: snap.season12_score || 0 },
     market: hydrateMarket(snap),
@@ -2786,7 +2422,10 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
 
   const segsOut = {};
   for (const [k, v] of Object.entries(globalThis.RawMemory.segments || {})) {
-    if (typeof v === 'string') segsOut[k] = v;
+    if (typeof v === 'string') {
+      if (v.length > 100 * 1024) throw new RangeError(`RawMemory segment ${k} exceeds 100 KB limit`);
+      segsOut[k] = v;
+    }
   }
   if (Object.keys(segsOut).length > 0) {
     __overtick_save_segments(JSON.stringify(segsOut));

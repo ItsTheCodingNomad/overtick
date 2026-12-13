@@ -355,20 +355,47 @@ fn insert_world_misc_constants(map: &mut Map) {
 fn build_structure_tables() -> (Map, Map, Vec<Value>) {
     let mut construction_cost = Map::new();
     let mut ctrl_structs = Map::new();
-    let mut obstacles: Vec<Value> = ["creep", "powerCreep", "source", "mineral", "deposit"]
-        .into_iter()
-        .map(|s| Value::String(s.to_owned()))
-        .collect();
+    // Official `@screeps/common` order and membership (standard 20 obstacle object types).
+    let obstacles: Vec<Value> = [
+        "spawn",
+        "creep",
+        "powerCreep",
+        "source",
+        "mineral",
+        "deposit",
+        "controller",
+        "constructedWall",
+        "extension",
+        "link",
+        "storage",
+        "tower",
+        "observer",
+        "powerSpawn",
+        "powerBank",
+        "lab",
+        "terminal",
+        "nuker",
+        "factory",
+        "invaderCore",
+    ]
+    .into_iter()
+    .map(|s| Value::String(s.to_owned()))
+    .collect();
     for s in ALL_STRUCTURES {
+        if !s.is_constructible() {
+            continue;
+        }
         let name = s.screeps_name().to_owned();
-        if s.is_constructible() {
-            construction_cost.insert(name.clone(), json!(s.construction_cost()));
-        }
-        if s.is_obstacle() {
-            obstacles.push(Value::String(name.clone()));
-        }
+        construction_cost.insert(name.clone(), json!(s.construction_cost()));
+        let start_rcl = match s {
+            StructureType::Spawn
+            | StructureType::Extension
+            | StructureType::Road
+            | StructureType::Container => 0u8,
+            _ => 1u8,
+        };
         let mut by_rcl = Map::new();
-        for rcl in 0..=8u8 {
+        for rcl in start_rcl..=8u8 {
             by_rcl.insert(rcl.to_string(), json!(controller_structures(s, rcl)));
         }
         ctrl_structs.insert(name, Value::from(by_rcl));
@@ -383,19 +410,35 @@ fn build_power_info() -> Map {
             "className": info.class.screeps_name(),
             "level": info.level,
             "cooldown": info.cooldown,
-            "ops": info.ops,
-            "duration": info.duration,
-            "effect": info.effect,
         });
+        insert_scalar_or_u32_array(&mut entry, "ops", &info.ops);
+        insert_scalar_or_u32_array(&mut entry, "duration", &info.duration);
+        if info.effect.iter().any(|&v| v != 0.0) {
+            let _ = entry.insert("effect", json!(info.effect));
+        }
         if let Some(r) = info.range {
             let _ = entry.insert("range", r);
         }
         if info.period > 0 {
             let _ = entry.insert("period", info.period);
         }
+        if info.id == overtick_types::PowerId::Shield {
+            let _ = entry.insert("energy", 100u32);
+        }
         power_info.insert(info.id.as_u16().to_string(), entry);
     }
     power_info
+}
+
+fn insert_scalar_or_u32_array(entry: &mut Value, key: &str, vals: &[u32; 5]) {
+    if vals.iter().all(|&v| v == 0) {
+        return;
+    }
+    if vals.iter().all(|&v| v == vals[0]) {
+        let _ = entry.insert(key, vals[0]);
+    } else {
+        let _ = entry.insert(key, json!(vals));
+    }
 }
 
 fn build_commodities() -> Map {

@@ -90,6 +90,12 @@ impl<'a> WorldSnapshot<'a> {
             .take(100)
             .cloned()
             .collect();
+        let mut usernames: BTreeMap<UserId, smol_str::SmolStr> = BTreeMap::new();
+        usernames.insert(UserId::INVADER, "Invader".into());
+        usernames.insert(UserId::SOURCE_KEEPER, "Source Keeper".into());
+        for (&uid, u) in &self.world.users {
+            usernames.insert(uid, u.username.clone());
+        }
         TickSnapshot {
             time: self.world.time,
             user: self.user,
@@ -102,6 +108,7 @@ impl<'a> WorldSnapshot<'a> {
             terminal_network: self.world.terminal_network.clone(),
             room_status: self.world.room_status.clone(),
             season12_score: self.world.season12_scores.get(&self.user).copied().unwrap_or(0),
+            usernames,
         }
     }
 

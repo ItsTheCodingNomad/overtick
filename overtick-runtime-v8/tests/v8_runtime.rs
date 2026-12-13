@@ -756,9 +756,12 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
           && Memory.rooms['W0N0'].tag === 'base'
           && Memory.spawns['Spawn100'].seq === 7;
 
-        // 3. lodash callable chain + require('lodash')
+        // 3. official lodash 3.10.1 implicit + explicit chaining + require('lodash')
         const lodashOk = lodash === _
+          && _.VERSION === '3.10.1'
           && _([{ k: 'a', v: 2 }, { k: 'b', v: 9 }, { k: 'a', v: 3 }])
+              .filter({ k: 'a' }).map('v').sum() === 5
+          && _.chain([{ k: 'a', v: 2 }, { k: 'b', v: 9 }, { k: 'a', v: 3 }])
               .filter({ k: 'a' }).map('v').sum().value() === 5;
 
         // 4. Room.find parity (exclude spawning creeps, exclude neutral from hostile structures, object filter)
@@ -1113,27 +1116,86 @@ fn js_runtime_global_constants_memhack_segments_and_lodash_parity() {
     let user = UserId(1);
     let mut world = World::new(1);
     world.register_user(user, "hive");
-    world.insert_room(make_colony_room("W0N0".parse().unwrap(), 100, user));
+    let mut room = make_colony_room("W0N0".parse().unwrap(), 100, user);
+    room.creeps.push(Creep::new(
+        ObjId::from_u64(701),
+        "worker",
+        user,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Move],
+    ));
+    room.creeps.push(Creep::new(
+        ObjId::from_u64(702),
+        "Keeper1",
+        UserId::SOURCE_KEEPER,
+        Pos::new(12, 10).unwrap(),
+        &[BodyPartType::Attack],
+    ));
+    if let Some(sp) = room
+        .structures
+        .iter_mut()
+        .find(|s| s.structure_type() == overtick_types::StructureType::Spawn)
+    {
+        sp.data = StructureData::Spawn {
+            name: "Spawn100".into(),
+            spawning: Some(overtick_types::SpawningCreep {
+                name: "child".into(),
+                need_time: 3,
+                spawn_time: 4,
+                directions: vec![overtick_types::Direction::Top, overtick_types::Direction::Right]
+                    .into(),
+            }),
+        };
+    }
+    world.insert_room(room);
 
     let oracle_keys_out = Command::new("node")
         .arg("-e")
-        .arg("console.log(JSON.stringify(Object.keys(require('./oracle/node_modules/@screeps/common/lib/constants'))))")
+        .arg("console.log(JSON.stringify(require('./oracle/node_modules/@screeps/common/lib/constants')))")
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
         .output()
         .expect("query @screeps/common constants");
     assert!(oracle_keys_out.status.success());
-    let expected_keys_json = String::from_utf8(oracle_keys_out.stdout).unwrap();
+    let expected_constants_json = String::from_utf8(oracle_keys_out.stdout).unwrap();
 
     let script = format!(
         r#"
-        const EXPECTED_KEYS = {expected_keys_json};
+        const EXPECTED = {expected_constants_json};
+        function norm(v) {{
+          if (Array.isArray(v)) return v.map(norm);
+          if (v && typeof v === 'object') {{
+            const o = {{}};
+            for (const k of Object.keys(v).sort()) o[k] = norm(v[k]);
+            return o;
+          }}
+          return v;
+        }}
         module.exports.loop = function() {{
           if (Game.time === 1) {{
-            const missing = EXPECTED_KEYS.filter((k) => !(k in global));
+            const missing = [];
+            const mismatches = [];
+            for (const [k, ev] of Object.entries(EXPECTED)) {{
+              if (!(k in global)) {{
+                missing.push(k);
+              }} else {{
+                const av = global[k];
+                if (JSON.stringify(norm(av)) !== JSON.stringify(norm(ev))) {{
+                  mismatches.push(k);
+                  console.log('MISMATCH ' + k + ' actual=' + JSON.stringify(av).slice(0, 180) + ' expected=' + JSON.stringify(ev).slice(0, 180));
+                }}
+              }}
+            }}
             const heap = Game.cpu.getHeapStatistics();
             const best = _.max({{ a: {{ score: {{ total: 2 }} }}, b: {{ score: {{ total: 9 }} }} }}, 'score.total');
+            const r = Game.rooms['W0N0'];
+            const c = Game.creeps['worker'];
+            const sk = r.find(FIND_HOSTILE_CREEPS)[0];
+            const sp = Game.spawns['Spawn100'];
+            r.visual.circle(new RoomPosition(5, 6, 'W0N0'), {{ fill: '#f00' }});
+            Game.map.visual.circle(new RoomPosition(5, 6, 'W0N0'), {{ fill: '#0f0' }});
             console.log(JSON.stringify({{
               missing,
+              mismatches,
               globalAlias: global === globalThis,
               memParsed: RawMemory._parsed === Memory,
               interShardNull: InterShardMemory.getLocal() === null,
@@ -1147,6 +1209,15 @@ fn js_runtime_global_constants_memhack_segments_and_lodash_parity() {
               rnd: _.round(12.3456, 2),
               powerMax: POWER_BANK_CAPACITY_MAX,
               nukeCenter: NUKE_DAMAGE[0],
+              myUsername: c.owner.username,
+              skUsername: sk.owner.username,
+              protoNotShadowed: !Object.prototype.hasOwnProperty.call(c, 'moveTo') && !Object.prototype.hasOwnProperty.call(sp, 'isActive'),
+              spawnDirs: sp.spawning.directions,
+              openStatus: Game.map.getRoomStatus('W0N0').status,
+              closedStatus: Game.map.getRoomStatus('E99S99').status,
+              worldSize: Game.map.getWorldSize(),
+              mapVisualOk: Game.map.visual.getSize() > 0,
+              roomVisualPosOk: r.visual.export().includes('"x":5') && r.visual.export().includes('"y":6'),
             }}));
             RawMemory.setActiveSegments([0]);
           }} else {{
@@ -1157,14 +1228,16 @@ fn js_runtime_global_constants_memhack_segments_and_lodash_parity() {
     );
 
     let modules = BTreeMap::from([("main".to_owned(), script)]);
-    let mut bot = V8BotInstance::new(&modules, V8SandboxConfig::default()).unwrap();
+    let cfg = V8SandboxConfig { max_log_bytes: 65536, ..V8SandboxConfig::default() };
+    let mut bot = V8BotInstance::new(&modules, cfg).unwrap();
     let r1 = bot.run_tick(&world, user).unwrap();
     assert_eq!(r1.outcome, V8TickOutcome::Ok, "tick1 logs: {:?}", r1.logs);
-    assert_eq!(r1.logs.len(), 1);
+    assert_eq!(r1.logs.len(), 1, "mismatches: {:?}", r1.logs);
     let mut raw = r1.logs[0].as_bytes().to_vec();
     let val = simd_json::to_owned_value(&mut raw).unwrap();
     let expected = simd_json::json!({
         "missing": [],
+        "mismatches": [],
         "globalAlias": true,
         "memParsed": true,
         "interShardNull": true,
@@ -1178,6 +1251,15 @@ fn js_runtime_global_constants_memhack_segments_and_lodash_parity() {
         "rnd": 12.35,
         "powerMax": 5000u64,
         "nukeCenter": 10_000_000u64,
+        "myUsername": "hive",
+        "skUsername": "Source Keeper",
+        "protoNotShadowed": true,
+        "spawnDirs": [1u64, 3u64],
+        "openStatus": "normal",
+        "closedStatus": "closed",
+        "worldSize": 1u64,
+        "mapVisualOk": true,
+        "roomVisualPosOk": true,
     });
     assert_eq!(val, expected);
 

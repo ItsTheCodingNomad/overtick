@@ -538,6 +538,8 @@ fn find_open_interior_tile(room: &overtick_types::RoomState, seed: u64, time: u3
             && room.terrain.get(pos) != TileTerrain::Wall
             && !room.structures.iter().any(|s| s.pos == pos)
             && !room.sources.iter().any(|s| s.pos == pos)
+            && !room.minerals.iter().any(|m| m.pos == pos)
+            && !room.deposits.iter().any(|d| d.pos == pos)
         {
             return Some(pos);
         }
@@ -548,8 +550,14 @@ fn find_open_interior_tile(room: &overtick_types::RoomState, seed: u64, time: u3
 fn pick_exit_cluster(room: &overtick_types::RoomState, count: usize, seed: u64) -> Vec<Pos> {
     let mut exits = Vec::new();
     for i in 1..(ROOM_SIZE - 1) {
-        for (x, y) in [(i, 1), (i, ROOM_SIZE - 2), (1, i), (ROOM_SIZE - 2, i)] {
-            if let Some(pos) = Pos::new(x, y)
+        for ((x, y), (bx, by)) in [
+            ((i, 1), (i, 0)),
+            ((i, ROOM_SIZE - 2), (i, ROOM_SIZE - 1)),
+            ((1, i), (0, i)),
+            ((ROOM_SIZE - 2, i), (ROOM_SIZE - 1, i)),
+        ] {
+            if let (Some(pos), Some(border)) = (Pos::new(x, y), Pos::new(bx, by))
+                && room.terrain.get(border) != TileTerrain::Wall
                 && room.terrain.get(pos) != TileTerrain::Wall
                 && !room.creeps.iter().any(|c| c.pos == pos)
             {

@@ -56,6 +56,8 @@ pub(crate) fn install_host_callbacks(
     bind_fn(scope, global, "__overtick_submit_global_intent", cb_submit_global_intent);
     bind_fn(scope, global, "__overtick_has_terminal_connection", cb_has_terminal_connection);
     bind_fn(scope, global, "__overtick_get_room_terrain", cb_get_room_terrain);
+    bind_fn(scope, global, "__overtick_room_exists", cb_room_exists);
+    bind_fn(scope, global, "__overtick_world_size", cb_world_size);
     bind_fn(scope, global, "__overtick_describe_exits", cb_describe_exits);
     bind_fn(scope, global, "__overtick_pathfind", cb_pathfind);
     bind_fn(scope, global, "__overtick_get_raw_memory", cb_get_raw_memory);
@@ -609,6 +611,50 @@ fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, msg: String, is_result:
     }
     let truncated = if msg.len() > max_bytes { msg.chars().take(max_bytes).collect() } else { msg };
     dest.push(truncated);
+}
+
+fn cb_room_exists(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let exists =
+        args.get(0).to_rust_string_lossy(scope).parse::<RoomName>().ok().is_some_and(|rn| {
+            scope
+                .get_slot::<V8HostSlot>()
+                .and_then(|s| s.active.as_ref())
+                .is_some_and(|a| a.terrains.contains_key(&rn))
+        });
+    rv.set_bool(exists);
+}
+
+fn cb_world_size(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let size = scope
+        .get_slot::<V8HostSlot>()
+        .and_then(|s| s.active.as_ref())
+        .map_or(0u32, |a| world_grid_size(&a.terrains));
+    rv.set_uint32(size);
+}
+
+fn world_grid_size(terrains: &BTreeMap<RoomName, Terrain>) -> u32 {
+    if terrains.is_empty() {
+        return 0;
+    }
+    let (mut min_x, mut max_x) = (i16::MAX, i16::MIN);
+    let (mut min_y, mut max_y) = (i16::MAX, i16::MIN);
+    for r in terrains.keys() {
+        min_x = min_x.min(r.wx);
+        max_x = max_x.max(r.wx);
+        min_y = min_y.min(r.wy);
+        max_y = max_y.max(r.wy);
+    }
+    let w = i32::from(max_x) - i32::from(min_x) + 1;
+    let h = i32::from(max_y) - i32::from(min_y) + 1;
+    u32::try_from(w.max(h)).unwrap_or(0)
 }
 
 fn cb_save_visuals(

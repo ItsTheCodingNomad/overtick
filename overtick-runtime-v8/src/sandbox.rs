@@ -14,6 +14,7 @@ use crate::{
     constants_bridge::screeps_constants_json,
 };
 
+const LODASH_SOURCE: &str = include_str!("lodash-3.10.1.min.js");
 const SHIM_SOURCE: &str = include_str!("shim.js");
 
 /// Initializes the global V8 platform once per process.
@@ -77,6 +78,7 @@ impl V8BotInstance {
             let mut scope = v8::ContextScope::new(handle_scope, ctx);
             let global = ctx.global(&scope);
             install_host_callbacks(&mut scope, global);
+            eval_script(&mut scope, LODASH_SOURCE)?;
             eval_script(&mut scope, SHIM_SOURCE)?;
             init_js_constants(&mut scope, global, &screeps_constants_json())?;
             for (name, entry) in modules {

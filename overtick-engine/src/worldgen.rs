@@ -716,14 +716,31 @@ mod tests {
                 }
             }
             // Natural obstacles (Sources, Minerals, Controllers) sit on wall tiles with walkable neighbors.
+            let has_walkable_neighbor = |pos: Pos| {
+                overtick_types::Direction::ALL
+                    .into_iter()
+                    .filter_map(|d| pos.step(d))
+                    .any(|n| room.terrain.get(n) != TileTerrain::Wall)
+            };
             for s in &room.sources {
                 assert_eq!(room.terrain.get(s.pos), TileTerrain::Wall);
+                assert!(has_walkable_neighbor(s.pos), "source at {:?} in {name} walled off", s.pos);
             }
             for m in &room.minerals {
                 assert_eq!(room.terrain.get(m.pos), TileTerrain::Wall);
+                assert!(
+                    has_walkable_neighbor(m.pos),
+                    "mineral at {:?} in {name} walled off",
+                    m.pos
+                );
             }
             if let Some(ctrl) = room.controller() {
                 assert_eq!(room.terrain.get(ctrl.pos), TileTerrain::Wall);
+                assert!(
+                    has_walkable_neighbor(ctrl.pos),
+                    "controller at {:?} in {name} walled off",
+                    ctrl.pos
+                );
             }
             // Every room gets an active S12 TerminalNode on a valid wall tile
             assert!(
