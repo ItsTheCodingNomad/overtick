@@ -2,6 +2,7 @@
 
 const EventEmitter = require('events');
 const constants = require('@screeps/common/lib/constants');
+const terminalNodes = require('@screeps/common/lib/terminal-nodes');
 
 let nextIdCounter = 1;
 
@@ -85,6 +86,7 @@ let PathRoomPosition = null;
 
 module.exports = {
   constants,
+  terminalNodes,
   config: new EventEmitter(),
   pathFinder: {
     make(runtime) {

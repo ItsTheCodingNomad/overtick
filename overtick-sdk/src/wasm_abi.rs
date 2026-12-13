@@ -114,6 +114,10 @@ mod guest {
             self.snapshot.orders.clone()
         }
 
+        fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
+            self.snapshot.terminal_network.as_ref().is_none_or(|net| net.is_connected(from, to))
+        }
+
         fn submit_intent(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode> {
             let envelope = IntentEnvelope { room, intent };
             let Ok(encoded) = postcard::to_allocvec(&envelope) else {

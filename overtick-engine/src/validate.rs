@@ -2,7 +2,8 @@ use overtick_types::{
     BodyPartType, ControllerAction, Creep, CreepAction, EffectId, ErrorCode, GlobalIntent, Intent,
     LabAction, MarketAction, ObjId, OrderType, POWER_CREEP_MAX_LEVEL, Pos, PowerCreep,
     PowerCreepAccount, PowerCreepAction, PowerCreepGlobalAction, PowerId, ResourceType, RoomAction,
-    RoomName, SpawnAction, Store, Structure, StructureData, StructureType, TowerAction, UserId,
+    RoomName, SpawnAction, Store, Structure, StructureData, StructureType, TerminalNetwork,
+    TowerAction, UserId,
     boosts::{can_boost_part, reaction_product, reverse_reaction_reagents},
     commodities::commodity_recipe,
     constants::{
@@ -54,6 +55,18 @@ pub fn validate_intent(
     intent: &Intent,
     ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
+    validate_intent_with_network(room, time, user, intent, ctx, None)
+}
+
+/// Validates a room intent with optional S12 `TerminalNetwork` connectivity enforcement.
+pub fn validate_intent_with_network(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    intent: &Intent,
+    ctx: &IntentValidationCtx,
+    terminal_network: Option<&TerminalNetwork>,
+) -> Result<(), ErrorCode> {
     match intent {
         Intent::Creep { actor, action } => {
             let creep = room.creep(*actor).ok_or(ErrorCode::NotFound)?;
@@ -74,9 +87,16 @@ pub fn validate_intent(
         Intent::LinkTransfer { actor, target, amount } => {
             validate_link_transfer(room, user, *actor, *target, *amount)
         }
-        Intent::TerminalSend { actor, resource, amount, target_room } => {
-            validate_terminal_send(room, time, user, *actor, *resource, *amount, *target_room)
-        }
+        Intent::TerminalSend { actor, resource, amount, target_room } => validate_terminal_send(
+            room,
+            time,
+            user,
+            *actor,
+            *resource,
+            *amount,
+            *target_room,
+            terminal_network,
+        ),
         Intent::ObserveRoom { actor, target_room } => {
             validate_observe_room(room, user, *actor, *target_room)
         }
@@ -95,6 +115,7 @@ pub fn validate_intent(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_terminal_send(
     room: &RoomState,
     time: u32,
@@ -103,6 +124,7 @@ fn validate_terminal_send(
     resource: ResourceType,
     amount: u32,
     target_room: overtick_types::RoomName,
+    terminal_network: Option<&TerminalNetwork>,
 ) -> Result<(), ErrorCode> {
     let term = room.structure(actor).ok_or(ErrorCode::NotFound)?;
     if term.structure_type() != StructureType::Terminal {
@@ -124,6 +146,9 @@ fn validate_terminal_send(
     let needed_energy = if resource == ResourceType::Energy { amount + cost } else { cost };
     if term.store.amount(ResourceType::Energy) < needed_energy {
         return Err(ErrorCode::NotEnough);
+    }
+    if terminal_network.is_some_and(|net| !net.is_connected(room.name, target_room)) {
+        return Err(ErrorCode::NoPath);
     }
     Ok(())
 }
@@ -1475,6 +1500,7 @@ pub fn validate_global_intent(
         |room_name| world.rooms.get(&room_name),
         &orders,
         &pcs,
+        world.terminal_network.as_ref(),
         intent,
         ctx,
     )
@@ -1497,6 +1523,7 @@ pub fn validate_global_intent_snapshot(
         |room_name| snapshot.rooms.get(&room_name),
         &orders,
         &pcs,
+        snapshot.terminal_network.as_ref(),
         intent,
         ctx,
     )
@@ -1511,6 +1538,7 @@ fn validate_global_intent_view<'a>(
     room_in: impl Fn(RoomName) -> Option<&'a RoomState>,
     orders: &[&overtick_types::MarketOrder],
     power_creeps: &[&PowerCreepAccount],
+    terminal_network: Option<&TerminalNetwork>,
     intent: &GlobalIntent,
     ctx: &GlobalValidationCtx,
 ) -> Result<(), ErrorCode> {
@@ -1527,6 +1555,7 @@ fn validate_global_intent_view<'a>(
             credits_milli,
             &terminal_in,
             orders,
+            terminal_network,
             action,
             ctx,
         ),
@@ -1541,12 +1570,14 @@ fn validate_global_intent_view<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_market_global_action<'a>(
     time: u32,
     user: UserId,
     credits_milli: u64,
     terminal_in: &impl Fn(RoomName) -> Option<&'a Structure>,
     orders: &[&overtick_types::MarketOrder],
+    terminal_network: Option<&TerminalNetwork>,
     action: &MarketAction,
     ctx: &GlobalValidationCtx,
 ) -> Result<(), ErrorCode> {
@@ -1579,6 +1610,7 @@ fn validate_market_global_action<'a>(
             credits_milli,
             terminal_in,
             orders,
+            terminal_network,
             order_id,
             amount,
             target_room,
@@ -1983,6 +2015,7 @@ fn validate_market_deal<'a>(
     credits_milli: u64,
     terminal_in: &impl Fn(RoomName) -> Option<&'a Structure>,
     orders: &[&overtick_types::MarketOrder],
+    terminal_network: Option<&TerminalNetwork>,
     order_id: ObjId,
     amount: u32,
     target_room: RoomName,
@@ -2007,6 +2040,9 @@ fn validate_market_deal<'a>(
     check_deal_balances(credits_milli, term, order, amount, transfer_cost)?;
     if ctx.deals_queued.get(&user).copied().unwrap_or(0) >= MARKET_MAX_DEALS_PER_TICK {
         return Err(ErrorCode::Full);
+    }
+    if terminal_network.is_some_and(|net| !net.is_connected(target_room, order.room_name)) {
+        return Err(ErrorCode::NoPath);
     }
     Ok(())
 }

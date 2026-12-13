@@ -11,5 +11,5 @@ pub use runtime::{Bot, IntentSink, SimRunner, SimTickStats, WorldSnapshot};
 pub use state::{CreepExit, Outbox, RoomState, TerminalTransfer, TickReport, UserState, World};
 pub use validate::{
     GlobalValidationCtx, IntentValidationCtx, validate_global_intent,
-    validate_global_intent_snapshot, validate_intent,
+    validate_global_intent_snapshot, validate_intent, validate_intent_with_network,
 };

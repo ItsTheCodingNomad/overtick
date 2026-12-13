@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use overtick_engine::{
     Bot, GlobalValidationCtx, IntentSink, IntentValidationCtx, World, WorldSnapshot,
-    validate_global_intent_snapshot, validate_intent,
+    validate_global_intent_snapshot, validate_intent_with_network,
 };
 use overtick_sdk::wasm_abi::{
     ABI_MODULE, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED, FN_GET_TERRAIN, FN_LOG,
@@ -378,7 +378,14 @@ fn validate_and_record_intent(
     let active = state.active.as_mut().ok_or(ErrorCode::Busy)?;
     let room = active.snapshot.rooms.get(&envelope.room).ok_or(ErrorCode::NotFound)?;
     let user = active.snapshot.user;
-    validate_intent(room, active.snapshot.time, user, &envelope.intent, &active.validation_ctx)?;
+    validate_intent_with_network(
+        room,
+        active.snapshot.time,
+        user,
+        &envelope.intent,
+        &active.validation_ctx,
+        active.snapshot.terminal_network.as_ref(),
+    )?;
     if let Intent::Spawn { action: SpawnAction::SpawnCreep { ref name, .. }, .. } = envelope.intent
     {
         active.validation_ctx.record_spawn_name(user, name);

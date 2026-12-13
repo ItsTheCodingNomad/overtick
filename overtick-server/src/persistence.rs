@@ -33,6 +33,8 @@ struct WorldMeta {
     transactions: Vec<MarketTransaction>,
     #[serde(default)]
     power_creeps: BTreeMap<ObjId, PowerCreepAccount>,
+    #[serde(default)]
+    terminal_nodes_enabled: bool,
 }
 
 const fn pack_room_key(name: RoomName) -> i32 {
@@ -99,6 +101,7 @@ impl WorldStore {
             orders: world.orders.clone(),
             transactions: world.transactions.clone(),
             power_creeps: world.power_creeps.clone(),
+            terminal_nodes_enabled: world.terminal_nodes_enabled,
         };
         let meta_bytes =
             postcard::to_allocvec(&meta).map_err(|e| StorageError::Codec(e.to_string()))?;
@@ -150,6 +153,11 @@ impl WorldStore {
         world.orders = meta.orders;
         world.transactions = meta.transactions;
         world.power_creeps = meta.power_creeps;
+        if meta.terminal_nodes_enabled {
+            world.enable_terminal_nodes();
+        } else {
+            overtick_engine::processor::terminal_nodes::rebuild_terminal_network(&mut world);
+        }
         Ok(Some(world))
     }
 

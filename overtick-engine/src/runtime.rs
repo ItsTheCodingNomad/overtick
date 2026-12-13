@@ -12,7 +12,10 @@ use overtick_types::{
 use crate::{
     meter::{CpuMeter, NoopMod, RuleMod, UnlimitedMeter},
     state::{RoomState, TickReport, UserState, World},
-    validate::{GlobalValidationCtx, IntentValidationCtx, validate_global_intent, validate_intent},
+    validate::{
+        GlobalValidationCtx, IntentValidationCtx, validate_global_intent,
+        validate_intent_with_network,
+    },
 };
 
 pub type RoomIntentsMap = BTreeMap<RoomName, Vec<(UserId, Intent)>>;
@@ -59,6 +62,11 @@ impl<'a> WorldSnapshot<'a> {
     }
 
     #[must_use]
+    pub fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
+        self.world.has_terminal_connection(from, to)
+    }
+
+    #[must_use]
     pub fn to_tick_snapshot(&self) -> TickSnapshot {
         let rooms = self.visible_rooms.iter().map(|(&name, &room)| (name, room.clone())).collect();
         let power_creeps =
@@ -70,6 +78,7 @@ impl<'a> WorldSnapshot<'a> {
             rooms,
             orders: self.orders(),
             power_creeps,
+            terminal_network: self.world.terminal_network.clone(),
         }
     }
 
@@ -197,7 +206,14 @@ impl<'a> IntentSink<'a> {
         }
         let room = self.snapshot.room(room_name).ok_or(ErrorCode::NotFound)?;
         let user = self.snapshot.user_id();
-        validate_intent(room, self.snapshot.time(), user, &intent, &self.ctx)?;
+        validate_intent_with_network(
+            room,
+            self.snapshot.time(),
+            user,
+            &intent,
+            &self.ctx,
+            self.snapshot.world.terminal_network.as_ref(),
+        )?;
         if let Intent::Spawn { action: SpawnAction::SpawnCreep { ref name, .. }, .. } = intent {
             self.ctx.record_spawn_name(user, name);
         }

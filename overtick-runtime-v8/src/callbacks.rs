@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use overtick_engine::{
-    GlobalValidationCtx, IntentValidationCtx, validate_global_intent_snapshot, validate_intent,
+    GlobalValidationCtx, IntentValidationCtx, validate_global_intent_snapshot,
+    validate_intent_with_network,
 };
 use overtick_pathfinder::{Goal, RoomDecision, SearchOpts, WorldPos, search};
 use overtick_types::{
@@ -44,6 +45,7 @@ pub(crate) fn install_host_callbacks(
 ) {
     bind_fn(scope, global, "__overtick_submit_intent", cb_submit_intent);
     bind_fn(scope, global, "__overtick_submit_global_intent", cb_submit_global_intent);
+    bind_fn(scope, global, "__overtick_has_terminal_connection", cb_has_terminal_connection);
     bind_fn(scope, global, "__overtick_pathfind", cb_pathfind);
     bind_fn(scope, global, "__overtick_get_raw_memory", cb_get_raw_memory);
     bind_fn(scope, global, "__overtick_set_raw_memory", cb_set_raw_memory);
@@ -97,7 +99,14 @@ fn submit_validated_intent(
     }
     let room = active.snapshot.rooms.get(&room_name).ok_or(ErrorCode::NotFound)?;
     let user = active.snapshot.user;
-    validate_intent(room, active.snapshot.time, user, &intent, &active.validation_ctx)?;
+    validate_intent_with_network(
+        room,
+        active.snapshot.time,
+        user,
+        &intent,
+        &active.validation_ctx,
+        active.snapshot.terminal_network.as_ref(),
+    )?;
     if let Intent::Spawn { action: SpawnAction::SpawnCreep { ref name, .. }, .. } = intent {
         active.validation_ctx.record_spawn_name(user, name);
     }
@@ -139,6 +148,22 @@ fn submit_validated_global_intent(
     active.accepted_count += 1;
     active.global_accepted.push((user, intent));
     Ok(())
+}
+
+fn cb_has_terminal_connection(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let r1 = args.get(0).to_rust_string_lossy(scope).parse::<RoomName>();
+    let r2 = args.get(1).to_rust_string_lossy(scope).parse::<RoomName>();
+    let connected = match (r1, r2, scope.get_slot::<V8HostSlot>().and_then(|s| s.active.as_ref())) {
+        (Ok(a), Ok(b), Some(active)) => {
+            active.snapshot.terminal_network.as_ref().is_none_or(|net| net.is_connected(a, b))
+        }
+        _ => false,
+    };
+    rv.set_bool(connected);
 }
 
 #[derive(Deserialize)]

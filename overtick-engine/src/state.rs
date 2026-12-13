@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_types::{
     Creep, ErrorCode, GlobalIntent, Intent, MarketOrder, MarketTransaction, ObjId, Pos, PowerCreep,
-    PowerCreepAccount, ResourceType, RoomName, UserId,
+    PowerCreepAccount, ResourceType, RoomName, TerminalNetwork, UserId,
 };
 pub use overtick_types::{RoomState, UserState};
 use serde::{Deserialize, Serialize};
@@ -96,6 +96,12 @@ pub struct World {
     pub transactions: Vec<MarketTransaction>,
     #[serde(default)]
     pub power_creeps: BTreeMap<ObjId, PowerCreepAccount>,
+    /// When true, rooms automatically respawn missing `TerminalNode`s and enforce connectivity.
+    #[serde(default)]
+    pub terminal_nodes_enabled: bool,
+    /// Cached 4-connected active `TerminalNode` grid (`None` = classic unrestricted connectivity).
+    #[serde(default)]
+    pub terminal_network: Option<TerminalNetwork>,
     #[serde(default)]
     next_global_seq: u32,
 }
@@ -112,8 +118,20 @@ impl World {
             orders: BTreeMap::new(),
             transactions: Vec::new(),
             power_creeps: BTreeMap::new(),
+            terminal_nodes_enabled: false,
+            terminal_network: None,
             next_global_seq: 1,
         }
+    }
+
+    pub fn enable_terminal_nodes(&mut self) {
+        self.terminal_nodes_enabled = true;
+        crate::processor::terminal_nodes::rebuild_terminal_network(self);
+    }
+
+    #[must_use]
+    pub fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
+        self.terminal_network.as_ref().is_none_or(|net| net.is_connected(from, to))
     }
 
     pub(crate) fn alloc_global_id(&mut self, time: u32) -> ObjId {
@@ -133,6 +151,7 @@ impl World {
         let name = room.name;
         self.rooms.insert(name, room);
         self.active_rooms.insert(name);
+        crate::processor::terminal_nodes::rebuild_terminal_network(self);
     }
 
     /// Official Screeps vision rule: a user sees any room containing their creep,

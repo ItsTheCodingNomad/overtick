@@ -245,6 +245,9 @@ fn plan_deal(world: &World, time: u32, deal: &PendingDeal) -> Option<DealPlan> {
         OrderType::Sell => (order.room_name, deal.target_room, order_term, target_term),
         OrderType::Buy => (deal.target_room, order.room_name, target_term, order_term),
     };
+    if !world.has_terminal_connection(seller_room, buyer_room) {
+        return None;
+    }
     let mut amount = deal.amount.min(order.remaining_amount);
     if seller_term.owner.is_some() {
         amount = amount.min(seller_term.store.amount(order.resource_type));

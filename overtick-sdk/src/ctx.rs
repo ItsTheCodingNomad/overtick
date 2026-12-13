@@ -20,6 +20,9 @@ pub trait HostBackend {
     fn room_names(&self) -> Vec<RoomName>;
     fn room(&self, name: RoomName) -> Option<&RoomState>;
     fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>>;
+    fn has_terminal_connection(&self, _from: RoomName, _to: RoomName) -> bool {
+        true
+    }
     fn market_orders(&self) -> Vec<MarketOrder> {
         Vec::new()
     }
@@ -112,6 +115,11 @@ impl<'a> GameCtx<'a> {
     #[must_use]
     pub fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>> {
         self.backend.terrain(room)
+    }
+
+    #[must_use]
+    pub fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
+        self.backend.has_terminal_connection(from, to)
     }
 
     fn collect_from_rooms<'r, T>(

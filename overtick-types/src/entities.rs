@@ -212,6 +212,9 @@ pub enum StructureData {
         destination_pos: Pos,
         decay_time: Option<u32>,
     },
+    TerminalNode {
+        active: bool,
+    },
 }
 
 impl StructureData {
@@ -239,6 +242,7 @@ impl StructureData {
             Self::InvaderCore { .. } => StructureType::InvaderCore,
             Self::PowerBank { .. } => StructureType::PowerBank,
             Self::Portal { .. } => StructureType::Portal,
+            Self::TerminalNode { .. } => StructureType::TerminalNode,
         }
     }
 }

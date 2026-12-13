@@ -10,8 +10,11 @@ use overtick_sdk::{
     StructureData,
 };
 use overtick_types::{
-    Creep, Source, Store, Structure, Terrain, TileTerrain, UserId,
-    constants::{CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS},
+    Creep, MarketOrder, OrderType, Source, Store, Structure, Terrain, TileTerrain, UserId,
+    constants::{
+        CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
+        TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
+    },
 };
 
 const JS_WORKER_MODULE: &str = r#"
@@ -339,4 +342,135 @@ fn mixed_native_wasm_and_js_bots_coexist_in_one_world() {
             _ => panic!("expected controller"),
         }
     }
+}
+
+#[test]
+fn js_terminal_node_api_and_connectivity_filter() {
+    let user = UserId(1);
+    let r0: RoomName = "E0N0".parse().unwrap();
+    let r1: RoomName = "E1N0".parse().unwrap();
+    let r2: RoomName = "E2N0".parse().unwrap();
+    let r3: RoomName = "E3N0".parse().unwrap();
+
+    let mut world = World::new(100);
+    world.register_user(user, "p1");
+    world.enable_terminal_nodes();
+
+    let mut room0 = RoomState::empty(r0, Terrain::plain());
+    let mut store = Store::with_general_capacity(TERMINAL_CAPACITY);
+    store.add(ResourceType::Energy, 20_000);
+    room0.structures.push(Structure {
+        id: ObjId::from_u64(10),
+        pos: Pos::new(5, 5).unwrap(),
+        owner: Some(user),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 6,
+            progress: 0,
+            downgrade_time: Some(50_000),
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            reservation: None,
+            upgrade_blocked: None,
+            sign: None,
+        },
+    });
+    room0.structures.push(Structure {
+        id: ObjId::from_u64(11),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(user),
+        hits: TERMINAL_HITS,
+        hits_max: TERMINAL_HITS,
+        store,
+        off: false,
+        data: StructureData::Terminal { cooldown_time: 0 },
+    });
+    room0.structures.push(Structure {
+        id: ObjId::from_u64(12),
+        pos: Pos::new(12, 12).unwrap(),
+        owner: None,
+        hits: 1000,
+        hits_max: TERMINAL_NODE_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::TerminalNode { active: false },
+    });
+    world.insert_room(room0);
+
+    let mut room1 = RoomState::empty(r1, Terrain::plain());
+    room1.structures.push(Structure {
+        id: ObjId::from_u64(21),
+        pos: Pos::new(12, 12).unwrap(),
+        owner: None,
+        hits: TERMINAL_NODE_HITS,
+        hits_max: TERMINAL_NODE_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::TerminalNode { active: true },
+    });
+    world.insert_room(room1);
+    world.insert_room(RoomState::empty(r2, Terrain::plain()));
+    world.insert_room(RoomState::empty(r3, Terrain::plain()));
+
+    world.orders.insert(
+        ObjId::from_u64(500),
+        MarketOrder {
+            id: ObjId::from_u64(500),
+            user: Some(UserId(2)),
+            created: 90,
+            active: true,
+            order_type: OrderType::Sell,
+            resource_type: ResourceType::Energy,
+            room_name: r2,
+            price_milli: 1000,
+            total_amount: 100,
+            remaining_amount: 100,
+            amount: 100,
+        },
+    );
+    world.orders.insert(
+        ObjId::from_u64(501),
+        MarketOrder {
+            id: ObjId::from_u64(501),
+            user: Some(UserId(2)),
+            created: 90,
+            active: true,
+            order_type: OrderType::Sell,
+            resource_type: ResourceType::Energy,
+            room_name: r3,
+            price_milli: 1000,
+            total_amount: 100,
+            remaining_amount: 100,
+            amount: 100,
+        },
+    );
+
+    let src = r#"
+    module.exports.loop = function() {
+      const room = Game.rooms['E0N0'];
+      const node = room.find(FIND_STRUCTURES).find(s => s.structureType === STRUCTURE_TERMINAL_NODE);
+      const term = room.find(FIND_STRUCTURES).find(s => s.structureType === STRUCTURE_TERMINAL);
+      const c2 = Game.map.hasTerminalConnection('E0N0', 'E2N0');
+      const c3 = Game.map.hasTerminalConnection('E0N0', 'E3N0');
+      const allOrders = Game.market.getAllOrders(null, 'E0N0').map(o => o.roomName).join(',');
+      const sendErr = term.send(RESOURCE_ENERGY, 100, 'E3N0');
+      console.log([
+        TERMINAL_NODE_HITS,
+        TERMINAL_NODE_REPAIR_PER_TICK,
+        node.isActive(),
+        c2,
+        c3,
+        allOrders,
+        sendErr
+      ].join('|'));
+    };
+    "#;
+    let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
+    let res = bot.run_tick(&world, user).unwrap();
+    assert_eq!(res.outcome, V8TickOutcome::Ok);
+    assert_eq!(res.logs, vec!["2000000|400|false|true|false|E2N0|-2"]);
 }

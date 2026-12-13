@@ -13,6 +13,7 @@ pub(crate) mod power_creeps;
 pub(crate) mod room_intents;
 pub(crate) mod spawn;
 pub(crate) mod structures;
+pub mod terminal_nodes;
 pub(crate) mod work;
 
 use std::collections::BTreeMap;
@@ -20,7 +21,7 @@ use std::collections::BTreeMap;
 use overtick_types::{
     BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, GlobalIntent,
     Intent, LabAction, Nuke, ObjId, Pos, ResourceType, RoomAction, RoomEvent, RoomName, Structure,
-    StructureData, StructureType, UserId,
+    StructureData, StructureType, TerminalNetwork, UserId,
     constants::{TERMINAL_COOLDOWN, creep_life_time},
 };
 use rayon::prelude::*;
@@ -69,10 +70,16 @@ use crate::{
             exec_spawn_set_directions, sync_spawn_and_extension_active, tick_spawns,
         },
         structures::{tick_structures_decay, tick_tombstones},
+        terminal_nodes::{
+            maybe_respawn_terminal_node, rebuild_terminal_network, tick_terminal_nodes,
+        },
         work::{exec_build, exec_dismantle, exec_repair},
     },
     state::{CreepExit, Outbox, PowerCreepExit, RoomIdGen, RoomState, TickReport, World},
-    validate::{GlobalValidationCtx, IntentValidationCtx, validate_global_intent, validate_intent},
+    validate::{
+        GlobalValidationCtx, IntentValidationCtx, validate_global_intent,
+        validate_intent_with_network,
+    },
 };
 
 pub(crate) fn step_world(
@@ -82,6 +89,9 @@ pub(crate) fn step_world(
     rule_mod: &dyn RuleMod,
 ) -> TickReport {
     let time = world.time;
+    rebuild_terminal_network(world);
+    let terminal_network = world.terminal_network.clone();
+    let respawn_nodes = world.terminal_nodes_enabled;
     let (global_codes, accepted_global) = collect_global_intents(world, global_intents);
 
     for &room_name in intents.keys() {
@@ -103,7 +113,13 @@ pub(crate) fn step_world(
         .into_par_iter()
         .map(|(name, mut room, room_intents)| {
             rule_mod.pre_room_tick(&mut room, time);
-            let (codes, outbox) = process_room(&mut room, time, &room_intents);
+            let (codes, outbox) = process_room_with_network(
+                &mut room,
+                time,
+                &room_intents,
+                terminal_network.as_ref(),
+                respawn_nodes,
+            );
             rule_mod.post_room_tick(&mut room, time);
             (name, room, codes, outbox)
         })
@@ -114,6 +130,7 @@ pub(crate) fn step_world(
     process_global_power_creeps(world, time, &accepted_global);
     process_global_market(world, time, &accepted_global);
     world.time = time + 1;
+    rebuild_terminal_network(world);
     rule_mod.post_global_tick(world);
     report
 }
@@ -207,6 +224,9 @@ fn deliver_nuke_launches(world: &mut World, time: u32, launches: Vec<crate::stat
 }
 
 fn deliver_terminal_send(world: &mut World, time: u32, send: &crate::state::TerminalTransfer) {
+    if !world.has_terminal_connection(send.sender_room, send.target_room) {
+        return;
+    }
     let dest_has_room = world.rooms.get(&send.target_room).is_some_and(|r| {
         r.structures.iter().any(|s| {
             s.structure_type() == StructureType::Terminal
@@ -290,6 +310,16 @@ pub fn process_room(
     time: u32,
     intents: &[(UserId, Intent)],
 ) -> (Vec<ErrorCode>, Outbox) {
+    process_room_with_network(room, time, intents, None, false)
+}
+
+pub fn process_room_with_network(
+    room: &mut RoomState,
+    time: u32,
+    intents: &[(UserId, Intent)],
+    terminal_network: Option<&TerminalNetwork>,
+    respawn_terminal_node: bool,
+) -> (Vec<ErrorCode>, Outbox) {
     room.events.clear();
     let mut exec = RoomExecCtx {
         id_gen: RoomIdGen::new(room.name, time),
@@ -303,10 +333,20 @@ pub fn process_room(
         pending_structures: Vec::new(),
         pending_pc_moves: Vec::new(),
     };
+    let pre_tick_node_ids: Vec<ObjId> = room
+        .structures
+        .iter()
+        .filter(|s| s.structure_type() == StructureType::TerminalNode)
+        .map(|s| s.id)
+        .collect();
+    if respawn_terminal_node {
+        maybe_respawn_terminal_node(room, &mut exec.id_gen, &mut exec.pending_structures, time);
+    }
+
     exec.ledger.record_start_ttl(room, time);
     exec.fatigue.init(room);
 
-    let (codes, mut table) = collect_intents(room, time, intents);
+    let (codes, mut table) = collect_intents(room, time, intents, terminal_network);
     pretick_nukes(room, time, &mut table);
     run_npc_pretick(room, &mut table);
 
@@ -351,6 +391,7 @@ pub fn process_room(
     tick_tombstones(room, &mut exec.id_gen, time);
     tick_keeper_lairs(room, &mut exec.id_gen, time);
     tick_nukes(room, time);
+    tick_terminal_nodes(room, &pre_tick_node_ids);
 
     collect_gcl_gains(room, &mut outbox);
 
@@ -391,13 +432,14 @@ fn collect_intents(
     room: &RoomState,
     time: u32,
     intents: &[(UserId, Intent)],
+    terminal_network: Option<&TerminalNetwork>,
 ) -> (Vec<ErrorCode>, RoomIntentTable) {
     let mut ctx = IntentValidationCtx::default();
     let mut table = RoomIntentTable::default();
     let mut codes = Vec::with_capacity(intents.len());
 
     for (user, intent) in intents {
-        match validate_intent(room, time, *user, intent, &ctx) {
+        match validate_intent_with_network(room, time, *user, intent, &ctx, terminal_network) {
             Ok(()) => {
                 codes.push(ErrorCode::Ok);
                 record_valid_intent(room, *user, intent, &mut ctx, &mut table);

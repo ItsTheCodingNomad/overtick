@@ -336,6 +336,7 @@ function structureTypeFromData(data) {
     InvaderCore: 'invaderCore',
     PowerBank: 'powerBank',
     Portal: 'portal',
+    TerminalNode: 'terminalNode',
   };
   return map[key] || key.toLowerCase();
 }
@@ -492,6 +493,8 @@ function wrapStructure(raw, room, myUserId) {
   } else if (raw.data && raw.data.Factory) {
     s.level = raw.data.Factory.level;
     s.produce = (resource) => submitIntent(room.name, { FactoryProduce: { actor: s.id, resource } });
+  } else if (raw.data && raw.data.TerminalNode) {
+    s.isActive = () => !!raw.data.TerminalNode.active;
   }
   return s;
 }
@@ -651,6 +654,9 @@ globalThis.require = function (name) {
   return mod.exports;
 };
 
+globalThis.STRUCTURE_TERMINAL_NODE = 'terminalNode';
+globalThis.TERMINAL_NODE_HITS = 2000000;
+globalThis.TERMINAL_NODE_REPAIR_PER_TICK = 400;
 globalThis.ORDER_BUY = 'buy';
 globalThis.ORDER_SELL = 'sell';
 globalThis.MARKET_FEE = 0.05;
@@ -680,13 +686,18 @@ function hydrateMarket(snap) {
   return {
     credits: snap.user_state ? (snap.user_state.credits_milli || 0) / 1000 : 0,
     orders: myOrders,
-    getAllOrders(filter) {
-      const active = allOrders.filter((o) => o.active);
-      if (!filter) return active;
-      if (typeof filter === 'function') return active.filter(filter);
-      return active.filter((o) =>
-        Object.entries(filter).every(([k, v]) => o[k] === v),
-      );
+    getAllOrders(filter, roomName) {
+      let active = allOrders.filter((o) => o.active);
+      if (filter) {
+        active =
+          typeof filter === 'function'
+            ? active.filter(filter)
+            : active.filter((o) => Object.entries(filter).every(([k, v]) => o[k] === v));
+      }
+      if (roomName !== undefined && roomName !== null) {
+        active = active.filter((o) => __overtick_has_terminal_connection(String(roomName), o.roomName));
+      }
+      return active;
     },
     getOrderById(id) {
       return allOrders.find((o) => o.id === id) || null;
@@ -783,6 +794,9 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit) {
     creeps,
     spawns,
     structures,
+    map: {
+      hasTerminalConnection: (r1, r2) => __overtick_has_terminal_connection(String(r1), String(r2)),
+    },
     market: hydrateMarket(snap),
     getObjectById: (id) => objById[id] || null,
   };

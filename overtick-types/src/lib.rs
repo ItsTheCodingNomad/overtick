@@ -12,6 +12,7 @@ pub mod market;
 pub mod power;
 pub mod snapshot;
 pub mod store;
+pub mod terminal_network;
 
 pub use boosts::{
     BoostAction, boost_multiplier, can_boost_part, reaction_product, reaction_time,
@@ -39,3 +40,4 @@ pub use power::{
 };
 pub use snapshot::{IntentEnvelope, RoomState, TickSnapshot, UserState};
 pub use store::{Store, StoreCapacity};
+pub use terminal_network::TerminalNetwork;

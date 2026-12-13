@@ -80,6 +80,9 @@ pub const CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD: u32 = 5000;
 pub const TERMINAL_HITS: u32 = 3000;
 pub const TERMINAL_CAPACITY: u32 = 300_000;
 pub const TERMINAL_COOLDOWN: u32 = 10;
+pub const TERMINAL_NODE_HITS: u32 = 2_000_000;
+pub const TERMINAL_NODE_REPAIR_PER_TICK: u32 = 400;
+pub const TERMINAL_NODE_BLOCKER_CLEARANCE: u8 = 3;
 pub const OBSERVER_RANGE: u32 = 10;
 pub const GCL_MULTIPLY: u32 = 1_000_000;
 pub const GCL_POW: f64 = 2.4;
@@ -439,6 +442,7 @@ pub enum StructureType {
     Nuker,
     Factory,
     InvaderCore,
+    TerminalNode,
 }
 
 impl StructureType {
@@ -470,13 +474,17 @@ impl StructureType {
             | Self::Portal
             | Self::Controller
             | Self::PowerBank
-            | Self::InvaderCore => 0,
+            | Self::InvaderCore
+            | Self::TerminalNode => 0,
         }
     }
 
     #[must_use]
     pub const fn is_obstacle(self) -> bool {
-        !matches!(self, Self::Road | Self::Container | Self::Portal | Self::Rampart)
+        !matches!(
+            self,
+            Self::Road | Self::Container | Self::Portal | Self::Rampart | Self::TerminalNode
+        )
     }
 
     #[must_use]
@@ -513,6 +521,7 @@ impl StructureType {
             Self::Nuker => "nuker",
             Self::Factory => "factory",
             Self::InvaderCore => "invaderCore",
+            Self::TerminalNode => "terminalNode",
         }
     }
 }
@@ -626,6 +635,7 @@ pub const fn controller_structures(structure_type: StructureType, rcl: u8) -> u8
         | StructureType::Portal
         | StructureType::Controller
         | StructureType::PowerBank
-        | StructureType::InvaderCore => 0,
+        | StructureType::InvaderCore
+        | StructureType::TerminalNode => 0,
     }
 }

@@ -61,6 +61,10 @@ impl HostBackend for NativeBackend<'_, '_, '_> {
         self.snapshot.terrain(room)
     }
 
+    fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
+        self.snapshot.has_terminal_connection(from, to)
+    }
+
     fn market_orders(&self) -> Vec<MarketOrder> {
         self.snapshot.orders()
     }

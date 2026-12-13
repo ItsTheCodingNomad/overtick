@@ -307,14 +307,7 @@ fn attach_structure_fields(obj: &mut Value, data: &StructureData) {
             }
         }
         StructureData::Controller { level, progress, downgrade_time, safe_mode, .. } => {
-            obj["level"] = json!(level);
-            obj["progress"] = json!(progress);
-            if let Some(dt) = downgrade_time {
-                obj["downgradeTime"] = json!(dt);
-            }
-            if let Some(sm) = safe_mode {
-                obj["safeMode"] = json!(sm);
-            }
+            attach_controller_fields(obj, *level, *progress, *downgrade_time, *safe_mode);
         }
         StructureData::Rampart { is_public, next_decay_time } => {
             obj["isPublic"] = json!(is_public);
@@ -338,7 +331,27 @@ fn attach_structure_fields(obj: &mut Value, data: &StructureData) {
         StructureData::KeeperLair { next_spawn_time: Some(t) } => {
             obj["nextSpawnTime"] = json!(t);
         }
+        StructureData::TerminalNode { active } => {
+            obj["active"] = json!(active);
+        }
         _ => {}
+    }
+}
+
+fn attach_controller_fields(
+    obj: &mut Value,
+    level: u8,
+    progress: u32,
+    downgrade_time: Option<u32>,
+    safe_mode: Option<u32>,
+) {
+    obj["level"] = json!(level);
+    obj["progress"] = json!(progress);
+    if let Some(dt) = downgrade_time {
+        obj["downgradeTime"] = json!(dt);
+    }
+    if let Some(sm) = safe_mode {
+        obj["safeMode"] = json!(sm);
     }
 }
 
