@@ -808,7 +808,44 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     assert_eq!(st, StatusCode::OK);
     assert!(idx_resp["list"].is_array());
 
-    // 6. Persistence round-trip of room_status, season12_scores, and user segments
+    // 6. Upload `{ binary: base64 }` Wasm-in-JS bundle via HTTP and verify persistence round-trip
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/code")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "modules": {
+                        "main": "const inst = new WebAssembly.Instance(new WebAssembly.Module(require('adder'))); module.exports.loop = function() { console.log('bin=' + inst.exports.add(20, 22)); RawMemory.setActiveSegments([3]); RawMemory.setPublicSegments([3]); RawMemory.segments[3] = 'persisted-seg'; };",
+                        "adder": { "binary": "AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=" }
+                    }
+                })
+                .encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, get_code) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/code")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        get_code["modules"]["adder"]["binary"],
+        "AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags="
+    );
+    state.step_once();
+    assert!(state.recent_logs(uid).iter().any(|l| l == "bin=42"));
+
     let mut w = state.world_clone();
     w.season12_scores.insert(uid, 777);
     state.sync_world_snapshot(w);
@@ -824,7 +861,7 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     assert_eq!(rw.room_status_of(r_open).status, RoomStatusKind::Novice);
     assert_eq!(rw.season12_scores.get(&uid), Some(&777));
 
-    // Second user can read `tester`'s persisted public segment 3 after restart!
+    // Second user can read `tester`'s persisted public segment 3 after restart AND tester's binary Wasm-in-JS bot survived restart!
     let (reader, _) = recovered.register_or_signin("reader").unwrap();
     let mut r_mods = std::collections::BTreeMap::new();
     r_mods.insert(
@@ -834,6 +871,7 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     recovered.upload_user_js(reader, &r_mods).unwrap();
     recovered.step_once();
     recovered.step_once();
+    assert!(recovered.recent_logs(uid).iter().any(|l| l == "bin=42"));
     assert!(recovered.recent_logs(reader).iter().any(|l| l == "got:persisted-seg"));
 
     let _ = std::fs::remove_file(&tmp_db);

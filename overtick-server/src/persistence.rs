@@ -5,6 +5,7 @@ use std::{
 };
 
 use overtick_engine::World;
+use overtick_runtime_v8::JsModule;
 use overtick_types::{
     Flag, MarketOrder, MarketTransaction, ObjId, PowerCreepAccount, RoomName, RoomState,
     RoomStatusInfo, UserId, UserState,
@@ -17,13 +18,14 @@ const META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("world
 const ROOMS_TABLE: TableDefinition<'_, i32, &[u8]> = TableDefinition::new("world_rooms");
 const WASM_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_wasm");
 const JS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_js");
+const JS_BIN_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_js_bin");
 const MEMORY_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_memory");
 const SEGMENTS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_segments");
 const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_tokens");
 
 const META_KEY: &str = "latest";
 
-pub type JsModuleBundle = BTreeMap<String, String>;
+pub type JsModuleBundle = BTreeMap<String, JsModule>;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct PersistedUserSegments {
@@ -98,6 +100,7 @@ impl WorldStore {
             let _ = tx.open_table(ROOMS_TABLE)?;
             let _ = tx.open_table(WASM_TABLE)?;
             let _ = tx.open_table(JS_TABLE)?;
+            let _ = tx.open_table(JS_BIN_TABLE)?;
             let _ = tx.open_table(MEMORY_TABLE)?;
             let _ = tx.open_table(SEGMENTS_TABLE)?;
             let _ = tx.open_table(TOKEN_TABLE)?;
@@ -227,17 +230,38 @@ impl WorldStore {
             wtbl.insert(user.0, wasm_bytes)?;
             let mut jtbl = tx.open_table(JS_TABLE)?;
             let _ = jtbl.remove(user.0)?;
+            let mut btbl = tx.open_table(JS_BIN_TABLE)?;
+            let _ = btbl.remove(user.0)?;
         }
         tx.commit()?;
         Ok(())
     }
 
     pub fn save_user_js(&self, user: UserId, modules: &JsModuleBundle) -> Result<(), StorageError> {
-        let encoded = postcard::to_allocvec(modules)?;
+        let mut text_mods: BTreeMap<String, String> = BTreeMap::new();
+        let mut bin_mods: BTreeMap<String, String> = BTreeMap::new();
+        for (name, entry) in modules {
+            match entry {
+                JsModule::Text(src) => {
+                    text_mods.insert(name.clone(), src.clone());
+                }
+                JsModule::Binary { binary } => {
+                    bin_mods.insert(name.clone(), binary.clone());
+                }
+            }
+        }
+        let encoded_text = postcard::to_allocvec(&text_mods)?;
+        let encoded_bin = postcard::to_allocvec(&bin_mods)?;
         let tx = self.db.begin_write()?;
         {
             let mut jtbl = tx.open_table(JS_TABLE)?;
-            jtbl.insert(user.0, encoded.as_slice())?;
+            jtbl.insert(user.0, encoded_text.as_slice())?;
+            let mut btbl = tx.open_table(JS_BIN_TABLE)?;
+            if bin_mods.is_empty() {
+                let _ = btbl.remove(user.0)?;
+            } else {
+                btbl.insert(user.0, encoded_bin.as_slice())?;
+            }
             let mut wtbl = tx.open_table(WASM_TABLE)?;
             let _ = wtbl.remove(user.0)?;
         }
@@ -262,7 +286,21 @@ impl WorldStore {
     }
 
     pub fn list_user_js(&self) -> Result<Vec<(UserId, JsModuleBundle)>, StorageError> {
-        self.scan_decoded(JS_TABLE)
+        let text_rows: Vec<(UserId, BTreeMap<String, String>)> = self.scan_decoded(JS_TABLE)?;
+        let bin_rows: BTreeMap<UserId, BTreeMap<String, String>> =
+            self.scan_decoded(JS_BIN_TABLE)?.into_iter().collect();
+        let mut out = Vec::with_capacity(text_rows.len());
+        for (uid, texts) in text_rows {
+            let mut bundle: JsModuleBundle =
+                texts.into_iter().map(|(k, v)| (k, JsModule::Text(v))).collect();
+            if let Some(bins) = bin_rows.get(&uid) {
+                for (k, b64) in bins {
+                    bundle.insert(k.clone(), JsModule::Binary { binary: b64.clone() });
+                }
+            }
+            out.push((uid, bundle));
+        }
+        Ok(out)
     }
 
     pub fn save_user_memory(&self, user: UserId, bytes: &[u8]) -> Result<(), StorageError> {

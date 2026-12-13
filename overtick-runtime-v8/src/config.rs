@@ -4,6 +4,14 @@ use overtick_types::{GlobalIntent, Intent, RoomName, UserId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Source entry in a Screeps JS module bundle (`string` JS source or `{ binary: base64 }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JsModule {
+    Text(String),
+    Binary { binary: String },
+}
+
 /// Foreign memory segment payload delivered into `RawMemory.foreignSegment`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForeignSegment {

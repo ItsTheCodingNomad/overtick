@@ -830,3 +830,40 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
     assert_eq!(r2.outcome, V8TickOutcome::Ok, "logs: {:?}", r2.logs);
     assert_eq!(r2.logs, vec!["ext=42"]);
 }
+
+#[test]
+fn js_bot_loads_binary_wasm_module_via_require() {
+    use overtick_runtime_v8::JsModule;
+
+    let user = UserId(1);
+    let mut world = World::new(1);
+    world.register_user(user, "wasm_js");
+    world.insert_room(make_colony_room("W0N0".parse().unwrap(), 100, user));
+
+    let mut bundle = BTreeMap::new();
+    bundle.insert(
+        "main".to_owned(),
+        JsModule::Text(
+            r#"
+            const wasmBytes = require('adder');
+            const mod = new WebAssembly.Module(wasmBytes);
+            const inst = new WebAssembly.Instance(mod);
+            module.exports.loop = function() {
+              console.log('wasm=' + inst.exports.add(19, 23) + '|len=' + wasmBytes.byteLength);
+            };
+            "#
+            .to_owned(),
+        ),
+    );
+    bundle.insert(
+        "adder".to_owned(),
+        JsModule::Binary {
+            binary: "AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=".to_owned(),
+        },
+    );
+
+    let mut bot = V8BotInstance::new_bundle(&bundle, V8SandboxConfig::default()).unwrap();
+    let res = bot.run_tick(&world, user).unwrap();
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.logs);
+    assert_eq!(res.logs, vec!["wasm=42|len=41"]);
+}

@@ -223,7 +223,7 @@ async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> im
 
 #[derive(Deserialize)]
 struct JsCodeUpload {
-    modules: std::collections::BTreeMap<String, String>,
+    modules: std::collections::BTreeMap<String, overtick_runtime_v8::JsModule>,
 }
 
 async fn api_get_user_code(
@@ -279,7 +279,9 @@ async fn api_user_code(
         let mut raw = body.to_vec();
         simd_json::from_slice::<JsCodeUpload>(&mut raw)
             .map_err(|e| format!("expected raw .wasm or JSON {{ modules }}: {e}"))
-            .and_then(|req| state.upload_user_js(uid, &req.modules).map_err(|e| e.to_string()))
+            .and_then(|req| {
+                state.upload_user_js_bundle(uid, &req.modules).map_err(|e| e.to_string())
+            })
     };
     match result {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": state.time() }))),

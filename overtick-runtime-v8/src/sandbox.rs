@@ -10,7 +10,7 @@ use overtick_types::{RoomName, Terrain, TickSnapshot, UserId};
 
 use crate::{
     callbacks::{ActiveV8Tick, V8HostSlot, install_host_callbacks},
-    config::{ForeignSegment, V8Error, V8SandboxConfig, V8TickOutcome, V8TickResult},
+    config::{ForeignSegment, JsModule, V8Error, V8SandboxConfig, V8TickOutcome, V8TickResult},
     constants_bridge::screeps_constants_json,
 };
 
@@ -57,6 +57,15 @@ impl V8BotInstance {
         modules: &BTreeMap<String, String>,
         config: V8SandboxConfig,
     ) -> Result<Self, V8Error> {
+        let bundle: BTreeMap<String, JsModule> =
+            modules.iter().map(|(k, v)| (k.clone(), JsModule::Text(v.clone()))).collect();
+        Self::new_bundle(&bundle, config)
+    }
+
+    pub fn new_bundle(
+        modules: &BTreeMap<String, JsModule>,
+        config: V8SandboxConfig,
+    ) -> Result<Self, V8Error> {
         init_v8_platform();
         let params = v8::CreateParams::default().heap_limits(0, config.max_heap_bytes);
         let mut isolate = v8::Isolate::new(params);
@@ -70,8 +79,27 @@ impl V8BotInstance {
             install_host_callbacks(&mut scope, global);
             eval_script(&mut scope, SHIM_SOURCE)?;
             init_js_constants(&mut scope, global, &screeps_constants_json())?;
-            for (name, src) in modules {
-                register_js_module(&mut scope, global, name, src)?;
+            for (name, entry) in modules {
+                match entry {
+                    JsModule::Text(src) => {
+                        call_register_module(
+                            &mut scope,
+                            global,
+                            "__overtick_register_module",
+                            name,
+                            src,
+                        )?;
+                    }
+                    JsModule::Binary { binary } => {
+                        call_register_module(
+                            &mut scope,
+                            global,
+                            "__overtick_register_binary_module",
+                            name,
+                            binary,
+                        )?;
+                    }
+                }
             }
             v8::Global::new(&scope, ctx)
         };
@@ -313,21 +341,22 @@ fn init_js_constants(
     Ok(())
 }
 
-fn register_js_module(
+fn call_register_module(
     scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>,
     global: v8::Local<'_, v8::Object>,
+    fn_name: &str,
     name: &str,
-    source: &str,
+    payload: &str,
 ) -> Result<(), V8Error> {
     v8::tc_scope!(let tc, scope);
-    let key = v8::String::new(tc, "__overtick_register_module")
-        .ok_or_else(|| V8Error::Init("alloc".to_owned()))?;
+    let key = v8::String::new(tc, fn_name).ok_or_else(|| V8Error::Init("alloc".to_owned()))?;
     let func = global
         .get(tc, key.into())
         .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-        .ok_or_else(|| V8Error::Init("missing register_module".to_owned()))?;
+        .ok_or_else(|| V8Error::Init(format!("missing {fn_name}")))?;
     let n = v8::String::new(tc, name).ok_or_else(|| V8Error::Init("alloc name".to_owned()))?;
-    let s = v8::String::new(tc, source).ok_or_else(|| V8Error::Init("alloc src".to_owned()))?;
+    let s =
+        v8::String::new(tc, payload).ok_or_else(|| V8Error::Init("alloc payload".to_owned()))?;
     let args: [v8::Local<'_, v8::Value>; 2] = [n.into(), s.into()];
     func.call(tc, global.into(), &args).ok_or_else(|| V8Error::Runtime(extract_tc_error(tc)))?;
     Ok(())
@@ -399,10 +428,19 @@ impl V8BotWorker {
         modules: BTreeMap<String, String>,
         config: V8SandboxConfig,
     ) -> Result<Self, V8Error> {
+        let bundle: BTreeMap<String, JsModule> =
+            modules.into_iter().map(|(k, v)| (k, JsModule::Text(v))).collect();
+        Self::spawn_bundle(bundle, config)
+    }
+
+    pub fn spawn_bundle(
+        modules: BTreeMap<String, JsModule>,
+        config: V8SandboxConfig,
+    ) -> Result<Self, V8Error> {
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), V8Error>>(1);
         let (req_tx, req_rx) = mpsc::sync_channel::<TickReq>(1);
         let handle = thread::spawn(move || {
-            let mut inst = match V8BotInstance::new(&modules, config) {
+            let mut inst = match V8BotInstance::new_bundle(&modules, config) {
                 Ok(i) => {
                     let _ = init_tx.send(Ok(()));
                     i

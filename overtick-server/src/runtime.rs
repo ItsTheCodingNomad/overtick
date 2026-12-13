@@ -10,7 +10,7 @@ use overtick_engine::{
     ChainedMod, IntentSink, RuleMod, Season12Mod, UnlimitedMeter, World, WorldDirectorMod,
     WorldSnapshot,
 };
-use overtick_runtime_v8::{ForeignSegment, V8BotWorker, V8SandboxConfig};
+use overtick_runtime_v8::{ForeignSegment, JsModule, V8BotWorker, V8SandboxConfig};
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
 use overtick_types::{
     GlobalIntent, Intent, Pos, ResourceType, RoomName, RoomStatusKind, Store, Structure,
@@ -145,7 +145,7 @@ struct ServerInner {
     wasm_engine: WasmEngine,
     world: RwLock<World>,
     bots: Mutex<BTreeMap<UserId, SeatedBot>>,
-    user_js_modules: RwLock<BTreeMap<UserId, BTreeMap<String, String>>>,
+    user_js_modules: RwLock<BTreeMap<UserId, BTreeMap<String, JsModule>>>,
     user_memories: RwLock<BTreeMap<UserId, Vec<u8>>>,
     user_segments: RwLock<BTreeMap<UserId, BTreeMap<u8, String>>>,
     user_public_segments: RwLock<BTreeMap<UserId, BTreeSet<u8>>>,
@@ -280,10 +280,20 @@ impl ServerState {
         user: UserId,
         modules: &BTreeMap<String, String>,
     ) -> Result<(), ServerError> {
-        if !modules.contains_key("main") {
+        let bundle: BTreeMap<String, JsModule> =
+            modules.iter().map(|(k, v)| (k.clone(), JsModule::Text(v.clone()))).collect();
+        self.upload_user_js_bundle(user, &bundle)
+    }
+
+    pub fn upload_user_js_bundle(
+        &self,
+        user: UserId,
+        modules: &BTreeMap<String, JsModule>,
+    ) -> Result<(), ServerError> {
+        if !matches!(modules.get("main"), Some(JsModule::Text(_))) {
             return Err(ServerError::MissingMainModule);
         }
-        let inst = V8BotWorker::spawn(modules.clone(), self.inner.config.v8_sandbox)?;
+        let inst = V8BotWorker::spawn_bundle(modules.clone(), self.inner.config.v8_sandbox)?;
         if let Ok(mut bots) = self.inner.bots.lock() {
             bots.insert(user, SeatedBot::V8(inst));
         }
@@ -498,7 +508,7 @@ impl ServerState {
     }
 
     #[must_use]
-    pub fn user_js_modules(&self, user: UserId) -> BTreeMap<String, String> {
+    pub fn user_js_modules(&self, user: UserId) -> BTreeMap<String, JsModule> {
         self.inner
             .user_js_modules
             .read()
@@ -993,7 +1003,7 @@ fn reload_persisted_bots(
     wasm_engine: &WasmEngine,
     config: &ServerConfig,
     bots: &mut BTreeMap<UserId, SeatedBot>,
-    js_modules: &mut BTreeMap<UserId, BTreeMap<String, String>>,
+    js_modules: &mut BTreeMap<UserId, BTreeMap<String, JsModule>>,
 ) -> Result<(), ServerError> {
     for (uid, wasm) in db.list_user_wasms()? {
         if let Ok(module) = wasm_engine.compile(&wasm)
@@ -1004,7 +1014,7 @@ fn reload_persisted_bots(
     }
     for (uid, modules) in db.list_user_js()? {
         js_modules.insert(uid, modules.clone());
-        if let Ok(inst) = V8BotWorker::spawn(modules, config.v8_sandbox) {
+        if let Ok(inst) = V8BotWorker::spawn_bundle(modules, config.v8_sandbox) {
             bots.insert(uid, SeatedBot::V8(inst));
         }
     }
