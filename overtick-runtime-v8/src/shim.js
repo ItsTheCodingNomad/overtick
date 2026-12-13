@@ -630,7 +630,8 @@ const STRUCTURE_PROTOTYPES = {
     },
     capitalize(str) {
       const s = str == null ? '' : String(str);
-      return s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : '';
+      // Official Screeps ships lodash 3.10.1 where `_.capitalize` only uppercases the first char.
+      return s ? s[0].toUpperCase() + s.slice(1) : '';
     },
     startsWith: (s, t, pos = 0) => String(s == null ? '' : s).startsWith(String(t), pos),
     endsWith: (s, t, pos) => String(s == null ? '' : s).endsWith(String(t), pos),
