@@ -164,25 +164,29 @@ fn factory_can_afford_and_fit(
 }
 
 /// Official `nukes/tick.js`: detonates at `time == land_time - 1` and removes at `time >= land_time`.
-pub(crate) fn tick_nukes(room: &mut RoomState, time: u32) {
+pub(crate) fn tick_nukes(room: &mut RoomState, outbox: &mut Outbox, time: u32) {
     if room.nukes.is_empty() {
         return;
     }
     let detonating: Vec<Nuke> =
         room.nukes.iter().filter(|n| n.land_time == time + 1).cloned().collect();
     for nuke in detonating {
-        detonate_nuke(room, &nuke, time);
+        detonate_nuke(room, outbox, &nuke, time);
     }
     room.nukes.retain(|n| time < n.land_time);
 }
 
-fn detonate_nuke(room: &mut RoomState, nuke: &Nuke, time: u32) {
+fn detonate_nuke(room: &mut RoomState, outbox: &mut Outbox, nuke: &Nuke, time: u32) {
     let killed_creeps: Vec<ObjId> = room.creeps.drain(..).map(|c| c.id).collect();
     for creep_id in killed_creeps {
         room.events.push(RoomEvent {
             object_id: creep_id,
             kind: EventKind::ObjectDestroyed { object_type: DestroyedObjectType::Creep },
         });
+    }
+    for pc in &mut room.power_creeps {
+        pc.hits = 0;
+        outbox.nuked_power_creeps.push(pc.id);
     }
     room.sites.clear();
     room.resources.clear();

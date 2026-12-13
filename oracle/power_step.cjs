@@ -160,6 +160,16 @@ function invokeRoomIntent(Game, intent) {
       return actor.say(p.message, p.isPublic);
     case 'towerAttack':
       return actor.attack(Game.getObjectById(p.id));
+    case 'towerHeal':
+      return actor.heal(Game.getObjectById(p.id));
+    case 'attack':
+      return actor.attack(Game.getObjectById(p.id));
+    case 'rangedAttack':
+      return actor.rangedAttack(Game.getObjectById(p.id));
+    case 'rangedMassAttack':
+      return actor.rangedMassAttack();
+    case 'heal':
+      return actor.heal(Game.getObjectById(p.id));
     case 'spawnCreep':
       return actor.spawnCreep(p.body, p.name);
     case 'upgradeController':

@@ -47,9 +47,9 @@ pub(crate) fn exec_transfer(
     });
 }
 
-fn transfer_into_target(
+pub(crate) fn transfer_into_target(
     room: &mut RoomState,
-    creep_pos: Pos,
+    actor_pos: Pos,
     target_id: ObjId,
     resource: ResourceType,
     held: u32,
@@ -57,29 +57,48 @@ fn transfer_into_target(
 ) -> u32 {
     if let Some(t_idx) = room.creeps.iter().position(|c| c.id == target_id) {
         let target = &mut room.creeps[t_idx];
-        if target.spawning || !creep_pos.is_near_to(target.pos) {
+        if target.spawning || !actor_pos.is_near_to(target.pos) {
+            return 0;
+        }
+        let qty = requested.unwrap_or(held).min(held).min(target.store.free_for(resource));
+        return target.store.add(resource, qty);
+    }
+    if let Some(p_idx) = room.power_creeps.iter().position(|p| p.id == target_id) {
+        let target = &mut room.power_creeps[p_idx];
+        if !actor_pos.is_near_to(target.pos) {
             return 0;
         }
         let qty = requested.unwrap_or(held).min(held).min(target.store.free_for(resource));
         return target.store.add(resource, qty);
     }
     if let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) {
-        let target = &mut room.structures[s_idx];
-        if !creep_pos.is_near_to(target.pos) {
-            return 0;
-        }
-        if target.structure_type() == StructureType::Lab && resource != ResourceType::Energy {
-            if let Some((cur, _)) = lab_mineral(&target.store)
-                && cur != resource
-            {
-                return 0;
-            }
-            target.store.set_resource_capacity(resource, LAB_MINERAL_CAPACITY);
-        }
-        let qty = requested.unwrap_or(held).min(held).min(target.store.free_for(resource));
-        return target.store.add(resource, qty);
+        return transfer_into_structure(room, actor_pos, s_idx, resource, held, requested);
     }
     0
+}
+
+fn transfer_into_structure(
+    room: &mut RoomState,
+    actor_pos: Pos,
+    s_idx: usize,
+    resource: ResourceType,
+    held: u32,
+    requested: Option<u32>,
+) -> u32 {
+    let target = &mut room.structures[s_idx];
+    if !actor_pos.is_near_to(target.pos) {
+        return 0;
+    }
+    if target.structure_type() == StructureType::Lab && resource != ResourceType::Energy {
+        if let Some((cur, _)) = lab_mineral(&target.store)
+            && cur != resource
+        {
+            return 0;
+        }
+        target.store.set_resource_capacity(resource, LAB_MINERAL_CAPACITY);
+    }
+    let qty = requested.unwrap_or(held).min(held).min(target.store.free_for(resource));
+    target.store.add(resource, qty)
 }
 
 pub(crate) fn exec_withdraw(
@@ -117,27 +136,29 @@ pub(crate) fn exec_withdraw(
     });
 }
 
-fn take_from_target(
+pub(crate) fn take_from_target(
     room: &mut RoomState,
     time: u32,
-    creep_pos: Pos,
-    creep_owner: UserId,
+    actor_pos: Pos,
+    actor_owner: UserId,
     target_id: ObjId,
     resource: ResourceType,
     max_take: u32,
 ) -> u32 {
     if let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) {
-        return take_from_structure(room, time, creep_pos, creep_owner, s_idx, resource, max_take);
+        return take_from_structure(room, time, actor_pos, actor_owner, s_idx, resource, max_take);
     }
     if let Some(t_idx) = room.tombstones.iter().position(|t| t.id == target_id) {
-        return if creep_pos.is_near_to(room.tombstones[t_idx].pos) {
+        let pos = room.tombstones[t_idx].pos;
+        return if actor_pos.is_near_to(pos) && !room.has_hostile_closed_rampart(pos, actor_owner) {
             room.tombstones[t_idx].store.remove(resource, max_take)
         } else {
             0
         };
     }
     if let Some(r_idx) = room.ruins.iter().position(|r| r.id == target_id) {
-        return if creep_pos.is_near_to(room.ruins[r_idx].pos) {
+        let pos = room.ruins[r_idx].pos;
+        return if actor_pos.is_near_to(pos) && !room.has_hostile_closed_rampart(pos, actor_owner) {
             room.ruins[r_idx].store.remove(resource, max_take)
         } else {
             0
@@ -167,8 +188,7 @@ fn take_from_structure(
     let blocked = !creep_pos.is_near_to(s_pos)
         || matches!(s_type, StructureType::Nuker | StructureType::PowerBank)
         || disrupted
-        || (s_owner.is_some_and(|o| o != creep_owner)
-            && room.has_hostile_closed_rampart(s_pos, creep_owner));
+        || (s_owner != Some(creep_owner) && room.has_hostile_closed_rampart(s_pos, creep_owner));
     if blocked {
         return 0;
     }

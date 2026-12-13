@@ -951,10 +951,17 @@ pub(crate) fn run_stronghold_ai(room: &RoomState, table: &mut RoomIntentTable) {
     }) else {
         return;
     };
-    let hostiles: Vec<&Creep> = room
+    let hostiles: Vec<(ObjId, Pos)> = room
         .creeps
         .iter()
         .filter(|c| !c.spawning && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
+        .map(|c| (c.id, c.pos))
+        .chain(
+            room.power_creeps
+                .iter()
+                .filter(|pc| !matches!(pc.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
+                .map(|pc| (pc.id, pc.pos)),
+        )
         .collect();
     let defenders: Vec<&Creep> =
         room.creeps.iter().filter(|c| !c.spawning && c.stronghold_id == Some(core_id)).collect();
@@ -976,13 +983,13 @@ pub(crate) fn run_stronghold_ai(room: &RoomState, table: &mut RoomIntentTable) {
     let target = if level >= 4 {
         pick_focus_max_target(room, &hostiles)
     } else {
-        hostiles.iter().copied().min_by_key(|c| c.pos.range_to(core_pos))
+        hostiles.iter().copied().min_by_key(|&(_, pos)| pos.range_to(core_pos))
     };
-    let Some(target) = target else {
+    let Some((target_id, target_pos)) = target else {
         return;
     };
-    run_stronghold_towers_on_target(room, target.id, busy_tower, table);
-    run_stronghold_defenders(room, &defenders, &ramparts, target, table);
+    run_stronghold_towers_on_target(room, target_id, busy_tower, table);
+    run_stronghold_defenders(room, &defenders, &ramparts, target_id, target_pos, table);
 }
 
 /// Official `bunker4`/`bunker5` `towersMaintenance`: dedicates one tower to heal a damaged
@@ -1021,7 +1028,7 @@ fn run_towers_maintenance(
     None
 }
 
-fn pick_focus_max_target<'a>(room: &RoomState, hostiles: &[&'a Creep]) -> Option<&'a Creep> {
+fn pick_focus_max_target(room: &RoomState, hostiles: &[(ObjId, Pos)]) -> Option<(ObjId, Pos)> {
     let towers: Vec<Pos> = room
         .structures
         .iter()
@@ -1032,10 +1039,10 @@ fn pick_focus_max_target<'a>(room: &RoomState, hostiles: &[&'a Creep]) -> Option
         })
         .map(|s| s.pos)
         .collect();
-    hostiles.iter().copied().max_by_key(|h| {
+    hostiles.iter().copied().max_by_key(|&(_, hpos)| {
         towers
             .iter()
-            .map(|&tp| tower_effectiveness(TOWER_POWER_ATTACK, tp.range_to(h.pos)))
+            .map(|&tp| tower_effectiveness(TOWER_POWER_ATTACK, tp.range_to(hpos)))
             .sum::<u32>()
     })
 }
@@ -1061,7 +1068,8 @@ fn run_stronghold_defenders(
     room: &RoomState,
     defenders: &[&Creep],
     ramparts: &[&Structure],
-    target: &Creep,
+    target_id: ObjId,
+    target_pos: Pos,
     table: &mut RoomIntentTable,
 ) {
     let safe_cm = build_safe_rampart_matrix(room, ramparts);
@@ -1071,22 +1079,22 @@ fn run_stronghold_defenders(
         if !has_melee && !has_ranged {
             continue;
         }
-        let dist = def.pos.range_to(target.pos);
+        let dist = def.pos.range_to(target_pos);
         if has_melee && dist <= 1 {
-            table.record_creep(def.id, &CreepAction::Attack(target.id), false);
+            table.record_creep(def.id, &CreepAction::Attack(target_id), false);
         }
         if has_ranged && dist <= 3 {
             let act = if dist <= 1 {
                 CreepAction::RangedMassAttack
             } else {
-                CreepAction::RangedAttack(target.id)
+                CreepAction::RangedAttack(target_id)
             };
             table.record_creep(def.id, &act, false);
         }
         let desired_range = if has_melee { 1 } else { 3 };
         if dist > desired_range
             && let Some(dir) =
-                step_inside_ramparts(room, def.pos, target.pos, u32::from(desired_range), &safe_cm)
+                step_inside_ramparts(room, def.pos, target_pos, u32::from(desired_range), &safe_cm)
         {
             table.record_creep(def.id, &CreepAction::Move(dir), false);
         }

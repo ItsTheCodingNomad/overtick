@@ -179,6 +179,12 @@ fn engage_keeper_hostiles(room: &RoomState, creep: &Creep, table: &mut RoomInten
         .iter()
         .filter(|o| !matches!(o.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
         .map(|o| (o.id, o.hits, creep.pos.range_to(o.pos)))
+        .chain(
+            room.power_creeps
+                .iter()
+                .filter(|o| !matches!(o.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
+                .map(|o| (o.id, o.hits, creep.pos.range_to(o.pos))),
+        )
         .filter(|&(_, _, dist)| dist <= 3)
         .collect();
 
@@ -223,6 +229,12 @@ fn invader_hostile_positions(room: &RoomState) -> Vec<Pos> {
         .iter()
         .filter(|c| !c.spawning && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
         .map(|c| c.pos)
+        .chain(
+            room.power_creeps
+                .iter()
+                .filter(|c| !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
+                .map(|c| c.pos),
+        )
         .collect()
 }
 
@@ -376,12 +388,27 @@ fn run_invader_attacker(room: &RoomState, creep: &Creep, table: &mut RoomIntentT
 }
 
 fn melee_nearest_hostile(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
-    if let Some(near) = room.creeps.iter().find(|c| {
-        !c.spawning
-            && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-            && creep.pos.range_to(c.pos) <= 1
-    }) {
-        table.record_creep(creep.id, &CreepAction::Attack(near.id), false);
+    let near = room
+        .creeps
+        .iter()
+        .filter(|c| {
+            !c.spawning
+                && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
+                && creep.pos.range_to(c.pos) <= 1
+        })
+        .map(|c| c.id)
+        .chain(
+            room.power_creeps
+                .iter()
+                .filter(|c| {
+                    !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
+                        && creep.pos.range_to(c.pos) <= 1
+                })
+                .map(|c| c.id),
+        )
+        .next();
+    if let Some(id) = near {
+        table.record_creep(creep.id, &CreepAction::Attack(id), false);
     }
 }
 
@@ -449,9 +476,19 @@ fn run_invader_shoot_at_will(room: &RoomState, creep: &Creep, table: &mut RoomIn
                 && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
                 && creep.pos.range_to(c.pos) <= 3
         })
-        .min_by_key(|c| c.hits);
-    if let Some(t) = target {
-        table.record_creep(creep.id, &CreepAction::RangedAttack(t.id), false);
+        .map(|c| (c.id, c.hits))
+        .chain(
+            room.power_creeps
+                .iter()
+                .filter(|c| {
+                    !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
+                        && creep.pos.range_to(c.pos) <= 3
+                })
+                .map(|c| (c.id, c.hits)),
+        )
+        .min_by_key(|&(_, hits)| hits);
+    if let Some((tid, _)) = target {
+        table.record_creep(creep.id, &CreepAction::RangedAttack(tid), false);
     }
 }
 

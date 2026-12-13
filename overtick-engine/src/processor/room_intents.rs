@@ -83,24 +83,61 @@ fn controller_allows_site(room: &RoomState, user: UserId, stype: StructureType) 
     true
 }
 
-fn tile_accepts_site(room: &RoomState, pos: Pos, stype: StructureType) -> bool {
+pub(crate) fn tile_accepts_site(room: &RoomState, pos: Pos, stype: StructureType) -> bool {
+    if pos.is_edge() {
+        return false;
+    }
+    if !matches!(stype, StructureType::Road | StructureType::Container)
+        && has_open_exit_border(room, pos)
+    {
+        return false;
+    }
+    if room.sites.iter().any(|s| s.pos == pos)
+        || room.structures.iter().any(|s| s.pos == pos && s.structure_type() == stype)
+    {
+        return false;
+    }
     if stype == StructureType::Extractor {
-        return room.minerals.iter().any(|m| m.pos == pos) && !has_same_type_at(room, pos, stype);
+        return room.minerals.iter().any(|m| m.pos == pos);
     }
     if stype != StructureType::Road && room.terrain.get(pos) == TileTerrain::Wall {
         return false;
     }
-    !has_same_type_at(room, pos, stype) && (!stype.is_obstacle() || !has_obstacle_at(room, pos))
+    if matches!(stype, StructureType::Rampart | StructureType::Road) {
+        return true;
+    }
+    !has_conflicting_structure(room, pos)
 }
 
-fn has_same_type_at(room: &RoomState, pos: Pos, stype: StructureType) -> bool {
-    room.structures.iter().any(|s| s.pos == pos && s.structure_type() == stype)
-        || room.sites.iter().any(|s| s.pos == pos && s.structure_type == stype)
+fn has_conflicting_structure(room: &RoomState, pos: Pos) -> bool {
+    room.structures.iter().any(|s| {
+        s.pos == pos
+            && s.structure_type().is_constructible()
+            && !matches!(s.structure_type(), StructureType::Rampart | StructureType::Road)
+    })
 }
 
-fn has_obstacle_at(room: &RoomState, pos: Pos) -> bool {
-    room.structures.iter().any(|s| s.pos == pos && s.structure_type().is_obstacle())
-        || room.sites.iter().any(|s| s.pos == pos && s.structure_type.is_obstacle())
+fn has_open_exit_border(room: &RoomState, pos: Pos) -> bool {
+    let (x, y) = (pos.x(), pos.y());
+    let mut border: Option<[(u8, u8); 3]> = None;
+    if x == 1 {
+        border = Some([(0, y.saturating_sub(1)), (0, y), (0, (y + 1).min(49))]);
+    }
+    if x == 48 {
+        border = Some([(49, y.saturating_sub(1)), (49, y), (49, (y + 1).min(49))]);
+    }
+    if y == 1 {
+        border = Some([(x.saturating_sub(1), 0), (x, 0), ((x + 1).min(49), 0)]);
+    }
+    if y == 48 {
+        border = Some([(x.saturating_sub(1), 49), (x, 49), ((x + 1).min(49), 49)]);
+    }
+    border.is_some_and(|tiles| {
+        tiles
+            .into_iter()
+            .filter_map(|(bx, by)| Pos::new(bx, by))
+            .any(|p| room.terrain.get(p) != TileTerrain::Wall)
+    })
 }
 
 pub(crate) fn exec_remove_construction_site(

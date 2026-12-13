@@ -247,6 +247,9 @@ fn world_to_oracle(world: &World, room_name: RoomName) -> Value {
                 obj.insert("isPublic", *is_public).unwrap();
                 obj.insert("nextDecayTime", *next_decay_time).unwrap();
             }
+            StructureData::Road { next_decay_time } => {
+                obj.insert("nextDecayTime", *next_decay_time).unwrap();
+            }
             _ => {}
         }
         if let Some(effs) = room.effects.get(&st.id) {
@@ -347,6 +350,54 @@ fn room_intent_to_oracle(user: UserId, intent: &Intent) -> Value {
             "method": "towerAttack",
             "payload": { "id": id.to_string() },
         }),
+        Intent::Tower { actor, action: TowerAction::Heal(id) } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "towerHeal",
+            "payload": { "id": id.to_string() },
+        }),
+        Intent::Creep { actor, action: CreepAction::Move(dir) } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "move",
+            "payload": { "direction": dir.as_u8() },
+        }),
+        Intent::Creep { actor, action: CreepAction::Attack(id) } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "attack",
+            "payload": { "id": id.to_string() },
+        }),
+        Intent::Creep { actor, action: CreepAction::RangedAttack(id) } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "rangedAttack",
+            "payload": { "id": id.to_string() },
+        }),
+        Intent::Creep { actor, action: CreepAction::RangedMassAttack } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "rangedMassAttack",
+            "payload": {},
+        }),
+        Intent::Creep { actor, action: CreepAction::Heal(id) } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "heal",
+            "payload": { "id": id.to_string() },
+        }),
+        Intent::Creep { actor, action: CreepAction::Transfer { target, resource, amount } } => {
+            json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "transfer",
+                "payload": {
+                    "id": target.to_string(),
+                    "resourceType": simd_json::serde::to_owned_value(resource).unwrap(),
+                    "amount": amount,
+                },
+            })
+        }
         Intent::Spawn { actor, action: SpawnAction::SpawnCreep { name, body, .. } } => json!({
             "user": uid_str(user),
             "actor": actor.to_string(),
@@ -442,6 +493,15 @@ fn normalize_event(ev: &RoomEvent) -> Value {
                 "data": Value::from(data),
             })
         }
+        EventKind::Heal { target_id, amount, heal_type } => json!({
+            "event": 6,
+            "objectId": ev.object_id.to_string(),
+            "data": {
+                "targetId": target_id.to_string(),
+                "amount": amount,
+                "healType": *heal_type as u8,
+            },
+        }),
         EventKind::Transfer { target_id, resource_type, amount } => json!({
             "event": 12,
             "objectId": ev.object_id.to_string(),
@@ -1752,4 +1812,293 @@ fn operate_terminal_send_cross_room_safemode_and_flags() {
     );
     assert_eq!(rep2.global_codes, vec![ErrorCode::Ok]);
     assert!(world.flags.is_empty());
+}
+
+#[test]
+fn diff_power_creep_combat_swap_road_and_dedup() {
+    let rname: RoomName = "E0N0".parse().unwrap();
+    let mut world = World::new(200);
+    world.register_user(U1, "alice");
+    world.register_user(U2, "bob");
+
+    let (mut room, _ctrl_id, _ps_id) = rcl8_room_with_power_spawn(rname);
+    let pc_id = ObjId::from_u64(500);
+    let pc_pos = Pos::new(30, 30).unwrap();
+    room.power_creeps.push(overtick_types::PowerCreep {
+        id: pc_id,
+        name: "Op".into(),
+        owner: U1,
+        class: PowerClass::Operator,
+        pos: pc_pos,
+        level: 2,
+        hits: 3000,
+        hits_max: 3000,
+        age_time: 5000,
+        store: Store::with_general_capacity(300),
+        powers: BTreeMap::new(),
+        say: None,
+    });
+    world.power_creeps.insert(
+        pc_id,
+        overtick_types::PowerCreepAccount {
+            id: pc_id,
+            name: "Op".into(),
+            owner: U1,
+            class: PowerClass::Operator,
+            level: 2,
+            hits_max: 3000,
+            store_capacity: 300,
+            powers: BTreeMap::new(),
+            room: Some(rname),
+            spawn_cooldown_time: None,
+            delete_time: None,
+        },
+    );
+
+    // Road at (31, 30) where a friendly creep stands (will swap with PowerCreep).
+    let road_id = ObjId::from_u64(501);
+    room.structures.push(Structure {
+        id: road_id,
+        pos: Pos::new(31, 30).unwrap(),
+        owner: None,
+        hits: overtick_types::constants::ROAD_HITS,
+        hits_max: overtick_types::constants::ROAD_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Road { next_decay_time: 1000 },
+    });
+
+    // Friendly creep adjacent to PC: transfers energy, heals PC, and swaps tiles with PC.
+    let helper_id = ObjId::from_u64(502);
+    let mut helper = Creep::new(
+        helper_id,
+        "Helper",
+        U1,
+        Pos::new(31, 30).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Heal, BodyPartType::Move],
+    );
+    helper.store.add(ResourceType::Energy, 25);
+    room.creeps.push(helper);
+
+    // Friendly tower heals PC.
+    let tower_id = ObjId::from_u64(503);
+    let mut tower_store = Store::with_resource_capacity(ResourceType::Energy, TOWER_CAPACITY);
+    tower_store.add(ResourceType::Energy, 500);
+    room.structures.push(Structure {
+        id: tower_id,
+        pos: Pos::new(30, 34).unwrap(),
+        owner: Some(U1),
+        hits: TOWER_HITS,
+        hits_max: TOWER_HITS,
+        store: tower_store,
+        off: false,
+        data: StructureData::Tower,
+    });
+
+    // Enemy attacker adjacent to PC: melee attack + rangedMassAttack.
+    let enemy_id = ObjId::from_u64(504);
+    let enemy = Creep::new(
+        enemy_id,
+        "Raider",
+        U2,
+        Pos::new(29, 30).unwrap(),
+        &[
+            BodyPartType::Attack,
+            BodyPartType::Attack,
+            BodyPartType::RangedAttack,
+            BodyPartType::Move,
+        ],
+    );
+    room.creeps.push(enemy);
+    world.insert_room(room);
+
+    let ticks = vec![(
+        vec![
+            // Duplicate Move on PC: only last (Right -> (31,30)) executes, swapping with Helper!
+            (
+                U1,
+                Intent::PowerCreep { actor: pc_id, action: PowerCreepAction::Move(Direction::Top) },
+            ),
+            (
+                U1,
+                Intent::PowerCreep {
+                    actor: pc_id,
+                    action: PowerCreepAction::Move(Direction::Right),
+                },
+            ),
+            (U1, Intent::Creep { actor: helper_id, action: CreepAction::Move(Direction::Left) }),
+            (
+                U1,
+                Intent::Creep {
+                    actor: helper_id,
+                    action: CreepAction::Transfer {
+                        target: pc_id,
+                        resource: ResourceType::Energy,
+                        amount: Some(20),
+                    },
+                },
+            ),
+            (U1, Intent::Creep { actor: helper_id, action: CreepAction::Heal(pc_id) }),
+            (U1, Intent::Tower { actor: tower_id, action: TowerAction::Heal(pc_id) }),
+            (U2, Intent::Creep { actor: enemy_id, action: CreepAction::Attack(pc_id) }),
+            (U2, Intent::Creep { actor: enemy_id, action: CreepAction::RangedMassAttack }),
+        ],
+        vec![],
+    )];
+
+    let after = assert_power_parity(&world, rname, &ticks);
+    let r = &after.rooms[&rname];
+    let pc = r.power_creep(pc_id).unwrap();
+    // Swapped to (31, 30), received 20 energy, took 60+10=70 damage and healed 12+400 (clamped to 3000)
+    assert_eq!(pc.pos, Pos::new(31, 30).unwrap());
+    assert_eq!(r.creep(helper_id).unwrap().pos, Pos::new(30, 30).unwrap());
+    assert_eq!(pc.store.amount(ResourceType::Energy), 20);
+    assert_eq!(pc.hits, 3000);
+    // Road wore down by ROAD_WEAROUT_POWER_CREEP (100)
+    assert_eq!(r.structure(road_id).unwrap().data, StructureData::Road { next_decay_time: 900 });
+}
+
+#[test]
+fn structure_dedup_terminal_clamp_and_nuke_power_creep() {
+    let r0: RoomName = "E0N0".parse().unwrap();
+    let r1: RoomName = "E1N0".parse().unwrap();
+    let mut world = World::new(300);
+    world.register_user(U1, "alice");
+
+    let (mut room0, _ctrl0, ps0) = rcl8_room_with_power_spawn(r0);
+    // PowerSpawn with enough resources for 2 processes, but duplicate ProcessPower must run once!
+    if let Some(ps) = room0.structure_mut(ps0) {
+        ps.store.add(ResourceType::Energy, 200);
+        ps.store.add(ResourceType::Power, 10);
+    }
+    let obs0 = ObjId::from_u64(601);
+    room0.structures.push(Structure {
+        id: obs0,
+        pos: Pos::new(12, 10).unwrap(),
+        owner: Some(U1),
+        hits: 500,
+        hits_max: 500,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Observer,
+    });
+    let term0 = ObjId::from_u64(602);
+    let mut t0_store = Store::with_general_capacity(TERMINAL_CAPACITY);
+    t0_store.add(ResourceType::Energy, 50_000);
+    t0_store.add(ResourceType::Hydrogen, 5000);
+    room0.structures.push(Structure {
+        id: term0,
+        pos: Pos::new(14, 10).unwrap(),
+        owner: Some(U1),
+        hits: TERMINAL_HITS,
+        hits_max: TERMINAL_HITS,
+        store: t0_store,
+        off: false,
+        data: StructureData::Terminal { cooldown_time: 0 },
+    });
+    // PowerCreep in room0 + incoming Nuke landing on tick 301 -> killed with NO tombstone!
+    let pc_id = ObjId::from_u64(603);
+    let mut pc_store = Store::with_general_capacity(200);
+    pc_store.add(ResourceType::Ops, 50);
+    room0.power_creeps.push(overtick_types::PowerCreep {
+        id: pc_id,
+        name: "NukedOp".into(),
+        owner: U1,
+        class: PowerClass::Operator,
+        pos: Pos::new(20, 20).unwrap(),
+        level: 1,
+        hits: 2000,
+        hits_max: 2000,
+        age_time: 5000,
+        store: pc_store,
+        powers: BTreeMap::new(),
+        say: None,
+    });
+    world.power_creeps.insert(
+        pc_id,
+        overtick_types::PowerCreepAccount {
+            id: pc_id,
+            name: "NukedOp".into(),
+            owner: U1,
+            class: PowerClass::Operator,
+            level: 1,
+            hits_max: 2000,
+            store_capacity: 200,
+            powers: BTreeMap::new(),
+            room: Some(r0),
+            spawn_cooldown_time: None,
+            delete_time: None,
+        },
+    );
+    room0.nukes.push(overtick_types::Nuke {
+        id: ObjId::from_u64(604),
+        pos: Pos::new(25, 25).unwrap(),
+        launch_room: r1,
+        land_time: 301,
+    });
+    world.insert_room(room0);
+
+    // Room1 terminal only has 400 free space -> 1000 Hydrogen send must clamp to 400!
+    let (mut room1, ..) = rcl8_room_with_power_spawn(r1);
+    let term1 = ObjId::from_u64(605);
+    let mut t1_store = Store::with_general_capacity(TERMINAL_CAPACITY);
+    t1_store.add(ResourceType::Energy, TERMINAL_CAPACITY - 400);
+    room1.structures.push(Structure {
+        id: term1,
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: TERMINAL_HITS,
+        hits_max: TERMINAL_HITS,
+        store: t1_store,
+        off: false,
+        data: StructureData::Terminal { cooldown_time: 0 },
+    });
+    world.insert_room(room1);
+
+    let r2: RoomName = "E2N0".parse().unwrap();
+    let mut intents = BTreeMap::new();
+    intents.insert(
+        r0,
+        vec![
+            (U1, Intent::ProcessPower { actor: ps0 }),
+            (U1, Intent::ProcessPower { actor: ps0 }),
+            (U1, Intent::ObserveRoom { actor: obs0, target_room: r1 }),
+            (U1, Intent::ObserveRoom { actor: obs0, target_room: r2 }),
+            (
+                U1,
+                Intent::TerminalSend {
+                    actor: term0,
+                    resource: ResourceType::Hydrogen,
+                    amount: 1000,
+                    target_room: r1,
+                },
+            ),
+            (
+                U1,
+                Intent::TerminalSend {
+                    actor: term0,
+                    resource: ResourceType::Hydrogen,
+                    amount: 1000,
+                    target_room: r1,
+                },
+            ),
+        ],
+    );
+
+    world.step(&intents);
+
+    // PowerSpawn processed exactly once (1 power, 50 energy)
+    assert_eq!(world.users[&U1].power, 1);
+    // Observer only sees the LAST room (r2), not r1
+    assert_eq!(world.observed_rooms[&U1].iter().copied().collect::<Vec<_>>(), vec![r2]);
+    // TerminalSend clamped to 400 free space and ran once
+    assert_eq!(
+        world.rooms[&r1].structure(term1).unwrap().store.amount(ResourceType::Hydrogen),
+        400
+    );
+    // PowerCreep killed by nuke with NO tombstone and placed on spawn cooldown
+    assert!(world.rooms[&r0].power_creeps.is_empty());
+    assert!(world.rooms[&r0].tombstones.is_empty());
+    assert!(world.power_creeps[&pc_id].room.is_none());
+    assert!(world.power_creeps[&pc_id].spawn_cooldown_time.is_some());
 }

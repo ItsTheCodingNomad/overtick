@@ -19,9 +19,9 @@ pub(crate) mod work;
 use std::collections::BTreeMap;
 
 use overtick_types::{
-    BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, GlobalIntent,
-    Intent, LabAction, Nuke, ObjId, Pos, ResourceType, RoomAction, RoomEvent, RoomName, Structure,
-    StructureData, StructureType, TerminalNetwork, UserId, constants::creep_life_time,
+    BodyPartType, BoostAction, CreepAction, ErrorCode, EventKind, GlobalIntent, Intent, Nuke,
+    ObjId, Pos, ResourceType, RoomAction, RoomEvent, RoomName, Structure, StructureData,
+    StructureType, TerminalNetwork, UserId, constants::creep_life_time,
 };
 use rayon::prelude::*;
 
@@ -129,9 +129,9 @@ pub(crate) fn step_world(
         })
         .collect();
 
-    let mut report = install_room_results(world, time, results, rule_mod);
+    let (mut report, nuked_pcs) = install_room_results(world, time, results, rule_mod);
     report.global_codes = global_codes;
-    process_global_power_creeps(world, time, &accepted_global);
+    process_global_power_creeps(world, time, &accepted_global, &nuked_pcs);
     process_global_market(world, time, &accepted_global);
     process_global_flags(world, &accepted_global);
     tick_room_statuses(world, time);
@@ -209,10 +209,11 @@ fn install_room_results(
     time: u32,
     results: Vec<(RoomName, RoomState, Vec<ErrorCode>, Outbox)>,
     rule_mod: &dyn RuleMod,
-) -> TickReport {
+) -> (TickReport, std::collections::BTreeSet<ObjId>) {
     world.observed_rooms.clear();
     let nodes_enabled = world.terminal_nodes_enabled;
     let mut report = TickReport::default();
+    let mut nuked_pcs = std::collections::BTreeSet::new();
     let mut outboxes: Vec<(RoomName, Outbox)> = Vec::with_capacity(results.len());
     for (name, room, codes, outbox) in results {
         let stay_active = room_should_stay_active(&room, nodes_enabled);
@@ -228,9 +229,10 @@ fn install_room_results(
 
     outboxes.sort_by_key(|(name, _)| *name);
     for (from_room, outbox) in outboxes {
+        nuked_pcs.extend(outbox.nuked_power_creeps.iter().copied());
         drain_outbox(world, from_room, time, outbox, rule_mod);
     }
-    report
+    (report, nuked_pcs)
 }
 
 /// Clears expired `Novice`/`Respawn` room statuses and removes perimeter newbie walls
@@ -365,20 +367,18 @@ fn drain_outbox(
 }
 
 fn deliver_nuke_launches(world: &mut World, time: u32, launches: Vec<crate::state::NukeLaunch>) {
-    for (seq, launch) in launches.into_iter().enumerate() {
-        if let Some(dest_room) = world.rooms.get_mut(&launch.target_room) {
-            let mut id_gen = RoomIdGen::new(launch.target_room, time.wrapping_add(0x8000_0000));
-            let mut id = id_gen.alloc();
-            for _ in 0..seq {
-                id = id_gen.alloc();
+    for launch in launches {
+        if world.rooms.contains_key(&launch.target_room) {
+            let id = world.alloc_global_id(time);
+            if let Some(dest_room) = world.rooms.get_mut(&launch.target_room) {
+                dest_room.nukes.push(Nuke {
+                    id,
+                    pos: launch.target_pos,
+                    launch_room: launch.launch_room,
+                    land_time: launch.land_time,
+                });
+                world.active_rooms.insert(launch.target_room);
             }
-            dest_room.nukes.push(Nuke {
-                id,
-                pos: launch.target_pos,
-                launch_room: launch.launch_room,
-                land_time: launch.land_time,
-            });
-            world.active_rooms.insert(launch.target_room);
         }
     }
 }
@@ -387,41 +387,23 @@ fn deliver_terminal_send(world: &mut World, time: u32, send: &crate::state::Term
     if !world.has_terminal_connection(send.sender_room, send.target_room) {
         return;
     }
-    let dest_owner = world.rooms.get(&send.target_room).and_then(|r| {
+    let Some((recipient, free_space)) = world.rooms.get(&send.target_room).and_then(|r| {
         r.structures
             .iter()
             .find(|s| {
                 s.structure_type() == StructureType::Terminal
                     && s.owner.is_some()
                     && r.is_structure_active(s)
-                    && s.store.free_for(send.resource) >= send.amount
             })
-            .and_then(|s| s.owner)
-    });
-    let Some(recipient) = dest_owner else {
+            .and_then(|s| Some((s.owner?, s.store.free_for(send.resource))))
+    }) else {
         return;
     };
-    let sender_owner = world.rooms.get_mut(&send.sender_room).and_then(|src_room| {
-        let term = src_room.structure_mut(send.sender_id)?;
-        let needed_energy = if send.resource == ResourceType::Energy {
-            send.amount + send.energy_cost
-        } else {
-            send.energy_cost
-        };
-        if term.store.amount(send.resource) < send.amount
-            || term.store.amount(ResourceType::Energy) < needed_energy
-        {
-            return None;
-        }
-        let owner = term.owner;
-        term.store.remove(send.resource, send.amount);
-        term.store.remove(ResourceType::Energy, send.energy_cost);
-        if let StructureData::Terminal { ref mut cooldown_time } = term.data {
-            *cooldown_time = time + send.cooldown;
-        }
-        Some(owner)
-    });
-    let Some(sender) = sender_owner else {
+    let amount = send.amount.min(free_space);
+    if amount == 0 {
+        return;
+    }
+    let Some(sender) = charge_sender_terminal(world, time, send, amount) else {
         return;
     };
     if let Some(dest_room) = world.rooms.get_mut(&send.target_room)
@@ -430,19 +412,71 @@ fn deliver_terminal_send(world: &mut World, time: u32, send: &crate::state::Term
             .iter_mut()
             .find(|s| s.structure_type() == StructureType::Terminal && s.owner.is_some())
     {
-        dest_term.store.add(send.resource, send.amount);
+        dest_term.store.add(send.resource, amount);
         world.active_rooms.insert(send.target_room);
         world.transactions.push(overtick_types::MarketTransaction {
             time,
             sender,
             recipient: Some(recipient),
             resource_type: send.resource,
-            amount: send.amount,
+            amount,
             from: send.sender_room,
             to: send.target_room,
             order_id: None,
         });
     }
+}
+
+fn charge_sender_terminal(
+    world: &mut World,
+    time: u32,
+    send: &crate::state::TerminalTransfer,
+    amount: u32,
+) -> Option<Option<UserId>> {
+    let src_room = world.rooms.get_mut(&send.sender_room)?;
+    let (energy_cost, cooldown) = terminal_send_cost_and_cooldown(src_room, time, send, amount);
+    let term = src_room.structure_mut(send.sender_id)?;
+    if matches!(term.data, StructureData::Terminal { cooldown_time } if cooldown_time > time) {
+        return None;
+    }
+    let needed_energy =
+        if send.resource == ResourceType::Energy { amount + energy_cost } else { energy_cost };
+    if term.store.amount(send.resource) < amount
+        || term.store.amount(ResourceType::Energy) < needed_energy
+    {
+        return None;
+    }
+    let owner = term.owner;
+    term.store.remove(send.resource, amount);
+    term.store.remove(ResourceType::Energy, energy_cost);
+    if let StructureData::Terminal { ref mut cooldown_time } = term.data {
+        *cooldown_time = time + cooldown;
+    }
+    Some(owner)
+}
+
+fn terminal_send_cost_and_cooldown(
+    src_room: &RoomState,
+    time: u32,
+    send: &crate::state::TerminalTransfer,
+    amount: u32,
+) -> (u32, u32) {
+    let mut energy_cost = overtick_types::constants::terminal_energy_cost(
+        amount,
+        send.sender_room.distance_to(send.target_room),
+    );
+    let mut cooldown = overtick_types::constants::TERMINAL_COOLDOWN;
+    // Official global-intents/market.js checks strict `endTime > gameTime` on execution.
+    if let Some(eff) = src_room.effects.get(&send.sender_id).and_then(|list| {
+        list.iter().find(|e| {
+            e.id == overtick_types::PowerId::OperateTerminal.effect_id() && e.end_time > time
+        })
+    }) {
+        let factor = overtick_types::PowerId::OperateTerminal.info().effect_for(eff.level);
+        energy_cost = (f64::from(energy_cost) * factor).ceil() as u32;
+        cooldown = (f64::from(cooldown) * factor).round() as u32;
+    }
+    (energy_cost, cooldown)
 }
 
 fn deliver_exit(world: &mut World, from_room: RoomName, exit: CreepExit) {
@@ -495,7 +529,6 @@ struct RoomExecCtx {
     deposit_cooldowns: Vec<(ObjId, u32)>,
     pending_creeps: Vec<overtick_types::Creep>,
     pending_structures: Vec<Structure>,
-    pending_pc_moves: Vec<(ObjId, overtick_types::Direction)>,
 }
 
 pub fn process_room(
@@ -545,7 +578,6 @@ fn process_room_with_context(
         deposit_cooldowns: Vec::new(),
         pending_creeps: Vec::new(),
         pending_structures: Vec::new(),
-        pending_pc_moves: Vec::new(),
     };
     let pre_tick_node_ids: Vec<ObjId> = room
         .structures
@@ -576,9 +608,9 @@ fn process_room_with_context(
         room,
         &mut exec.id_gen,
         &mut exec.pending_structures,
-        &mut exec.pending_pc_moves,
+        &mut exec.planner,
         time,
-        &table.power_creep_actions,
+        &table.power_creeps,
     );
     execute_spawn_intents(room, &mut exec, time, &table);
     execute_structure_intents(room, &mut exec, &mut outbox, time, &table);
@@ -594,7 +626,7 @@ fn process_room_with_context(
     tick_deposits(room, &exec.deposit_cooldowns, time);
     tick_minerals_and_extractors(room, &exec.extractor_cooldowns, time);
     tick_creeps(room, &mut exec, &mut outbox, time);
-    tick_power_creeps(room, &exec.ledger, &exec.pending_pc_moves, &mut outbox);
+    tick_power_creeps(room, &mut exec.id_gen, &exec.planner, &exec.ledger, time, &mut outbox);
     exec.fatigue.commit(room);
     tick_spawns(
         room,
@@ -609,7 +641,7 @@ fn process_room_with_context(
     tick_controller(room, &exec.ctrl_state, time);
     tick_tombstones(room, &mut exec.id_gen, time);
     tick_keeper_lairs(room, &mut exec.id_gen, time);
-    tick_nukes(room, time);
+    tick_nukes(room, &mut outbox, time);
     tick_terminal_nodes(room, &pre_tick_node_ids);
 
     collect_gcl_gains(room, &mut outbox);
@@ -694,32 +726,28 @@ fn record_valid_intent(
             table.record_spawn(*actor, action);
         }
         Intent::Tower { actor, action } => table.record_tower(*actor, action),
-        Intent::Lab { actor, action } => table.lab_actions.push((*actor, action.clone())),
-        Intent::Controller { actor, action } => {
-            table.controller_actions.push((*actor, action.clone()));
-        }
+        Intent::Lab { actor, action } => table.record_lab(*actor, action),
+        Intent::Controller { actor, action } => table.record_controller(*actor, action),
         Intent::LinkTransfer { actor, target, amount } => {
-            table.link_transfers.push((*actor, *target, *amount));
+            table.link_transfers.insert(*actor, (*target, *amount));
         }
         Intent::TerminalSend { actor, resource, amount, target_room } => {
-            table.terminal_sends.push((*actor, *resource, *amount, *target_room));
+            table.terminal_sends.insert(*actor, (*resource, *amount, *target_room));
         }
         Intent::ObserveRoom { actor, target_room } => {
-            table.observe_rooms.push((*actor, *target_room));
+            table.observe_rooms.insert(*actor, *target_room);
         }
-        Intent::ProcessPower { actor } => table.power_spawns.push(*actor),
+        Intent::ProcessPower { actor } => table.power_spawns.insert(*actor, ()),
         Intent::LaunchNuke { actor, target_room, target_pos } => {
-            table.nuke_launches.push((*actor, *target_room, *target_pos));
+            table.nuke_launches.insert(*actor, (*target_room, *target_pos));
         }
         Intent::FactoryProduce { actor, resource } => {
-            table.factory_produces.push((*actor, *resource));
+            table.factory_produces.insert(*actor, *resource);
         }
         Intent::SetPublic { actor, is_public } => {
-            table.rampart_public.push((*actor, *is_public));
+            table.rampart_public.insert(*actor, *is_public);
         }
-        Intent::PowerCreep { actor, action } => {
-            table.power_creep_actions.push((*actor, action.clone()));
-        }
+        Intent::PowerCreep { actor, action } => table.record_power_creep(*actor, action),
         Intent::Room(action) => table.room_actions.push((user, action.clone())),
     }
 }
@@ -946,25 +974,25 @@ fn execute_structure_intents(
             exec_tower_action(room, &mut exec.id_gen, &mut exec.ledger, time, tower_id, &action);
         }
     }
-    for &(actor, target, amount) in &table.link_transfers {
+    for (actor, &(target, amount)) in table.link_transfers.iter() {
         exec_link_transfer(room, actor, target, amount);
     }
-    for &(actor, resource, amount, target_room) in &table.terminal_sends {
+    for (actor, &(resource, amount, target_room)) in table.terminal_sends.iter() {
         exec_terminal_send(room, outbox, time, actor, resource, amount, target_room);
     }
-    for &(actor, target_room) in &table.observe_rooms {
+    for (actor, &target_room) in table.observe_rooms.iter() {
         exec_observe_room(room, outbox, time, actor, target_room);
     }
-    for &actor in &table.power_spawns {
+    for (actor, ()) in table.power_spawns.iter() {
         exec_process_power(room, outbox, time, actor);
     }
-    for &(actor, target_room, target_pos) in &table.nuke_launches {
+    for (actor, &(target_room, target_pos)) in table.nuke_launches.iter() {
         exec_launch_nuke(room, outbox, time, actor, target_room, target_pos);
     }
-    for &(actor, resource) in &table.factory_produces {
+    for (actor, &resource) in table.factory_produces.iter() {
         exec_factory_produce(room, time, actor, resource);
     }
-    for &(actor, is_public) in &table.rampart_public {
+    for (actor, &is_public) in table.rampart_public.iter() {
         exec_rampart_set_public(room, actor, is_public);
     }
     execute_lab_and_controller_intents(room, exec, time, table);
@@ -976,28 +1004,26 @@ fn execute_lab_and_controller_intents(
     time: u32,
     table: &RoomIntentTable,
 ) {
-    for &(actor, ref action) in &table.lab_actions {
-        match *action {
-            LabAction::RunReaction { lab1, lab2 } => {
-                exec_lab_run_reaction(room, time, actor, lab1, lab2);
-            }
-            LabAction::ReverseReaction { lab1, lab2 } => {
-                exec_lab_reverse_reaction(room, time, actor, lab1, lab2);
-            }
-            LabAction::BoostCreep { target, body_parts_count } => {
-                exec_lab_boost_creep(room, actor, target, body_parts_count);
-            }
-            LabAction::UnboostCreep(target) => {
-                exec_lab_unboost_creep(room, &mut exec.id_gen, time, actor, target);
-            }
+    // Official labs/intents.js order: boostCreep -> unboostCreep -> (runReaction else reverseReaction).
+    for (actor, set) in table.labs.iter() {
+        if let Some((target, body_parts_count)) = set.boost {
+            exec_lab_boost_creep(room, actor, target, body_parts_count);
+        }
+        if let Some(target) = set.unboost {
+            exec_lab_unboost_creep(room, &mut exec.id_gen, time, actor, target);
+        }
+        if let Some((lab1, lab2)) = set.run_reaction {
+            exec_lab_run_reaction(room, time, actor, lab1, lab2);
+        } else if let Some((lab1, lab2)) = set.reverse_reaction {
+            exec_lab_reverse_reaction(room, time, actor, lab1, lab2);
         }
     }
-    for &(actor, ref action) in &table.controller_actions {
-        match action {
-            ControllerAction::Unclaim => exec_controller_unclaim(room, time, actor),
-            ControllerAction::ActivateSafeMode => {
-                exec_controller_activate_safe_mode(room, &mut exec.ctrl_state, time, actor);
-            }
+    for (actor, set) in table.controllers.iter() {
+        if set.unclaim {
+            exec_controller_unclaim(room, time, actor);
+        }
+        if set.activate_safe_mode {
+            exec_controller_activate_safe_mode(room, &mut exec.ctrl_state, time, actor);
         }
     }
 }

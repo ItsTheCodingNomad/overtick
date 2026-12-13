@@ -69,13 +69,17 @@ fn exec_tower_heal(
     target_id: ObjId,
     mult: f64,
 ) -> bool {
-    let Some(target) = room.creep(target_id) else {
+    let target_pos = if let Some(target) = room.creep(target_id) {
+        if target.spawning {
+            return false;
+        }
+        target.pos
+    } else if let Some(pc) = room.power_creep(target_id) {
+        pc.pos
+    } else {
         return false;
     };
-    if target.spawning {
-        return false;
-    }
-    let base = tower_effectiveness(TOWER_POWER_HEAL, tower_pos.range_to(target.pos));
+    let base = tower_effectiveness(TOWER_POWER_HEAL, tower_pos.range_to(target_pos));
     let amount = (f64::from(base) * mult).floor() as u32;
     if amount == 0 {
         return false;
@@ -161,6 +165,11 @@ fn resolve_tower_target(
             return None;
         }
         (c.pos, true)
+    } else if let Some(pc) = room.power_creep(target_id) {
+        if pc.hits == 0 {
+            return None;
+        }
+        (pc.pos, true)
     } else {
         let s = room.structure(target_id)?;
         if s.hits == 0 {

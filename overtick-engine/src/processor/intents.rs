@@ -213,6 +213,106 @@ impl TowerIntentSet {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct OrderedActorMap<V> {
+    pub order: Vec<ObjId>,
+    pub map: FxHashMap<ObjId, V>,
+}
+
+impl<V> Default for OrderedActorMap<V> {
+    fn default() -> Self {
+        Self { order: Vec::new(), map: FxHashMap::default() }
+    }
+}
+
+impl<V> OrderedActorMap<V> {
+    pub(crate) fn insert(&mut self, actor: ObjId, value: V) {
+        if !self.map.contains_key(&actor) {
+            self.order.push(actor);
+        }
+        self.map.insert(actor, value);
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (ObjId, &V)> {
+        self.order.iter().filter_map(|id| self.map.get(id).map(|v| (*id, v)))
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LabIntentSet {
+    pub boost: Option<(ObjId, Option<u8>)>,
+    pub unboost: Option<ObjId>,
+    pub run_reaction: Option<(ObjId, ObjId)>,
+    pub reverse_reaction: Option<(ObjId, ObjId)>,
+}
+
+impl LabIntentSet {
+    pub(crate) fn record(&mut self, action: &LabAction) {
+        match *action {
+            LabAction::BoostCreep { target, body_parts_count } => {
+                self.boost = Some((target, body_parts_count));
+            }
+            LabAction::UnboostCreep(target) => self.unboost = Some(target),
+            LabAction::RunReaction { lab1, lab2 } => self.run_reaction = Some((lab1, lab2)),
+            LabAction::ReverseReaction { lab1, lab2 } => {
+                self.reverse_reaction = Some((lab1, lab2));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ControllerIntentSet {
+    pub unclaim: bool,
+    pub activate_safe_mode: bool,
+}
+
+impl ControllerIntentSet {
+    pub(crate) fn record(&mut self, action: &ControllerAction) {
+        match action {
+            ControllerAction::Unclaim => self.unclaim = true,
+            ControllerAction::ActivateSafeMode => self.activate_safe_mode = true,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PowerCreepIntentSet {
+    pub move_dir: Option<Direction>,
+    pub use_power: Option<(overtick_types::PowerId, Option<ObjId>)>,
+    pub withdraw: Option<(ObjId, ResourceType, Option<u32>)>,
+    pub transfer: Option<(ObjId, ResourceType, Option<u32>)>,
+    pub say: Option<(SmolStr, bool)>,
+    pub drop: Option<(ResourceType, Option<u32>)>,
+    pub pickup: Option<ObjId>,
+    pub enable_room: Option<ObjId>,
+    pub renew: Option<ObjId>,
+}
+
+impl PowerCreepIntentSet {
+    pub(crate) fn record(&mut self, action: &PowerCreepAction) {
+        match action {
+            PowerCreepAction::Move(dir) => self.move_dir = Some(*dir),
+            PowerCreepAction::UsePower { power, target } => {
+                self.use_power = Some((*power, *target))
+            }
+            PowerCreepAction::Withdraw { target, resource, amount } => {
+                self.withdraw = Some((*target, *resource, *amount));
+            }
+            PowerCreepAction::Transfer { target, resource, amount } => {
+                self.transfer = Some((*target, *resource, *amount));
+            }
+            PowerCreepAction::Say { message, is_public } => {
+                self.say = Some((message.clone(), *is_public));
+            }
+            PowerCreepAction::Drop { resource, amount } => self.drop = Some((*resource, *amount)),
+            PowerCreepAction::Pickup(id) => self.pickup = Some(*id),
+            PowerCreepAction::EnableRoom(id) => self.enable_room = Some(*id),
+            PowerCreepAction::Renew(id) => self.renew = Some(*id),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RoomIntentTable {
     pub creep_order: Vec<ObjId>,
@@ -221,17 +321,17 @@ pub(crate) struct RoomIntentTable {
     pub spawns: FxHashMap<ObjId, SpawnIntentSet>,
     pub tower_order: Vec<ObjId>,
     pub towers: FxHashMap<ObjId, TowerIntentSet>,
-    pub lab_actions: Vec<(ObjId, LabAction)>,
-    pub controller_actions: Vec<(ObjId, ControllerAction)>,
+    pub labs: OrderedActorMap<LabIntentSet>,
+    pub controllers: OrderedActorMap<ControllerIntentSet>,
     pub room_actions: Vec<(UserId, RoomAction)>,
-    pub link_transfers: Vec<(ObjId, ObjId, Option<u32>)>,
-    pub terminal_sends: Vec<(ObjId, ResourceType, u32, overtick_types::RoomName)>,
-    pub observe_rooms: Vec<(ObjId, overtick_types::RoomName)>,
-    pub power_spawns: Vec<ObjId>,
-    pub nuke_launches: Vec<(ObjId, overtick_types::RoomName, overtick_types::Pos)>,
-    pub factory_produces: Vec<(ObjId, ResourceType)>,
-    pub rampart_public: Vec<(ObjId, bool)>,
-    pub power_creep_actions: Vec<(ObjId, PowerCreepAction)>,
+    pub link_transfers: OrderedActorMap<(ObjId, Option<u32>)>,
+    pub terminal_sends: OrderedActorMap<(ResourceType, u32, overtick_types::RoomName)>,
+    pub observe_rooms: OrderedActorMap<overtick_types::RoomName>,
+    pub power_spawns: OrderedActorMap<()>,
+    pub nuke_launches: OrderedActorMap<(overtick_types::RoomName, overtick_types::Pos)>,
+    pub factory_produces: OrderedActorMap<ResourceType>,
+    pub rampart_public: OrderedActorMap<bool>,
+    pub power_creeps: OrderedActorMap<PowerCreepIntentSet>,
 }
 
 impl RoomIntentTable {
@@ -259,5 +359,26 @@ impl RoomIntentTable {
             self.tower_order.push(actor);
         }
         self.towers.entry(actor).or_default().record(action);
+    }
+
+    pub(crate) fn record_lab(&mut self, actor: ObjId, action: &LabAction) {
+        if !self.labs.map.contains_key(&actor) {
+            self.labs.order.push(actor);
+        }
+        self.labs.map.entry(actor).or_default().record(action);
+    }
+
+    pub(crate) fn record_controller(&mut self, actor: ObjId, action: &ControllerAction) {
+        if !self.controllers.map.contains_key(&actor) {
+            self.controllers.order.push(actor);
+        }
+        self.controllers.map.entry(actor).or_default().record(action);
+    }
+
+    pub(crate) fn record_power_creep(&mut self, actor: ObjId, action: &PowerCreepAction) {
+        if !self.power_creeps.map.contains_key(&actor) {
+            self.power_creeps.order.push(actor);
+        }
+        self.power_creeps.map.entry(actor).or_default().record(action);
     }
 }

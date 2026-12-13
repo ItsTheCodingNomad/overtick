@@ -222,6 +222,16 @@ fn collect_mass_attack_targets(
             targets.push((c.id, c.pos, true, dmg));
         }
     }
+    for pc in &room.power_creeps {
+        if pc.owner != owner
+            && pc.hits > 0
+            && origin.in_range_to(pc.pos, 3)
+            && room.rampart_at(pc.pos).is_none()
+        {
+            let dmg = mass_attack_damage(base_power, origin.range_to(pc.pos));
+            targets.push((pc.id, pc.pos, true, dmg));
+        }
+    }
     for s in &room.structures {
         if is_mass_attack_structure(room, time, origin, owner, s) {
             let dmg = mass_attack_damage(base_power, origin.range_to(s.pos));
@@ -289,10 +299,17 @@ pub(crate) fn exec_heal(
         return;
     }
     let max_range = if ranged { 3 } else { 1 };
-    let Some(target) = room.creep(target_id) else {
+    let target_pos = if let Some(target) = room.creep(target_id) {
+        if target.spawning {
+            return;
+        }
+        target.pos
+    } else if let Some(pc) = room.power_creep(target_id) {
+        pc.pos
+    } else {
         return;
     };
-    if target.spawning || !healer.pos.in_range_to(target.pos, max_range) {
+    if !healer.pos.in_range_to(target_pos, max_range) {
         return;
     }
     let (unit, boost_act) = if ranged {
@@ -327,6 +344,11 @@ fn resolve_attack_target(
             true,
             c.part_effectiveness(BodyPartType::Attack, BoostAction::Attack, ATTACK_POWER, false),
         )
+    } else if let Some(pc) = room.power_creep(target_id) {
+        if pc.hits == 0 {
+            return None;
+        }
+        (pc.pos, true, 0)
     } else {
         let s = room.structure(target_id)?;
         if s.hits == 0 {

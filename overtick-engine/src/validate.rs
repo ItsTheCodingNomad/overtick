@@ -631,24 +631,8 @@ fn validate_tower_action(
     if tower.structure_type() != StructureType::Tower {
         return Err(ErrorCode::InvalidTarget);
     }
-    match *action {
-        TowerAction::Attack(tid) => {
-            let valid = room.creep(tid).is_some() || room.structure(tid).is_some();
-            if !valid {
-                return Err(ErrorCode::InvalidTarget);
-            }
-        }
-        TowerAction::Heal(tid) => {
-            if room.creep(tid).is_none() {
-                return Err(ErrorCode::InvalidTarget);
-            }
-        }
-        TowerAction::Repair(tid) => {
-            let target = room.structure(tid).ok_or(ErrorCode::InvalidTarget)?;
-            if !target.structure_type().is_constructible() {
-                return Err(ErrorCode::InvalidTarget);
-            }
-        }
+    if !tower_target_valid(room, action) {
+        return Err(ErrorCode::InvalidTarget);
     }
     if tower.store.amount(ResourceType::Energy) < TOWER_ENERGY_COST {
         return Err(ErrorCode::NotEnough);
@@ -657,6 +641,20 @@ fn validate_tower_action(
         return Err(ErrorCode::RclNotEnough);
     }
     Ok(())
+}
+
+fn tower_target_valid(room: &RoomState, action: &TowerAction) -> bool {
+    match *action {
+        TowerAction::Attack(tid) => {
+            room.creep(tid).is_some()
+                || room.power_creep(tid).is_some()
+                || room.structure(tid).is_some()
+        }
+        TowerAction::Heal(tid) => room.creep(tid).is_some() || room.power_creep(tid).is_some(),
+        TowerAction::Repair(tid) => {
+            room.structure(tid).is_some_and(|s| s.structure_type().is_constructible())
+        }
+    }
 }
 
 fn validate_link_transfer(
@@ -993,6 +991,8 @@ fn validate_attack(
     check_safe_mode_blocked(room, time, user)?;
     let target_pos = if let Some(target_creep) = room.creep(target_id) {
         target_creep.pos
+    } else if let Some(target_pc) = room.power_creep(target_id) {
+        target_pc.pos
     } else if let Some(target_struct) = room.structure(target_id) {
         target_struct.pos
     } else {
@@ -1018,15 +1018,19 @@ fn validate_heal(
     if creep.active_parts(BodyPartType::Heal) == 0 {
         return Err(ErrorCode::NoBodypart);
     }
-    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let target_pos = room
+        .creep(target_id)
+        .map(|c| c.pos)
+        .or_else(|| room.power_creep(target_id).map(|p| p.pos))
+        .ok_or(ErrorCode::InvalidTarget)?;
     if range == 1 {
-        if !creep.pos.is_near_to(target.pos) {
+        if !creep.pos.is_near_to(target_pos) {
             return Err(ErrorCode::NotInRange);
         }
         check_safe_mode_blocked(room, time, user)?;
     } else {
         check_safe_mode_blocked(room, time, user)?;
-        if !creep.pos.in_range_to(target.pos, range) {
+        if !creep.pos.in_range_to(target_pos, range) {
             return Err(ErrorCode::NotInRange);
         }
     }
@@ -1225,6 +1229,17 @@ fn validate_transfer(
     {
         return validate_upgrade(room, time, user, creep, target_id);
     }
+    validate_transfer_actor(room, creep.pos, &creep.store, target_id, resource, amount)
+}
+
+fn validate_transfer_actor(
+    room: &RoomState,
+    actor_pos: Pos,
+    actor_store: &Store,
+    target_id: ObjId,
+    resource: ResourceType,
+    amount: Option<u32>,
+) -> Result<(), ErrorCode> {
     let (target_pos, target_store, is_lab) = transfer_target_store(room, target_id)?;
     let (cap, free) = if is_lab && resource != ResourceType::Energy {
         match lab_mineral(target_store) {
@@ -1240,10 +1255,10 @@ fn validate_transfer(
     if cap == 0 {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !creep.pos.is_near_to(target_pos) {
+    if !actor_pos.is_near_to(target_pos) {
         return Err(ErrorCode::NotInRange);
     }
-    check_transfer_quantities(creep.store.amount(resource), free, amount)
+    check_transfer_quantities(actor_store.amount(resource), free, amount)
 }
 
 fn check_transfer_quantities(held: u32, free: u32, amount: Option<u32>) -> Result<(), ErrorCode> {
@@ -1273,6 +1288,9 @@ fn transfer_target_store(
         }
         return Ok((c.pos, &c.store, false));
     }
+    if let Some(pc) = room.power_creep(target_id) {
+        return Ok((pc.pos, &pc.store, false));
+    }
     if let Some(s) = room.structure(target_id) {
         return Ok((s.pos, &s.store, s.structure_type() == StructureType::Lab));
     }
@@ -1288,9 +1306,23 @@ fn validate_withdraw(
     resource: ResourceType,
     amount: Option<u32>,
 ) -> Result<(), ErrorCode> {
+    validate_withdraw_actor(room, time, user, creep.pos, &creep.store, target_id, resource, amount)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_withdraw_actor(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    actor_pos: Pos,
+    actor_store: &Store,
+    target_id: ObjId,
+    resource: ResourceType,
+    amount: Option<u32>,
+) -> Result<(), ErrorCode> {
     let (target_pos, target_owner, target_store, is_remains) =
         withdraw_target(room, time, target_id)?;
-    let hostile = target_owner.is_some_and(|o| o != user);
+    let hostile = target_owner != Some(user);
     if hostile && room.has_hostile_closed_rampart(target_pos, user) {
         return Err(ErrorCode::NotOwner);
     }
@@ -1301,10 +1333,10 @@ fn validate_withdraw(
     if !is_remains && target_store.capacity_for(resource).unwrap_or(0) == 0 && held == 0 {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !creep.pos.is_near_to(target_pos) {
+    if !actor_pos.is_near_to(target_pos) {
         return Err(ErrorCode::NotInRange);
     }
-    check_withdraw_quantities(creep.store.free_for(resource), held, amount)
+    check_withdraw_quantities(actor_store.free_for(resource), held, amount)
 }
 
 fn check_withdraw_quantities(empty: u32, held: u32, amount: Option<u32>) -> Result<(), ErrorCode> {
@@ -1867,13 +1899,7 @@ fn validate_power_creep_action(
         return Err(ErrorCode::NotOwner);
     }
     match action {
-        PowerCreepAction::Move(_) => Ok(()),
-        PowerCreepAction::Say { message, .. } => {
-            if message.chars().count() > 10 {
-                return Err(ErrorCode::InvalidArgs);
-            }
-            Ok(())
-        }
+        PowerCreepAction::Move(_) | PowerCreepAction::Say { .. } => Ok(()),
         PowerCreepAction::EnableRoom(ctrl_id) => {
             validate_pc_enable_room(room, time, user, pc, *ctrl_id)
         }
@@ -1890,11 +1916,11 @@ fn validate_power_creep_action(
         }
         PowerCreepAction::Pickup(tid) => validate_pc_pickup(room, pc, *tid),
         PowerCreepAction::Transfer { target, resource, amount } => {
-            validate_pc_transfer(room, pc, *target, *resource, *amount)
+            validate_transfer_actor(room, pc.pos, &pc.store, *target, *resource, *amount)
         }
-        PowerCreepAction::Withdraw { target, resource, amount } => {
-            validate_pc_withdraw(room, time, user, pc, *target, *resource, *amount)
-        }
+        PowerCreepAction::Withdraw { target, resource, amount } => validate_withdraw_actor(
+            room, time, user, pc.pos, &pc.store, *target, *resource, *amount,
+        ),
     }
 }
 
@@ -1975,67 +2001,6 @@ fn validate_pc_use_power(
         if has_stronger_power_effect(room, tid, power, state.level, time) {
             return Err(ErrorCode::Full);
         }
-    }
-    Ok(())
-}
-
-fn validate_pc_transfer(
-    room: &RoomState,
-    pc: &PowerCreep,
-    target_id: ObjId,
-    resource: ResourceType,
-    amount: Option<u32>,
-) -> Result<(), ErrorCode> {
-    let (tpos, free) = if let Some(s) = room.structure(target_id) {
-        (s.pos, s.store.free_for(resource))
-    } else if let Some(c) = room.creep(target_id) {
-        (c.pos, c.store.free_for(resource))
-    } else {
-        return Err(ErrorCode::InvalidTarget);
-    };
-    let held = pc.store.amount(resource);
-    let qty = amount.unwrap_or_else(|| held.min(free));
-    if held == 0 || qty > held {
-        return Err(ErrorCode::NotEnough);
-    }
-    if free == 0 || qty > free {
-        return Err(ErrorCode::Full);
-    }
-    if !pc.pos.is_near_to(tpos) {
-        return Err(ErrorCode::NotInRange);
-    }
-    Ok(())
-}
-
-fn validate_pc_withdraw(
-    room: &RoomState,
-    time: u32,
-    user: UserId,
-    pc: &PowerCreep,
-    target_id: ObjId,
-    resource: ResourceType,
-    amount: Option<u32>,
-) -> Result<(), ErrorCode> {
-    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
-    if target.owner.is_some_and(|o| o != user) {
-        return Err(ErrorCode::NotOwner);
-    }
-    if room.effects.get(&target_id).is_some_and(|list| {
-        list.iter().any(|e| e.id == PowerId::DisruptTerminal.effect_id() && e.end_time > time)
-    }) {
-        return Err(ErrorCode::InvalidTarget);
-    }
-    let avail = target.store.amount(resource);
-    let free = pc.store.free_for(resource);
-    let qty = amount.unwrap_or_else(|| avail.min(free));
-    if avail == 0 || qty > avail {
-        return Err(ErrorCode::NotEnough);
-    }
-    if free == 0 || qty > free {
-        return Err(ErrorCode::Full);
-    }
-    if !pc.pos.is_near_to(target.pos) {
-        return Err(ErrorCode::NotInRange);
     }
     Ok(())
 }

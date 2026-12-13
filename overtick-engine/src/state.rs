@@ -53,6 +53,7 @@ pub struct Outbox {
     pub observed_rooms: Vec<(UserId, RoomName)>,
     pub gcl_gains: Vec<(UserId, u64)>,
     pub power_gains: Vec<(UserId, u64)>,
+    pub nuked_power_creeps: Vec<ObjId>,
 }
 
 /// Per-room deterministic ID allocator derived from `(room, time, seq)` so

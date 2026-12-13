@@ -1,19 +1,23 @@
 use std::collections::BTreeSet;
 
 use overtick_types::{
-    Direction, Effect, EffectId, EventKind, GlobalIntent, ObjId, POWER_CREEP_DELETE_COOLDOWN_TICKS,
+    Effect, EffectId, EventKind, GlobalIntent, ObjId, POWER_CREEP_DELETE_COOLDOWN_TICKS,
     POWER_CREEP_LIFE_TIME, POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN_TICKS, Pos,
-    PowerCreep, PowerCreepAccount, PowerCreepAction, PowerCreepGlobalAction, PowerId, PowerState,
-    ResourceType, RoomEvent, RoomName, Say, Store, Structure, StructureData, StructureType,
-    TOMBSTONE_DECAY_POWER_CREEP, TileTerrain, Tombstone, UserId, power_level,
+    PowerCreep, PowerCreepAccount, PowerCreepGlobalAction, PowerId, PowerState, ResourceType,
+    RoomEvent, RoomName, Say, Store, Structure, StructureData, StructureType,
+    TOMBSTONE_DECAY_POWER_CREEP, Tombstone, UserId, power_level,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
     processor::{
-        combat::CombatLedger, harvest::create_dropped_resource,
-        room_intents::can_place_construction_site,
+        combat::CombatLedger,
+        harvest::create_dropped_resource,
+        intents::{OrderedActorMap, PowerCreepIntentSet},
+        logistics::{take_from_target, transfer_into_target},
+        movement::{MovementPlanner, execute_power_creep_move},
+        room_intents::tile_accepts_site,
     },
     state::{Outbox, PowerCreepExit, RoomIdGen, RoomState, World},
 };
@@ -31,6 +35,7 @@ pub(crate) fn process_global_power_creeps(
     world: &mut World,
     time: u32,
     intents: &[(UserId, GlobalIntent)],
+    nuked_pcs: &BTreeSet<ObjId>,
 ) {
     let mut ordered: Vec<(u8, UserId, &PowerCreepGlobalAction)> = intents
         .iter()
@@ -46,7 +51,7 @@ pub(crate) fn process_global_power_creeps(
     for (_, user, action) in ordered {
         dispatch_global_power_action(world, time, user, action, &mut just_spawned);
     }
-    sweep_dying_power_creeps(world, time);
+    sweep_dying_power_creeps(world, time, nuked_pcs);
 }
 
 const fn global_power_stage(action: &PowerCreepGlobalAction) -> u8 {
@@ -79,7 +84,7 @@ fn dispatch_global_power_action(
         }
         PowerCreepGlobalAction::Suicide(id) => {
             if world.power_creeps.get(id).is_some_and(|pc| pc.owner == user && pc.room.is_some()) {
-                die_power_creep(world, time, *id);
+                die_power_creep(world, time, *id, false);
             }
         }
         PowerCreepGlobalAction::Delete { id } => {
@@ -255,7 +260,7 @@ fn exec_rename_power_creep(world: &mut World, user: UserId, id: ObjId, name: &Sm
     }
 }
 
-fn sweep_dying_power_creeps(world: &mut World, time: u32) {
+fn sweep_dying_power_creeps(world: &mut World, time: u32, nuked_pcs: &BTreeSet<ObjId>) {
     let mut dying = Vec::new();
     for room in world.rooms.values() {
         for pc in &room.power_creeps {
@@ -265,14 +270,14 @@ fn sweep_dying_power_creeps(world: &mut World, time: u32) {
         }
     }
     for id in dying {
-        die_power_creep(world, time, id);
+        die_power_creep(world, time, id, nuked_pcs.contains(&id));
     }
     world
         .power_creeps
         .retain(|_, pc| !(pc.room.is_none() && pc.delete_time.is_some_and(|dt| dt <= time)));
 }
 
-fn die_power_creep(world: &mut World, time: u32, id: ObjId) {
+fn die_power_creep(world: &mut World, time: u32, id: ObjId, killed_by_nuke: bool) {
     let Some(rname) = world.power_creeps.get(&id).and_then(|pc| pc.room) else {
         return;
     };
@@ -285,7 +290,9 @@ fn die_power_creep(world: &mut World, time: u32, id: ObjId) {
     if let Some(acc) = world.power_creeps.get_mut(&id) {
         acc.room = None;
         acc.spawn_cooldown_time = Some(time + POWER_CREEP_SPAWN_COOLDOWN_TICKS);
-        acc.powers = removed.powers.clone();
+    }
+    if killed_by_nuke {
+        return;
     }
     if let Some(room) = world.rooms.get_mut(&rname) {
         let mut tomb_store = Store::default();
@@ -321,50 +328,70 @@ pub(crate) fn execute_power_creep_intents(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
     pending_structures: &mut Vec<Structure>,
-    pending_moves: &mut Vec<(ObjId, Direction)>,
+    planner: &mut MovementPlanner,
     time: u32,
-    actions: &[(ObjId, PowerCreepAction)],
+    actions: &OrderedActorMap<PowerCreepIntentSet>,
 ) {
-    for (actor, action) in actions {
-        match action {
-            PowerCreepAction::Move(dir) => pending_moves.push((*actor, *dir)),
-            PowerCreepAction::UsePower { power, target } => {
-                exec_use_power(room, id_gen, pending_structures, time, *actor, *power, *target);
-            }
-            PowerCreepAction::EnableRoom(ctrl_id) => {
-                exec_enable_room(room, time, *actor, *ctrl_id);
-            }
-            PowerCreepAction::Renew(target_id) => exec_renew(room, time, *actor, *target_id),
-            PowerCreepAction::Transfer { target, resource, amount } => {
-                exec_pc_transfer(room, *actor, *target, *resource, *amount);
-            }
-            PowerCreepAction::Withdraw { target, resource, amount } => {
-                exec_pc_withdraw(room, time, *actor, *target, *resource, *amount);
-            }
-            PowerCreepAction::Pickup(target_id) => exec_pc_pickup(room, *actor, *target_id),
-            PowerCreepAction::Drop { resource, amount } => {
-                exec_pc_drop(room, id_gen, *actor, *resource, *amount);
-            }
-            PowerCreepAction::Say { message, is_public } => {
-                if let Some(pc) = room.power_creep_mut(*actor) {
-                    pc.say = Some(Say { message: message.clone(), is_public: *is_public });
-                }
-            }
-        }
+    for (actor, set) in actions.iter() {
+        execute_single_pc_intents(room, id_gen, pending_structures, planner, time, actor, set);
+    }
+}
+
+/// Official `power-creeps/intents.js` order:
+/// `move -> usePower -> withdraw -> transfer -> say -> drop -> pickup -> enableRoom -> renew`.
+fn execute_single_pc_intents(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    pending_structures: &mut Vec<Structure>,
+    planner: &mut MovementPlanner,
+    time: u32,
+    actor: ObjId,
+    set: &PowerCreepIntentSet,
+) {
+    if let Some(dir) = set.move_dir {
+        planner.record_power_creep_move(room, actor, dir);
+    }
+    if let Some((power, target)) = set.use_power {
+        exec_use_power(room, id_gen, pending_structures, time, actor, power, target);
+    }
+    if let Some((target, resource, amount)) = set.withdraw {
+        exec_pc_withdraw(room, time, actor, target, resource, amount);
+    }
+    if let Some((target, resource, amount)) = set.transfer {
+        exec_pc_transfer(room, actor, target, resource, amount);
+    }
+    if let Some((ref message, is_public)) = set.say
+        && let Some(pc) = room.power_creep_mut(actor)
+    {
+        let truncated: SmolStr = message.chars().take(10).collect();
+        pc.say = Some(Say { message: truncated, is_public });
+    }
+    if let Some((resource, amount)) = set.drop {
+        exec_pc_drop(room, id_gen, actor, resource, amount);
+    }
+    if let Some(target_id) = set.pickup {
+        exec_pc_pickup(room, actor, target_id);
+    }
+    if let Some(ctrl_id) = set.enable_room {
+        exec_enable_room(room, time, actor, ctrl_id);
+    }
+    if let Some(target_id) = set.renew {
+        exec_renew(room, time, actor, target_id);
     }
 }
 
 pub(crate) fn tick_power_creeps(
     room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    planner: &MovementPlanner,
     ledger: &CombatLedger,
-    pending_moves: &[(ObjId, Direction)],
+    time: u32,
     outbox: &mut Outbox,
 ) {
-    for &(pc_id, dir) in pending_moves {
-        step_power_creep(room, pc_id, dir);
-    }
     let mut i = 0;
     while i < room.power_creeps.len() {
+        execute_power_creep_move(room, id_gen, planner, time, i);
+
         let pc_id = room.power_creeps[i].id;
         let dmg = ledger.damage.get(&pc_id).copied().unwrap_or(0);
         let heal = ledger.heal.get(&pc_id).copied().unwrap_or(0);
@@ -372,6 +399,11 @@ pub(crate) fn tick_power_creeps(
             .clamp(0, i64::from(room.power_creeps[i].hits_max)) as u32;
         room.power_creeps[i].hits = hits;
 
+        // Dead or expiring PowerCreeps stay in this room so `sweep_dying_power_creeps` kills them here.
+        if hits == 0 || time >= room.power_creeps[i].age_time.saturating_sub(1) {
+            i += 1;
+            continue;
+        }
         if let Some((dest_room, dest_pos)) = room.name.exit_transition(room.power_creeps[i].pos) {
             room.events.push(RoomEvent {
                 object_id: pc_id,
@@ -388,36 +420,6 @@ pub(crate) fn tick_power_creeps(
         }
         i += 1;
     }
-}
-
-fn step_power_creep(room: &mut RoomState, pc_id: ObjId, dir: Direction) {
-    let Some(idx) = room.power_creeps.iter().position(|p| p.id == pc_id) else {
-        return;
-    };
-    let owner = room.power_creeps[idx].owner;
-    let Some(dest) = room.power_creeps[idx].pos.step(dir) else {
-        return;
-    };
-    if is_tile_blocked_for_pc(room, owner, dest) {
-        return;
-    }
-    room.power_creeps[idx].pos = dest;
-}
-
-fn is_tile_blocked_for_pc(room: &RoomState, owner: UserId, pos: Pos) -> bool {
-    if room.terrain.get(pos) == TileTerrain::Wall && !room.has_road_at(pos) {
-        return true;
-    }
-    if room.creeps.iter().any(|c| c.pos == pos) || room.power_creeps.iter().any(|p| p.pos == pos) {
-        return true;
-    }
-    if room.sources.iter().any(|s| s.pos == pos)
-        || room.minerals.iter().any(|m| m.pos == pos)
-        || room.deposits.iter().any(|d| d.pos == pos)
-    {
-        return true;
-    }
-    room.structures.iter().any(|s| s.pos == pos && !s.is_walkable_for(owner))
 }
 
 fn pc_portal_exit(room: &RoomState, pos: Pos) -> Option<(RoomName, Pos)> {
@@ -666,7 +668,7 @@ fn exec_pwr_shield(
     level: u8,
 ) -> bool {
     room.sites.retain(|s| s.pos != pos);
-    if !can_place_construction_site(room, owner, pos, StructureType::Rampart) {
+    if !tile_accepts_site(room, pos, StructureType::Rampart) {
         return false;
     }
     let info = PowerId::Shield.info();
@@ -816,34 +818,26 @@ fn exec_pc_transfer(
     if held == 0 {
         return;
     }
-    let Some(dst_store) = pc_transfer_target_store(room, pc_pos, target_id) else {
-        return;
-    };
-    let free = dst_store.free_for(resource);
-    let amount = requested.unwrap_or_else(|| held.min(free));
-    if amount == 0 || amount > held || amount > free {
+    if target_id == pc_id {
+        let free = room.power_creeps[pc_idx].store.free_for(resource);
+        let qty = requested.unwrap_or(held).min(held).min(free);
+        if qty > 0 {
+            room.events.push(RoomEvent {
+                object_id: pc_id,
+                kind: EventKind::Transfer { target_id, resource_type: resource, amount: qty },
+            });
+        }
         return;
     }
-    dst_store.add(resource, amount);
-    room.power_creeps[pc_idx].store.remove(resource, amount);
+    let transferred = transfer_into_target(room, pc_pos, target_id, resource, held, requested);
+    if transferred == 0 {
+        return;
+    }
+    room.power_creeps[pc_idx].store.remove(resource, transferred);
     room.events.push(RoomEvent {
         object_id: pc_id,
-        kind: EventKind::Transfer { target_id, resource_type: resource, amount },
+        kind: EventKind::Transfer { target_id, resource_type: resource, amount: transferred },
     });
-}
-
-fn pc_transfer_target_store(
-    room: &mut RoomState,
-    pc_pos: Pos,
-    target_id: ObjId,
-) -> Option<&mut Store> {
-    if let Some(s) = room.structures.iter_mut().find(|s| s.id == target_id) {
-        return pc_pos.is_near_to(s.pos).then_some(&mut s.store);
-    }
-    if let Some(c) = room.creeps.iter_mut().find(|c| c.id == target_id) {
-        return (!c.spawning && pc_pos.is_near_to(c.pos)).then_some(&mut c.store);
-    }
-    None
 }
 
 fn exec_pc_withdraw(
@@ -859,30 +853,21 @@ fn exec_pc_withdraw(
     };
     let pc_pos = room.power_creeps[pc_idx].pos;
     let pc_owner = room.power_creeps[pc_idx].owner;
-    let free = room.power_creeps[pc_idx].store.free_for(resource);
-    if free == 0 {
+    if room.safe_mode_owner(time).is_some_and(|o| o != pc_owner) {
         return;
     }
-    if let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) {
-        if !pc_pos.is_near_to(room.structures[s_idx].pos)
-            || room.structures[s_idx].owner.is_some_and(|o| o != pc_owner)
-            || room.effects.get(&target_id).is_some_and(|list| {
-                list.iter()
-                    .any(|e| e.id == PowerId::DisruptTerminal.effect_id() && e.end_time > time)
-            })
-        {
-            return;
-        }
-        let avail = room.structures[s_idx].store.amount(resource);
-        let amount = requested.unwrap_or_else(|| avail.min(free));
-        if amount == 0 || amount > avail || amount > free {
-            return;
-        }
-        room.structures[s_idx].store.remove(resource, amount);
-        room.power_creeps[pc_idx].store.add(resource, amount);
-        room.events.push(RoomEvent {
-            object_id: target_id,
-            kind: EventKind::Transfer { target_id: pc_id, resource_type: resource, amount },
-        });
+    let empty = room.power_creeps[pc_idx].store.free_for(resource);
+    if empty == 0 {
+        return;
     }
+    let max_take = requested.map_or(empty, |r| r.min(empty));
+    let taken = take_from_target(room, time, pc_pos, pc_owner, target_id, resource, max_take);
+    if taken == 0 {
+        return;
+    }
+    room.power_creeps[pc_idx].store.add(resource, taken);
+    room.events.push(RoomEvent {
+        object_id: target_id,
+        kind: EventKind::Transfer { target_id: pc_id, resource_type: resource, amount: taken },
+    });
 }

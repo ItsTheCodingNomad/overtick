@@ -1,6 +1,7 @@
 use overtick_types::{
     BodyPartType, BoostAction, Creep, Direction, ObjId, Pos, ResourceType, StructureData,
-    StructureType, TileTerrain, UserId, constants::ROAD_FATIGUE_MULTIPLIER,
+    StructureType, TileTerrain, UserId,
+    constants::{ROAD_FATIGUE_MULTIPLIER, ROAD_WEAROUT, ROAD_WEAROUT_POWER_CREEP},
 };
 use rustc_hash::FxHashMap;
 
@@ -77,6 +78,21 @@ impl MovementPlanner {
         self.enqueue_move(room, creep_id, creep.owner, target.pos);
     }
 
+    pub(crate) fn record_power_creep_move(
+        &mut self,
+        room: &RoomState,
+        pc_id: ObjId,
+        dir: Direction,
+    ) {
+        let Some(pc) = room.power_creep(pc_id) else {
+            return;
+        };
+        let Some(dest) = pc.pos.step(dir) else {
+            return;
+        };
+        self.enqueue_move(room, pc_id, pc.owner, dest);
+    }
+
     fn enqueue_move(&mut self, room: &RoomState, creep_id: ObjId, owner: UserId, dest: Pos) {
         if has_static_blocker(room, dest, owner) {
             return;
@@ -102,21 +118,26 @@ impl MovementPlanner {
         let mut check_tiles: Vec<Pos> = winners.keys().copied().collect();
         check_tiles.sort_unstable();
         for dest in check_tiles {
-            let Some(&creep_id) = winners.get(&dest) else {
+            let Some(&mover_id) = winners.get(&dest) else {
                 continue;
             };
-            self.verify_pull_link(room, creep_id, dest);
-            let Some(creep) = room.creep(creep_id) else {
+            self.verify_pull_link(room, mover_id, dest);
+            let Some((_, owner, can_move)) = self.mover_can_move(room, mover_id) else {
                 continue;
             };
-            if !self.can_move(creep)
-                || is_blocked_at(room, dest, creep.owner, safe_mode_owner, &self.resolved)
-            {
+            if !can_move || is_blocked_at(room, dest, owner, safe_mode_owner, &self.resolved) {
                 cascade_remove(room, dest, &mut winners, &mut self.resolved);
             }
         }
 
         self.occupied_dest = winners;
+    }
+
+    fn mover_can_move(&self, room: &RoomState, mover_id: ObjId) -> Option<(Pos, UserId, bool)> {
+        if let Some(creep) = room.creep(mover_id) {
+            return Some((creep.pos, creep.owner, self.can_move(creep)));
+        }
+        room.power_creep(mover_id).map(|pc| (pc.pos, pc.owner, true))
     }
 
     fn verify_pull_link(&mut self, room: &RoomState, creep_id: ObjId, dest: Pos) {
@@ -143,19 +164,16 @@ impl MovementPlanner {
         let mut best_id = list[0];
         let mut best_key = (0u32, 0u8, 0u8, 0.0_f64);
         for (idx, &cid) in list.iter().enumerate() {
-            let Some(c) = room.creep(cid) else {
+            let Some((pos, r4)) = mover_pos_and_rate(room, cid) else {
                 continue;
             };
-            let is_swap = self.candidates.get(&c.pos).is_some_and(|back| {
-                back.iter().any(|&other| room.creep(other).is_some_and(|o| o.pos == dest))
-            });
-            let r1 =
-                if is_swap { 100 } else { self.affected_cnt.get(&c.pos).copied().unwrap_or(0) };
+            let is_swap = self
+                .candidates
+                .get(&pos)
+                .is_some_and(|back| back.iter().any(|&other| mover_pos(room, other) == Some(dest)));
+            let r1 = if is_swap { 100 } else { self.affected_cnt.get(&pos).copied().unwrap_or(0) };
             let r2 = u8::from(self.pulled_by.contains_key(&cid));
             let r3 = u8::from(self.pull.contains_key(&cid));
-            let r4 =
-                f64::from(c.part_effectiveness(BodyPartType::Move, BoostAction::Fatigue, 1, false))
-                    / f64::from(c.movement_weight().max(1));
             let key = (r1, r2, r3, r4);
             if idx == 0 || key > best_key {
                 best_id = cid;
@@ -179,20 +197,34 @@ impl MovementPlanner {
     }
 }
 
+fn mover_pos(room: &RoomState, id: ObjId) -> Option<Pos> {
+    room.creep(id).map(|c| c.pos).or_else(|| room.power_creep(id).map(|p| p.pos))
+}
+
+fn mover_pos_and_rate(room: &RoomState, id: ObjId) -> Option<(Pos, f64)> {
+    if let Some(c) = room.creep(id) {
+        let r4 =
+            f64::from(c.part_effectiveness(BodyPartType::Move, BoostAction::Fatigue, 1, false))
+                / f64::from(c.movement_weight().max(1));
+        return Some((c.pos, r4));
+    }
+    room.power_creep(id).map(|p| (p.pos, 0.0))
+}
+
 fn cascade_remove(
     room: &RoomState,
     tile: Pos,
     winners: &mut FxHashMap<Pos, ObjId>,
     resolved: &mut FxHashMap<ObjId, Pos>,
 ) {
-    let Some(creep_id) = winners.remove(&tile) else {
+    let Some(mover_id) = winners.remove(&tile) else {
         return;
     };
-    resolved.remove(&creep_id);
-    if let Some(creep) = room.creep(creep_id)
-        && winners.contains_key(&creep.pos)
+    resolved.remove(&mover_id);
+    if let Some(pos) = mover_pos(room, mover_id)
+        && winners.contains_key(&pos)
     {
-        cascade_remove(room, creep.pos, winners, resolved);
+        cascade_remove(room, pos, winners, resolved);
     }
 }
 
@@ -220,6 +252,11 @@ fn is_blocked_at(
         return true;
     }
     let has_blocking_creep = room.creeps.iter().any(|other| {
+        if other.pos != pos || resolved.contains_key(&other.id) {
+            return false;
+        }
+        !matches!(safe_mode_owner, Some(sm) if sm == mover_owner && other.owner != mover_owner)
+    }) || room.power_creeps.iter().any(|other| {
         if other.pos != pos || resolved.contains_key(&other.id) {
             return false;
         }
@@ -293,15 +330,8 @@ pub(crate) fn execute_creep_move(
     };
 
     if has_road {
-        let body_len = room.creeps[creep_idx].body.len() as u32;
-        if let Some(road) = room
-            .structures
-            .iter_mut()
-            .find(|s| s.pos == dest && s.structure_type() == StructureType::Road)
-            && let StructureData::Road { next_decay_time } = &mut road.data
-        {
-            *next_decay_time = next_decay_time.saturating_sub(body_len);
-        }
+        let wear = (room.creeps[creep_idx].body.len() as u32) * ROAD_WEAROUT;
+        wear_road_at(room, dest, wear);
     }
 
     trample_hostile_site(room, id_gen, dest, creep_owner, time);
@@ -313,6 +343,36 @@ pub(crate) fn execute_creep_move(
         room.creeps[creep_idx].fatigue = 0;
     } else {
         fatigue.add_fatigue(planner, creep_id, add_fatigue as i32);
+    }
+}
+
+pub(crate) fn execute_power_creep_move(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    planner: &MovementPlanner,
+    time: u32,
+    pc_idx: usize,
+) {
+    let pc_id = room.power_creeps[pc_idx].id;
+    let Some(&dest) = planner.resolved.get(&pc_id) else {
+        return;
+    };
+    let owner = room.power_creeps[pc_idx].owner;
+    if room.has_road_at(dest) {
+        wear_road_at(room, dest, ROAD_WEAROUT_POWER_CREEP);
+    }
+    trample_hostile_site(room, id_gen, dest, owner, time);
+    room.power_creeps[pc_idx].pos = dest;
+}
+
+fn wear_road_at(room: &mut RoomState, pos: Pos, wear: u32) {
+    if let Some(road) = room
+        .structures
+        .iter_mut()
+        .find(|s| s.pos == pos && s.structure_type() == StructureType::Road)
+        && let StructureData::Road { next_decay_time } = &mut road.data
+    {
+        *next_decay_time = next_decay_time.saturating_sub(wear);
     }
 }
 
