@@ -59,15 +59,18 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/game/map-stats", post(api_map_stats))
         .route("/api/game/place-spawn", post(api_place_spawn))
         .route("/api/game/market/orders", get(api_market_orders))
+        .route("/api/game/market/orders-index", get(api_market_orders_index))
         .route("/api/game/market/my-orders", get(api_market_my_orders))
         .route("/api/register/submit", post(api_auth_submit))
         .route("/api/auth/signin", post(api_auth_submit))
         .route("/api/auth/me", get(api_auth_me))
+        .route("/api/user/rooms", get(api_user_rooms))
         .route("/api/user/world-status", get(api_world_status))
         .route("/api/user/world-start-room", get(api_world_start_room))
         .route("/api/user/respawn", post(api_user_respawn))
         .route("/api/user/branches", get(api_user_branches))
         .route("/api/user/memory", get(api_get_memory).post(api_set_memory))
+        .route("/api/user/memory-segment", get(api_get_memory_segment).post(api_set_memory_segment))
         .route("/api/user/code", get(api_get_user_code).post(api_user_code))
         .route("/api/user/console", get(api_user_console).post(api_post_console))
         .route("/api/season12/scoreboard", get(api_season12_scoreboard))
@@ -634,6 +637,105 @@ async fn api_market_orders(
     Json(json!({ "ok": 1, "list": list }))
 }
 
+#[derive(Deserialize)]
+struct UserRoomsQuery {
+    id: String,
+}
+
+async fn api_user_rooms(
+    State(state): State<ServerState>,
+    Query(q): Query<UserRoomsQuery>,
+) -> Json<Value> {
+    let world = state.world_clone();
+    let uid = q.id.strip_prefix('u').and_then(|s| s.parse::<u64>().ok()).map(UserId);
+    let mut owned = Vec::new();
+    let mut reserved = Vec::new();
+    if let Some(target_uid) = uid {
+        for (&rname, room) in &world.rooms {
+            let Some(ctrl) = room.controller() else {
+                continue;
+            };
+            if ctrl.owner == Some(target_uid) {
+                owned.push(rname.to_string());
+            } else if let StructureData::Controller { reservation: Some(ref res), .. } = ctrl.data
+                && res.user == target_uid
+            {
+                reserved.push(rname.to_string());
+            }
+        }
+    }
+    Json(json!({
+        "ok": 1,
+        "shards": { "shard0": owned },
+        "reservations": { "shard0": reserved },
+    }))
+}
+
+#[derive(Deserialize)]
+struct SegmentQuery {
+    segment: u8,
+}
+
+async fn api_get_memory_segment(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(q): Query<SegmentQuery>,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    if q.segment >= 100 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid segment" })));
+    }
+    let data = state.get_user_segment(uid, q.segment);
+    (StatusCode::OK, Json(json!({ "ok": 1, "data": data })))
+}
+
+#[derive(Deserialize)]
+struct SetSegmentRequest {
+    segment: u8,
+    data: String,
+}
+
+async fn api_set_memory_segment(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<SetSegmentRequest>,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    match state.set_user_segment(uid, req.segment, req.data) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn api_market_orders_index(State(state): State<ServerState>) -> Json<Value> {
+    let world = state.world_clone();
+    let mut counts: std::collections::BTreeMap<String, (u32, u32)> =
+        std::collections::BTreeMap::new();
+    for o in world.orders.values().filter(|o| o.active) {
+        let key = simd_json::serde::to_owned_value(o.resource_type)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let entry = counts.entry(key).or_default();
+        if o.order_type == overtick_types::OrderType::Buy {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
+        }
+    }
+    let list: Vec<Value> = counts
+        .into_iter()
+        .map(|(res, (buying, selling))| {
+            json!({ "_id": res, "count": buying + selling, "buying": buying, "selling": selling })
+        })
+        .collect();
+    Json(json!({ "ok": 1, "list": list }))
+}
+
 async fn api_market_my_orders(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -781,6 +883,10 @@ fn handle_unsubscribe(state: &ServerState, client_id: u64, authed_user: Option<U
         && let Some(uid) = authed_user
     {
         state.unsubscribe_console(client_id, uid);
+    } else if ch.ends_with("/cpu")
+        && let Some(uid) = authed_user
+    {
+        state.unsubscribe_cpu(client_id, uid);
     }
 }
 
@@ -811,5 +917,9 @@ fn handle_subscribe(
         && let Some(uid) = authed_user
     {
         state.subscribe_console(client_id, uid, tx.clone());
+    } else if channel.ends_with("/cpu")
+        && let Some(uid) = authed_user
+    {
+        state.subscribe_cpu(client_id, uid, tx.clone());
     }
 }

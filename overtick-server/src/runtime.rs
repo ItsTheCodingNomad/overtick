@@ -132,6 +132,8 @@ struct BotTickBatch {
     room_intents: RoomIntentsMap,
     global_intents: GlobalIntentsVec,
     logs_by_user: BTreeMap<UserId, (Vec<String>, Vec<String>)>,
+    cpu_by_user: BTreeMap<UserId, (f64, usize)>,
+    visuals: BTreeMap<String, String>,
     updated_memories: BTreeMap<UserId, Vec<u8>>,
     updated_segments: BTreeMap<UserId, BTreeMap<u8, String>>,
     updated_public_segments: BTreeMap<UserId, Vec<u8>>,
@@ -148,6 +150,7 @@ struct ServerInner {
     user_segments: RwLock<BTreeMap<UserId, BTreeMap<u8, String>>>,
     user_public_segments: RwLock<BTreeMap<UserId, BTreeSet<u8>>>,
     user_foreign_requests: RwLock<BTreeMap<UserId, (String, Option<u8>)>>,
+    room_visuals: RwLock<BTreeMap<String, String>>,
     tokens: RwLock<BTreeMap<String, UserId>>,
     hub: Mutex<SubscriptionHub>,
     diffs: Mutex<RoomDiffTracker>,
@@ -206,6 +209,7 @@ impl ServerState {
                 user_segments: RwLock::new(user_segments),
                 user_public_segments: RwLock::new(user_public_segments),
                 user_foreign_requests: RwLock::new(user_foreign_requests),
+                room_visuals: RwLock::new(BTreeMap::new()),
                 tokens: RwLock::new(tokens),
                 hub: Mutex::new(SubscriptionHub::default()),
                 diffs: Mutex::new(RoomDiffTracker::default()),
@@ -383,6 +387,28 @@ impl ServerState {
         Ok(())
     }
 
+    #[must_use]
+    pub fn get_user_segment(&self, user: UserId, segment: u8) -> Option<String> {
+        self.inner.user_segments.read().ok()?.get(&user)?.get(&segment).cloned()
+    }
+
+    pub fn set_user_segment(
+        &self,
+        user: UserId,
+        segment: u8,
+        data: String,
+    ) -> Result<(), ServerError> {
+        if segment >= 100 || data.len() > 100 * 1024 {
+            return Err(ServerError::MemoryTooLarge);
+        }
+        let mut per_user = BTreeMap::new();
+        per_user.insert(segment, data);
+        let mut updates = BTreeMap::new();
+        updates.insert(user, per_user);
+        self.apply_segment_updates(updates, BTreeMap::new(), BTreeMap::new());
+        Ok(())
+    }
+
     pub fn place_spawn(
         &self,
         user: UserId,
@@ -453,9 +479,10 @@ impl ServerState {
         tx: ClientTx,
     ) -> Option<Value> {
         let world = self.inner.world.read().ok()?;
+        let vis = self.merged_visual_for(room);
         let frame = {
             let mut diffs = self.inner.diffs.lock().ok()?;
-            diffs.snapshot_for_world(&world, room)?
+            diffs.snapshot_for_world_with_visual(&world, room, &vis)?
         };
         if let Ok(mut hub) = self.inner.hub.lock() {
             hub.subscribe_room(client_id, room, channel, tx);
@@ -540,6 +567,18 @@ impl ServerState {
         }
     }
 
+    pub fn subscribe_cpu(&self, client_id: u64, user: UserId, tx: ClientTx) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_cpu(client_id, user, tx);
+        }
+    }
+
+    pub fn unsubscribe_cpu(&self, client_id: u64, user: UserId) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_cpu(client_id, user);
+        }
+    }
+
     pub fn disconnect_client(&self, client_id: u64) {
         let emptied = self.inner.hub.lock().map_or_default(|mut h| h.remove_client(client_id));
         if !emptied.is_empty()
@@ -613,7 +652,11 @@ impl ServerState {
             dirty.extend(active_snapshot);
         }
 
+        if let Ok(mut vis) = self.inner.room_visuals.write() {
+            *vis = batch.visuals;
+        }
         self.publish_logs(batch.logs_by_user);
+        self.publish_cpu_stats(batch.cpu_by_user);
         self.publish_observed_room_diffs(new_time);
 
         let interval = self.inner.config.snapshot_interval;
@@ -734,6 +777,8 @@ impl ServerState {
             room_intents: BTreeMap::new(),
             global_intents: Vec::new(),
             logs_by_user: BTreeMap::new(),
+            cpu_by_user: BTreeMap::new(),
+            visuals: BTreeMap::new(),
             updated_memories: BTreeMap::new(),
             updated_segments: BTreeMap::new(),
             updated_public_segments: BTreeMap::new(),
@@ -752,27 +797,37 @@ impl ServerState {
             let cmds = self.take_console_queue(user);
             let foreign = self.resolve_foreign_segment(&world, user);
             let outcome = run_seated_bot(&world, user, &mem, cmds, foreign, seated);
-            if !outcome.logs.is_empty() || !outcome.console_results.is_empty() {
-                batch.logs_by_user.insert(user, (outcome.logs, outcome.console_results));
-            }
-            if let Some(bytes) = outcome.updated_memory {
-                batch.updated_memories.insert(user, bytes);
-            }
-            if !outcome.updated_segments.is_empty() {
-                batch.updated_segments.insert(user, outcome.updated_segments);
-            }
-            if let Some(pub_ids) = outcome.public_segments {
-                batch.updated_public_segments.insert(user, pub_ids);
-            }
-            if let Some(req) = outcome.foreign_request {
-                batch.updated_foreign_requests.insert(user, req);
-            }
-            for (room_name, list) in outcome.intents {
-                batch.room_intents.entry(room_name).or_default().extend(list);
-            }
-            batch.global_intents.extend(outcome.globals);
+            let mem_len = outcome.updated_memory.as_ref().map_or(mem.len(), Vec::len);
+            batch.cpu_by_user.insert(user, (outcome.cpu_used, mem_len));
+            record_bot_outcome(&mut batch, user, outcome);
         }
         batch
+    }
+
+    fn publish_cpu_stats(&self, cpu_by_user: BTreeMap<UserId, (f64, usize)>) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            for (user, (cpu, memory)) in cpu_by_user {
+                hub.publish_cpu(user, cpu, memory);
+            }
+        }
+    }
+
+    fn merged_visual_for(&self, room: RoomName) -> String {
+        let Ok(vis) = self.inner.room_visuals.read() else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        if let Some(g) = vis.get("")
+            && !g.is_empty()
+        {
+            parts.push(g.as_str());
+        }
+        if let Some(r) = vis.get(&room.to_string())
+            && !r.is_empty()
+        {
+            parts.push(r.as_str());
+        }
+        parts.join("\n")
     }
 
     fn publish_logs(&self, logs_by_user: BTreeMap<UserId, (Vec<String>, Vec<String>)>) {
@@ -805,12 +860,11 @@ impl ServerState {
         };
         let mut emptied = Vec::new();
         for room_name in observed {
-            let delta = self
-                .inner
-                .diffs
-                .lock()
-                .ok()
-                .and_then(|mut d| d.diff_and_advance_world(&world, room_name));
+            let vis = self.merged_visual_for(room_name);
+            let delta =
+                self.inner.diffs.lock().ok().and_then(|mut d| {
+                    d.diff_and_advance_world_with_visual(&world, room_name, &vis)
+                });
             if let Some(frame) = delta
                 && self.inner.hub.lock().is_ok_and(|mut h| h.publish_room(room_name, &frame))
             {
@@ -963,10 +1017,49 @@ struct BotRunOutcome {
     globals: GlobalIntentsVec,
     logs: Vec<String>,
     console_results: Vec<String>,
+    cpu_used: f64,
+    visuals: BTreeMap<String, String>,
     updated_memory: Option<Vec<u8>>,
     updated_segments: BTreeMap<u8, String>,
     public_segments: Option<Vec<u8>>,
     foreign_request: Option<(String, Option<u8>)>,
+}
+
+fn merge_visuals(dest: &mut BTreeMap<String, String>, incoming: BTreeMap<String, String>) {
+    for (k, v) in incoming {
+        if v.is_empty() {
+            continue;
+        }
+        dest.entry(k)
+            .and_modify(|cur| {
+                cur.push('\n');
+                cur.push_str(&v);
+            })
+            .or_insert(v);
+    }
+}
+
+fn record_bot_outcome(batch: &mut BotTickBatch, user: UserId, outcome: BotRunOutcome) {
+    merge_visuals(&mut batch.visuals, outcome.visuals);
+    if !outcome.logs.is_empty() || !outcome.console_results.is_empty() {
+        batch.logs_by_user.insert(user, (outcome.logs, outcome.console_results));
+    }
+    if let Some(bytes) = outcome.updated_memory {
+        batch.updated_memories.insert(user, bytes);
+    }
+    if !outcome.updated_segments.is_empty() {
+        batch.updated_segments.insert(user, outcome.updated_segments);
+    }
+    if let Some(pub_ids) = outcome.public_segments {
+        batch.updated_public_segments.insert(user, pub_ids);
+    }
+    if let Some(req) = outcome.foreign_request {
+        batch.updated_foreign_requests.insert(user, req);
+    }
+    for (room_name, list) in outcome.intents {
+        batch.room_intents.entry(room_name).or_default().extend(list);
+    }
+    batch.global_intents.extend(outcome.globals);
 }
 
 fn run_seated_bot(
@@ -1003,6 +1096,7 @@ fn run_seated_bot(
                     intents: res.intents,
                     globals: res.global_intents,
                     logs: res.logs,
+                    cpu_used: res.cpu_used,
                     updated_memory: res.updated_raw_memory,
                     ..BotRunOutcome::default()
                 }
@@ -1028,6 +1122,8 @@ fn run_seated_bot(
                     globals: res.global_intents,
                     logs: res.logs,
                     console_results: res.console_results,
+                    cpu_used: res.cpu_used,
+                    visuals: res.visuals,
                     updated_memory: res.updated_raw_memory,
                     updated_segments: res.updated_segments,
                     public_segments: res.public_segments,

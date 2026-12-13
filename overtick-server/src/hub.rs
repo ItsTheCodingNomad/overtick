@@ -16,6 +16,7 @@ pub struct SubscriptionHub {
     room_subs: BTreeMap<RoomName, Vec<(u64, String, ClientTx)>>,
     map2_subs: BTreeMap<RoomName, Vec<(u64, String, ClientTx)>>,
     console_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
+    cpu_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
 }
 
 impl SubscriptionHub {
@@ -50,19 +51,19 @@ impl SubscriptionHub {
     }
 
     pub fn subscribe_console(&mut self, client_id: u64, user: UserId, tx: ClientTx) {
-        let list = self.console_subs.entry(user).or_default();
-        if !list.iter().any(|(id, _)| *id == client_id) {
-            list.push((client_id, tx));
-        }
+        add_user_sub(&mut self.console_subs, client_id, user, tx);
     }
 
     pub fn unsubscribe_console(&mut self, client_id: u64, user: UserId) {
-        if let Some(list) = self.console_subs.get_mut(&user) {
-            list.retain(|(id, _)| *id != client_id);
-            if list.is_empty() {
-                self.console_subs.remove(&user);
-            }
-        }
+        remove_user_sub(&mut self.console_subs, client_id, user);
+    }
+
+    pub fn subscribe_cpu(&mut self, client_id: u64, user: UserId, tx: ClientTx) {
+        add_user_sub(&mut self.cpu_subs, client_id, user, tx);
+    }
+
+    pub fn unsubscribe_cpu(&mut self, client_id: u64, user: UserId) {
+        remove_user_sub(&mut self.cpu_subs, client_id, user);
     }
 
     pub fn subscribe_map2(
@@ -104,6 +105,10 @@ impl SubscriptionHub {
             !list.is_empty()
         });
         self.console_subs.retain(|_, list| {
+            list.retain(|(id, _)| *id != client_id);
+            !list.is_empty()
+        });
+        self.cpu_subs.retain(|_, list| {
             list.retain(|(id, _)| *id != client_id);
             !list.is_empty()
         });
@@ -167,11 +172,45 @@ impl SubscriptionHub {
         }
         let channel = format!("user:{}/console", format_user_id(user));
         let msg = json!([channel, payload]).encode();
-        if let Some(list) = self.console_subs.get_mut(&user) {
-            list.retain(|(_, tx)| tx.unbounded_send(msg.clone()).is_ok());
-            if list.is_empty() {
-                self.console_subs.remove(&user);
-            }
+        broadcast_user_sub(&mut self.console_subs, user, &msg);
+    }
+
+    pub fn publish_cpu(&mut self, user: UserId, cpu: f64, memory: usize) {
+        if !self.cpu_subs.contains_key(&user) {
+            return;
+        }
+        let channel = format!("user:{}/cpu", format_user_id(user));
+        let msg = json!([channel, { "cpu": cpu.round() as u64, "memory": memory }]).encode();
+        broadcast_user_sub(&mut self.cpu_subs, user, &msg);
+    }
+}
+
+fn add_user_sub(
+    map: &mut BTreeMap<UserId, Vec<(u64, ClientTx)>>,
+    client_id: u64,
+    user: UserId,
+    tx: ClientTx,
+) {
+    let list = map.entry(user).or_default();
+    if !list.iter().any(|(id, _)| *id == client_id) {
+        list.push((client_id, tx));
+    }
+}
+
+fn remove_user_sub(map: &mut BTreeMap<UserId, Vec<(u64, ClientTx)>>, client_id: u64, user: UserId) {
+    if let Some(list) = map.get_mut(&user) {
+        list.retain(|(id, _)| *id != client_id);
+        if list.is_empty() {
+            map.remove(&user);
+        }
+    }
+}
+
+fn broadcast_user_sub(map: &mut BTreeMap<UserId, Vec<(u64, ClientTx)>>, user: UserId, msg: &str) {
+    if let Some(list) = map.get_mut(&user) {
+        list.retain(|(_, tx)| tx.unbounded_send(msg.to_owned()).is_ok());
+        if list.is_empty() {
+            map.remove(&user);
         }
     }
 }

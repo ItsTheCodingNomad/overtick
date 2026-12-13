@@ -744,23 +744,71 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     assert_eq!(st, StatusCode::OK);
     assert_eq!(sub["data"], "99");
 
-    // 5. Shard-prefixed room subscription echoes exact channel name
+    // 5. Shard-prefixed room subscription echoes exact channel name, streams RoomVisuals, and publishes user/cpu
     let cid = state.alloc_client_id();
     let (tx, mut rx) = mpsc::unbounded();
     let _ = state.subscribe_room_channel(cid, r_open, "room:shard0/E5N5".to_owned(), tx).unwrap();
+    let (cpu_tx, mut cpu_rx) = mpsc::unbounded();
+    state.subscribe_cpu(cid, uid, cpu_tx);
     state.place_spawn(uid, r_open, Pos::new(25, 25).unwrap(), "Home").unwrap();
-    state.step_once();
-    let frame_str = rx.try_recv().unwrap();
-    assert!(frame_str.contains("room:shard0/E5N5"));
-
-    // 6. Persistence round-trip of room_status, season12_scores, and user segments
     let mut seg_mods = std::collections::BTreeMap::new();
     seg_mods.insert(
         "main".to_owned(),
-        "module.exports.loop = function() { RawMemory.setActiveSegments([3]); RawMemory.setPublicSegments([3]); RawMemory.segments[3] = 'persisted-seg'; };".to_owned(),
+        "module.exports.loop = function() { Game.rooms['E5N5'].visual.circle(25, 25, { fill: '#f00' }); RawMemory.setActiveSegments([3]); RawMemory.setPublicSegments([3]); RawMemory.segments[3] = 'persisted-seg'; };".to_owned(),
     );
     state.upload_user_js(uid, &seg_mods).unwrap();
     state.step_once();
+    let frame_str = rx.try_recv().unwrap();
+    assert!(frame_str.contains("room:shard0/E5N5"));
+    assert!(frame_str.contains(r#""visual""#) && frame_str.contains(r#"\"t\":\"c\""#));
+    let cpu_frame = cpu_rx.try_recv().unwrap();
+    assert!(cpu_frame.contains("/cpu") && cpu_frame.contains(r#""memory""#));
+
+    // 5b. HTTP memory-segment, user/rooms, and market/orders-index endpoints
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/memory-segment")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "segment": 7, "data": "http-seg-7" }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, seg_resp) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/memory-segment?segment=7")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(seg_resp["data"], "http-seg-7");
+
+    let (st, rooms_resp) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/user/rooms?id=u{}", uid.0))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rooms_resp["shards"]["shard0"][0], "E5N5");
+
+    let (st, idx_resp) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/game/market/orders-index").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(idx_resp["list"].is_array());
+
+    // 6. Persistence round-trip of room_status, season12_scores, and user segments
     let mut w = state.world_clone();
     w.season12_scores.insert(uid, 777);
     state.sync_world_snapshot(w);

@@ -15,6 +15,7 @@ pub type ObjectMap = BTreeMap<String, Value>;
 pub struct RoomDiffTracker {
     baselines: BTreeMap<RoomName, ObjectMap>,
     last_flags: BTreeMap<RoomName, String>,
+    last_visuals: BTreeMap<RoomName, String>,
 }
 
 impl RoomDiffTracker {
@@ -23,17 +24,32 @@ impl RoomDiffTracker {
     /// clobbering an active baseline when a second client subscribes).
     pub fn snapshot_for(&mut self, room: &RoomState, time: u32) -> Value {
         let map = self.baselines.entry(room.name).or_insert_with(|| serialize_room_objects(room));
-        build_room_frame(map_to_json_obj(map), time, None, None)
+        build_room_frame(map_to_json_obj(map), time, None, None, None)
     }
 
-    /// World-aware initial snapshot including `users` and `flags` for official clients.
+    /// World-aware initial snapshot including `users`, `flags`, and optional `visual`.
     pub fn snapshot_for_world(&mut self, world: &World, room_name: RoomName) -> Option<Value> {
+        self.snapshot_for_world_with_visual(world, room_name, "")
+    }
+
+    pub fn snapshot_for_world_with_visual(
+        &mut self,
+        world: &World,
+        room_name: RoomName,
+        visual: &str,
+    ) -> Option<Value> {
         let room = world.rooms.get(&room_name)?;
         let map = self.baselines.entry(room_name).or_insert_with(|| serialize_room_objects(room));
         let flags = serialize_room_flags(world, room_name);
         self.last_flags.entry(room_name).or_insert_with(|| flags.clone());
+        let vis_opt = if visual.is_empty() {
+            None
+        } else {
+            self.last_visuals.entry(room_name).or_insert_with(|| visual.to_owned());
+            Some(visual.to_owned())
+        };
         let users = collect_room_users(world, room);
-        Some(build_room_frame(map_to_json_obj(map), world.time, Some(users), Some(flags)))
+        Some(build_room_frame(map_to_json_obj(map), world.time, Some(users), Some(flags), vis_opt))
     }
 
     /// Computes a minimal Screeps client diff patch (`changed fields` / `null` deletions)
@@ -49,11 +65,20 @@ impl RoomDiffTracker {
         if patch.is_empty() {
             return None;
         }
-        Some(build_room_frame(patch, time, None, None))
+        Some(build_room_frame(patch, time, None, None, None))
     }
 
-    /// World-aware incremental diff including updated `users` and changed `flags`.
+    /// World-aware incremental diff including updated `users`, changed `flags`, and `visual`.
     pub fn diff_and_advance_world(&mut self, world: &World, room_name: RoomName) -> Option<Value> {
+        self.diff_and_advance_world_with_visual(world, room_name, "")
+    }
+
+    pub fn diff_and_advance_world_with_visual(
+        &mut self,
+        world: &World,
+        room_name: RoomName,
+        visual: &str,
+    ) -> Option<Value> {
         let room = world.rooms.get(&room_name)?;
         let next = serialize_room_objects(room);
         let patch = match self.baselines.get(&room_name) {
@@ -67,17 +92,29 @@ impl RoomDiffTracker {
         if flags_changed {
             self.last_flags.insert(room_name, flags.clone());
         }
-        if patch.is_empty() && !flags_changed {
+        let prev_vis = self.last_visuals.get(&room_name).map_or("", String::as_str);
+        let vis_changed = !visual.is_empty() || !prev_vis.is_empty();
+        if vis_changed {
+            self.last_visuals.insert(room_name, visual.to_owned());
+        }
+        if patch.is_empty() && !flags_changed && !vis_changed {
             return None;
         }
         let users = collect_room_users(world, room);
-        Some(build_room_frame(patch, world.time, Some(users), flags_changed.then_some(flags)))
+        Some(build_room_frame(
+            patch,
+            world.time,
+            Some(users),
+            flags_changed.then_some(flags),
+            vis_changed.then(|| visual.to_owned()),
+        ))
     }
 
     /// Evicts cached JSON state immediately when the last observer unsubscribes.
     pub fn evict(&mut self, room: RoomName) {
         self.baselines.remove(&room);
         self.last_flags.remove(&room);
+        self.last_visuals.remove(&room);
     }
 
     #[must_use]
@@ -91,6 +128,7 @@ fn build_room_frame(
     game_time: u32,
     users: Option<Map>,
     flags: Option<String>,
+    visual: Option<String>,
 ) -> Value {
     let mut frame = json!({
         "objects": Value::from(objects),
@@ -102,6 +140,9 @@ fn build_room_frame(
     }
     if let Some(f) = flags {
         let _ = frame.insert("flags", f);
+    }
+    if let Some(v) = visual {
+        let _ = frame.insert("visual", v);
     }
     frame
 }
@@ -330,16 +371,16 @@ fn event_action_log_entry(
 
 fn attach_action_logs(room: &RoomState, out: &mut ObjectMap) {
     let ctrl_pos = room.controller().map(|c| c.pos);
-    let updates: Vec<(String, &'static str, (u8, u8))> = room
-        .events
-        .iter()
-        .filter_map(|ev| {
-            let (field, xy) = event_action_log_entry(&ev.kind, ctrl_pos, out)?;
-            Some((ev.object_id.to_string(), field, xy))
-        })
-        .collect();
-    for (actor_key, field, (x, y)) in updates {
-        if let Some(obj) = out.get_mut(&actor_key) {
+    let mut updates: Vec<(String, &'static str, (u8, u8))> = Vec::new();
+    for ev in &room.events {
+        let actor_key = ev.object_id.to_string();
+        if let Some((field, xy)) = event_action_log_entry(&ev.kind, ctrl_pos, out) {
+            updates.push((actor_key.clone(), field, xy));
+        }
+        collect_reciprocal_action_log(&ev.kind, &actor_key, out, &mut updates);
+    }
+    for (obj_key, field, (x, y)) in updates {
+        if let Some(obj) = out.get_mut(&obj_key) {
             if !obj.get("actionLog").is_some_and(Value::is_object) {
                 let _ = obj.insert("actionLog", Value::object());
             }
@@ -347,6 +388,39 @@ fn attach_action_logs(room: &RoomState, out: &mut ObjectMap) {
                 let _ = log.insert(field, json!({ "x": x, "y": y }));
             }
         }
+    }
+}
+
+fn collect_reciprocal_action_log(
+    kind: &overtick_types::EventKind,
+    actor_key: &str,
+    out: &ObjectMap,
+    updates: &mut Vec<(String, &'static str, (u8, u8))>,
+) {
+    use overtick_types::EventKind;
+    let pos_of = |key: &str| -> Option<(u8, u8)> {
+        let obj = out.get(key)?;
+        Some((obj.get("x")?.as_u64()? as u8, obj.get("y")?.as_u64()? as u8))
+    };
+    match *kind {
+        EventKind::Attack { target_id, .. } => {
+            if let Some(xy) = pos_of(actor_key) {
+                updates.push((target_id.to_string(), "attacked", xy));
+            }
+        }
+        EventKind::Heal { target_id, .. } => {
+            if let Some(xy) = pos_of(actor_key) {
+                updates.push((target_id.to_string(), "healed", xy));
+            }
+        }
+        EventKind::Transfer { target_id, .. } => {
+            let is_link = out.get(actor_key).and_then(|o| o.get("type")).and_then(Value::as_str)
+                == Some("link");
+            if is_link && let Some(xy) = pos_of(&target_id.to_string()) {
+                updates.push((actor_key.to_owned(), "transferEnergy", xy));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1017,5 +1091,32 @@ mod tests {
         let store_patch = delta["objects"][cid.to_string().as_str()]["store"].as_object().unwrap();
         assert_eq!(store_patch.len(), 1);
         assert!(store_patch.get("H").is_some_and(simd_json::OwnedValue::is_null));
+
+        // Reciprocal actionLog (`attacked` / `healed`) + visual streaming
+        let attacker_id = ObjId::from_u64(50);
+        world.rooms.get_mut(&rname).unwrap().creeps.push(Creep::new(
+            attacker_id,
+            "atk",
+            UserId(2),
+            Pos::new(11, 10).unwrap(),
+            &[BodyPartType::Attack],
+        ));
+        world.rooms.get_mut(&rname).unwrap().events.push(overtick_types::RoomEvent {
+            object_id: attacker_id,
+            kind: overtick_types::EventKind::Attack {
+                target_id: cid,
+                damage: 30,
+                attack_type: overtick_types::AttackType::Melee,
+            },
+        });
+        world.time = 52;
+        let vis_delta = tracker
+            .diff_and_advance_world_with_visual(&world, rname, r#"{"t":"c","x":10,"y":10}"#)
+            .unwrap();
+        assert_eq!(
+            vis_delta["objects"][cid.to_string().as_str()]["actionLog"]["attacked"]["x"],
+            11
+        );
+        assert_eq!(vis_delta["visual"], r#"{"t":"c","x":10,"y":10}"#);
     }
 }
