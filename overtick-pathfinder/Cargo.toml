@@ -1,0 +1,13 @@
+[package]
+name = "overtick-pathfinder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+overtick-types.workspace = true
+rustc-hash.workspace = true
+
+[lints]
+workspace = true

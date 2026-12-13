@@ -81,6 +81,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "overtick-pathfinder"
+version = "0.1.0"
+dependencies = [
+ "overtick-types",
+ "rustc-hash",
+]
+
+[[package]]
 name = "overtick-types"
 version = "0.1.0"
 dependencies = [
