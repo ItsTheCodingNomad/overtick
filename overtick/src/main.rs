@@ -49,7 +49,7 @@ fn print_usage() {
          USAGE:\n\
          \tovertick sim   [--ticks N] [--rooms N] [--wasm PATH]\n\
          \tovertick bench [--ticks N] [--rooms N]\n\
-         \tovertick serve [--bind ADDR] [--db PATH] [--tick-ms MS] [--rooms N] [--sector] [--terminal-nodes]"
+         \tovertick serve [--bind ADDR] [--db PATH] [--tick-ms MS] [--rooms N] [--sector] [--director] [--terminal-nodes]"
     );
 }
 
@@ -139,6 +139,7 @@ struct ServeArgs {
     tick_ms: u64,
     rooms: usize,
     sector: bool,
+    director: bool,
     terminal_nodes: bool,
 }
 
@@ -150,6 +151,7 @@ fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
         tick_ms: 200,
         rooms: 4,
         sector: false,
+        director: false,
         terminal_nodes: false,
     };
     let mut i = 0;
@@ -158,6 +160,11 @@ fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
         match flag {
             "--sector" => {
                 cfg.sector = true;
+                i += 1;
+                continue;
+            }
+            "--director" => {
+                cfg.director = true;
                 i += 1;
                 continue;
             }
@@ -216,7 +223,8 @@ fn run_serve_command(raw: &[String]) -> ExitCode {
         w
     };
     let room_count = world.rooms.len();
-    let state = match ServerState::new(world, store, ServerConfig::default()) {
+    let server_cfg = ServerConfig { enable_director: cfg.director, ..ServerConfig::default() };
+    let state = match ServerState::new(world, store, server_cfg) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
@@ -224,8 +232,8 @@ fn run_serve_command(raw: &[String]) -> ExitCode {
         }
     };
     println!(
-        "overtick server listening on http://{} (tick={}ms, rooms={}, terminal_nodes={})",
-        cfg.bind, cfg.tick_ms, room_count, cfg.terminal_nodes
+        "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, terminal_nodes={})",
+        cfg.bind, cfg.tick_ms, room_count, cfg.director, cfg.terminal_nodes
     );
     let rt = match tokio::runtime::Runtime::new() {
         Ok(r) => r,

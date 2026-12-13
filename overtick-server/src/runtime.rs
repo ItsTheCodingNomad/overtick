@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use overtick_engine::{IntentSink, UnlimitedMeter, World, WorldSnapshot};
+use overtick_engine::{IntentSink, UnlimitedMeter, World, WorldDirectorMod, WorldSnapshot};
 use overtick_runtime_v8::{V8BotWorker, V8SandboxConfig};
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
 use overtick_types::{
@@ -31,6 +31,8 @@ pub struct ServerConfig {
     pub v8_sandbox: V8SandboxConfig,
     /// Save an atomic `redb` world snapshot every `snapshot_interval` ticks (`0` disables periodic saves).
     pub snapshot_interval: u32,
+    /// Enable the deterministic ecosystem spawner (`PowerBank`, `Deposit`, `InvaderCore`, `Invader`).
+    pub enable_director: bool,
     pub welcome_text: String,
 }
 
@@ -40,6 +42,7 @@ impl Default for ServerConfig {
             sandbox: SandboxConfig::default(),
             v8_sandbox: V8SandboxConfig::default(),
             snapshot_interval: 20,
+            enable_director: false,
             welcome_text: "Welcome to overtick Screeps server".to_owned(),
         }
     }
@@ -485,7 +488,15 @@ impl ServerState {
             let Ok(mut world) = self.inner.world.write() else {
                 return 0;
             };
-            world.step_with_global(&batch.room_intents, &batch.global_intents);
+            if self.inner.config.enable_director {
+                world.step_with_global_and_mod(
+                    &batch.room_intents,
+                    &batch.global_intents,
+                    &WorldDirectorMod::default(),
+                );
+            } else {
+                world.step_with_global(&batch.room_intents, &batch.global_intents);
+            }
             (world.time, world.active_rooms.clone())
         };
         if let Ok(mut dirty) = self.inner.dirty_rooms.lock() {
