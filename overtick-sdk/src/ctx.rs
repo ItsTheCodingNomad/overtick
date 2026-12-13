@@ -1,0 +1,380 @@
+use std::borrow::Cow;
+
+use overtick_pathfinder::{
+    Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
+};
+use overtick_types::{
+    BodyPartType, Creep, CreepAction, Direction, ErrorCode, Intent, ObjId, Pos, ResourceType,
+    RoomAction, RoomName, RoomState, Source, SpawnAction, Structure, StructureType, Terrain,
+    TowerAction, UserId, UserState, constants::gcl_level,
+};
+use smallvec::SmallVec;
+use smol_str::SmolStr;
+
+/// Runtime bridge implemented by both zero-copy Native host and Wasm32 guest ABI.
+pub trait HostBackend {
+    fn time(&self) -> u32;
+    fn user_id(&self) -> UserId;
+    fn user(&self) -> Option<&UserState>;
+    fn room_names(&self) -> Vec<RoomName>;
+    fn room(&self, name: RoomName) -> Option<&RoomState>;
+    fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>>;
+    fn submit_intent(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode>;
+    fn cpu_used(&self) -> f64;
+    fn log(&mut self, message: &str);
+}
+
+struct BackendTerrain<'a>(&'a dyn HostBackend);
+
+impl TerrainProvider for BackendTerrain<'_> {
+    fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>> {
+        self.0.terrain(room)
+    }
+}
+
+/// High-level per-tick context passed to every `SdkBot`.
+pub struct GameCtx<'a> {
+    backend: &'a mut dyn HostBackend,
+}
+
+impl std::fmt::Debug for GameCtx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GameCtx")
+            .field("time", &self.backend.time())
+            .field("user", &self.backend.user_id())
+            .field("cpu_used", &self.backend.cpu_used())
+            .finish()
+    }
+}
+
+impl<'a> GameCtx<'a> {
+    pub fn new(backend: &'a mut dyn HostBackend) -> Self {
+        Self { backend }
+    }
+
+    #[must_use]
+    pub fn time(&self) -> u32 {
+        self.backend.time()
+    }
+
+    #[must_use]
+    pub fn user_id(&self) -> UserId {
+        self.backend.user_id()
+    }
+
+    #[must_use]
+    pub fn user(&self) -> Option<&UserState> {
+        self.backend.user()
+    }
+
+    #[must_use]
+    pub fn gcl_level(&self) -> u32 {
+        self.backend.user().map_or(1, |u| gcl_level(u.gcl))
+    }
+
+    #[must_use]
+    pub fn cpu_used(&self) -> f64 {
+        self.backend.cpu_used()
+    }
+
+    pub fn log(&mut self, message: &str) {
+        self.backend.log(message);
+    }
+
+    #[must_use]
+    pub fn room_names(&self) -> Vec<RoomName> {
+        self.backend.room_names()
+    }
+
+    #[must_use]
+    pub fn room(&self, name: RoomName) -> Option<&RoomState> {
+        self.backend.room(name)
+    }
+
+    #[must_use]
+    pub fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>> {
+        self.backend.terrain(room)
+    }
+
+    fn collect_from_rooms<'r, T>(
+        &'r self,
+        mut f: impl FnMut(RoomName, &'r RoomState, &mut Vec<(RoomName, T)>),
+    ) -> Vec<(RoomName, T)> {
+        let mut out = Vec::new();
+        for name in self.backend.room_names() {
+            if let Some(room) = self.backend.room(name) {
+                f(name, room, &mut out);
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn my_creeps(&self) -> Vec<(RoomName, &Creep)> {
+        let user = self.user_id();
+        self.collect_from_rooms(|name, room, out| {
+            out.extend(room.creeps.iter().filter(|c| c.owner == user).map(|c| (name, c)));
+        })
+    }
+
+    #[must_use]
+    pub fn my_spawns(&self) -> Vec<(RoomName, &Structure)> {
+        let user = self.user_id();
+        self.collect_from_rooms(|name, room, out| {
+            out.extend(
+                room.structures
+                    .iter()
+                    .filter(|s| s.owner == Some(user) && s.structure_type() == StructureType::Spawn)
+                    .map(|s| (name, s)),
+            );
+        })
+    }
+
+    #[must_use]
+    pub fn sources(&self, room: RoomName) -> &[Source] {
+        self.backend.room(room).map_or(&[], |r| r.sources.as_slice())
+    }
+
+    #[must_use]
+    pub fn controller(&self, room: RoomName) -> Option<&Structure> {
+        self.backend.room(room).and_then(RoomState::controller)
+    }
+
+    pub fn pathfind(
+        &self,
+        origin: WorldPos,
+        goals: &[Goal],
+        opts: &SearchOpts,
+        room_callback: impl FnMut(RoomName) -> RoomDecision,
+    ) -> SearchResult {
+        let provider = BackendTerrain(self.backend);
+        overtick_pathfinder::search(origin, goals, opts, &provider, room_callback)
+    }
+
+    pub fn submit(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode> {
+        self.backend.submit_intent(room, intent)
+    }
+
+    pub fn creep_move(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        dir: Direction,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Creep { actor, action: CreepAction::Move(dir) })
+    }
+
+    pub fn creep_harvest(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Creep { actor, action: CreepAction::Harvest(target) })
+    }
+
+    pub fn creep_transfer(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+        resource: ResourceType,
+        amount: Option<u32>,
+    ) -> Result<(), ErrorCode> {
+        self.submit(
+            room,
+            Intent::Creep { actor, action: CreepAction::Transfer { target, resource, amount } },
+        )
+    }
+
+    pub fn creep_withdraw(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+        resource: ResourceType,
+        amount: Option<u32>,
+    ) -> Result<(), ErrorCode> {
+        self.submit(
+            room,
+            Intent::Creep { actor, action: CreepAction::Withdraw { target, resource, amount } },
+        )
+    }
+
+    pub fn creep_pickup(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Creep { actor, action: CreepAction::Pickup(target) })
+    }
+
+    pub fn creep_build(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        site: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Creep { actor, action: CreepAction::Build(site) })
+    }
+
+    pub fn creep_repair(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Creep { actor, action: CreepAction::Repair(target) })
+    }
+
+    pub fn creep_upgrade_controller(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        controller: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(
+            room,
+            Intent::Creep { actor, action: CreepAction::UpgradeController(controller) },
+        )
+    }
+
+    pub fn creep_attack(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Creep { actor, action: CreepAction::Attack(target) })
+    }
+
+    pub fn creep_ranged_attack(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Creep { actor, action: CreepAction::RangedAttack(target) })
+    }
+
+    pub fn creep_heal(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Creep { actor, action: CreepAction::Heal(target) })
+    }
+
+    pub fn creep_say(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        message: impl Into<SmolStr>,
+        is_public: bool,
+    ) -> Result<(), ErrorCode> {
+        self.submit(
+            room,
+            Intent::Creep {
+                actor,
+                action: CreepAction::Say { message: message.into(), is_public },
+            },
+        )
+    }
+
+    pub fn spawn_creep(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        name: impl Into<SmolStr>,
+        body: Vec<BodyPartType>,
+    ) -> Result<(), ErrorCode> {
+        self.submit(
+            room,
+            Intent::Spawn {
+                actor,
+                action: SpawnAction::SpawnCreep {
+                    name: name.into(),
+                    body,
+                    directions: SmallVec::new(),
+                    energy_structures: Vec::new(),
+                },
+            },
+        )
+    }
+
+    pub fn tower_attack(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Tower { actor, action: TowerAction::Attack(target) })
+    }
+
+    pub fn tower_heal(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Tower { actor, action: TowerAction::Heal(target) })
+    }
+
+    pub fn tower_repair(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Tower { actor, action: TowerAction::Repair(target) })
+    }
+
+    pub fn link_transfer(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+        amount: Option<u32>,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::LinkTransfer { actor, target, amount })
+    }
+
+    pub fn create_construction_site(
+        &mut self,
+        room: RoomName,
+        pos: Pos,
+        structure_type: StructureType,
+        name: Option<SmolStr>,
+    ) -> Result<(), ErrorCode> {
+        self.submit(
+            room,
+            Intent::Room(RoomAction::CreateConstructionSite { pos, structure_type, name }),
+        )
+    }
+
+    /// Pathfinds from `from` to within `range` of `target_pos` in the same room and issues a move.
+    pub fn move_towards(
+        &mut self,
+        room: RoomName,
+        creep_id: ObjId,
+        from: Pos,
+        target_pos: Pos,
+        range: u32,
+    ) -> Result<(), ErrorCode> {
+        let res = self.pathfind(
+            WorldPos::new(room, from),
+            &[Goal { pos: WorldPos::new(room, target_pos), range }],
+            &SearchOpts::default(),
+            |_| RoomDecision::Default,
+        );
+        let Some(first) = res.path.first() else {
+            return Err(ErrorCode::NoPath);
+        };
+        let Some(dir) = from.direction_to(first.pos) else {
+            return Err(ErrorCode::NoPath);
+        };
+        self.creep_move(room, creep_id, dir)
+    }
+}

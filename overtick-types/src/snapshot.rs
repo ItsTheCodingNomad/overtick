@@ -1,0 +1,221 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+use smol_str::SmolStr;
+
+use crate::{
+    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Intent, Mineral, Nuke, ObjId, Pos,
+    ResourceType, RoomEvent, RoomName, Ruin, Source, Structure, StructureData, StructureType,
+    Terrain, Tombstone, UserId, constants::controller_structures,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomState {
+    pub name: RoomName,
+    pub terrain: Terrain,
+    pub creeps: Vec<Creep>,
+    pub structures: Vec<Structure>,
+    pub sources: Vec<Source>,
+    pub minerals: Vec<Mineral>,
+    pub deposits: Vec<Deposit>,
+    pub resources: Vec<DroppedResource>,
+    pub tombstones: Vec<Tombstone>,
+    pub ruins: Vec<Ruin>,
+    pub sites: Vec<ConstructionSite>,
+    pub nukes: Vec<Nuke>,
+    /// Zero-cost sparse side-table for Power Creep / Stronghold effects.
+    pub effects: BTreeMap<ObjId, SmallVec<[Effect; 2]>>,
+    pub events: Vec<RoomEvent>,
+}
+
+impl RoomState {
+    #[must_use]
+    pub const fn empty(name: RoomName, terrain: Terrain) -> Self {
+        Self {
+            name,
+            terrain,
+            creeps: Vec::new(),
+            structures: Vec::new(),
+            sources: Vec::new(),
+            minerals: Vec::new(),
+            deposits: Vec::new(),
+            resources: Vec::new(),
+            tombstones: Vec::new(),
+            ruins: Vec::new(),
+            sites: Vec::new(),
+            nukes: Vec::new(),
+            effects: BTreeMap::new(),
+            events: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn creep(&self, id: ObjId) -> Option<&Creep> {
+        self.creeps.iter().find(|c| c.id == id)
+    }
+
+    pub fn creep_mut(&mut self, id: ObjId) -> Option<&mut Creep> {
+        self.creeps.iter_mut().find(|c| c.id == id)
+    }
+
+    #[must_use]
+    pub fn structure(&self, id: ObjId) -> Option<&Structure> {
+        self.structures.iter().find(|s| s.id == id)
+    }
+
+    pub fn structure_mut(&mut self, id: ObjId) -> Option<&mut Structure> {
+        self.structures.iter_mut().find(|s| s.id == id)
+    }
+
+    #[must_use]
+    pub fn source(&self, id: ObjId) -> Option<&Source> {
+        self.sources.iter().find(|s| s.id == id)
+    }
+
+    #[must_use]
+    pub fn site(&self, id: ObjId) -> Option<&ConstructionSite> {
+        self.sites.iter().find(|s| s.id == id)
+    }
+
+    #[must_use]
+    pub fn dropped_resource(&self, id: ObjId) -> Option<&DroppedResource> {
+        self.resources.iter().find(|r| r.id == id)
+    }
+
+    #[must_use]
+    pub fn tombstone(&self, id: ObjId) -> Option<&Tombstone> {
+        self.tombstones.iter().find(|t| t.id == id)
+    }
+
+    #[must_use]
+    pub fn ruin(&self, id: ObjId) -> Option<&Ruin> {
+        self.ruins.iter().find(|r| r.id == id)
+    }
+
+    #[must_use]
+    pub fn has_hostile_closed_rampart(&self, pos: Pos, user: UserId) -> bool {
+        self.structures.iter().any(|s| {
+            s.pos == pos
+                && s.owner != Some(user)
+                && matches!(s.data, StructureData::Rampart { is_public: false, .. })
+        })
+    }
+
+    #[must_use]
+    pub fn is_build_tile_blocked(
+        &self,
+        pos: Pos,
+        structure_type: StructureType,
+        builder: UserId,
+        time: u32,
+    ) -> bool {
+        if !structure_type.is_obstacle() {
+            return false;
+        }
+        let has_obstacle_struct =
+            self.structures.iter().any(|s| s.pos == pos && s.structure_type().is_obstacle());
+        if has_obstacle_struct {
+            return true;
+        }
+        let my_safe_mode = self.safe_mode_owner(time) == Some(builder);
+        self.creeps.iter().any(|c| c.pos == pos && (!my_safe_mode || c.owner == builder))
+    }
+
+    #[must_use]
+    pub fn controller(&self) -> Option<&Structure> {
+        self.structures.iter().find(|s| s.structure_type() == StructureType::Controller)
+    }
+
+    #[must_use]
+    pub fn safe_mode_owner(&self, time: u32) -> Option<UserId> {
+        let ctrl = self.controller()?;
+        match ctrl.data {
+            StructureData::Controller { safe_mode: Some(end), .. } if end > time => ctrl.owner,
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn energy_available(&self, user: UserId) -> u32 {
+        self.structures
+            .iter()
+            .filter(|s| {
+                !s.off
+                    && s.owner == Some(user)
+                    && matches!(s.structure_type(), StructureType::Spawn | StructureType::Extension)
+            })
+            .map(|s| s.store.amount(ResourceType::Energy))
+            .sum()
+    }
+
+    #[must_use]
+    pub fn rampart_at(&self, pos: Pos) -> Option<&Structure> {
+        self.structures
+            .iter()
+            .find(|s| s.pos == pos && s.structure_type() == StructureType::Rampart)
+    }
+
+    #[must_use]
+    pub fn has_road_at(&self, pos: Pos) -> bool {
+        self.structures.iter().any(|s| s.pos == pos && s.structure_type() == StructureType::Road)
+    }
+
+    /// Official `utils.checkStructureAgainstController`: checks RCL cap and
+    /// distance-to-controller ordering for owned structures.
+    #[must_use]
+    pub fn is_structure_active(&self, structure: &Structure) -> bool {
+        let Some(owner) = structure.owner else {
+            return true;
+        };
+        let Some(ctrl) = self.controller() else {
+            return false;
+        };
+        let StructureData::Controller { level, .. } = ctrl.data else {
+            return false;
+        };
+        if level < 1 || ctrl.owner != Some(owner) {
+            return false;
+        }
+        let stype = structure.structure_type();
+        let allowed = controller_structures(stype, level);
+        if allowed == 0 {
+            return false;
+        }
+        let dist = structure.pos.range_to(ctrl.pos);
+        let closer = self
+            .structures
+            .iter()
+            .filter(|s| {
+                s.id != structure.id
+                    && s.structure_type() == stype
+                    && s.owner == Some(owner)
+                    && s.pos.range_to(ctrl.pos) < dist
+            })
+            .count();
+        closer < usize::from(allowed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserState {
+    pub id: UserId,
+    pub username: SmolStr,
+    pub gcl: u64,
+}
+
+/// Vision-isolated snapshot serialized into sandboxed runtimes each tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TickSnapshot {
+    pub time: u32,
+    pub user: UserId,
+    pub user_state: Option<UserState>,
+    pub rooms: BTreeMap<RoomName, RoomState>,
+}
+
+/// Single intent envelope sent from a sandboxed guest to the host validation layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentEnvelope {
+    pub room: RoomName,
+    pub intent: Intent,
+}

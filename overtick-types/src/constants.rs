@@ -142,6 +142,43 @@ impl ErrorCode {
     pub const fn as_i8(self) -> i8 {
         self as i8
     }
+
+    #[must_use]
+    pub const fn from_i8(code: i8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Ok),
+            -1 => Some(Self::NotOwner),
+            -2 => Some(Self::NoPath),
+            -3 => Some(Self::NameExists),
+            -4 => Some(Self::Busy),
+            -5 => Some(Self::NotFound),
+            -6 => Some(Self::NotEnough),
+            -7 => Some(Self::InvalidTarget),
+            -8 => Some(Self::Full),
+            -9 => Some(Self::NotInRange),
+            -10 => Some(Self::InvalidArgs),
+            -11 => Some(Self::Tired),
+            -12 => Some(Self::NoBodypart),
+            -14 => Some(Self::RclNotEnough),
+            -15 => Some(Self::GclNotEnough),
+            _ => None,
+        }
+    }
+
+    /// Decodes a host FFI return code (`0` for `Ok`, negative `ErrorCode` discriminant for `Err`).
+    pub const fn from_ffi_code(code: i32) -> Result<(), Self> {
+        if code == 0 {
+            return Ok(());
+        }
+        if code < i8::MIN as i32 || code > i8::MAX as i32 {
+            return Err(Self::InvalidArgs);
+        }
+        match Self::from_i8(code as i8) {
+            Some(Self::Ok) => Ok(()),
+            Some(err) => Err(err),
+            None => Err(Self::InvalidArgs),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

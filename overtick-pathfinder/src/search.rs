@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap},
 };
@@ -81,12 +82,12 @@ pub struct SearchResult {
 }
 
 pub trait TerrainProvider {
-    fn terrain(&self, room: RoomName) -> Option<&Terrain>;
+    fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>>;
 }
 
 impl TerrainProvider for BTreeMap<RoomName, Terrain> {
-    fn terrain(&self, room: RoomName) -> Option<&Terrain> {
-        self.get(&room)
+    fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>> {
+        self.get(&room).map(Cow::Borrowed)
     }
 }
 
@@ -107,14 +108,14 @@ struct OpenEntry {
 
 struct RoomSlot<'a> {
     name: RoomName,
-    terrain: &'a Terrain,
+    terrain: Cow<'a, Terrain>,
     matrix: Option<CostMatrix>,
     best_g: Box<[u32; TILE_COUNT]>,
     closed: Box<[bool; TILE_COUNT]>,
 }
 
 impl<'a> RoomSlot<'a> {
-    fn new(name: RoomName, terrain: &'a Terrain, matrix: Option<CostMatrix>) -> Self {
+    fn new(name: RoomName, terrain: Cow<'a, Terrain>, matrix: Option<CostMatrix>) -> Self {
         Self {
             name,
             terrain,

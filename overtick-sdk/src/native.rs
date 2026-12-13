@@ -1,0 +1,108 @@
+use std::borrow::Cow;
+
+use overtick_engine::runtime::{Bot, IntentSink, WorldSnapshot};
+use overtick_pathfinder::TerrainProvider;
+use overtick_types::{ErrorCode, Intent, RoomName, RoomState, Terrain, UserId, UserState};
+
+use crate::{GameCtx, HostBackend, SdkBot};
+
+/// Zero-copy native backend wrapping `&WorldSnapshot` and `&mut IntentSink`.
+pub struct NativeBackend<'a, 'b, 'c> {
+    snapshot: &'a WorldSnapshot<'a>,
+    sink: &'b mut IntentSink<'c>,
+    logs: Vec<String>,
+}
+
+impl std::fmt::Debug for NativeBackend<'_, '_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeBackend")
+            .field("time", &self.snapshot.time())
+            .field("user", &self.snapshot.user_id())
+            .field("logs", &self.logs.len())
+            .finish()
+    }
+}
+
+impl<'a, 'b, 'c> NativeBackend<'a, 'b, 'c> {
+    pub fn new(snapshot: &'a WorldSnapshot<'a>, sink: &'b mut IntentSink<'c>) -> Self {
+        Self { snapshot, sink, logs: Vec::new() }
+    }
+
+    #[must_use]
+    pub fn logs(&self) -> &[String] {
+        &self.logs
+    }
+}
+
+impl HostBackend for NativeBackend<'_, '_, '_> {
+    fn time(&self) -> u32 {
+        self.snapshot.time()
+    }
+
+    fn user_id(&self) -> UserId {
+        self.snapshot.user_id()
+    }
+
+    fn user(&self) -> Option<&UserState> {
+        self.snapshot.user()
+    }
+
+    fn room_names(&self) -> Vec<RoomName> {
+        self.snapshot.rooms().keys().copied().collect()
+    }
+
+    fn room(&self, name: RoomName) -> Option<&RoomState> {
+        self.snapshot.room(name)
+    }
+
+    fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>> {
+        self.snapshot.terrain(room)
+    }
+
+    fn submit_intent(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode> {
+        self.sink.submit(room, intent)
+    }
+
+    fn cpu_used(&self) -> f64 {
+        self.sink.cpu_used()
+    }
+
+    fn log(&mut self, message: &str) {
+        self.logs.push(message.to_owned());
+    }
+}
+
+/// Adapts any `SdkBot` to plug directly into `overtick_engine::SimRunner`.
+#[derive(Debug)]
+pub struct NativeBotAdapter<B> {
+    bot: B,
+    last_logs: Vec<String>,
+}
+
+impl<B> NativeBotAdapter<B> {
+    #[must_use]
+    pub const fn new(bot: B) -> Self {
+        Self { bot, last_logs: Vec::new() }
+    }
+
+    #[must_use]
+    pub const fn inner(&self) -> &B {
+        &self.bot
+    }
+
+    #[must_use]
+    pub fn last_logs(&self) -> &[String] {
+        &self.last_logs
+    }
+}
+
+impl<B: SdkBot> Bot for NativeBotAdapter<B> {
+    fn tick(&mut self, snapshot: &WorldSnapshot<'_>, sink: &mut IntentSink<'_>) {
+        let mut backend = NativeBackend::new(snapshot, sink);
+        {
+            let mut ctx = GameCtx::new(&mut backend);
+            self.bot.tick(&mut ctx);
+        }
+        self.last_logs = backend.logs;
+    }
+}

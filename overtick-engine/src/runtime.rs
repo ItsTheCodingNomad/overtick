@@ -4,8 +4,8 @@ use overtick_pathfinder::{
     Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
 };
 use overtick_types::{
-    Creep, ErrorCode, Intent, RoomName, SpawnAction, Structure, StructureType, Terrain, UserId,
-    constants::gcl_level,
+    Creep, ErrorCode, Intent, RoomName, SpawnAction, Structure, StructureType, Terrain,
+    TickSnapshot, UserId, constants::gcl_level,
 };
 
 use crate::{
@@ -32,6 +32,23 @@ impl<'a> WorldSnapshot<'a> {
             }
         }
         Self { world, user, visible_rooms }
+    }
+
+    #[must_use]
+    pub fn to_tick_snapshot(&self) -> TickSnapshot {
+        let rooms = self.visible_rooms.iter().map(|(&name, &room)| (name, room.clone())).collect();
+        TickSnapshot {
+            time: self.world.time,
+            user: self.user,
+            user_state: self.user().cloned(),
+            rooms,
+        }
+    }
+
+    /// Returns static terrain for all rooms on the map (matches official `Game.map.getRoomTerrain`).
+    #[must_use]
+    pub fn all_terrains(&self) -> BTreeMap<RoomName, Terrain> {
+        self.world.rooms.iter().map(|(&name, room)| (name, room.terrain.clone())).collect()
     }
 
     #[must_use]
@@ -94,8 +111,8 @@ impl<'a> WorldSnapshot<'a> {
 }
 
 impl TerrainProvider for WorldSnapshot<'_> {
-    fn terrain(&self, room: RoomName) -> Option<&Terrain> {
-        self.world.rooms.get(&room).map(|r| &r.terrain)
+    fn terrain(&self, room: RoomName) -> Option<std::borrow::Cow<'_, Terrain>> {
+        self.world.rooms.get(&room).map(|r| std::borrow::Cow::Borrowed(&r.terrain))
     }
 }
 

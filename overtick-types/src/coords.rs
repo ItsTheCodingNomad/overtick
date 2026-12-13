@@ -4,7 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 pub const ROOM_SIZE: u8 = 50;
 const TILE_COUNT: usize = (ROOM_SIZE as usize) * (ROOM_SIZE as usize);
-const TERRAIN_BYTES: usize = TILE_COUNT / 4;
+pub const TERRAIN_BYTES: usize = TILE_COUNT / 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -249,14 +249,23 @@ impl FromStr for RoomName {
 
 impl Serialize for RoomName {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
+        if serializer.is_human_readable() {
+            serializer.collect_str(self)
+        } else {
+            (self.wx, self.wy).serialize(serializer)
+        }
     }
 }
 
 impl<'de> Deserialize<'de> for RoomName {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        s.parse().map_err(de::Error::custom)
+        if deserializer.is_human_readable() {
+            let s = String::deserialize(deserializer)?;
+            s.parse().map_err(de::Error::custom)
+        } else {
+            let (wx, wy) = <(i16, i16)>::deserialize(deserializer)?;
+            Ok(Self { wx, wy })
+        }
     }
 }
 
@@ -306,6 +315,16 @@ impl Terrain {
     #[must_use]
     pub const fn plain() -> Self {
         Self([0; TERRAIN_BYTES])
+    }
+
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; TERRAIN_BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; TERRAIN_BYTES] {
+        &self.0
     }
 
     #[must_use]
@@ -365,14 +384,38 @@ impl Default for Terrain {
 
 impl Serialize for Terrain {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_screeps_str())
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&self.to_screeps_str())
+        } else {
+            serializer.serialize_bytes(&self.0)
+        }
+    }
+}
+
+struct TerrainBytesVisitor;
+
+impl<'de> de::Visitor<'de> for TerrainBytesVisitor {
+    type Value = Terrain;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{TERRAIN_BYTES} packed terrain bytes")
+    }
+
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        let arr: [u8; TERRAIN_BYTES] =
+            v.try_into().map_err(|_| E::invalid_length(v.len(), &self))?;
+        Ok(Terrain(arr))
     }
 }
 
 impl<'de> Deserialize<'de> for Terrain {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::from_screeps_str(&s).map_err(de::Error::custom)
+        if deserializer.is_human_readable() {
+            let s = String::deserialize(deserializer)?;
+            Self::from_screeps_str(&s).map_err(de::Error::custom)
+        } else {
+            deserializer.deserialize_bytes(TerrainBytesVisitor)
+        }
     }
 }
 

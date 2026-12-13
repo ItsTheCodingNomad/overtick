@@ -14,6 +14,8 @@ const raw = execFileSync('rustqual', ['--no-fail', '--json', '.'], {
 const report = JSON.parse(raw);
 
 const isShipped = (file) => file.includes('/src/') && !file.includes('/tests/');
+// Only guest-side extern "C" FFI glue is allowed localized unsafe blocks.
+const ALLOW_FFI_UNSAFE = new Set(['overtick-sdk/src/wasm_abi.rs']);
 
 const violations = [];
 
@@ -31,7 +33,7 @@ for (const fn of report.functions ?? []) {
   if (c.max_nesting > CEILINGS.nesting) {
     violations.push(`${fn.file}:${fn.line} ${qname}: nesting ${c.max_nesting}/${CEILINGS.nesting}`);
   }
-  if (c.unsafe_blocks > 0) {
+  if (c.unsafe_blocks > 0 && !ALLOW_FFI_UNSAFE.has(fn.file)) {
     violations.push(`${fn.file}:${fn.line} ${qname}: unsafe_blocks ${c.unsafe_blocks}/0`);
   }
   if (c.panic_count > 0 || c.todo_count > 0) {

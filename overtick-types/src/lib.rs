@@ -7,6 +7,7 @@ pub mod effect;
 pub mod entities;
 pub mod ids;
 pub mod intent;
+pub mod snapshot;
 pub mod store;
 
 pub use boosts::{
@@ -14,7 +15,7 @@ pub use boosts::{
     total_reaction_time, tough_damage_ratio,
 };
 pub use constants::{BodyPartType, ErrorCode, ResourceType, StructureType};
-pub use coords::{Direction, Pos, ROOM_SIZE, RoomName, Terrain, TileTerrain};
+pub use coords::{Direction, Pos, ROOM_SIZE, RoomName, TERRAIN_BYTES, Terrain, TileTerrain};
 pub use effect::{Effect, EffectId};
 pub use entities::{
     BodyPart, ConstructionSite, ControllerSign, Creep, Deposit, DroppedResource, Mineral, Nuke,
@@ -25,4 +26,5 @@ pub use intent::{
     AttackType, ControllerAction, CreepAction, DestroyedObjectType, EventKind, HealType, Intent,
     LabAction, RoomAction, RoomEvent, SpawnAction, TowerAction,
 };
+pub use snapshot::{IntentEnvelope, RoomState, TickSnapshot, UserState};
 pub use store::{Store, StoreCapacity};
