@@ -3,9 +3,9 @@ use overtick_types::{
     HealType, ObjId, Pos, ResourceType, RoomEvent, Store, StructureType, Tombstone, UserId,
     boosts::tough_damage_ratio,
     constants::{
-        ATTACK_POWER, BODYPART_HITS, HEAL_POWER, LAB_BOOST_ENERGY, LAB_BOOST_MINERAL,
-        POWER_BANK_HIT_BACK, RANGED_ATTACK_POWER, RANGED_HEAL_POWER, creep_life_time,
-        tombstone_decay_time,
+        ATTACK_POWER, BODYPART_HITS, CREEP_CORPSE_RATE, CREEP_PART_MAX_ENERGY, HEAL_POWER,
+        LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, POWER_BANK_HIT_BACK, RANGED_ATTACK_POWER,
+        RANGED_HEAL_POWER, creep_life_time, tombstone_decay_time,
     },
 };
 use rustc_hash::FxHashMap;
@@ -14,9 +14,6 @@ use crate::{
     processor::structures::destroy_structure,
     state::{RoomIdGen, RoomState},
 };
-
-const CREEP_CORPSE_RATE: f64 = 0.2;
-const CREEP_PART_MAX_ENERGY: f64 = 125.0;
 
 #[derive(Debug, Default)]
 pub(crate) struct CombatLedger {

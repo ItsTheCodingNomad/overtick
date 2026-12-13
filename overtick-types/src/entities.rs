@@ -83,8 +83,8 @@ impl Creep {
         self.body.iter().filter(|p| p.kind == kind && p.hits > 0).count() as u32
     }
 
-    /// Official `utils.calcBodyEffectiveness`: sums active parts multiplied by
-    /// their boost multiplier for `action`, returning `floor(total * base_power)`.
+    /// Official `utils.calcBodyEffectiveness`: multiplies per part before summing
+    /// to avoid IEEE-754 accumulation drift across boosted parts.
     #[must_use]
     pub fn part_effectiveness(
         &self,
@@ -99,9 +99,10 @@ impl Creep {
                 continue;
             }
             let _ = without_old_hits;
-            total += crate::boosts::boost_multiplier(kind, part.boost, action);
+            total +=
+                f64::from(base_power) * crate::boosts::boost_multiplier(kind, part.boost, action);
         }
-        (total * f64::from(base_power)).floor() as u32
+        total.floor() as u32
     }
 
     #[must_use]
@@ -114,8 +115,8 @@ impl Creep {
         )
     }
 
-    /// Official Screeps weight: non-MOVE, non-CARRY parts + `ceil(used_store / 50)`.
-    /// Note: damaged non-MOVE/non-CARRY parts STILL generate fatigue in `@screeps/engine`.
+    /// Official `calcResourcesWeight` (back-to-front over live `CARRY` parts)
+    /// plus all non-`MOVE`, non-`CARRY` parts (including damaged ones).
     #[must_use]
     pub fn movement_weight(&self) -> u32 {
         let body_weight = self
@@ -123,7 +124,24 @@ impl Creep {
             .iter()
             .filter(|p| !matches!(p.kind, BodyPartType::Move | BodyPartType::Carry))
             .count() as u32;
-        let carry_weight = self.store.used().div_ceil(CARRY_CAPACITY);
+        let mut remaining = self.store.used();
+        let mut carry_weight = 0u32;
+        for part in self.body.iter().rev() {
+            if remaining == 0 {
+                break;
+            }
+            if part.kind != BodyPartType::Carry || part.hits == 0 {
+                continue;
+            }
+            let cap = (f64::from(CARRY_CAPACITY)
+                * crate::boosts::boost_multiplier(
+                    BodyPartType::Carry,
+                    part.boost,
+                    crate::boosts::BoostAction::Capacity,
+                )) as u32;
+            remaining = remaining.saturating_sub(cap);
+            carry_weight += 1;
+        }
         body_weight + carry_weight
     }
 }

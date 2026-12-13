@@ -1,8 +1,6 @@
 use overtick_types::{
     BodyPartType, BoostAction, Creep, Direction, ObjId, Pos, ResourceType, StructureData,
-    StructureType, TileTerrain, UserId,
-    boosts::boost_multiplier,
-    constants::{CARRY_CAPACITY, ROAD_FATIGUE_MULTIPLIER},
+    StructureType, TileTerrain, UserId, constants::ROAD_FATIGUE_MULTIPLIER,
 };
 use rustc_hash::FxHashMap;
 
@@ -157,7 +155,7 @@ impl MovementPlanner {
             let r3 = u8::from(self.pull.contains_key(&cid));
             let r4 =
                 f64::from(c.part_effectiveness(BodyPartType::Move, BoostAction::Fatigue, 1, false))
-                    / f64::from(calc_movement_weight(c).max(1));
+                    / f64::from(c.movement_weight().max(1));
             let key = (r1, r2, r3, r4);
             if idx == 0 || key > best_key {
                 best_id = cid;
@@ -216,7 +214,7 @@ fn is_blocked_at(
         return true;
     }
     let has_blocking_site = room.sites.iter().any(|site| {
-        site.pos == pos && site.owner == mover_owner && !site.structure_type.is_always_walkable()
+        site.pos == pos && site.owner == mover_owner && site.structure_type.is_obstacle()
     });
     if has_blocking_site {
         return true;
@@ -231,31 +229,6 @@ fn is_blocked_at(
         return true;
     }
     room.terrain.get(pos) == TileTerrain::Wall && !room.has_road_at(pos)
-}
-
-/// Official `calcResourcesWeight` (iterates live CARRY parts back-to-front) + non-MOVE/non-CARRY parts.
-pub(crate) fn calc_movement_weight(creep: &Creep) -> u32 {
-    let body_weight = creep
-        .body
-        .iter()
-        .filter(|p| !matches!(p.kind, BodyPartType::Move | BodyPartType::Carry))
-        .count() as u32;
-    let mut remaining = creep.store.used();
-    let mut carry_weight = 0u32;
-    for part in creep.body.iter().rev() {
-        if remaining == 0 {
-            break;
-        }
-        if part.kind != BodyPartType::Carry || part.hits == 0 {
-            continue;
-        }
-        let cap = (f64::from(CARRY_CAPACITY)
-            * boost_multiplier(BodyPartType::Carry, part.boost, BoostAction::Capacity))
-            as u32;
-        remaining = remaining.saturating_sub(cap);
-        carry_weight += 1;
-    }
-    body_weight + carry_weight
 }
 
 /// Official `_add-fatigue.js` signed fatigue ledger supporting pull-chain transfer.
@@ -333,7 +306,7 @@ pub(crate) fn execute_creep_move(
 
     trample_hostile_site(room, id_gen, dest, creep_owner, time);
 
-    let add_fatigue = calc_movement_weight(&room.creeps[creep_idx]) * fatigue_rate;
+    let add_fatigue = room.creeps[creep_idx].movement_weight() * fatigue_rate;
     room.creeps[creep_idx].pos = dest;
     if dest.is_edge() && !old_pos.is_edge() {
         fatigue.set_zero(creep_id);

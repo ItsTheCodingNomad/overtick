@@ -5,6 +5,8 @@ pub const RAW_MEMORY_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 pub const CREEP_LIFE_TIME: u32 = 1500;
 pub const CREEP_CLAIM_LIFE_TIME: u32 = 600;
+pub const CREEP_CORPSE_RATE: f64 = 0.2;
+pub const CREEP_PART_MAX_ENERGY: f64 = 125.0;
 pub const CREEP_SPAWN_TIME: u32 = 3;
 pub const MAX_CREEP_SIZE: usize = 50;
 pub const BODYPART_HITS: u8 = 100;
@@ -33,6 +35,8 @@ pub const SPAWN_ENERGY_START: u32 = 300;
 pub const SPAWN_ENERGY_CAPACITY: u32 = 300;
 pub const EXTENSION_HITS: u32 = 1000;
 pub const ROAD_HITS: u32 = 5000;
+pub const ROAD_WEAROUT: u32 = 1;
+pub const ROAD_WEAROUT_POWER_CREEP: u32 = 100;
 pub const ROAD_DECAY_AMOUNT: u32 = 100;
 pub const ROAD_DECAY_TIME: u32 = 1000;
 pub const CONSTRUCTION_COST_ROAD_SWAMP_RATIO: u32 = 5;
@@ -76,6 +80,12 @@ pub const LAB_REACTION_AMOUNT: u32 = 5;
 pub const EXTRACTOR_COOLDOWN: u16 = 5;
 pub const MINERAL_REGEN_TIME: u32 = 50_000;
 pub const MINERAL_DENSITY: [u32; 5] = [0, 15_000, 35_000, 70_000, 100_000];
+pub const MINERAL_DENSITY_PROBABILITY: [f64; 5] = [0.0, 0.1, 0.5, 0.9, 1.0];
+pub const MINERAL_DENSITY_CHANGE: f64 = 0.05;
+pub const DENSITY_LOW: u8 = 1;
+pub const DENSITY_MODERATE: u8 = 2;
+pub const DENSITY_HIGH: u8 = 3;
+pub const DENSITY_ULTRA: u8 = 4;
 pub const CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD: u32 = 5000;
 pub const TERMINAL_HITS: u32 = 3000;
 pub const TERMINAL_CAPACITY: u32 = 300_000;
@@ -86,6 +96,8 @@ pub const TERMINAL_NODE_BLOCKER_CLEARANCE: u8 = 3;
 pub const OBSERVER_RANGE: u32 = 10;
 pub const GCL_MULTIPLY: u32 = 1_000_000;
 pub const GCL_POW: f64 = 2.4;
+pub const GCL_NOVICE: u32 = 3;
+pub const MAX_CONSTRUCTION_SITES: usize = 100;
 pub const POWER_SPAWN_HITS: u32 = 5000;
 pub const POWER_SPAWN_ENERGY_CAPACITY: u32 = 5000;
 pub const POWER_SPAWN_POWER_CAPACITY: u32 = 100;
@@ -167,6 +179,7 @@ pub enum ErrorCode {
     NoBodypart = -12,
     RclNotEnough = -14,
     GclNotEnough = -15,
+    AccessDenied = -16,
 }
 
 impl ErrorCode {
@@ -193,6 +206,7 @@ impl ErrorCode {
             -12 => Some(Self::NoBodypart),
             -14 => Some(Self::RclNotEnough),
             -15 => Some(Self::GclNotEnough),
+            -16 => Some(Self::AccessDenied),
             _ => None,
         }
     }
@@ -534,13 +548,19 @@ impl StructureType {
     pub const fn is_obstacle(self) -> bool {
         !matches!(
             self,
-            Self::Road | Self::Container | Self::Portal | Self::Rampart | Self::TerminalNode
+            Self::Road
+                | Self::Container
+                | Self::Portal
+                | Self::Rampart
+                | Self::KeeperLair
+                | Self::Extractor
+                | Self::TerminalNode
         )
     }
 
     #[must_use]
     pub const fn is_always_walkable(self) -> bool {
-        matches!(self, Self::Road | Self::Container | Self::Portal)
+        !self.is_obstacle() && !matches!(self, Self::Rampart)
     }
 
     #[must_use]
@@ -656,7 +676,7 @@ pub fn needed_gcl(level: u32) -> u64 {
     if level <= 1 {
         return 0;
     }
-    (f64::from(GCL_MULTIPLY) * f64::from(level - 1).powf(GCL_POW)) as u64
+    (f64::from(GCL_MULTIPLY) * f64::from(level - 1).powf(GCL_POW)).ceil() as u64
 }
 
 #[must_use]
@@ -665,7 +685,7 @@ pub fn market_fee_milli(price_milli: u64, amount: u32) -> u64 {
 }
 
 #[must_use]
-pub const fn controller_structures(structure_type: StructureType, rcl: u8) -> u8 {
+pub const fn controller_structures(structure_type: StructureType, rcl: u8) -> u16 {
     let lvl = if rcl > 8 { 8 } else { rcl } as usize;
     match structure_type {
         StructureType::Spawn => [0, 1, 1, 1, 1, 1, 1, 2, 3][lvl],
@@ -681,7 +701,14 @@ pub const fn controller_structures(structure_type: StructureType, rcl: u8) -> u8
         StructureType::Nuker => [0, 0, 0, 0, 0, 0, 0, 0, 1][lvl],
         StructureType::Factory => [0, 0, 0, 0, 0, 0, 0, 1, 1][lvl],
         StructureType::Container => 5,
-        StructureType::Road | StructureType::ConstructedWall | StructureType::Rampart => u8::MAX,
+        StructureType::Road => 2500,
+        StructureType::ConstructedWall | StructureType::Rampart => {
+            if lvl >= 2 {
+                2500
+            } else {
+                0
+            }
+        }
         StructureType::KeeperLair
         | StructureType::Portal
         | StructureType::Controller

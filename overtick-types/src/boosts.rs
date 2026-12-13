@@ -158,43 +158,45 @@ const fn move_mult(r: ResourceType) -> f64 {
 }
 
 /// Single source of truth for all 34 official MMO lab reactions `(a, b, product)`.
+/// Pair order matches `@screeps/common` `REACTIONS` key order so `reverse_reaction_reagents`
+/// assigns `(lab1, lab2)` identically to `utils.getReactionVariants`.
 const REACTIONS: &[(ResourceType, ResourceType, ResourceType)] = {
     use ResourceType::*;
     &[
         (Hydrogen, Oxygen, Hydroxide),
+        (Hydrogen, Lemergium, LemergiumHydride),
+        (Hydrogen, Keanium, KeaniumHydride),
+        (Hydrogen, Utrium, UtriumHydride),
+        (Hydrogen, Zynthium, ZynthiumHydride),
+        (Hydrogen, Ghodium, GhodiumHydride),
+        (Oxygen, Lemergium, LemergiumOxide),
+        (Oxygen, Keanium, KeaniumOxide),
+        (Oxygen, Utrium, UtriumOxide),
+        (Oxygen, Zynthium, ZynthiumOxide),
+        (Oxygen, Ghodium, GhodiumOxide),
         (Zynthium, Keanium, ZynthiumKeanite),
-        (Utrium, Lemergium, UtriumLemergite),
+        (Lemergium, Utrium, UtriumLemergite),
+        (Hydroxide, UtriumHydride, UtriumAcid),
+        (Hydroxide, UtriumOxide, UtriumAlkalide),
+        (Hydroxide, ZynthiumHydride, ZynthiumAcid),
+        (Hydroxide, ZynthiumOxide, ZynthiumAlkalide),
+        (Hydroxide, KeaniumHydride, KeaniumAcid),
+        (Hydroxide, KeaniumOxide, KeaniumAlkalide),
+        (Hydroxide, LemergiumHydride, LemergiumAcid),
+        (Hydroxide, LemergiumOxide, LemergiumAlkalide),
+        (Hydroxide, GhodiumHydride, GhodiumAcid),
+        (Hydroxide, GhodiumOxide, GhodiumAlkalide),
+        (Catalyst, UtriumAcid, CatalyzedUtriumAcid),
+        (Catalyst, UtriumAlkalide, CatalyzedUtriumAlkalide),
+        (Catalyst, LemergiumAcid, CatalyzedLemergiumAcid),
+        (Catalyst, LemergiumAlkalide, CatalyzedLemergiumAlkalide),
+        (Catalyst, KeaniumAcid, CatalyzedKeaniumAcid),
+        (Catalyst, KeaniumAlkalide, CatalyzedKeaniumAlkalide),
+        (Catalyst, ZynthiumAcid, CatalyzedZynthiumAcid),
+        (Catalyst, ZynthiumAlkalide, CatalyzedZynthiumAlkalide),
+        (Catalyst, GhodiumAcid, CatalyzedGhodiumAcid),
+        (Catalyst, GhodiumAlkalide, CatalyzedGhodiumAlkalide),
         (ZynthiumKeanite, UtriumLemergite, Ghodium),
-        (Utrium, Hydrogen, UtriumHydride),
-        (Utrium, Oxygen, UtriumOxide),
-        (Keanium, Hydrogen, KeaniumHydride),
-        (Keanium, Oxygen, KeaniumOxide),
-        (Lemergium, Hydrogen, LemergiumHydride),
-        (Lemergium, Oxygen, LemergiumOxide),
-        (Zynthium, Hydrogen, ZynthiumHydride),
-        (Zynthium, Oxygen, ZynthiumOxide),
-        (Ghodium, Hydrogen, GhodiumHydride),
-        (Ghodium, Oxygen, GhodiumOxide),
-        (UtriumHydride, Hydroxide, UtriumAcid),
-        (UtriumOxide, Hydroxide, UtriumAlkalide),
-        (KeaniumHydride, Hydroxide, KeaniumAcid),
-        (KeaniumOxide, Hydroxide, KeaniumAlkalide),
-        (LemergiumHydride, Hydroxide, LemergiumAcid),
-        (LemergiumOxide, Hydroxide, LemergiumAlkalide),
-        (ZynthiumHydride, Hydroxide, ZynthiumAcid),
-        (ZynthiumOxide, Hydroxide, ZynthiumAlkalide),
-        (GhodiumHydride, Hydroxide, GhodiumAcid),
-        (GhodiumOxide, Hydroxide, GhodiumAlkalide),
-        (UtriumAcid, Catalyst, CatalyzedUtriumAcid),
-        (UtriumAlkalide, Catalyst, CatalyzedUtriumAlkalide),
-        (KeaniumAcid, Catalyst, CatalyzedKeaniumAcid),
-        (KeaniumAlkalide, Catalyst, CatalyzedKeaniumAlkalide),
-        (LemergiumAcid, Catalyst, CatalyzedLemergiumAcid),
-        (LemergiumAlkalide, Catalyst, CatalyzedLemergiumAlkalide),
-        (ZynthiumAcid, Catalyst, CatalyzedZynthiumAcid),
-        (ZynthiumAlkalide, Catalyst, CatalyzedZynthiumAlkalide),
-        (GhodiumAcid, Catalyst, CatalyzedGhodiumAcid),
-        (GhodiumAlkalide, Catalyst, CatalyzedGhodiumAlkalide),
     ]
 };
 
@@ -269,8 +271,18 @@ pub fn total_reaction_time(mineral: ResourceType) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoostAction, boost_multiplier, reaction_product, total_reaction_time};
-    use crate::constants::{BodyPartType, ResourceType};
+    use super::{
+        BoostAction, boost_multiplier, reaction_product, reverse_reaction_reagents,
+        total_reaction_time,
+    };
+    use crate::{
+        constants::{
+            BodyPartType, ResourceType, StructureType, controller_structures, gcl_level, needed_gcl,
+        },
+        coords::Pos,
+        entities::{BodyPart, Creep},
+        ids::{ObjId, UserId},
+    };
 
     #[test]
     fn reactions_are_commutative_and_sum_total_time() {
@@ -284,6 +296,14 @@ mod tests {
         );
         // XUH2O = 60 + UH2O(5 + UH(10) + OH(20)) = 95
         assert_eq!(total_reaction_time(ResourceType::CatalyzedUtriumAcid), 95);
+        assert_eq!(
+            reverse_reaction_reagents(ResourceType::UtriumHydride, None, None),
+            Some((ResourceType::Hydrogen, ResourceType::Utrium))
+        );
+        assert_eq!(
+            reverse_reaction_reagents(ResourceType::CatalyzedUtriumAcid, None, None),
+            Some((ResourceType::Catalyst, ResourceType::UtriumAcid))
+        );
         assert!(
             (boost_multiplier(
                 BodyPartType::Attack,
@@ -293,5 +313,51 @@ mod tests {
                 .abs()
                 < f64::EPSILON
         );
+    }
+
+    #[test]
+    fn gcl_controller_limits_and_boost_effectiveness_match_official() {
+        for lvl in 1..=25 {
+            let need = needed_gcl(lvl);
+            assert_eq!(gcl_level(need), lvl);
+            if lvl >= 2 {
+                assert_eq!(gcl_level(need - 1), lvl - 1);
+            }
+        }
+        assert_eq!(controller_structures(StructureType::ConstructedWall, 1), 0);
+        assert_eq!(controller_structures(StructureType::Rampart, 1), 0);
+        assert_eq!(controller_structures(StructureType::Rampart, 2), 2500);
+        assert_eq!(controller_structures(StructureType::Road, 0), 2500);
+
+        let mut creep = Creep::new(
+            ObjId::from_u64(1),
+            "r",
+            UserId(1),
+            Pos::new(10, 10).unwrap(),
+            &[BodyPartType::Work; 21],
+        );
+        for p in &mut creep.body {
+            p.boost = Some(ResourceType::LemergiumAcid);
+        }
+        assert_eq!(
+            creep.part_effectiveness(BodyPartType::Work, BoostAction::Repair, 100, true),
+            3780
+        );
+
+        let mut hauler = Creep::new(
+            ObjId::from_u64(2),
+            "h",
+            UserId(1),
+            Pos::new(10, 10).unwrap(),
+            &[BodyPartType::Move],
+        );
+        hauler.body.push(BodyPart {
+            kind: BodyPartType::Carry,
+            hits: 100,
+            boost: Some(ResourceType::CatalyzedKeaniumAcid),
+        });
+        hauler.store = crate::Store::with_general_capacity(200);
+        hauler.store.add(ResourceType::Energy, 200);
+        assert_eq!(hauler.movement_weight(), 1);
     }
 }

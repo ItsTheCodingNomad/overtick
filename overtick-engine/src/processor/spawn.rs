@@ -39,7 +39,7 @@ pub(crate) fn sync_spawn_and_extension_active(room: &mut RoomState) {
     );
 }
 
-fn sync_structure_kind_off(room: &mut RoomState, ctrl_pos: Pos, stype: StructureType, cap: u8) {
+fn sync_structure_kind_off(room: &mut RoomState, ctrl_pos: Pos, stype: StructureType, cap: u16) {
     let mut indices: Vec<usize> = room
         .structures
         .iter()
@@ -496,26 +496,24 @@ fn is_spawn_tile_blocked(
     pos: Pos,
     allow_road_on_wall: bool,
 ) -> bool {
-    if planner.is_tile_busy(pos) {
+    if planner.is_tile_busy(pos) || has_spawn_obstacle_entity(room, pos) {
         return true;
     }
-    if room.creeps.iter().any(|c| c.pos == pos) {
+    if room.structures.iter().any(|s| s.pos == pos && s.structure_type().is_obstacle()) {
         return true;
     }
-    if room.structures.iter().any(|s| {
-        s.pos == pos
-            && !s.structure_type().is_always_walkable()
-            && s.structure_type() != StructureType::Rampart
-    }) {
+    if room.sites.iter().any(|s| s.pos == pos && s.structure_type.is_obstacle()) {
         return true;
     }
-    if room.sites.iter().any(|s| s.pos == pos && !s.structure_type.is_always_walkable()) {
-        return true;
-    }
-    if room.terrain.get(pos) == TileTerrain::Wall {
-        return !allow_road_on_wall || !room.has_road_at(pos);
-    }
-    false
+    room.terrain.get(pos) == TileTerrain::Wall && (!allow_road_on_wall || !room.has_road_at(pos))
+}
+
+fn has_spawn_obstacle_entity(room: &RoomState, pos: Pos) -> bool {
+    room.creeps.iter().any(|c| c.pos == pos)
+        || room.power_creeps.iter().any(|pc| pc.pos == pos)
+        || room.sources.iter().any(|s| s.pos == pos)
+        || room.minerals.iter().any(|m| m.pos == pos)
+        || room.deposits.iter().any(|d| d.pos == pos)
 }
 
 fn place_born_creep(

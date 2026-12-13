@@ -135,9 +135,13 @@ impl RoomState {
         if !structure_type.is_obstacle() {
             return false;
         }
-        let has_obstacle_struct =
-            self.structures.iter().any(|s| s.pos == pos && s.structure_type().is_obstacle());
-        if has_obstacle_struct {
+        let has_obstacle_obj =
+            self.structures.iter().any(|s| s.pos == pos && s.structure_type().is_obstacle())
+                || self.sources.iter().any(|s| s.pos == pos)
+                || self.minerals.iter().any(|m| m.pos == pos)
+                || self.deposits.iter().any(|d| d.pos == pos)
+                || self.power_creeps.iter().any(|pc| pc.pos == pos);
+        if has_obstacle_obj {
             return true;
         }
         let my_safe_mode = self.safe_mode_owner(time) == Some(builder);
@@ -183,39 +187,71 @@ impl RoomState {
         self.structures.iter().any(|s| s.pos == pos && s.structure_type() == StructureType::Road)
     }
 
-    /// Official `utils.checkStructureAgainstController`: checks RCL cap and
-    /// distance-to-controller ordering for owned structures.
+    /// Official `utils.checkStructureAgainstController` (+ `StructureTerminalNode.isActive`).
     #[must_use]
     pub fn is_structure_active(&self, structure: &Structure) -> bool {
+        if let StructureData::TerminalNode { active, .. } = structure.data {
+            return active;
+        }
         let Some(owner) = structure.owner else {
             return true;
         };
-        let Some(ctrl) = self.controller() else {
-            return false;
-        };
-        let StructureData::Controller { level, .. } = ctrl.data else {
-            return false;
-        };
-        if level < 1 || ctrl.owner != Some(owner) {
-            return false;
-        }
         let stype = structure.structure_type();
+        if matches!(
+            stype,
+            StructureType::Controller | StructureType::InvaderCore | StructureType::KeeperLair
+        ) {
+            return true;
+        }
+        let Some((ctrl_pos, level)) = self.owned_controller_level(owner) else {
+            return false;
+        };
         let allowed = controller_structures(stype, level);
         if allowed == 0 {
             return false;
         }
-        let dist = structure.pos.range_to(ctrl.pos);
-        let closer = self
-            .structures
-            .iter()
-            .filter(|s| {
-                s.id != structure.id
-                    && s.structure_type() == stype
-                    && s.owner == Some(owner)
-                    && s.pos.range_to(ctrl.pos) < dist
-            })
-            .count();
-        closer < usize::from(allowed)
+        if controller_structures(stype, 8) == 1 {
+            return true;
+        }
+        self.within_controller_cap(structure, owner, ctrl_pos, usize::from(allowed))
+    }
+
+    fn owned_controller_level(&self, owner: UserId) -> Option<(Pos, u8)> {
+        let ctrl = self.controller()?;
+        match ctrl.data {
+            StructureData::Controller { level, .. } if level >= 1 && ctrl.owner == Some(owner) => {
+                Some((ctrl.pos, level))
+            }
+            _ => None,
+        }
+    }
+
+    fn within_controller_cap(
+        &self,
+        structure: &Structure,
+        owner: UserId,
+        ctrl_pos: Pos,
+        allowed: usize,
+    ) -> bool {
+        let stype = structure.structure_type();
+        let dist = structure.pos.range_to(ctrl_pos);
+        let mut earlier = 0usize;
+        let mut found_self = false;
+        for s in
+            self.structures.iter().filter(|s| s.structure_type() == stype && s.owner == Some(owner))
+        {
+            let cdist = s.pos.range_to(ctrl_pos);
+            if cdist < dist {
+                earlier += 1;
+            } else if cdist == dist && !found_self {
+                if s.id == structure.id {
+                    found_self = true;
+                } else {
+                    earlier += 1;
+                }
+            }
+        }
+        earlier < allowed
     }
 }
 

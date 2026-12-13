@@ -74,12 +74,10 @@ fn controller_allows_site(room: &RoomState, user: UserId, stype: StructureType) 
         if cap == 0 {
             return false;
         }
-        if cap != u8::MAX {
-            let existing = room.structures.iter().filter(|s| s.structure_type() == stype).count()
-                + room.sites.iter().filter(|s| s.structure_type == stype).count();
-            if existing >= usize::from(cap) {
-                return false;
-            }
+        let existing = room.structures.iter().filter(|s| s.structure_type() == stype).count()
+            + room.sites.iter().filter(|s| s.structure_type == stype).count();
+        if existing >= usize::from(cap) {
+            return false;
         }
     }
     true

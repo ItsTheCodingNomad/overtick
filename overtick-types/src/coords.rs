@@ -153,14 +153,18 @@ impl Pos {
     pub const fn direction_to(self, other: Self) -> Option<Direction> {
         let dx = (other.x() as i16) - (self.x() as i16);
         let dy = (other.y() as i16) - (self.y() as i16);
+        let adx = dx.unsigned_abs();
+        let ady = dy.unsigned_abs();
+        if adx > ady * 2 {
+            return Some(if dx > 0 { Direction::Right } else { Direction::Left });
+        }
+        if ady > adx * 2 {
+            return Some(if dy > 0 { Direction::Bottom } else { Direction::Top });
+        }
         match (dx.signum(), dy.signum()) {
-            (0, -1) => Some(Direction::Top),
-            (1, -1) => Some(Direction::TopRight),
-            (1, 0) => Some(Direction::Right),
             (1, 1) => Some(Direction::BottomRight),
-            (0, 1) => Some(Direction::Bottom),
+            (1, -1) => Some(Direction::TopRight),
             (-1, 1) => Some(Direction::BottomLeft),
-            (-1, 0) => Some(Direction::Left),
             (-1, -1) => Some(Direction::TopLeft),
             _ => None,
         }
@@ -234,18 +238,22 @@ impl FromStr for RoomName {
         let x_str = std::str::from_utf8(&rest[..y_pos]).map_err(|_| RoomNameParseError)?;
         let hy = rest[y_pos];
         let y_str = std::str::from_utf8(&rest[y_pos + 1..]).map_err(|_| RoomNameParseError)?;
-        let ax: i16 = x_str.parse().map_err(|_| RoomNameParseError)?;
-        let ay: i16 = y_str.parse().map_err(|_| RoomNameParseError)?;
-        if ax < 0 || ay < 0 {
+        if x_str.is_empty()
+            || y_str.is_empty()
+            || !x_str.bytes().all(|b| b.is_ascii_digit())
+            || !y_str.bytes().all(|b| b.is_ascii_digit())
+        {
             return Err(RoomNameParseError);
         }
+        let ax: i16 = x_str.parse().map_err(|_| RoomNameParseError)?;
+        let ay: i16 = y_str.parse().map_err(|_| RoomNameParseError)?;
         let wx = match hx {
-            b'W' => -(ax + 1),
+            b'W' => ax.checked_add(1).and_then(i16::checked_neg).ok_or(RoomNameParseError)?,
             b'E' => ax,
             _ => return Err(RoomNameParseError),
         };
         let wy = match hy {
-            b'N' => -(ay + 1),
+            b'N' => ay.checked_add(1).and_then(i16::checked_neg).ok_or(RoomNameParseError)?,
             b'S' => ay,
             _ => return Err(RoomNameParseError),
         };
@@ -327,17 +335,40 @@ impl Terrain {
     }
 
     #[must_use]
-    pub const fn get(&self, pos: Pos) -> TileTerrain {
+    pub const fn raw_bits(&self, pos: Pos) -> u8 {
         let idx = pos.index();
         let shift = (idx & 3) * 2;
-        TileTerrain::from_bits((self.0[idx >> 2] >> shift) & 0b11)
+        (self.0[idx >> 2] >> shift) & 0b11
     }
 
-    pub const fn set(&mut self, pos: Pos, tile: TileTerrain) {
+    pub const fn set_raw_bits(&mut self, pos: Pos, bits: u8) {
         let idx = pos.index();
         let shift = (idx & 3) * 2;
         let byte = &mut self.0[idx >> 2];
-        *byte = (*byte & !(0b11 << shift)) | ((tile as u8) << shift);
+        *byte = (*byte & !(0b11 << shift)) | ((bits & 0b11) << shift);
+    }
+
+    #[must_use]
+    pub const fn get(&self, pos: Pos) -> TileTerrain {
+        TileTerrain::from_bits(self.raw_bits(pos))
+    }
+
+    pub const fn set(&mut self, pos: Pos, tile: TileTerrain) {
+        self.set_raw_bits(pos, tile as u8);
+    }
+
+    /// Official cumulative road cost/hits/decay multiplier (`WALL | SWAMP` = `5 * 150 = 750`).
+    #[must_use]
+    pub const fn road_multiplier(&self, pos: Pos) -> u32 {
+        let bits = self.raw_bits(pos);
+        let mut mult = 1u32;
+        if bits & 0b10 != 0 {
+            mult *= crate::constants::CONSTRUCTION_COST_ROAD_SWAMP_RATIO;
+        }
+        if bits & 0b01 != 0 {
+            mult *= crate::constants::CONSTRUCTION_COST_ROAD_WALL_RATIO;
+        }
+        mult
     }
 
     pub fn from_screeps_str(s: &str) -> Result<Self, TerrainParseError> {
@@ -347,14 +378,11 @@ impl Terrain {
         }
         let mut terrain = Self::plain();
         for (i, &b) in bytes.iter().enumerate() {
-            let tile = match b {
-                b'0' => TileTerrain::Plain,
-                b'1' | b'3' => TileTerrain::Wall,
-                b'2' => TileTerrain::Swamp,
-                _ => return Err(TerrainParseError),
-            };
+            if !(b'0'..=b'3').contains(&b) {
+                return Err(TerrainParseError);
+            }
             if let Some(pos) = Pos::from_index(i as u16) {
-                terrain.set(pos, tile);
+                terrain.set_raw_bits(pos, b - b'0');
             }
         }
         Ok(terrain)
@@ -364,12 +392,8 @@ impl Terrain {
     pub fn to_screeps_str(&self) -> String {
         let mut out = String::with_capacity(TILE_COUNT);
         for i in 0..TILE_COUNT {
-            let ch = match Pos::from_index(i as u16).map_or(TileTerrain::Plain, |p| self.get(p)) {
-                TileTerrain::Plain => '0',
-                TileTerrain::Wall => '1',
-                TileTerrain::Swamp => '2',
-            };
-            out.push(ch);
+            let bits = Pos::from_index(i as u16).map_or(0, |p| self.raw_bits(p));
+            out.push(char::from(b'0' + bits));
         }
         out
     }
@@ -456,7 +480,29 @@ mod tests {
         assert_eq!(terrain.get(Pos::new(0, 0).unwrap()), TileTerrain::Wall);
         assert_eq!(terrain.get(Pos::new(1, 0).unwrap()), TileTerrain::Swamp);
         assert_eq!(terrain.get(Pos::new(2, 0).unwrap()), TileTerrain::Wall);
+        assert_eq!(terrain.raw_bits(Pos::new(2, 0).unwrap()), 3);
+        assert_eq!(terrain.road_multiplier(Pos::new(0, 0).unwrap()), 150);
+        assert_eq!(terrain.road_multiplier(Pos::new(1, 0).unwrap()), 5);
+        assert_eq!(terrain.road_multiplier(Pos::new(2, 0).unwrap()), 750);
         assert_eq!(terrain.get(Pos::new(49, 49).unwrap()), TileTerrain::Swamp);
-        assert_eq!(terrain.to_screeps_str().len(), 2500);
+        assert_eq!(terrain.to_screeps_str().as_bytes()[2], b'3');
+    }
+
+    #[test]
+    fn direction_to_uses_official_8_sector_rule() {
+        let o = Pos::new(10, 10).unwrap();
+        assert_eq!(o.direction_to(Pos::new(13, 11).unwrap()), Some(Direction::Right));
+        assert_eq!(o.direction_to(Pos::new(12, 11).unwrap()), Some(Direction::BottomRight));
+        assert_eq!(o.direction_to(Pos::new(11, 13).unwrap()), Some(Direction::Bottom));
+        assert_eq!(o.direction_to(Pos::new(7, 9).unwrap()), Some(Direction::Left));
+        assert_eq!(o.direction_to(Pos::new(9, 7).unwrap()), Some(Direction::Top));
+        assert_eq!(o.direction_to(o), None);
+    }
+
+    #[test]
+    fn room_name_rejects_plus_and_overflow() {
+        assert!("E+5N+5".parse::<RoomName>().is_err());
+        assert!("W32767N0".parse::<RoomName>().is_err());
+        assert!("E0N32767".parse::<RoomName>().is_err());
     }
 }

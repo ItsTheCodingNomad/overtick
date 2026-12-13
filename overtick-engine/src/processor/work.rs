@@ -3,8 +3,7 @@ use overtick_types::{
     RoomEvent, Store, Structure, StructureData, StructureType, TileTerrain, UserId,
     boosts::boost_multiplier,
     constants::{
-        BUILD_POWER, CONSTRUCTION_COST_ROAD_SWAMP_RATIO, CONSTRUCTION_COST_ROAD_WALL_RATIO,
-        CONTAINER_CAPACITY, CONTAINER_DECAY_TIME, CONTAINER_HITS, DISMANTLE_POWER,
+        BUILD_POWER, CONTAINER_CAPACITY, CONTAINER_DECAY_TIME, CONTAINER_HITS, DISMANTLE_POWER,
         EXTENSION_ENERGY_CAPACITY, EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
         LAB_ENERGY_CAPACITY, LAB_HITS, LINK_CAPACITY, LINK_HITS, NUKER_COOLDOWN,
         NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS,
@@ -294,11 +293,7 @@ fn initial_advanced_structure_spec(
 }
 
 pub(crate) fn road_terrain_multiplier(room: &RoomState, pos: Pos) -> u32 {
-    match room.terrain.get(pos) {
-        TileTerrain::Swamp => CONSTRUCTION_COST_ROAD_SWAMP_RATIO,
-        TileTerrain::Wall => CONSTRUCTION_COST_ROAD_WALL_RATIO,
-        TileTerrain::Plain => 1,
-    }
+    room.terrain.road_multiplier(pos)
 }
 
 pub(crate) fn exec_repair(room: &mut RoomState, creep_id: ObjId, target_id: ObjId) {
