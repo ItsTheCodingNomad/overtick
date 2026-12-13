@@ -17,7 +17,7 @@ use overtick_types::{
         TERMINAL_NODE_HITS, TERMINAL_NODE_REPAIR_PER_TICK,
     },
 };
-use serde_json::{Value, json};
+use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 
 const U1: UserId = UserId(10);
 const U2: UserId = UserId(20);
@@ -54,15 +54,15 @@ fn terrain_with_wall_ridge() -> Terrain {
 }
 
 fn store_to_json(store: &Store) -> Value {
-    let mut map = serde_json::Map::new();
+    let mut map = Map::new();
     for (res, amt) in store.iter() {
-        let key = serde_json::to_value(res).unwrap().as_str().unwrap().to_owned();
+        let key = simd_json::serde::to_owned_value(res).unwrap().as_str().unwrap().to_owned();
         map.insert(key, json!(amt));
     }
     if !map.contains_key("energy") {
         map.insert("energy".to_owned(), json!(0));
     }
-    Value::Object(map)
+    Value::from(map)
 }
 
 fn room_objects_to_oracle(rname: RoomName, room: &RoomState, out: &mut Vec<Value>) {
@@ -78,19 +78,19 @@ fn room_objects_to_oracle(rname: RoomName, room: &RoomState, out: &mut Vec<Value
             "hitsMax": st.hits_max,
         });
         if let Some(owner) = st.owner {
-            obj["user"] = json!(uid_str(owner));
+            obj.insert("user", uid_str(owner)).unwrap();
         }
         match st.data {
             StructureData::Terminal { cooldown_time } => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacity"] = json!(TERMINAL_CAPACITY);
-                obj["cooldownTime"] = json!(cooldown_time);
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacity", TERMINAL_CAPACITY).unwrap();
+                obj.insert("cooldownTime", cooldown_time).unwrap();
             }
             StructureData::TerminalNode { active } => {
-                obj["active"] = json!(active);
+                obj.insert("active", active).unwrap();
             }
             StructureData::Controller { level, .. } => {
-                obj["level"] = json!(level);
+                obj.insert("level", level).unwrap();
             }
             _ => {}
         }
@@ -163,13 +163,13 @@ fn room_objects_to_oracle(rname: RoomName, room: &RoomState, out: &mut Vec<Value
 }
 
 fn world_to_oracle(world: &World) -> Value {
-    let mut rooms = serde_json::Map::new();
+    let mut rooms = Map::new();
     let mut objects = Vec::new();
     for (&rname, room) in &world.rooms {
         rooms.insert(rname.to_string(), json!(terrain_to_str(&room.terrain)));
         room_objects_to_oracle(rname, room, &mut objects);
     }
-    let mut users = serde_json::Map::new();
+    let mut users = Map::new();
     for (&uid, u) in &world.users {
         users.insert(
             uid_str(uid),
@@ -190,8 +190,8 @@ fn world_to_oracle(world: &World) -> Value {
                 "created": o.created,
                 "createdTimestamp": 1_900_000_000_000_i64,
                 "active": o.active,
-                "type": serde_json::to_value(o.order_type).unwrap(),
-                "resourceType": serde_json::to_value(o.resource_type).unwrap(),
+                "type": simd_json::serde::to_owned_value(o.order_type).unwrap(),
+                "resourceType": simd_json::serde::to_owned_value(o.resource_type).unwrap(),
                 "roomName": o.room_name.to_string(),
                 "price": o.price_milli,
                 "totalAmount": o.total_amount,
@@ -199,7 +199,7 @@ fn world_to_oracle(world: &World) -> Value {
                 "amount": o.amount,
             });
             if let Some(u) = o.user {
-                v["user"] = json!(uid_str(u));
+                v.insert("user", uid_str(u)).unwrap();
             }
             v
         })
@@ -236,7 +236,7 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
             "actor": actor.to_string(),
             "method": "send",
             "payload": {
-                "resourceType": serde_json::to_value(resource).unwrap(),
+                "resourceType": simd_json::serde::to_owned_value(resource).unwrap(),
                 "amount": amount,
                 "targetRoomName": target_room.to_string(),
             },
@@ -261,8 +261,8 @@ fn global_intent_to_oracle(user: UserId, intent: &GlobalIntent) -> Value {
 }
 
 fn run_oracle(mut payload: Value, ticks: Vec<Value>, pos_checks: Vec<Value>) -> Value {
-    payload["ticks"] = Value::Array(ticks);
-    payload["posChecks"] = Value::Array(pos_checks);
+    payload.insert("ticks", Value::from(ticks)).unwrap();
+    payload.insert("posChecks", Value::from(pos_checks)).unwrap();
 
     let mut child = Command::new("node")
         .arg(oracle_script())
@@ -276,16 +276,16 @@ fn run_oracle(mut payload: Value, ticks: Vec<Value>, pos_checks: Vec<Value>) -> 
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(serde_json::to_string(&payload).unwrap().as_bytes())
+        .write_all(simd_json::to_string(&payload).unwrap().as_bytes())
         .unwrap();
 
-    let output = child.wait_with_output().unwrap();
+    let mut output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "terminal_node oracle failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    simd_json::to_owned_value(&mut output.stdout).unwrap()
 }
 
 fn make_terminal(id: u64, owner: UserId, pos: Pos, resources: &[(ResourceType, u32)]) -> Structure {
@@ -493,11 +493,11 @@ fn diff_terminal_network_connectivity_send_deal_and_bridge_destruction() {
     let oracle_payload = world_to_oracle(&world);
     let make_tick_json = |room_map: &BTreeMap<RoomName, Vec<(UserId, Intent)>>,
                           globals: &[(UserId, GlobalIntent)]| {
-        let mut rj = serde_json::Map::new();
+        let mut rj = Map::new();
         for (&rname, list) in room_map {
             rj.insert(
                 rname.to_string(),
-                Value::Array(list.iter().map(|(u, i)| intent_to_oracle(*u, i)).collect()),
+                Value::from(list.iter().map(|(u, i)| intent_to_oracle(*u, i)).collect::<Vec<_>>()),
             );
         }
         json!({
@@ -550,12 +550,13 @@ fn diff_terminal_network_connectivity_send_deal_and_bridge_destruction() {
                 .codes
                 .get(&rname)
                 .map_or_default(|v| v.iter().map(|c| i64::from(c.as_i8())).collect());
-            let oracle_codes: Vec<i64> = oracle["ticks"][idx]["roomCodes"][rname.to_string()]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_i64().unwrap())
-                .collect();
+            let oracle_codes: Vec<i64> = oracle["ticks"][idx]["roomCodes"]
+                [rname.to_string().as_str()]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
             assert_eq!(rust_codes, oracle_codes, "tick {idx} room {rname} error codes diverged");
         }
         let rust_gcodes: Vec<i64> =

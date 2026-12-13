@@ -20,13 +20,52 @@ use overtick_types::{
         SPAWN_HITS,
     },
 };
-use serde_json::Value;
+use simd_json::OwnedValue as Value;
+use thiserror::Error;
 
 use crate::{
     diff::{RoomDiffTracker, serialize_room_map2, serialize_room_objects},
     hub::{ClientTx, SubscriptionHub},
     persistence::{StorageError, WorldStore},
 };
+
+#[derive(Debug, Error)]
+pub enum ServerError {
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("wasm runtime error: {0}")]
+    Wasm(#[from] overtick_runtime_wasm::WasmError),
+    #[error("v8 runtime error: {0}")]
+    V8(#[from] overtick_runtime_v8::V8Error),
+    #[error("server I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("failed to bind {addr}: {source}")]
+    Bind {
+        addr: std::net::SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("JS modules bundle must contain a `main` module")]
+    MissingMainModule,
+    #[error("username must be 1..=32 characters")]
+    InvalidUsername,
+    #[error("memory exceeds 2 MB limit")]
+    MemoryTooLarge,
+    #[error("spawn name must be 1..=32 characters")]
+    InvalidSpawnName,
+    #[error("spawn position must be inside 1..=48")]
+    InvalidSpawnPosition,
+    #[error("user already has a spawn")]
+    SpawnAlreadyExists,
+    #[error("room not found")]
+    RoomNotFound,
+    #[error("cannot place spawn on wall")]
+    SpawnOnWall,
+    #[error("room has no claimable controller")]
+    NoClaimableController,
+    #[error("world lock poisoned")]
+    LockPoisoned,
+}
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -120,8 +159,8 @@ impl ServerState {
         initial_world: World,
         store: Option<WorldStore>,
         config: ServerConfig,
-    ) -> Result<Self, String> {
-        let wasm_engine = WasmEngine::new().map_err(|e| e.to_string())?;
+    ) -> Result<Self, ServerError> {
+        let wasm_engine = WasmEngine::new()?;
         let mut world = initial_world;
         let mut tokens = BTreeMap::new();
         let mut bots = BTreeMap::new();
@@ -130,14 +169,14 @@ impl ServerState {
 
         let mut loaded_from_db = false;
         if let Some(ref db) = store {
-            if let Some(saved) = db.load_world().map_err(|e| e.to_string())? {
+            if let Some(saved) = db.load_world()? {
                 world = saved;
                 loaded_from_db = true;
             }
-            for (tok, uid) in db.load_tokens().map_err(|e| e.to_string())? {
+            for (tok, uid) in db.load_tokens()? {
                 tokens.insert(tok, uid);
             }
-            for (uid, mem) in db.list_user_memories().map_err(|e| e.to_string())? {
+            for (uid, mem) in db.list_user_memories()? {
                 user_memories.insert(uid, mem);
             }
             reload_persisted_bots(db, &wasm_engine, &config, &mut bots, &mut user_js_modules)?;
@@ -205,16 +244,16 @@ impl ServerState {
         }
     }
 
-    pub fn upload_user_wasm(&self, user: UserId, wasm_bytes: &[u8]) -> Result<(), String> {
-        let module = self.inner.wasm_engine.compile(wasm_bytes).map_err(|e| e.to_string())?;
-        let inst = module.instantiate(self.inner.config.sandbox).map_err(|e| e.to_string())?;
+    pub fn upload_user_wasm(&self, user: UserId, wasm_bytes: &[u8]) -> Result<(), ServerError> {
+        let module = self.inner.wasm_engine.compile(wasm_bytes)?;
+        let inst = module.instantiate(self.inner.config.sandbox)?;
         if let Ok(mut bots) = self.inner.bots.lock() {
             bots.insert(user, SeatedBot::Wasm(Box::new(inst)));
         }
         if let Some(ref db_lock) = self.inner.store
             && let Ok(db) = db_lock.lock()
         {
-            db.save_user_wasm(user, wasm_bytes).map_err(|e| e.to_string())?;
+            db.save_user_wasm(user, wasm_bytes)?;
         }
         Ok(())
     }
@@ -223,12 +262,11 @@ impl ServerState {
         &self,
         user: UserId,
         modules: &BTreeMap<String, String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ServerError> {
         if !modules.contains_key("main") {
-            return Err("JS modules bundle must contain a `main` module".to_owned());
+            return Err(ServerError::MissingMainModule);
         }
-        let inst = V8BotWorker::spawn(modules.clone(), self.inner.config.v8_sandbox)
-            .map_err(|e| e.to_string())?;
+        let inst = V8BotWorker::spawn(modules.clone(), self.inner.config.v8_sandbox)?;
         if let Ok(mut bots) = self.inner.bots.lock() {
             bots.insert(user, SeatedBot::V8(inst));
         }
@@ -238,20 +276,19 @@ impl ServerState {
         if let Some(ref db_lock) = self.inner.store
             && let Ok(db) = db_lock.lock()
         {
-            db.save_user_js(user, modules).map_err(|e| e.to_string())?;
+            db.save_user_js(user, modules)?;
         }
         Ok(())
     }
 
     /// Registers a new user (or signs in an existing username) and returns `(UserId, token)`.
-    pub fn register_or_signin(&self, username: &str) -> Result<(UserId, String), String> {
+    pub fn register_or_signin(&self, username: &str) -> Result<(UserId, String), ServerError> {
         let trimmed = username.trim();
         if trimmed.is_empty() || trimmed.len() > 32 {
-            return Err("username must be 1..=32 characters".to_owned());
+            return Err(ServerError::InvalidUsername);
         }
         let user_id = {
-            let mut world =
-                self.inner.world.write().map_err(|_| "world lock poisoned".to_owned())?;
+            let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
             if let Some(existing) = world.users.values().find(|u| u.username == trimmed) {
                 existing.id
             } else {
@@ -268,7 +305,7 @@ impl ServerState {
         if let Some(ref db_lock) = self.inner.store
             && let Ok(db) = db_lock.lock()
         {
-            db.save_token(&token, user_id).map_err(|e| e.to_string())?;
+            db.save_token(&token, user_id)?;
         }
         Ok((user_id, token))
     }
@@ -314,9 +351,9 @@ impl ServerState {
         self.inner.user_memories.read().ok().and_then(|m| m.get(&user).cloned()).unwrap_or_default()
     }
 
-    pub fn set_raw_memory(&self, user: UserId, bytes: Vec<u8>) -> Result<(), String> {
+    pub fn set_raw_memory(&self, user: UserId, bytes: Vec<u8>) -> Result<(), ServerError> {
         if bytes.len() > RAW_MEMORY_MAX_BYTES {
-            return Err("memory exceeds 2 MB limit".to_owned());
+            return Err(ServerError::MemoryTooLarge);
         }
         let mut updates = BTreeMap::new();
         updates.insert(user, bytes);
@@ -330,34 +367,34 @@ impl ServerState {
         room_name: RoomName,
         pos: Pos,
         spawn_name: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), ServerError> {
         let trimmed = spawn_name.trim();
         if trimmed.is_empty() || trimmed.len() > 32 {
-            return Err("spawn name must be 1..=32 characters".to_owned());
+            return Err(ServerError::InvalidSpawnName);
         }
         if pos.x() == 0 || pos.y() == 0 || pos.x() >= 49 || pos.y() >= 49 {
-            return Err("spawn position must be inside 1..=48".to_owned());
+            return Err(ServerError::InvalidSpawnPosition);
         }
-        let mut world = self.inner.world.write().map_err(|_| "world lock poisoned".to_owned())?;
+        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
         let has_owned = world.rooms.values().any(|r| {
             r.structures
                 .iter()
                 .any(|s| s.owner == Some(user) && s.structure_type() == StructureType::Spawn)
         });
         if has_owned {
-            return Err("user already has a spawn".to_owned());
+            return Err(ServerError::SpawnAlreadyExists);
         }
         let time = world.time;
         let spawn_id = world.alloc_global_id(time);
-        let room = world.rooms.get_mut(&room_name).ok_or_else(|| "room not found".to_owned())?;
+        let room = world.rooms.get_mut(&room_name).ok_or(ServerError::RoomNotFound)?;
         if room.terrain.get(pos) == TileTerrain::Wall {
-            return Err("cannot place spawn on wall".to_owned());
+            return Err(ServerError::SpawnOnWall);
         }
         let ctrl_idx = room
             .structures
             .iter()
             .position(|s| s.structure_type() == StructureType::Controller && s.owner.is_none())
-            .ok_or_else(|| "room has no claimable controller".to_owned())?;
+            .ok_or(ServerError::NoClaimableController)?;
         room.structures[ctrl_idx].owner = Some(user);
         room.structures[ctrl_idx].data = StructureData::Controller {
             level: 1,
@@ -425,8 +462,8 @@ impl ServerState {
             .unwrap_or_default()
     }
 
-    pub fn respawn_user(&self, user: UserId) -> Result<(), String> {
-        let mut world = self.inner.world.write().map_err(|_| "world lock poisoned".to_owned())?;
+    pub fn respawn_user(&self, user: UserId) -> Result<(), ServerError> {
+        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
         let mut touched = Vec::new();
         for (&rname, room) in &mut world.rooms {
             if clear_user_from_room(room, user) {
@@ -485,7 +522,7 @@ impl ServerState {
             return Ok(());
         };
         let world = self.world_clone();
-        let db = db_lock.lock().map_err(|_| StorageError::Db("store lock poisoned".to_owned()))?;
+        let db = db_lock.lock().map_err(|_| StorageError::LockPoisoned)?;
         let already_persisted = self.inner.persisted_once.load(Ordering::Relaxed);
         if already_persisted {
             let dirty = self
@@ -757,15 +794,15 @@ fn reload_persisted_bots(
     config: &ServerConfig,
     bots: &mut BTreeMap<UserId, SeatedBot>,
     js_modules: &mut BTreeMap<UserId, BTreeMap<String, String>>,
-) -> Result<(), String> {
-    for (uid, wasm) in db.list_user_wasms().map_err(|e| e.to_string())? {
+) -> Result<(), ServerError> {
+    for (uid, wasm) in db.list_user_wasms()? {
         if let Ok(module) = wasm_engine.compile(&wasm)
             && let Ok(inst) = module.instantiate(config.sandbox)
         {
             bots.insert(uid, SeatedBot::Wasm(Box::new(inst)));
         }
     }
-    for (uid, modules) in db.list_user_js().map_err(|e| e.to_string())? {
+    for (uid, modules) in db.list_user_js()? {
         js_modules.insert(uid, modules.clone());
         if let Ok(inst) = V8BotWorker::spawn(modules, config.v8_sandbox) {
             bots.insert(uid, SeatedBot::V8(inst));

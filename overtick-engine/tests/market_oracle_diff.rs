@@ -13,7 +13,7 @@ use overtick_types::{
     RoomName, Store, Structure, StructureData, StructureType, Terrain, UserId,
     constants::{TERMINAL_CAPACITY, TERMINAL_HITS},
 };
-use serde_json::{Value, json};
+use simd_json::{OwnedValue as Value, StaticNode, json, owned::Object as Map, prelude::*};
 use smallvec::SmallVec;
 
 const U1: UserId = UserId(10);
@@ -28,20 +28,40 @@ fn oracle_market_script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/market_step.cjs")
 }
 
+fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let inner = entries
+                .into_iter()
+                .map(|(k, val)| format!("{}:{}", json!(k).encode(), canonical_json(val)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{inner}}}")
+        }
+        Value::Array(arr) => {
+            let inner = arr.iter().map(canonical_json).collect::<Vec<_>>().join(",");
+            format!("[{inner}]")
+        }
+        other => other.encode(),
+    }
+}
+
 fn store_to_json(store: &Store) -> Value {
-    let mut map = serde_json::Map::new();
+    let mut map = Map::new();
     for (res, amt) in store.iter() {
-        let key = serde_json::to_value(res).unwrap().as_str().unwrap().to_owned();
+        let key = simd_json::serde::to_owned_value(res).unwrap().as_str().unwrap().to_owned();
         map.insert(key, json!(amt));
     }
     if !map.contains_key("energy") {
         map.insert("energy".to_owned(), json!(0));
     }
-    Value::Object(map)
+    Value::from(map)
 }
 
 fn world_to_oracle(world: &World) -> (Value, Vec<Value>, Vec<Value>) {
-    let mut users = serde_json::Map::new();
+    let mut users = Map::new();
     for (&uid, u) in &world.users {
         users.insert(
             uid_str(uid),
@@ -75,19 +95,23 @@ fn world_to_oracle(world: &World) -> (Value, Vec<Value>, Vec<Value>) {
                 "cooldownTime": cooldown_time,
             });
             if let Some(owner) = st.owner {
-                obj["user"] = json!(uid_str(owner));
+                obj.insert("user", uid_str(owner)).unwrap();
             }
             if let Some(effects) = room.effects.get(&st.id) {
-                obj["effects"] = json!(
-                    effects
-                        .iter()
-                        .map(|e| json!({
-                            "power": e.id.0,
-                            "level": e.level,
-                            "endTime": e.end_time,
-                        }))
-                        .collect::<Vec<_>>()
-                );
+                obj.insert(
+                    "effects",
+                    json!(
+                        effects
+                            .iter()
+                            .map(|e| json!({
+                                "power": e.id.0,
+                                "level": e.level,
+                                "endTime": e.end_time,
+                            }))
+                            .collect::<Vec<_>>()
+                    ),
+                )
+                .unwrap();
             }
             objects.push(obj);
         }
@@ -100,8 +124,8 @@ fn world_to_oracle(world: &World) -> (Value, Vec<Value>, Vec<Value>) {
             "created": o.created,
             "createdTimestamp": 1_900_000_000_000_i64,
             "active": o.active,
-            "type": serde_json::to_value(o.order_type).unwrap(),
-            "resourceType": serde_json::to_value(o.resource_type).unwrap(),
+            "type": simd_json::serde::to_owned_value(o.order_type).unwrap(),
+            "resourceType": simd_json::serde::to_owned_value(o.resource_type).unwrap(),
             "roomName": o.room_name.to_string(),
             "price": o.price_milli,
             "totalAmount": o.total_amount,
@@ -109,12 +133,12 @@ fn world_to_oracle(world: &World) -> (Value, Vec<Value>, Vec<Value>) {
             "amount": o.amount,
         });
         if let Some(u) = o.user {
-            obj["user"] = json!(uid_str(u));
+            obj.insert("user", uid_str(u)).unwrap();
         }
         orders.push(obj);
     }
 
-    (Value::Object(users), objects, orders)
+    (Value::from(users), objects, orders)
 }
 
 fn global_intent_to_oracle(user: UserId, intent: &GlobalIntent) -> Value {
@@ -131,8 +155,8 @@ fn global_intent_to_oracle(user: UserId, intent: &GlobalIntent) -> Value {
         } => (
             "createOrder",
             json!({
-                "type": serde_json::to_value(order_type).unwrap(),
-                "resourceType": serde_json::to_value(resource_type).unwrap(),
+                "type": simd_json::serde::to_owned_value(order_type).unwrap(),
+                "resourceType": simd_json::serde::to_owned_value(resource_type).unwrap(),
                 "price": (*price_milli as f64) / 1000.0,
                 "totalAmount": total_amount,
                 "roomName": room_name.to_string(),
@@ -194,16 +218,16 @@ fn run_market_oracle(world: &World, tick_intents: &[Vec<(UserId, GlobalIntent)>]
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(serde_json::to_string(&payload).unwrap().as_bytes())
+        .write_all(simd_json::to_string(&payload).unwrap().as_bytes())
         .unwrap();
 
-    let output = child.wait_with_output().unwrap();
+    let mut output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "market oracle failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    simd_json::to_owned_value(&mut output.stdout).unwrap()
 }
 
 fn assert_market_parity(initial: &World, tick_intents: &[Vec<(UserId, GlobalIntent)>]) {
@@ -226,7 +250,7 @@ fn assert_market_parity(initial: &World, tick_intents: &[Vec<(UserId, GlobalInte
 
     // 1. Compare user credits (millicredits)
     for (&uid, u) in &world.users {
-        let oracle_money = oracle["users"][uid_str(uid)]["money"].as_u64().unwrap();
+        let oracle_money = oracle["users"][uid_str(uid).as_str()]["money"].as_u64().unwrap();
         assert_eq!(u.credits_milli, oracle_money, "user {} credits diverged", uid_str(uid));
     }
 
@@ -250,14 +274,15 @@ fn assert_market_parity(initial: &World, tick_intents: &[Vec<(UserId, GlobalInte
                 o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0),
                 "terminal cooldown in {rname} diverged"
             );
-            let mut rust_store = serde_json::Map::new();
+            let mut rust_store = Map::new();
             for (r, a) in st.store.iter() {
                 if a > 0 {
-                    let k = serde_json::to_value(r).unwrap().as_str().unwrap().to_owned();
+                    let k =
+                        simd_json::serde::to_owned_value(r).unwrap().as_str().unwrap().to_owned();
                     rust_store.insert(k, json!(a));
                 }
             }
-            let mut oracle_store = serde_json::Map::new();
+            let mut oracle_store = Map::new();
             if let Some(map) = o.get("store").and_then(Value::as_object) {
                 for (k, v) in map {
                     if v.as_u64().unwrap_or(0) > 0 {
@@ -276,8 +301,8 @@ fn assert_market_parity(initial: &World, tick_intents: &[Vec<(UserId, GlobalInte
         .map(|o| {
             json!({
                 "user": o.user.map(uid_str),
-                "type": serde_json::to_value(o.order_type).unwrap(),
-                "resourceType": serde_json::to_value(o.resource_type).unwrap(),
+                "type": simd_json::serde::to_owned_value(o.order_type).unwrap(),
+                "resourceType": simd_json::serde::to_owned_value(o.resource_type).unwrap(),
                 "roomName": o.room_name.to_string(),
                 "price": o.price_milli,
                 "totalAmount": o.total_amount,
@@ -294,21 +319,21 @@ fn assert_market_parity(initial: &World, tick_intents: &[Vec<(UserId, GlobalInte
         .iter()
         .map(|o| {
             json!({
-                "user": o.get("user").cloned().unwrap_or(Value::Null),
-                "type": o["type"],
-                "resourceType": o["resourceType"],
-                "roomName": o["roomName"],
-                "price": o["price"],
-                "totalAmount": o["totalAmount"],
-                "remainingAmount": o["remainingAmount"],
-                "amount": o["amount"],
-                "active": o["active"],
-                "created": o["created"],
+                "user": o.get("user").cloned().unwrap_or(Value::Static(StaticNode::Null)),
+                "type": o["type"].clone(),
+                "resourceType": o["resourceType"].clone(),
+                "roomName": o["roomName"].clone(),
+                "price": o["price"].clone(),
+                "totalAmount": o["totalAmount"].clone(),
+                "remainingAmount": o["remainingAmount"].clone(),
+                "amount": o["amount"].clone(),
+                "active": o["active"].clone(),
+                "created": o["created"].clone(),
             })
         })
         .collect();
-    rust_orders.sort_by_key(ToString::to_string);
-    oracle_orders.sort_by_key(ToString::to_string);
+    rust_orders.sort_by_key(canonical_json);
+    oracle_orders.sort_by_key(canonical_json);
     assert_eq!(rust_orders, oracle_orders, "market orders state diverged");
 }
 

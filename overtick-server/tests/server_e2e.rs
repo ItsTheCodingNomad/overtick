@@ -10,14 +10,15 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
+use compio::io::{AsyncReadExt, AsyncWriteExt};
+use futures_channel::mpsc;
 use overtick_engine::{RoomState, World};
 use overtick_server::{ServerConfig, ServerState, WorldStore, build_router};
 use overtick_types::{
     ObjId, Pos, ResourceType, RoomName, Source, Store, Structure, StructureData, Terrain, UserId,
     constants::{CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS},
 };
-use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use simd_json::{OwnedValue as Value, json, prelude::*};
 
 fn colony_wasm_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
@@ -99,10 +100,15 @@ fn make_server_world(user: UserId) -> (World, RoomName, RoomName) {
 }
 
 async fn http_call(app: axum::Router, req: Request<Body>) -> (StatusCode, Value) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+    let (shutdown_tx, shutdown_rx) = futures_channel::oneshot::channel::<()>();
+    let server = compio::runtime::spawn(async move {
+        let _ = cyper_axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
     });
 
     let (parts, body) = req.into_parts();
@@ -119,24 +125,27 @@ async fn http_call(app: axum::Router, req: Request<Body>) -> (StatusCode, Value)
     }
     raw_req.push_str("\r\n");
 
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    tokio::io::AsyncWriteExt::write_all(&mut stream, raw_req.as_bytes()).await.unwrap();
-    tokio::io::AsyncWriteExt::write_all(&mut stream, &body_bytes).await.unwrap();
+    let mut payload = raw_req.into_bytes();
+    payload.extend_from_slice(&body_bytes);
 
-    let mut resp = Vec::new();
-    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp).await.unwrap();
-    server.abort();
+    let mut stream = compio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(payload).await.0.unwrap();
+
+    let (res, resp) = stream.read_to_end(Vec::new()).await.into();
+    res.unwrap();
+    let _ = shutdown_tx.send(());
     let _ = server.await;
 
     let sep = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
     let head = std::str::from_utf8(&resp[..sep]).unwrap();
     let status_code: u16 =
         head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
-    let json_body: Value = serde_json::from_slice(&resp[sep + 4..]).unwrap();
+    let mut body_buf = resp[sep + 4..].to_vec();
+    let json_body: Value = simd_json::to_owned_value(&mut body_buf).unwrap();
     (StatusCode::from_u16(status_code).unwrap(), json_body)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
     let tmp_db: PathBuf =
         std::env::temp_dir().join(format!("overtick-server-test-{}.redb", std::process::id()));
@@ -174,7 +183,7 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
             .method("POST")
             .uri("/api/auth/signin")
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "username": "alice" }).to_string()))
+            .body(Body::from(json!({ "username": "alice" }).encode()))
             .unwrap(),
     )
     .await;
@@ -215,7 +224,7 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
 
     // 5. Subscribe to W0N0 only -> W0N0 tracked, E0N0 untouched!
     let client_id = state.alloc_client_id();
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::unbounded();
     let snap = state.subscribe_room(client_id, r1, tx).unwrap();
     assert!(snap["objects"].is_object());
     assert_eq!(state.tracked_diff_rooms(), 1);
@@ -252,7 +261,7 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
             .method("POST")
             .uri("/api/auth/signin")
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "username": "bob" }).to_string()))
+            .body(Body::from(json!({ "username": "bob" }).encode()))
             .unwrap(),
     )
     .await;
@@ -273,7 +282,7 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
                         "main": "module.exports.loop = function() { Memory.count = (Memory.count || 0) + 1; console.log('bob tick ' + Game.time + ' count=' + Memory.count); };"
                     }
                 })
-                .to_string(),
+                .encode(),
             ))
             .unwrap(),
     )
@@ -311,7 +320,7 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
                         "main": "module.exports.loop = function() { Memory.count = (Memory.count || 0) + 1; console.log('bob-v2 tick ' + Game.time + ' count=' + Memory.count); };"
                     }
                 })
-                .to_string(),
+                .encode(),
             ))
             .unwrap(),
     )
@@ -356,7 +365,7 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
     let _ = std::fs::remove_file(&tmp_db);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sector_place_spawn_map_stats_memory_and_global_intents() {
     let world = overtick_engine::generate_sector_world(overtick_engine::SectorConfig {
         seed: 7,
@@ -376,7 +385,7 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
             .method("POST")
             .uri("/api/auth/signin")
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "username": "newcomer" }).to_string()))
+            .body(Body::from(json!({ "username": "newcomer" }).encode()))
             .unwrap(),
     )
     .await;
@@ -418,7 +427,7 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
             .header("x-token", &token)
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({ "room": room_str, "name": "Home1", "x": 25, "y": 25 }).to_string(),
+                json!({ "room": room_str, "name": "Home1", "x": 25, "y": 25 }).encode(),
             ))
             .unwrap(),
     )
@@ -445,12 +454,12 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
             .method("POST")
             .uri("/api/game/map-stats")
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "rooms": [room_str] }).to_string()))
+            .body(Body::from(json!({ "rooms": [room_str] }).encode()))
             .unwrap(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(ms["rooms"][&room_str]["own"]["level"], 1);
+    assert_eq!(ms["rooms"][room_str.as_str()]["own"]["level"], 1);
 
     // 4. Write & read user memory via HTTP
     let (st, _) = http_call(
@@ -460,7 +469,7 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
             .uri("/api/user/memory")
             .header("x-token", &token)
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "value": { "phase": 1 } }).to_string()))
+            .body(Body::from(json!({ "value": { "phase": 1 } }).encode()))
             .unwrap(),
     )
     .await;
@@ -489,7 +498,7 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
             .uri("/api/user/code")
             .header("x-token", &token)
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "modules": { "main": js_src } }).to_string()))
+            .body(Body::from(json!({ "modules": { "main": js_src } }).encode()))
             .unwrap(),
     )
     .await;
@@ -520,7 +529,7 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
             .uri("/api/user/console")
             .header("x-token", &token)
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "expression": "'eval-ok:' + Game.time" }).to_string()))
+            .body(Body::from(json!({ "expression": "'eval-ok:' + Game.time" }).encode()))
             .unwrap(),
     )
     .await;
@@ -528,7 +537,7 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
 
     let rname: RoomName = room_str.parse().unwrap();
     let cid = state.alloc_client_id();
-    let (m_tx, mut m_rx) = mpsc::unbounded_channel();
+    let (m_tx, mut m_rx) = mpsc::unbounded();
     let map2_init = state.subscribe_map2(cid, rname, m_tx).unwrap();
     assert!(map2_init["c"].is_array());
 

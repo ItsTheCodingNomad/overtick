@@ -30,16 +30,9 @@ impl fmt::Display for ObjId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("expected 1..=24 hex digits for ObjId")]
 pub struct ObjIdParseError;
-
-impl fmt::Display for ObjIdParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("expected 1..=24 hex digits for ObjId")
-    }
-}
-
-impl std::error::Error for ObjIdParseError {}
 
 impl FromStr for ObjId {
     type Err = ObjIdParseError;

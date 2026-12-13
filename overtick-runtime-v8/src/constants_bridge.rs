@@ -2,7 +2,7 @@ use overtick_types::{
     BodyPartType, COMMODITIES, POWER_INFO, ResourceType, StructureType,
     constants::{CONTROLLER_DOWNGRADE, CONTROLLER_LEVELS, RAMPART_HITS_MAX, controller_structures},
 };
-use serde_json::{Map, Value, json};
+use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 
 const ALL_BODY_PARTS: [BodyPartType; 8] = [
     BodyPartType::Move,
@@ -59,10 +59,10 @@ pub(crate) fn screeps_constants_json() -> String {
         "POWER_INFO": build_power_info(),
         "COMMODITIES": build_commodities(),
     })
-    .to_string()
+    .encode()
 }
 
-fn build_structure_tables() -> (Map<String, Value>, Map<String, Value>, Vec<Value>) {
+fn build_structure_tables() -> (Map, Map, Vec<Value>) {
     let mut construction_cost = Map::new();
     let mut ctrl_structs = Map::new();
     let mut obstacles = Vec::new();
@@ -78,12 +78,12 @@ fn build_structure_tables() -> (Map<String, Value>, Map<String, Value>, Vec<Valu
         for rcl in 0..=8u8 {
             by_rcl.insert(rcl.to_string(), json!(controller_structures(s, rcl)));
         }
-        ctrl_structs.insert(name, Value::Object(by_rcl));
+        ctrl_structs.insert(name, Value::from(by_rcl));
     }
     (construction_cost, ctrl_structs, obstacles)
 }
 
-fn build_power_info() -> Map<String, Value> {
+fn build_power_info() -> Map {
     let mut power_info = Map::new();
     for info in &POWER_INFO {
         let mut entry = json!({
@@ -95,17 +95,17 @@ fn build_power_info() -> Map<String, Value> {
             "effect": info.effect,
         });
         if let Some(r) = info.range {
-            entry["range"] = json!(r);
+            let _ = entry.insert("range", r);
         }
         if info.period > 0 {
-            entry["period"] = json!(info.period);
+            let _ = entry.insert("period", info.period);
         }
         power_info.insert(info.id.as_u16().to_string(), entry);
     }
     power_info
 }
 
-fn build_commodities() -> Map<String, Value> {
+fn build_commodities() -> Map {
     let mut commodities = Map::new();
     for recipe in COMMODITIES {
         let key = res_str(recipe.resource);
@@ -119,14 +119,14 @@ fn build_commodities() -> Map<String, Value> {
             "components": comps,
         });
         if let Some(lvl) = recipe.level {
-            entry["level"] = json!(lvl);
+            let _ = entry.insert("level", lvl);
         }
         commodities.insert(key, entry);
     }
     commodities
 }
 
-fn index_map(arr: &[u32; 9]) -> Map<String, Value> {
+fn index_map(arr: &[u32; 9]) -> Map {
     let mut map = Map::new();
     for (i, &v) in arr.iter().enumerate() {
         if i > 0 {
@@ -137,5 +137,8 @@ fn index_map(arr: &[u32; 9]) -> Map<String, Value> {
 }
 
 fn res_str(res: ResourceType) -> String {
-    serde_json::to_value(res).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+    simd_json::serde::to_owned_value(res)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }

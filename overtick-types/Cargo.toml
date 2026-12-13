@@ -9,9 +9,7 @@ publish.workspace = true
 serde.workspace = true
 smallvec.workspace = true
 smol_str.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

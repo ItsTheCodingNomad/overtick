@@ -10,7 +10,8 @@ overtick-engine.workspace = true
 overtick-pathfinder.workspace = true
 overtick-types.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+simd-json.workspace = true
+thiserror.workspace = true
 v8.workspace = true
 
 [dev-dependencies]

@@ -21,7 +21,7 @@ use overtick_types::{
         TERMINAL_COOLDOWN, TERMINAL_HITS, TOWER_CAPACITY, TOWER_HITS, terminal_energy_cost,
     },
 };
-use serde_json::{Value, json};
+use simd_json::{OwnedValue as Value, StaticNode, json, owned::Object as Map, prelude::*};
 use smallvec::SmallVec;
 
 const U1: UserId = UserId(10);
@@ -37,34 +37,54 @@ fn oracle_power_script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/power_step.cjs")
 }
 
+fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let inner = entries
+                .into_iter()
+                .map(|(k, val)| format!("{}:{}", json!(k).encode(), canonical_json(val)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{inner}}}")
+        }
+        Value::Array(arr) => {
+            let inner = arr.iter().map(canonical_json).collect::<Vec<_>>().join(",");
+            format!("[{inner}]")
+        }
+        other => other.encode(),
+    }
+}
+
 fn store_to_json(store: &Store) -> Value {
-    let mut map = serde_json::Map::new();
+    let mut map = Map::new();
     for (res, amt) in store.iter() {
-        let key = serde_json::to_value(res).unwrap().as_str().unwrap().to_owned();
+        let key = simd_json::serde::to_owned_value(res).unwrap().as_str().unwrap().to_owned();
         map.insert(key, json!(amt));
     }
     if !map.contains_key("energy") {
         map.insert("energy".to_owned(), json!(0));
     }
-    Value::Object(map)
+    Value::from(map)
 }
 
 fn powers_to_json(powers: &BTreeMap<PowerId, PowerState>) -> Value {
-    let mut map = serde_json::Map::new();
+    let mut map = Map::new();
     for (&pid, st) in powers {
         map.insert(
             pid.as_u16().to_string(),
             json!({ "level": st.level, "cooldownTime": st.cooldown_time }),
         );
     }
-    Value::Object(map)
+    Value::from(map)
 }
 
 fn world_to_oracle(world: &World, room_name: RoomName) -> Value {
     let room = world.rooms.get(&room_name).unwrap();
     let rname_str = room_name.to_string();
 
-    let mut users = serde_json::Map::new();
+    let mut users = Map::new();
     for (&uid, u) in &world.users {
         users.insert(
             uid_str(uid),
@@ -84,7 +104,7 @@ fn world_to_oracle(world: &World, room_name: RoomName) -> Value {
             "energyCapacity": s.energy_capacity,
         });
         if let Some(regen) = s.next_regeneration_time {
-            obj["nextRegenerationTime"] = json!(regen);
+            obj.insert("nextRegenerationTime", regen).unwrap();
         }
         objects.push(obj);
     }
@@ -96,12 +116,12 @@ fn world_to_oracle(world: &World, room_name: RoomName) -> Value {
             "room": rname_str,
             "x": m.pos.x(),
             "y": m.pos.y(),
-            "mineralType": serde_json::to_value(m.mineral_type).unwrap(),
+            "mineralType": simd_json::serde::to_owned_value(m.mineral_type).unwrap(),
             "mineralAmount": m.amount,
             "density": m.density,
         });
         if let Some(regen) = m.next_regeneration_time {
-            obj["nextRegenerationTime"] = json!(regen);
+            obj.insert("nextRegenerationTime", regen).unwrap();
         }
         objects.push(obj);
     }
@@ -144,7 +164,7 @@ fn world_to_oracle(world: &World, room_name: RoomName) -> Value {
             "storeCapacity": pc.store.capacity_for(ResourceType::Ops).unwrap_or(0),
             "powers": powers_to_json(&pc.powers),
             "shard": "shard0",
-            "spawnCooldownTime": Value::Null,
+            "spawnCooldownTime": Value::Static(StaticNode::Null),
         }));
     }
 
@@ -160,72 +180,87 @@ fn world_to_oracle(world: &World, room_name: RoomName) -> Value {
             "off": st.off,
         });
         if let Some(owner) = st.owner {
-            obj["user"] = json!(uid_str(owner));
+            obj.insert("user", uid_str(owner)).unwrap();
         }
         match &st.data {
             StructureData::Controller { level, progress, downgrade_time, .. } => {
-                obj["level"] = json!(level);
-                obj["progress"] = json!(progress);
-                obj["isPowerEnabled"] = json!(room.power_enabled);
+                obj.insert("level", *level).unwrap();
+                obj.insert("progress", *progress).unwrap();
+                obj.insert("isPowerEnabled", room.power_enabled).unwrap();
                 if let Some(dt) = downgrade_time {
-                    obj["downgradeTime"] = json!(dt);
+                    obj.insert("downgradeTime", *dt).unwrap();
                 }
             }
             StructureData::PowerSpawn => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacityResource"] = json!({
-                    "energy": POWER_SPAWN_ENERGY_CAPACITY,
-                    "power": POWER_SPAWN_POWER_CAPACITY,
-                });
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert(
+                    "storeCapacityResource",
+                    json!({
+                        "energy": POWER_SPAWN_ENERGY_CAPACITY,
+                        "power": POWER_SPAWN_POWER_CAPACITY,
+                    }),
+                )
+                .unwrap();
             }
             StructureData::Storage => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacity"] = json!(STORAGE_CAPACITY);
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacity", STORAGE_CAPACITY).unwrap();
             }
             StructureData::Extension => {
-                obj["store"] = store_to_json(&st.store);
+                obj.insert("store", store_to_json(&st.store)).unwrap();
                 let cap = st.store.capacity_for(ResourceType::Energy).unwrap_or(200);
-                obj["storeCapacityResource"] = json!({ "energy": cap });
+                obj.insert("storeCapacityResource", json!({ "energy": cap })).unwrap();
             }
             StructureData::Tower => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacityResource"] = json!({ "energy": TOWER_CAPACITY });
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacityResource", json!({ "energy": TOWER_CAPACITY })).unwrap();
             }
             StructureData::Factory { level, cooldown_time } => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacity"] = json!(FACTORY_CAPACITY);
-                obj["level"] = json!(level);
-                obj["cooldownTime"] = json!(cooldown_time);
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacity", FACTORY_CAPACITY).unwrap();
+                obj.insert("level", *level).unwrap();
+                obj.insert("cooldownTime", *cooldown_time).unwrap();
             }
             StructureData::Spawn { name, spawning } => {
-                obj["name"] = json!(name);
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacityResource"] = json!({ "energy": SPAWN_ENERGY_CAPACITY });
+                obj.insert("name", name.as_str()).unwrap();
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacityResource", json!({ "energy": SPAWN_ENERGY_CAPACITY }))
+                    .unwrap();
                 if let Some(sp) = spawning {
-                    obj["spawning"] = json!({
-                        "name": sp.name,
-                        "needTime": sp.need_time,
-                        "spawnTime": sp.spawn_time,
-                    });
+                    obj.insert(
+                        "spawning",
+                        json!({
+                            "name": sp.name,
+                            "needTime": sp.need_time,
+                            "spawnTime": sp.spawn_time,
+                        }),
+                    )
+                    .unwrap();
                 }
             }
             StructureData::Terminal { cooldown_time } => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacity"] = json!(TERMINAL_CAPACITY);
-                obj["cooldownTime"] = json!(cooldown_time);
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacity", TERMINAL_CAPACITY).unwrap();
+                obj.insert("cooldownTime", *cooldown_time).unwrap();
             }
             StructureData::Rampart { is_public, next_decay_time } => {
-                obj["isPublic"] = json!(is_public);
-                obj["nextDecayTime"] = json!(next_decay_time);
+                obj.insert("isPublic", *is_public).unwrap();
+                obj.insert("nextDecayTime", *next_decay_time).unwrap();
             }
             _ => {}
         }
         if let Some(effs) = room.effects.get(&st.id) {
-            obj["effects"] = json!(
-                effs.iter()
-                    .map(|e| json!({ "power": e.id.0, "level": e.level, "endTime": e.end_time }))
-                    .collect::<Vec<_>>()
-            );
+            obj.insert(
+                "effects",
+                json!(
+                    effs.iter()
+                        .map(
+                            |e| json!({ "power": e.id.0, "level": e.level, "endTime": e.end_time })
+                        )
+                        .collect::<Vec<_>>()
+                ),
+            )
+            .unwrap();
         }
         objects.push(obj);
     }
@@ -244,8 +279,8 @@ fn world_to_oracle(world: &World, room_name: RoomName) -> Value {
                 "store": {},
                 "storeCapacity": pc.store_capacity,
                 "powers": powers_to_json(&pc.powers),
-                "spawnCooldownTime": if pc.room.is_some() { Value::Null } else { json!(0) },
-                "shard": if pc.room.is_some() { json!("shard0") } else { Value::Null },
+                "spawnCooldownTime": if pc.room.is_some() { Value::Static(StaticNode::Null) } else { json!(0) },
+                "shard": if pc.room.is_some() { json!("shard0") } else { Value::Static(StaticNode::Null) },
             })
         })
         .collect();
@@ -254,7 +289,7 @@ fn world_to_oracle(world: &World, room_name: RoomName) -> Value {
         "time": world.time,
         "roomName": rname_str,
         "terrain": room.terrain.to_screeps_str(),
-        "users": Value::Object(users),
+        "users": Value::from(users),
         "objects": objects,
         "userPowerCreeps": user_pcs,
     })
@@ -275,7 +310,7 @@ fn room_intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                     "transfer",
                     json!({
                         "id": target.to_string(),
-                        "resourceType": serde_json::to_value(resource).unwrap(),
+                        "resourceType": simd_json::serde::to_owned_value(resource).unwrap(),
                         "amount": amount,
                     }),
                 ),
@@ -283,7 +318,7 @@ fn room_intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                     "withdraw",
                     json!({
                         "id": target.to_string(),
-                        "resourceType": serde_json::to_value(resource).unwrap(),
+                        "resourceType": simd_json::serde::to_owned_value(resource).unwrap(),
                         "amount": amount,
                     }),
                 ),
@@ -291,7 +326,7 @@ fn room_intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 PowerCreepAction::Drop { resource, amount } => (
                     "drop",
                     json!({
-                        "resourceType": serde_json::to_value(resource).unwrap(),
+                        "resourceType": simd_json::serde::to_owned_value(resource).unwrap(),
                         "amount": amount,
                     }),
                 ),
@@ -334,7 +369,7 @@ fn room_intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 "method": "withdraw",
                 "payload": {
                     "id": target.to_string(),
-                    "resourceType": serde_json::to_value(resource).unwrap(),
+                    "resourceType": simd_json::serde::to_owned_value(resource).unwrap(),
                     "amount": amount,
                 },
             })
@@ -396,7 +431,7 @@ fn normalize_event(ev: &RoomEvent) -> Value {
             "data": { "amount": amount, "energySpent": energy_spent },
         }),
         EventKind::Power { power, target_id } => {
-            let mut data = serde_json::Map::new();
+            let mut data = Map::new();
             data.insert("power".to_owned(), json!(power.as_u16()));
             if let Some(tid) = target_id {
                 data.insert("targetId".to_owned(), json!(tid.to_string()));
@@ -404,7 +439,7 @@ fn normalize_event(ev: &RoomEvent) -> Value {
             json!({
                 "event": 11,
                 "objectId": ev.object_id.to_string(),
-                "data": Value::Object(data),
+                "data": Value::from(data),
             })
         }
         EventKind::Transfer { target_id, resource_type, amount } => json!({
@@ -412,7 +447,7 @@ fn normalize_event(ev: &RoomEvent) -> Value {
             "objectId": ev.object_id.to_string(),
             "data": {
                 "targetId": target_id.to_string(),
-                "resourceType": serde_json::to_value(resource_type).unwrap(),
+                "resourceType": simd_json::serde::to_owned_value(resource_type).unwrap(),
                 "amount": amount,
             },
         }),
@@ -422,15 +457,20 @@ fn normalize_event(ev: &RoomEvent) -> Value {
 
 fn run_power_oracle(world: &World, room_name: RoomName, ticks: &[TickBatch]) -> Value {
     let mut payload = world_to_oracle(world, room_name);
-    payload["ticks"] = json!(
-        ticks
-            .iter()
-            .map(|(r, g)| json!({
-                "roomIntents": r.iter().map(|(u, i)| room_intent_to_oracle(*u, i)).collect::<Vec<_>>(),
-                "globalIntents": g.iter().map(|(u, i)| global_intent_to_oracle(*u, i)).collect::<Vec<_>>(),
-            }))
-            .collect::<Vec<_>>()
-    );
+    payload
+        .insert(
+            "ticks",
+            json!(
+                ticks
+                    .iter()
+                    .map(|(r, g)| json!({
+                        "roomIntents": r.iter().map(|(u, i)| room_intent_to_oracle(*u, i)).collect::<Vec<_>>(),
+                        "globalIntents": g.iter().map(|(u, i)| global_intent_to_oracle(*u, i)).collect::<Vec<_>>(),
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        )
+        .unwrap();
 
     let mut child = Command::new("node")
         .arg(oracle_power_script())
@@ -444,16 +484,16 @@ fn run_power_oracle(world: &World, room_name: RoomName, ticks: &[TickBatch]) -> 
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(serde_json::to_string(&payload).unwrap().as_bytes())
+        .write_all(simd_json::to_string(&payload).unwrap().as_bytes())
         .unwrap();
 
-    let output = child.wait_with_output().unwrap();
+    let mut output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "power oracle failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    simd_json::to_owned_value(&mut output.stdout).unwrap()
 }
 
 fn assert_power_parity(initial: &World, room_name: RoomName, ticks: &[TickBatch]) -> World {
@@ -496,8 +536,8 @@ fn assert_power_parity(initial: &World, room_name: RoomName, ticks: &[TickBatch]
         let mut rust_events: Vec<Value> = room.events.iter().map(normalize_event).collect();
         let mut oracle_events: Vec<Value> =
             oracle["ticks"][tick_idx]["eventLog"].as_array().unwrap().clone();
-        rust_events.sort_by_key(ToString::to_string);
-        oracle_events.sort_by_key(ToString::to_string);
+        rust_events.sort_by_key(canonical_json);
+        oracle_events.sort_by_key(canonical_json);
         assert_eq!(rust_events, oracle_events, "tick {tick_idx} eventLog diverged");
     }
 
@@ -506,6 +546,8 @@ fn assert_power_parity(initial: &World, room_name: RoomName, ticks: &[TickBatch]
         .power_creeps
         .values()
         .map(|pc| {
+            let pmap: Map =
+                pc.powers.iter().map(|(k, v)| (k.as_u16().to_string(), json!(v.level))).collect();
             json!({
                 "name": pc.name,
                 "user": uid_str(pc.owner),
@@ -514,7 +556,7 @@ fn assert_power_parity(initial: &World, room_name: RoomName, ticks: &[TickBatch]
                 "hitsMax": pc.hits_max,
                 "storeCapacity": pc.store_capacity,
                 "spawned": pc.room.is_some(),
-                "powers": pc.powers.iter().map(|(k, v)| (k.as_u16().to_string(), json!(v.level))).collect::<serde_json::Map<_, _>>(),
+                "powers": Value::from(pmap),
             })
         })
         .collect();
@@ -523,7 +565,7 @@ fn assert_power_parity(initial: &World, room_name: RoomName, ticks: &[TickBatch]
         .unwrap()
         .iter()
         .map(|pc| {
-            let mut pmap = serde_json::Map::new();
+            let mut pmap = Map::new();
             if let Some(obj) = pc.get("powers").and_then(Value::as_object) {
                 for (k, v) in obj {
                     let lvl = v.get("level").and_then(Value::as_u64).unwrap_or(0);
@@ -533,14 +575,14 @@ fn assert_power_parity(initial: &World, room_name: RoomName, ticks: &[TickBatch]
                 }
             }
             json!({
-                "name": pc["name"],
-                "user": pc["user"],
-                "className": pc["className"],
-                "level": pc["level"],
-                "hitsMax": pc["hitsMax"],
-                "storeCapacity": pc["storeCapacity"],
+                "name": pc["name"].clone(),
+                "user": pc["user"].clone(),
+                "className": pc["className"].clone(),
+                "level": pc["level"].clone(),
+                "hitsMax": pc["hitsMax"].clone(),
+                "storeCapacity": pc["storeCapacity"].clone(),
                 "spawned": !pc.get("shard").is_none_or(Value::is_null),
-                "powers": pmap,
+                "powers": Value::from(pmap),
             })
         })
         .collect();
@@ -573,13 +615,13 @@ fn assert_power_parity(initial: &World, room_name: RoomName, ticks: &[TickBatch]
         .filter(|o| o["type"] == "powerCreep")
         .map(|o| {
             json!({
-                "name": o["name"],
-                "x": o["x"],
-                "y": o["y"],
-                "level": o["level"],
-                "hits": o["hits"],
-                "hitsMax": o["hitsMax"],
-                "ageTime": o["ageTime"],
+                "name": o["name"].clone(),
+                "x": o["x"].clone(),
+                "y": o["y"].clone(),
+                "level": o["level"].clone(),
+                "hits": o["hits"].clone(),
+                "hitsMax": o["hitsMax"].clone(),
+                "ageTime": o["ageTime"].clone(),
                 "ops": o.get("store").and_then(|s| s.get("ops")).and_then(Value::as_u64).unwrap_or(0),
                 "energy": o.get("store").and_then(|s| s.get("energy")).and_then(Value::as_u64).unwrap_or(0),
             })

@@ -1,20 +1,48 @@
 use axum::{
-    Json, Router,
+    Router,
     body::Bytes,
-    extract::{
-        Query, State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
-    },
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    extract::{FromRequest, Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
+use cyper_axum::ws::{Message, WebSocket, WebSocketUpgrade};
+use futures_channel::mpsc;
+use futures_util::{FutureExt as _, StreamExt as _};
 use overtick_types::{Pos, RoomName, StructureData, StructureType, UserId};
-use serde::Deserialize;
-use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 
 use crate::{diff::format_user_id, runtime::ServerState};
+
+struct Json<T>(T);
+
+impl<T: Serialize> IntoResponse for Json<T> {
+    fn into_response(self) -> Response {
+        match simd_json::to_vec(&self.0) {
+            Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
+    }
+}
+
+impl<S, T> FromRequest<S> for Json<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = (StatusCode, String);
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let mut bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+            .to_vec();
+        simd_json::from_slice(&mut bytes)
+            .map(Self)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
+    }
+}
 
 /// Builds the official Screeps-compatible HTTP + WebSocket/SockJS `axum::Router`.
 pub fn build_router(state: ServerState) -> Router {
@@ -133,7 +161,7 @@ async fn api_auth_submit(
         Ok((uid, token)) => {
             (StatusCode::OK, Json(json!({ "ok": 1, "_id": format_user_id(uid), "token": token })))
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
     }
 }
 
@@ -203,7 +231,7 @@ async fn api_user_respawn(
     };
     match state.respawn_user(uid) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
     }
 }
 
@@ -216,15 +244,16 @@ async fn api_user_code(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
     let result = if body.starts_with(b"\0asm") {
-        state.upload_user_wasm(uid, &body)
+        state.upload_user_wasm(uid, &body).map_err(|e| e.to_string())
     } else {
-        serde_json::from_slice::<JsCodeUpload>(&body)
+        let mut raw = body.to_vec();
+        simd_json::from_slice::<JsCodeUpload>(&mut raw)
             .map_err(|e| format!("expected raw .wasm or JSON {{ modules }}: {e}"))
-            .and_then(|req| state.upload_user_js(uid, &req.modules))
+            .and_then(|req| state.upload_user_js(uid, &req.modules).map_err(|e| e.to_string()))
     };
     match result {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": state.time() }))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
     }
 }
 
@@ -272,7 +301,7 @@ async fn api_room_status(
         "status": info.status.screeps_name(),
     });
     if let Some(end) = info.end_time {
-        room_obj["timestamp"] = json!(end);
+        let _ = room_obj.insert("timestamp", end);
     }
     (StatusCode::OK, Json(json!({ "ok": 1, "room": room_obj })))
 }
@@ -325,8 +354,8 @@ async fn api_map_stats(
     Json(req): Json<MapStatsRequest>,
 ) -> Json<Value> {
     let world = state.world_clone();
-    let mut rooms_out = serde_json::Map::new();
-    let mut users_out = serde_json::Map::new();
+    let mut rooms_out = Map::new();
+    let mut users_out = Map::new();
     for rstr in req.rooms {
         if let Ok(rname) = rstr.parse::<RoomName>()
             && let Some(room) = world.rooms.get(&rname)
@@ -339,7 +368,7 @@ async fn api_map_stats(
                     StructureData::Controller { level, .. } => level,
                     _ => 0,
                 };
-                info["own"] = json!({ "user": format_user_id(uid), "level": level });
+                let _ = info.insert("own", json!({ "user": format_user_id(uid), "level": level }));
                 if let Some(u) = world.users.get(&uid) {
                     users_out.insert(
                         format_user_id(uid),
@@ -374,7 +403,7 @@ async fn api_place_spawn(
     };
     match state.place_spawn(uid, room, pos, &req.name) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
     }
 }
 
@@ -437,11 +466,11 @@ async fn api_set_memory(
     };
     let encoded = match req.value {
         Value::String(s) => s,
-        other => other.to_string(),
+        other => other.encode(),
     };
     match state.set_raw_memory(uid, encoded.into_bytes()) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
     }
 }
 
@@ -477,7 +506,7 @@ async fn api_market_orders(
         .filter(|o| {
             o.active
                 && q.resource_type.as_deref().is_none_or(|rt| {
-                    serde_json::to_value(o.resource_type)
+                    simd_json::serde::to_owned_value(o.resource_type)
                         .ok()
                         .and_then(|v| v.as_str().map(str::to_owned))
                         .as_deref()
@@ -520,20 +549,21 @@ async fn ws_sockjs(ws: WebSocketUpgrade, State(state): State<ServerState>) -> im
 }
 
 fn format_outbound(msg: &str, sockjs: bool) -> String {
-    if sockjs { format!("a[{}]", json!(msg)) } else { msg.to_owned() }
+    if sockjs { format!("a[{}]", json!(msg).encode()) } else { msg.to_owned() }
 }
 
 fn parse_inbound_commands(raw: &str, sockjs: bool) -> Vec<String> {
     if !sockjs {
         return vec![raw.to_owned()];
     }
-    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) {
-        return items.into_iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+    let mut bytes = raw.as_bytes().to_vec();
+    match simd_json::to_owned_value(&mut bytes) {
+        Ok(Value::Array(items)) => {
+            items.into_iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()
+        }
+        Ok(Value::String(single)) => vec![single],
+        _ => vec![raw.to_owned()],
     }
-    if let Ok(Value::String(single)) = serde_json::from_str::<Value>(raw) {
-        return vec![single];
-    }
-    vec![raw.to_owned()]
 }
 
 async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) {
@@ -541,29 +571,34 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
         return;
     }
     let client_id = state.alloc_client_id();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = mpsc::unbounded::<String>();
     let mut authed_user: Option<UserId> = None;
 
+    enum WsEvent {
+        Outbound(Option<String>),
+        Inbound(Option<Result<Message, axum::Error>>),
+    }
+
     loop {
-        tokio::select! {
-            Some(outbound) = rx.recv() => {
+        let event = futures_util::select_biased! {
+            outbound = rx.next().fuse() => WsEvent::Outbound(outbound),
+            incoming = socket.recv().fuse() => WsEvent::Inbound(incoming),
+        };
+        match event {
+            WsEvent::Outbound(Some(outbound)) => {
                 let framed = format_outbound(&outbound, sockjs);
                 if socket.send(Message::Text(framed.into())).await.is_err() {
                     break;
                 }
             }
-            incoming = socket.recv() => {
-                let Some(Ok(msg)) = incoming else {
-                    break;
-                };
-                if let Message::Text(text) = msg {
-                    for cmd in parse_inbound_commands(&text, sockjs) {
-                        handle_ws_command(&state, client_id, &mut authed_user, &tx, &cmd);
-                    }
-                } else if matches!(msg, Message::Close(_)) {
-                    break;
+            WsEvent::Outbound(None) => break,
+            WsEvent::Inbound(Some(Ok(Message::Text(text)))) => {
+                for cmd in parse_inbound_commands(&text, sockjs) {
+                    handle_ws_command(&state, client_id, &mut authed_user, &tx, &cmd);
                 }
             }
+            WsEvent::Inbound(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => break,
+            WsEvent::Inbound(Some(Ok(_))) => {}
         }
     }
     state.disconnect_client(client_id);
@@ -580,9 +615,9 @@ fn handle_ws_command(
     if let Some(token) = trimmed.strip_prefix("auth ") {
         if let Some(uid) = state.authenticate(token.trim()) {
             *authed_user = Some(uid);
-            let _ = tx.send(format!("auth ok {token}"));
+            let _ = tx.unbounded_send(format!("auth ok {token}"));
         } else {
-            let _ = tx.send("auth failed".to_owned());
+            let _ = tx.unbounded_send("auth failed".to_owned());
         }
         return;
     }
@@ -615,14 +650,14 @@ fn handle_subscribe(
         && let Ok(room) = room_str.parse::<RoomName>()
         && let Some(snapshot) = state.subscribe_room(client_id, room, tx.clone())
     {
-        let _ = tx.send(json!([channel, snapshot]).to_string());
+        let _ = tx.unbounded_send(json!([channel, snapshot]).encode());
         return;
     }
     if let Some(room_str) = channel.strip_prefix("roomMap2:")
         && let Ok(room) = room_str.parse::<RoomName>()
         && let Some(map2) = state.subscribe_map2(client_id, room, tx.clone())
     {
-        let _ = tx.send(json!([channel, map2]).to_string());
+        let _ = tx.unbounded_send(json!([channel, map2]).encode());
         return;
     }
     if channel.ends_with("/console")

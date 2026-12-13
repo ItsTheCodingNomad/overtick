@@ -78,6 +78,7 @@ dependencies = [
  "serde",
  "smallvec",
  "smol_str",
+ "thiserror",
 ]
 
 [[package]]

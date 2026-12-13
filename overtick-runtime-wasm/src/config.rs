@@ -1,6 +1,7 @@
-use std::{collections::BTreeMap, fmt};
+use std::collections::BTreeMap;
 
 use overtick_types::{GlobalIntent, Intent, RoomName, UserId, constants::INTENT_CPU_COST};
+use thiserror::Error;
 
 /// Per-instance resource and metering configuration for a Wasmtime bot sandbox.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,28 +61,19 @@ impl SandboxConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WasmError {
+    #[error("wasmtime engine init failed: {0}")]
     EngineInit(String),
+    #[error("wasm module compile failed: {0}")]
     Compile(String),
+    #[error("wasm module instantiate failed: {0}")]
     Instantiate(String),
+    #[error("wasm module missing required export `{0}`")]
     MissingExport(&'static str),
+    #[error("snapshot encode failed: {0}")]
     Encode(String),
 }
-
-impl fmt::Display for WasmError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EngineInit(e) => write!(f, "wasmtime engine init failed: {e}"),
-            Self::Compile(e) => write!(f, "wasm module compile failed: {e}"),
-            Self::Instantiate(e) => write!(f, "wasm module instantiate failed: {e}"),
-            Self::MissingExport(name) => write!(f, "wasm module missing required export `{name}`"),
-            Self::Encode(e) => write!(f, "snapshot encode failed: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for WasmError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TickOutcome {

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
+use futures_channel::mpsc;
 use overtick_types::{RoomName, UserId};
-use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use simd_json::{OwnedValue as Value, json, prelude::*};
 
 use crate::diff::format_user_id;
 
@@ -101,9 +101,9 @@ impl SubscriptionHub {
 
     pub fn publish_map2(&mut self, room: RoomName, frame: &Value) {
         let channel = format!("roomMap2:{room}");
-        let msg = json!([channel, frame]).to_string();
+        let msg = json!([channel, frame]).encode();
         if let Some(list) = self.map2_subs.get_mut(&room) {
-            list.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
+            list.retain(|(_, tx)| tx.unbounded_send(msg.clone()).is_ok());
             if list.is_empty() {
                 self.map2_subs.remove(&room);
             }
@@ -113,11 +113,11 @@ impl SubscriptionHub {
     /// Publishes a room diff frame and returns `true` if all observers disconnected.
     pub fn publish_room(&mut self, room: RoomName, frame: &Value) -> bool {
         let channel = format!("room:{room}");
-        let msg = json!([channel, frame]).to_string();
+        let msg = json!([channel, frame]).encode();
         let Some(list) = self.room_subs.get_mut(&room) else {
             return true;
         };
-        list.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
+        list.retain(|(_, tx)| tx.unbounded_send(msg.clone()).is_ok());
         if list.is_empty() {
             self.room_subs.remove(&room);
             return true;
@@ -130,9 +130,9 @@ impl SubscriptionHub {
             return;
         }
         let channel = format!("user:{}/console", format_user_id(user));
-        let msg = json!([channel, { "messages": { "log": logs } }]).to_string();
+        let msg = json!([channel, { "messages": { "log": logs } }]).encode();
         if let Some(list) = self.console_subs.get_mut(&user) {
-            list.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
+            list.retain(|(_, tx)| tx.unbounded_send(msg.clone()).is_ok());
             if list.is_empty() {
                 self.console_subs.remove(&user);
             }

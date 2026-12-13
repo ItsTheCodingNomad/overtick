@@ -23,7 +23,7 @@ use overtick_types::{
         TOWER_HITS,
     },
 };
-use serde_json::{Value, json};
+use simd_json::{OwnedValue as Value, StaticNode, json, owned::Object as Map, prelude::*};
 use smallvec::SmallVec;
 
 const U1: UserId = UserId(10);
@@ -43,16 +43,36 @@ fn oracle_script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/step.cjs")
 }
 
+fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let inner = entries
+                .into_iter()
+                .map(|(k, val)| format!("{}:{}", json!(k).encode(), canonical_json(val)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{inner}}}")
+        }
+        Value::Array(arr) => {
+            let inner = arr.iter().map(canonical_json).collect::<Vec<_>>().join(",");
+            format!("[{inner}]")
+        }
+        other => other.encode(),
+    }
+}
+
 fn store_to_json(store: &Store) -> Value {
-    let mut map = serde_json::Map::new();
+    let mut map = Map::new();
     for (res, amt) in store.iter() {
-        let key = serde_json::to_value(res).unwrap().as_str().unwrap().to_owned();
+        let key = simd_json::serde::to_owned_value(res).unwrap().as_str().unwrap().to_owned();
         map.insert(key, json!(amt));
     }
     if !map.contains_key("energy") {
         map.insert("energy".to_owned(), json!(0));
     }
-    Value::Object(map)
+    Value::from(map)
 }
 
 fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
@@ -70,7 +90,7 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             "energyCapacity": s.energy_capacity,
         });
         if let Some(regen) = s.next_regeneration_time {
-            obj["nextRegenerationTime"] = json!(regen);
+            obj.insert("nextRegenerationTime", regen).unwrap();
         }
         objs.push(obj);
     }
@@ -82,12 +102,12 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             "room": room_name,
             "x": m.pos.x(),
             "y": m.pos.y(),
-            "mineralType": serde_json::to_value(m.mineral_type).unwrap(),
+            "mineralType": simd_json::serde::to_owned_value(m.mineral_type).unwrap(),
             "mineralAmount": m.amount,
             "density": m.density,
         });
         if let Some(regen) = m.next_regeneration_time {
-            obj["nextRegenerationTime"] = json!(regen);
+            obj.insert("nextRegenerationTime", regen).unwrap();
         }
         objs.push(obj);
     }
@@ -99,14 +119,14 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             "room": room_name,
             "x": d.pos.x(),
             "y": d.pos.y(),
-            "depositType": serde_json::to_value(d.deposit_type).unwrap(),
+            "depositType": simd_json::serde::to_owned_value(d.deposit_type).unwrap(),
             "harvested": d.harvested,
         });
         if d.cooldown_time > 0 {
-            obj["cooldownTime"] = json!(d.cooldown_time);
+            obj.insert("cooldownTime", d.cooldown_time).unwrap();
         }
         if d.decay_time > 0 {
-            obj["decayTime"] = json!(d.decay_time);
+            obj.insert("decayTime", d.decay_time).unwrap();
         }
         objs.push(obj);
     }
@@ -116,7 +136,7 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             .body
             .iter()
             .map(|p| match p.boost {
-                Some(b) => json!({ "type": p.kind.screeps_name(), "hits": p.hits, "boost": serde_json::to_value(b).unwrap() }),
+                Some(b) => json!({ "type": p.kind.screeps_name(), "hits": p.hits, "boost": simd_json::serde::to_owned_value(b).unwrap() }),
                 None => json!({ "type": p.kind.screeps_name(), "hits": p.hits }),
             })
             .collect();
@@ -137,7 +157,7 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             "body": body,
         });
         if let Some(age) = c.age_time {
-            obj["ageTime"] = json!(age);
+            obj.insert("ageTime", age).unwrap();
         }
         objs.push(obj);
     }
@@ -154,13 +174,14 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             "off": st.off,
         });
         if let Some(owner) = st.owner {
-            obj["user"] = json!(uid_str(owner));
+            obj.insert("user", uid_str(owner)).unwrap();
         }
         match &st.data {
             StructureData::Spawn { name, spawning } => {
-                obj["name"] = json!(name);
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacityResource"] = json!({ "energy": SPAWN_ENERGY_CAPACITY });
+                obj.insert("name", name.as_str()).unwrap();
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacityResource", json!({ "energy": SPAWN_ENERGY_CAPACITY }))
+                    .unwrap();
                 if let Some(sp) = spawning {
                     let mut sp_val = json!({
                         "name": sp.name,
@@ -168,99 +189,122 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                         "spawnTime": sp.spawn_time,
                     });
                     if !sp.directions.is_empty() {
-                        sp_val["directions"] =
-                            json!(sp.directions.iter().map(|d| d.as_u8()).collect::<Vec<_>>());
+                        sp_val
+                            .insert(
+                                "directions",
+                                sp.directions.iter().map(|d| d.as_u8()).collect::<Vec<_>>(),
+                            )
+                            .unwrap();
                     }
-                    obj["spawning"] = sp_val;
+                    obj.insert("spawning", sp_val).unwrap();
                 }
             }
             StructureData::Extension => {
-                obj["store"] = store_to_json(&st.store);
+                obj.insert("store", store_to_json(&st.store)).unwrap();
                 let cap = st.store.capacity_for(ResourceType::Energy).unwrap_or(50);
-                obj["storeCapacityResource"] = json!({ "energy": cap });
+                obj.insert("storeCapacityResource", json!({ "energy": cap })).unwrap();
             }
             StructureData::Road { next_decay_time } => {
-                obj["nextDecayTime"] = json!(next_decay_time);
+                obj.insert("nextDecayTime", *next_decay_time).unwrap();
             }
             StructureData::Container { next_decay_time } => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacity"] = json!(
-                    st.store.capacity_for(ResourceType::Energy).unwrap_or(CONTAINER_CAPACITY)
-                );
-                obj["nextDecayTime"] = json!(next_decay_time);
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert(
+                    "storeCapacity",
+                    st.store.capacity_for(ResourceType::Energy).unwrap_or(CONTAINER_CAPACITY),
+                )
+                .unwrap();
+                obj.insert("nextDecayTime", *next_decay_time).unwrap();
             }
             StructureData::Storage => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacity"] =
-                    json!(st.store.capacity_for(ResourceType::Energy).unwrap_or(STORAGE_CAPACITY));
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert(
+                    "storeCapacity",
+                    st.store.capacity_for(ResourceType::Energy).unwrap_or(STORAGE_CAPACITY),
+                )
+                .unwrap();
             }
             StructureData::Tower => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacityResource"] = json!({ "energy": TOWER_CAPACITY });
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacityResource", json!({ "energy": TOWER_CAPACITY })).unwrap();
             }
             StructureData::Link { cooldown } => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacityResource"] = json!({ "energy": LINK_CAPACITY });
-                obj["cooldown"] = json!(cooldown);
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacityResource", json!({ "energy": LINK_CAPACITY })).unwrap();
+                obj.insert("cooldown", *cooldown).unwrap();
             }
             StructureData::Extractor { cooldown } => {
-                obj["cooldown"] = json!(cooldown);
+                obj.insert("cooldown", *cooldown).unwrap();
             }
             StructureData::Lab { cooldown_time } => {
-                obj["store"] = store_to_json(&st.store);
-                let mut cap_res = serde_json::Map::new();
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                let mut cap_res = Map::new();
                 cap_res.insert("energy".to_owned(), json!(LAB_ENERGY_CAPACITY));
                 let mineral = st.store.iter().find(|&(r, a)| r != ResourceType::Energy && a > 0);
                 if let Some((m, _)) = mineral {
-                    let key = serde_json::to_value(m).unwrap().as_str().unwrap().to_owned();
+                    let key =
+                        simd_json::serde::to_owned_value(m).unwrap().as_str().unwrap().to_owned();
                     cap_res.insert(key, json!(LAB_MINERAL_CAPACITY));
                 } else {
-                    obj["storeCapacity"] = json!(LAB_ENERGY_CAPACITY + LAB_MINERAL_CAPACITY);
+                    obj.insert("storeCapacity", LAB_ENERGY_CAPACITY + LAB_MINERAL_CAPACITY)
+                        .unwrap();
                 }
-                obj["storeCapacityResource"] = Value::Object(cap_res);
-                obj["cooldownTime"] = json!(cooldown_time);
+                obj.insert("storeCapacityResource", Value::from(cap_res)).unwrap();
+                obj.insert("cooldownTime", *cooldown_time).unwrap();
             }
             StructureData::PowerSpawn => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacityResource"] = json!({
-                    "energy": POWER_SPAWN_ENERGY_CAPACITY,
-                    "power": POWER_SPAWN_POWER_CAPACITY,
-                });
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert(
+                    "storeCapacityResource",
+                    json!({
+                        "energy": POWER_SPAWN_ENERGY_CAPACITY,
+                        "power": POWER_SPAWN_POWER_CAPACITY,
+                    }),
+                )
+                .unwrap();
             }
             StructureData::Nuker { cooldown_time } => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacityResource"] = json!({
-                    "energy": NUKER_ENERGY_CAPACITY,
-                    "G": NUKER_GHODIUM_CAPACITY,
-                });
-                obj["cooldownTime"] = json!(cooldown_time);
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert(
+                    "storeCapacityResource",
+                    json!({
+                        "energy": NUKER_ENERGY_CAPACITY,
+                        "G": NUKER_GHODIUM_CAPACITY,
+                    }),
+                )
+                .unwrap();
+                obj.insert("cooldownTime", *cooldown_time).unwrap();
             }
             StructureData::Factory { level, cooldown_time } => {
-                obj["store"] = store_to_json(&st.store);
-                obj["storeCapacity"] = json!(FACTORY_CAPACITY);
-                obj["level"] = json!(level);
-                obj["cooldownTime"] = json!(cooldown_time);
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacity", FACTORY_CAPACITY).unwrap();
+                obj.insert("level", *level).unwrap();
+                obj.insert("cooldownTime", *cooldown_time).unwrap();
             }
             StructureData::KeeperLair { next_spawn_time: Some(t) } => {
-                obj["nextSpawnTime"] = json!(t);
+                obj.insert("nextSpawnTime", *t).unwrap();
             }
             StructureData::PowerBank { decay_time } => {
-                obj["store"] = store_to_json(&st.store);
-                obj["decayTime"] = json!(decay_time);
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("decayTime", *decay_time).unwrap();
             }
             StructureData::Portal { destination_room, destination_pos, decay_time } => {
-                obj["destination"] = json!({
-                    "room": destination_room.to_string(),
-                    "x": destination_pos.x(),
-                    "y": destination_pos.y(),
-                });
+                obj.insert(
+                    "destination",
+                    json!({
+                        "room": destination_room.to_string(),
+                        "x": destination_pos.x(),
+                        "y": destination_pos.y(),
+                    }),
+                )
+                .unwrap();
                 if let Some(dt) = decay_time {
-                    obj["decayTime"] = json!(dt);
+                    obj.insert("decayTime", *dt).unwrap();
                 }
             }
             StructureData::Rampart { is_public, next_decay_time } => {
-                obj["isPublic"] = json!(is_public);
-                obj["nextDecayTime"] = json!(next_decay_time);
+                obj.insert("isPublic", *is_public).unwrap();
+                obj.insert("nextDecayTime", *next_decay_time).unwrap();
             }
             StructureData::Controller {
                 level,
@@ -273,45 +317,55 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 reservation,
                 sign,
             } => {
-                obj["level"] = json!(level);
-                obj["progress"] = json!(progress);
-                obj["safeModeAvailable"] = json!(safe_mode_available);
+                obj.insert("level", *level).unwrap();
+                obj.insert("progress", *progress).unwrap();
+                obj.insert("safeModeAvailable", *safe_mode_available).unwrap();
                 if let Some(dt) = downgrade_time {
-                    obj["downgradeTime"] = json!(dt);
+                    obj.insert("downgradeTime", *dt).unwrap();
                 }
                 if let Some(sm) = safe_mode {
-                    obj["safeMode"] = json!(sm);
+                    obj.insert("safeMode", *sm).unwrap();
                 }
                 if let Some(smc) = safe_mode_cooldown {
-                    obj["safeModeCooldown"] = json!(smc);
+                    obj.insert("safeModeCooldown", *smc).unwrap();
                 }
                 if let Some(ub) = upgrade_blocked {
-                    obj["upgradeBlocked"] = json!(ub);
+                    obj.insert("upgradeBlocked", *ub).unwrap();
                 }
                 if let Some(res) = reservation {
-                    obj["reservation"] =
-                        json!({ "user": uid_str(res.user), "endTime": res.end_time });
+                    obj.insert(
+                        "reservation",
+                        json!({ "user": uid_str(res.user), "endTime": res.end_time }),
+                    )
+                    .unwrap();
                 }
                 if let Some(sg) = sign {
-                    obj["sign"] =
-                        json!({ "user": uid_str(sg.user), "text": sg.text, "time": sg.time });
+                    obj.insert(
+                        "sign",
+                        json!({ "user": uid_str(sg.user), "text": sg.text, "time": sg.time }),
+                    )
+                    .unwrap();
                 }
             }
             _ => {}
         }
         if let Some(effects) = room.effects.get(&st.id) {
-            obj["effects"] = json!(
-                effects
-                    .iter()
-                    .map(|e| {
-                        if e.id.0 >= 1000 {
-                            json!({ "effect": e.id.0, "level": e.level, "endTime": e.end_time })
-                        } else {
-                            json!({ "power": e.id.0, "level": e.level, "endTime": e.end_time })
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            );
+            obj.insert(
+                "effects",
+                json!(
+                    effects
+                        .iter()
+                        .map(|e| {
+                            if e.id.0 >= 1000 {
+                                json!({ "effect": e.id.0, "level": e.level, "endTime": e.end_time })
+                            } else {
+                                json!({ "power": e.id.0, "level": e.level, "endTime": e.end_time })
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                ),
+            )
+            .unwrap();
         }
         objs.push(obj);
     }
@@ -329,7 +383,7 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             "progressTotal": site.progress_total,
         });
         if let Some(ref name) = site.name {
-            obj["name"] = json!(name);
+            obj.insert("name", name.as_str()).unwrap();
         }
         objs.push(obj);
     }
@@ -360,7 +414,7 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             "hitsMax": 0,
         });
         if let Some(owner) = ruin.structure_owner {
-            s["user"] = json!(uid_str(owner));
+            s.insert("user", uid_str(owner)).unwrap();
         }
         let mut obj = json!({
             "_id": ruin.id.to_string(),
@@ -374,22 +428,24 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             "store": store_to_json(&ruin.store),
         });
         if let Some(owner) = ruin.structure_owner {
-            obj["user"] = json!(uid_str(owner));
+            obj.insert("user", uid_str(owner)).unwrap();
         }
         objs.push(obj);
     }
 
     for r in &room.resources {
-        let key = serde_json::to_value(r.resource_type).unwrap().as_str().unwrap().to_owned();
-        objs.push(json!({
+        let key =
+            simd_json::serde::to_owned_value(r.resource_type).unwrap().as_str().unwrap().to_owned();
+        let mut obj = json!({
             "_id": r.id.to_string(),
             "type": "energy",
             "room": room_name,
             "x": r.pos.x(),
             "y": r.pos.y(),
             "resourceType": key,
-            key: r.amount,
-        }));
+        });
+        obj.insert(key, r.amount).unwrap();
+        objs.push(obj);
     }
 
     for n in &room.nukes {
@@ -421,19 +477,19 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 CreepAction::Heal(id) => ("heal", json!({ "id": id.to_string() })),
                 CreepAction::RangedHeal(id) => ("rangedHeal", json!({ "id": id.to_string() })),
                 CreepAction::Drop { resource, amount } => {
-                    let key = serde_json::to_value(resource).unwrap();
+                    let key = simd_json::serde::to_owned_value(resource).unwrap();
                     ("drop", json!({ "resourceType": key, "amount": amount }))
                 }
                 CreepAction::Pickup(id) => ("pickup", json!({ "id": id.to_string() })),
                 CreepAction::Transfer { target, resource, amount } => {
-                    let key = serde_json::to_value(resource).unwrap();
+                    let key = simd_json::serde::to_owned_value(resource).unwrap();
                     (
                         "transfer",
                         json!({ "id": target.to_string(), "resourceType": key, "amount": amount }),
                     )
                 }
                 CreepAction::Withdraw { target, resource, amount } => {
-                    let key = serde_json::to_value(resource).unwrap();
+                    let key = simd_json::serde::to_owned_value(resource).unwrap();
                     (
                         "withdraw",
                         json!({ "id": target.to_string(), "resourceType": key, "amount": amount }),
@@ -533,7 +589,7 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
             "actor": actor.to_string(),
             "method": "terminalSend",
             "payload": {
-                "resourceType": serde_json::to_value(resource).unwrap(),
+                "resourceType": simd_json::serde::to_owned_value(resource).unwrap(),
                 "amount": amount,
                 "targetRoomName": target_room.to_string(),
             },
@@ -564,7 +620,7 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
             "user": uid_str(user),
             "actor": actor.to_string(),
             "method": "produce",
-            "payload": { "resourceType": serde_json::to_value(resource).unwrap() },
+            "payload": { "resourceType": simd_json::serde::to_owned_value(resource).unwrap() },
         }),
         Intent::SetPublic { actor, is_public } => json!({
             "user": uid_str(user),
@@ -642,14 +698,20 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
 }
 
 fn run_oracle(room: &RoomState, start_time: u32, tick_intents: &[Vec<(UserId, Intent)>]) -> Value {
+    let mut users = Map::new();
+    users.insert(
+        uid_str(U1),
+        json!({ "_id": uid_str(U1), "username": "alice", "gcl": 1_000_000, "rooms": [] }),
+    );
+    users.insert(
+        uid_str(U2),
+        json!({ "_id": uid_str(U2), "username": "bob", "gcl": 1_000_000, "rooms": [] }),
+    );
     let payload = json!({
         "time": start_time,
         "roomName": room.name.to_string(),
         "terrain": room.terrain.to_screeps_str(),
-        "users": {
-            uid_str(U1): { "_id": uid_str(U1), "username": "alice", "gcl": 1_000_000, "rooms": [] },
-            uid_str(U2): { "_id": uid_str(U2), "username": "bob", "gcl": 1_000_000, "rooms": [] },
-        },
+        "users": Value::from(users),
         "objects": room_to_oracle_objects(room),
         "tickIntents": tick_intents
             .iter()
@@ -669,12 +731,12 @@ fn run_oracle(room: &RoomState, start_time: u32, tick_intents: &[Vec<(UserId, In
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(serde_json::to_string(&payload).unwrap().as_bytes())
+        .write_all(simd_json::to_string(&payload).unwrap().as_bytes())
         .unwrap();
 
-    let output = child.wait_with_output().unwrap();
+    let mut output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "oracle failed: {}", String::from_utf8_lossy(&output.stderr));
-    serde_json::from_slice(&output.stdout).unwrap()
+    simd_json::to_owned_value(&mut output.stdout).unwrap()
 }
 
 fn normalize_event(ev: &RoomEvent) -> Value {
@@ -751,7 +813,7 @@ fn normalize_event(ev: &RoomEvent) -> Value {
             "objectId": ev.object_id.to_string(),
             "data": {
                 "targetId": target_id.to_string(),
-                "resourceType": serde_json::to_value(resource_type).unwrap(),
+                "resourceType": simd_json::serde::to_owned_value(resource_type).unwrap(),
                 "amount": amount,
             },
         }),
@@ -791,8 +853,8 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         let mut rust_events: Vec<Value> = room.events.iter().map(normalize_event).collect();
         let mut oracle_events: Vec<Value> =
             oracle["ticks"][tick_idx]["eventLog"].as_array().unwrap().clone();
-        rust_events.sort_by_key(ToString::to_string);
-        oracle_events.sort_by_key(ToString::to_string);
+        rust_events.sort_by_key(canonical_json);
+        oracle_events.sort_by_key(canonical_json);
         assert_eq!(rust_events, oracle_events, "tick {tick_idx} eventLog diverged");
     }
 
@@ -803,10 +865,10 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .creeps
         .iter()
         .map(|c| {
-            let mut store_map = serde_json::Map::new();
+            let mut store_map = Map::new();
             for (r, a) in c.store.iter() {
                 if a > 0 {
-                    let k = serde_json::to_value(r).unwrap().as_str().unwrap().to_owned();
+                    let k = simd_json::serde::to_owned_value(r).unwrap().as_str().unwrap().to_owned();
                     store_map.insert(k, json!(a));
                 }
             }
@@ -821,9 +883,9 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                 "spawning": c.spawning,
                 "ageTime": c.age_time,
                 "energy": c.store.amount(ResourceType::Energy),
-                "store": Value::Object(store_map),
+                "store": Value::from(store_map),
                 "body": c.body.iter().map(|p| match p.boost {
-                    Some(b) => json!({"type": p.kind.screeps_name(), "hits": p.hits, "boost": serde_json::to_value(b).unwrap()}),
+                    Some(b) => json!({"type": p.kind.screeps_name(), "hits": p.hits, "boost": simd_json::serde::to_owned_value(b).unwrap()}),
                     None => json!({"type": p.kind.screeps_name(), "hits": p.hits}),
                 }).collect::<Vec<_>>(),
             })
@@ -833,7 +895,7 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .iter()
         .filter(|o| o["type"] == "creep")
         .map(|o| {
-            let mut store_map = serde_json::Map::new();
+            let mut store_map = Map::new();
             if let Some(st) = o.get("store").and_then(Value::as_object) {
                 for (k, val) in st {
                     if val.as_u64().unwrap_or(0) > 0 {
@@ -842,18 +904,18 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                 }
             }
             json!({
-                "name": o["name"],
-                "user": o["user"],
-                "x": o["x"],
-                "y": o["y"],
-                "hits": o["hits"],
-                "hitsMax": o["hitsMax"],
-                "fatigue": o["fatigue"],
-                "spawning": o["spawning"],
-                "ageTime": o.get("ageTime").cloned().unwrap_or(Value::Null),
+                "name": o["name"].clone(),
+                "user": o["user"].clone(),
+                "x": o["x"].clone(),
+                "y": o["y"].clone(),
+                "hits": o["hits"].clone(),
+                "hitsMax": o["hitsMax"].clone(),
+                "fatigue": o["fatigue"].clone(),
+                "spawning": o["spawning"].clone(),
+                "ageTime": o.get("ageTime").cloned().unwrap_or(Value::Static(StaticNode::Null)),
                 "energy": oracle_store_energy(o),
-                "store": Value::Object(store_map),
-                "body": o["body"],
+                "store": Value::from(store_map),
+                "body": o["body"].clone(),
             })
         })
         .collect();
@@ -879,10 +941,10 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .filter(|o| o["type"] == "source")
         .map(|o| {
             json!({
-                "_id": o["_id"],
-                "energy": o["energy"],
-                "energyCapacity": o["energyCapacity"],
-                "nextRegenerationTime": o.get("nextRegenerationTime").cloned().unwrap_or(Value::Null),
+                "_id": o["_id"].clone(),
+                "energy": o["energy"].clone(),
+                "energyCapacity": o["energyCapacity"].clone(),
+                "nextRegenerationTime": o.get("nextRegenerationTime").cloned().unwrap_or(Value::Static(StaticNode::Null)),
             })
         })
         .collect();
@@ -905,66 +967,67 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
             });
             match &s.data {
                 StructureData::Spawn { spawning, .. } => {
-                    v["spawning"] = match spawning {
+                    let spv = match spawning {
                         Some(sp) => json!({
                             "name": sp.name,
                             "needTime": sp.need_time,
                             "spawnTime": sp.spawn_time,
                             "directions": sp.directions.iter().map(|d| d.as_u8()).collect::<Vec<_>>(),
                         }),
-                        None => Value::Null,
+                        None => Value::Static(StaticNode::Null),
                     };
+                    v.insert("spawning", spv).unwrap();
                 }
                 StructureData::Road { next_decay_time }
                 | StructureData::Container { next_decay_time } => {
-                    v["nextDecayTime"] = json!(next_decay_time);
+                    v.insert("nextDecayTime", *next_decay_time).unwrap();
                 }
                 StructureData::Rampart { is_public, next_decay_time } => {
-                    v["nextDecayTime"] = json!(next_decay_time);
-                    v["isPublic"] = json!(is_public);
+                    v.insert("nextDecayTime", *next_decay_time).unwrap();
+                    v.insert("isPublic", *is_public).unwrap();
                 }
                 StructureData::Link { cooldown } | StructureData::Extractor { cooldown } => {
-                    v["cooldown"] = json!(cooldown);
+                    v.insert("cooldown", *cooldown).unwrap();
                 }
                 StructureData::Lab { cooldown_time } => {
-                    v["cooldownTime"] = json!(cooldown_time);
-                    let mut min_map = serde_json::Map::new();
+                    v.insert("cooldownTime", *cooldown_time).unwrap();
+                    let mut min_map = Map::new();
                     for (r, a) in s.store.iter() {
                         if r != ResourceType::Energy && a > 0 {
-                            let k = serde_json::to_value(r).unwrap().as_str().unwrap().to_owned();
+                            let k = simd_json::serde::to_owned_value(r).unwrap().as_str().unwrap().to_owned();
                             min_map.insert(k, json!(a));
                         }
                     }
-                    v["minerals"] = Value::Object(min_map);
+                    v.insert("minerals", Value::from(min_map)).unwrap();
                 }
                 StructureData::PowerSpawn => {
-                    v["power"] = json!(s.store.amount(ResourceType::Power));
+                    v.insert("power", s.store.amount(ResourceType::Power)).unwrap();
                 }
                 StructureData::Nuker { cooldown_time } => {
-                    v["cooldownTime"] = json!(cooldown_time);
-                    v["ghodium"] = json!(s.store.amount(ResourceType::Ghodium));
+                    v.insert("cooldownTime", *cooldown_time).unwrap();
+                    v.insert("ghodium", s.store.amount(ResourceType::Ghodium)).unwrap();
                 }
                 StructureData::Factory { level, cooldown_time } => {
-                    v["level"] = json!(level);
-                    v["cooldownTime"] = json!(cooldown_time);
-                    let mut non_energy = serde_json::Map::new();
+                    v.insert("level", *level).unwrap();
+                    v.insert("cooldownTime", *cooldown_time).unwrap();
+                    let mut non_energy = Map::new();
                     for (r, a) in s.store.iter() {
                         if r != ResourceType::Energy && a > 0 {
-                            let k = serde_json::to_value(r).unwrap().as_str().unwrap().to_owned();
+                            let k = simd_json::serde::to_owned_value(r).unwrap().as_str().unwrap().to_owned();
                             non_energy.insert(k, json!(a));
                         }
                     }
-                    v["nonEnergy"] = Value::Object(non_energy);
+                    v.insert("nonEnergy", Value::from(non_energy)).unwrap();
                 }
                 StructureData::KeeperLair { next_spawn_time } => {
-                    v["nextSpawnTime"] = json!(next_spawn_time);
+                    v.insert("nextSpawnTime", json!(next_spawn_time)).unwrap();
                 }
                 StructureData::PowerBank { decay_time } => {
-                    v["power"] = json!(s.store.amount(ResourceType::Power));
-                    v["decayTime"] = json!(decay_time);
+                    v.insert("power", s.store.amount(ResourceType::Power)).unwrap();
+                    v.insert("decayTime", *decay_time).unwrap();
                 }
                 StructureData::Portal { decay_time, .. } => {
-                    v["decayTime"] = json!(decay_time);
+                    v.insert("decayTime", json!(decay_time)).unwrap();
                 }
                 StructureData::Controller {
                     level,
@@ -977,20 +1040,22 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                     sign,
                     ..
                 } => {
-                    v["level"] = json!(level);
-                    v["progress"] = json!(progress);
-                    v["downgradeTime"] = json!(downgrade_time);
-                    v["safeMode"] = json!(safe_mode);
-                    v["safeModeAvailable"] = json!(safe_mode_available);
-                    v["upgradeBlocked"] = json!(upgrade_blocked);
-                    v["reservation"] = match reservation {
+                    v.insert("level", *level).unwrap();
+                    v.insert("progress", *progress).unwrap();
+                    v.insert("downgradeTime", json!(downgrade_time)).unwrap();
+                    v.insert("safeMode", json!(safe_mode)).unwrap();
+                    v.insert("safeModeAvailable", *safe_mode_available).unwrap();
+                    v.insert("upgradeBlocked", json!(upgrade_blocked)).unwrap();
+                    let resv = match reservation {
                         Some(r) => json!({ "user": uid_str(r.user), "endTime": r.end_time }),
-                        None => Value::Null,
+                        None => Value::Static(StaticNode::Null),
                     };
-                    v["signText"] = match sign {
+                    v.insert("reservation", resv).unwrap();
+                    let sigv = match sign {
                         Some(sg) => json!(sg.text),
-                        None => Value::Null,
+                        None => Value::Static(StaticNode::Null),
                     };
+                    v.insert("signText", sigv).unwrap();
                 }
                 _ => {}
             }
@@ -1024,40 +1089,45 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         })
         .map(|o| {
             let mut v = json!({
-                "type": o["type"],
-                "x": o["x"],
-                "y": o["y"],
+                "type": o["type"].clone(),
+                "x": o["x"].clone(),
+                "y": o["y"].clone(),
                 "hits": o.get("hits").and_then(Value::as_u64).unwrap_or(0),
                 "hitsMax": o.get("hitsMax").and_then(Value::as_u64).unwrap_or(0),
                 "energy": oracle_store_energy(o),
             });
             match o["type"].as_str().unwrap_or("") {
                 "spawn" => {
-                    v["spawning"] = match o.get("spawning") {
+                    let spv = match o.get("spawning") {
                         Some(sp) if !sp.is_null() => json!({
-                            "name": sp["name"],
-                            "needTime": sp["needTime"],
-                            "spawnTime": sp["spawnTime"],
+                            "name": sp["name"].clone(),
+                            "needTime": sp["needTime"].clone(),
+                            "spawnTime": sp["spawnTime"].clone(),
                             "directions": sp.get("directions").and_then(Value::as_array).cloned().unwrap_or_default(),
                         }),
-                        _ => Value::Null,
+                        _ => Value::Static(StaticNode::Null),
                     };
+                    v.insert("spawning", spv).unwrap();
                 }
                 "road" | "container" => {
-                    v["nextDecayTime"] = o["nextDecayTime"].clone();
+                    v.insert("nextDecayTime", o["nextDecayTime"].clone()).unwrap();
                 }
                 "rampart" => {
-                    v["nextDecayTime"] = o["nextDecayTime"].clone();
-                    v["isPublic"] =
-                        json!(o.get("isPublic").and_then(Value::as_bool).unwrap_or(false));
+                    v.insert("nextDecayTime", o["nextDecayTime"].clone()).unwrap();
+                    v.insert("isPublic", o.get("isPublic").and_then(Value::as_bool).unwrap_or(false))
+                        .unwrap();
                 }
                 "link" | "extractor" => {
-                    v["cooldown"] = json!(o.get("cooldown").and_then(Value::as_u64).unwrap_or(0));
+                    v.insert("cooldown", o.get("cooldown").and_then(Value::as_u64).unwrap_or(0))
+                        .unwrap();
                 }
                 "lab" => {
-                    v["cooldownTime"] =
-                        json!(o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0));
-                    let mut min_map = serde_json::Map::new();
+                    v.insert(
+                        "cooldownTime",
+                        o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0),
+                    )
+                    .unwrap();
+                    let mut min_map = Map::new();
                     if let Some(st) = o.get("store").and_then(Value::as_object) {
                         for (k, val) in st {
                             if k != "energy" && val.as_u64().unwrap_or(0) > 0 {
@@ -1065,31 +1135,42 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                             }
                         }
                     }
-                    v["minerals"] = Value::Object(min_map);
+                    v.insert("minerals", Value::from(min_map)).unwrap();
                 }
                 "powerSpawn" => {
-                    v["power"] = json!(
+                    v.insert(
+                        "power",
                         o.get("store")
                             .and_then(|s| s.get("power"))
                             .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                    );
+                            .unwrap_or(0),
+                    )
+                    .unwrap();
                 }
                 "nuker" => {
-                    v["cooldownTime"] =
-                        json!(o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0));
-                    v["ghodium"] = json!(
+                    v.insert(
+                        "cooldownTime",
+                        o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0),
+                    )
+                    .unwrap();
+                    v.insert(
+                        "ghodium",
                         o.get("store")
                             .and_then(|s| s.get("G"))
                             .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                    );
+                            .unwrap_or(0),
+                    )
+                    .unwrap();
                 }
                 "factory" => {
-                    v["level"] = json!(o.get("level").and_then(Value::as_u64).unwrap_or(0));
-                    v["cooldownTime"] =
-                        json!(o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0));
-                    let mut non_energy = serde_json::Map::new();
+                    v.insert("level", o.get("level").and_then(Value::as_u64).unwrap_or(0))
+                        .unwrap();
+                    v.insert(
+                        "cooldownTime",
+                        o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0),
+                    )
+                    .unwrap();
+                    let mut non_energy = Map::new();
                     if let Some(st) = o.get("store").and_then(Value::as_object) {
                         for (k, val) in st {
                             if k != "energy" && val.as_u64().unwrap_or(0) > 0 {
@@ -1097,42 +1178,77 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                             }
                         }
                     }
-                    v["nonEnergy"] = Value::Object(non_energy);
+                    v.insert("nonEnergy", Value::from(non_energy)).unwrap();
                 }
                 "keeperLair" => {
-                    v["nextSpawnTime"] = o.get("nextSpawnTime").cloned().unwrap_or(Value::Null);
+                    v.insert(
+                        "nextSpawnTime",
+                        o.get("nextSpawnTime").cloned().unwrap_or(Value::Static(StaticNode::Null)),
+                    )
+                    .unwrap();
                 }
                 "powerBank" => {
-                    v["power"] = json!(
+                    v.insert(
+                        "power",
                         o.get("store")
                             .and_then(|s| s.get("power"))
                             .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                    );
-                    v["decayTime"] = o["decayTime"].clone();
+                            .unwrap_or(0),
+                    )
+                    .unwrap();
+                    v.insert("decayTime", o["decayTime"].clone()).unwrap();
                 }
                 "portal" => {
-                    v["decayTime"] = o.get("decayTime").cloned().unwrap_or(Value::Null);
+                    v.insert(
+                        "decayTime",
+                        o.get("decayTime").cloned().unwrap_or(Value::Static(StaticNode::Null)),
+                    )
+                    .unwrap();
                 }
                 "controller" => {
-                    v["level"] = o["level"].clone();
-                    v["progress"] = o["progress"].clone();
-                    v["downgradeTime"] = o.get("downgradeTime").cloned().unwrap_or(Value::Null);
-                    v["safeMode"] = o.get("safeMode").cloned().unwrap_or(Value::Null);
-                    v["safeModeAvailable"] =
-                        json!(o.get("safeModeAvailable").and_then(Value::as_u64).unwrap_or(0));
-                    v["upgradeBlocked"] = o.get("upgradeBlocked").cloned().unwrap_or(Value::Null);
-                    v["reservation"] = o.get("reservation").cloned().unwrap_or(Value::Null);
-                    v["signText"] =
-                        o.get("sign").and_then(|sg| sg.get("text")).cloned().unwrap_or(Value::Null);
+                    v.insert("level", o["level"].clone()).unwrap();
+                    v.insert("progress", o["progress"].clone()).unwrap();
+                    v.insert(
+                        "downgradeTime",
+                        o.get("downgradeTime").cloned().unwrap_or(Value::Static(StaticNode::Null)),
+                    )
+                    .unwrap();
+                    v.insert(
+                        "safeMode",
+                        o.get("safeMode").cloned().unwrap_or(Value::Static(StaticNode::Null)),
+                    )
+                    .unwrap();
+                    v.insert(
+                        "safeModeAvailable",
+                        o.get("safeModeAvailable").and_then(Value::as_u64).unwrap_or(0),
+                    )
+                    .unwrap();
+                    v.insert(
+                        "upgradeBlocked",
+                        o.get("upgradeBlocked").cloned().unwrap_or(Value::Static(StaticNode::Null)),
+                    )
+                    .unwrap();
+                    v.insert(
+                        "reservation",
+                        o.get("reservation").cloned().unwrap_or(Value::Static(StaticNode::Null)),
+                    )
+                    .unwrap();
+                    v.insert(
+                        "signText",
+                        o.get("sign")
+                            .and_then(|sg| sg.get("text"))
+                            .cloned()
+                            .unwrap_or(Value::Static(StaticNode::Null)),
+                    )
+                    .unwrap();
                 }
                 _ => {}
             }
             v
         })
         .collect();
-    rust_structs.sort_by_key(ToString::to_string);
-    oracle_structs.sort_by_key(ToString::to_string);
+    rust_structs.sort_by_key(canonical_json);
+    oracle_structs.sort_by_key(canonical_json);
     assert_eq!(rust_structs, oracle_structs, "structures state diverged");
 
     // 3b. Compare construction sites (keyed by (structureType, x, y) so newly created sites match)
@@ -1154,16 +1270,16 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .filter(|o| o["type"] == "constructionSite")
         .map(|o| {
             json!({
-                "structureType": o["structureType"],
-                "x": o["x"],
-                "y": o["y"],
-                "progress": o["progress"],
-                "progressTotal": o["progressTotal"],
+                "structureType": o["structureType"].clone(),
+                "x": o["x"].clone(),
+                "y": o["y"].clone(),
+                "progress": o["progress"].clone(),
+                "progressTotal": o["progressTotal"].clone(),
             })
         })
         .collect();
-    rust_sites.sort_by_key(ToString::to_string);
-    oracle_sites.sort_by_key(ToString::to_string);
+    rust_sites.sort_by_key(canonical_json);
+    oracle_sites.sort_by_key(canonical_json);
     assert_eq!(rust_sites, oracle_sites, "construction sites diverged");
 
     // 3b2. Compare deposits
@@ -1173,7 +1289,7 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .map(|d| {
             json!({
                 "_id": d.id.to_string(),
-                "depositType": serde_json::to_value(d.deposit_type).unwrap(),
+                "depositType": simd_json::serde::to_owned_value(d.deposit_type).unwrap(),
                 "harvested": d.harvested,
                 "cooldownTime": d.cooldown_time,
                 "decayTime": d.decay_time,
@@ -1185,8 +1301,8 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .filter(|o| o["type"] == "deposit")
         .map(|o| {
             json!({
-                "_id": o["_id"],
-                "depositType": o["depositType"],
+                "_id": o["_id"].clone(),
+                "depositType": o["depositType"].clone(),
                 "harvested": o.get("harvested").and_then(Value::as_u64).unwrap_or(0),
                 "cooldownTime": o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0),
                 "decayTime": o.get("decayTime").and_then(Value::as_u64).unwrap_or(0),
@@ -1215,15 +1331,15 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .filter(|o| o["type"] == "nuke")
         .map(|o| {
             json!({
-                "x": o["x"],
-                "y": o["y"],
-                "launchRoomName": o["launchRoomName"],
-                "landTime": o["landTime"],
+                "x": o["x"].clone(),
+                "y": o["y"].clone(),
+                "launchRoomName": o["launchRoomName"].clone(),
+                "landTime": o["landTime"].clone(),
             })
         })
         .collect();
-    rust_nukes.sort_by_key(ToString::to_string);
-    oracle_nukes.sort_by_key(ToString::to_string);
+    rust_nukes.sort_by_key(canonical_json);
+    oracle_nukes.sort_by_key(canonical_json);
     assert_eq!(rust_nukes, oracle_nukes, "nukes diverged");
 
     // 3b2. Compare minerals
@@ -1243,14 +1359,14 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .filter(|o| o["type"] == "mineral")
         .map(|o| {
             json!({
-                "_id": o["_id"],
-                "mineralAmount": o["mineralAmount"],
-                "nextRegenerationTime": o.get("nextRegenerationTime").cloned().unwrap_or(Value::Null),
+                "_id": o["_id"].clone(),
+                "mineralAmount": o["mineralAmount"].clone(),
+                "nextRegenerationTime": o.get("nextRegenerationTime").cloned().unwrap_or(Value::Static(StaticNode::Null)),
             })
         })
         .collect();
-    rust_minerals.sort_by_key(ToString::to_string);
-    oracle_minerals.sort_by_key(ToString::to_string);
+    rust_minerals.sort_by_key(canonical_json);
+    oracle_minerals.sort_by_key(canonical_json);
     assert_eq!(rust_minerals, oracle_minerals, "minerals state diverged");
 
     // 3c. Compare ruins
@@ -1274,18 +1390,18 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .filter(|o| o["type"] == "ruin")
         .map(|o| {
             json!({
-                "x": o["x"],
-                "y": o["y"],
-                "structureId": o["structure"]["id"],
-                "structureType": o["structure"]["type"],
-                "destroyTime": o["destroyTime"],
-                "decayTime": o["decayTime"],
+                "x": o["x"].clone(),
+                "y": o["y"].clone(),
+                "structureId": o["structure"]["id"].clone(),
+                "structureType": o["structure"]["type"].clone(),
+                "destroyTime": o["destroyTime"].clone(),
+                "decayTime": o["decayTime"].clone(),
                 "energy": oracle_store_energy(o),
             })
         })
         .collect();
-    rust_ruins.sort_by_key(ToString::to_string);
-    oracle_ruins.sort_by_key(ToString::to_string);
+    rust_ruins.sort_by_key(canonical_json);
+    oracle_ruins.sort_by_key(canonical_json);
     assert_eq!(rust_ruins, oracle_ruins, "ruins state diverged");
 
     // 4. Compare dropped resources
@@ -1296,7 +1412,7 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
             json!({
                 "x": r.pos.x(),
                 "y": r.pos.y(),
-                "resourceType": r.resource_type,
+                "resourceType": simd_json::serde::to_owned_value(r.resource_type).unwrap(),
                 "amount": r.amount,
             })
         })
@@ -1307,15 +1423,15 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .map(|o| {
             let rt = o["resourceType"].as_str().unwrap_or("energy");
             json!({
-                "x": o["x"],
-                "y": o["y"],
+                "x": o["x"].clone(),
+                "y": o["y"].clone(),
                 "resourceType": rt,
-                "amount": o[rt],
+                "amount": o[rt].clone(),
             })
         })
         .collect();
-    rust_drops.sort_by_key(ToString::to_string);
-    oracle_drops.sort_by_key(ToString::to_string);
+    rust_drops.sort_by_key(canonical_json);
+    oracle_drops.sort_by_key(canonical_json);
     assert_eq!(rust_drops, oracle_drops, "dropped resources diverged");
 
     // 5. Compare tombstones
@@ -1340,14 +1456,14 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .filter(|o| o["type"] == "tombstone")
         .map(|o| {
             json!({
-                "x": o["x"],
-                "y": o["y"],
-                "creepId": o["creepId"],
-                "creepName": o["creepName"],
-                "deathTime": o["deathTime"],
-                "decayTime": o["decayTime"],
+                "x": o["x"].clone(),
+                "y": o["y"].clone(),
+                "creepId": o["creepId"].clone(),
+                "creepName": o["creepName"].clone(),
+                "deathTime": o["deathTime"].clone(),
+                "decayTime": o["decayTime"].clone(),
                 "energy": oracle_store_energy(o),
-                "creepBody": o["creepBody"],
+                "creepBody": o["creepBody"].clone(),
             })
         })
         .collect();

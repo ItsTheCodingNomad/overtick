@@ -130,10 +130,8 @@ impl V8BotInstance {
         console_commands: &[String],
         foreign_segment: Option<ForeignSegment>,
     ) -> Result<V8TickResult, V8Error> {
-        let snapshot_json =
-            serde_json::to_string(&tick_snapshot).map_err(|e| V8Error::Encode(e.to_string()))?;
-        let console_json =
-            serde_json::to_string(console_commands).map_err(|e| V8Error::Encode(e.to_string()))?;
+        let snapshot_json = simd_json::to_string(&tick_snapshot)?;
+        let console_json = simd_json::to_string(console_commands)?;
 
         let active_segs: BTreeMap<u8, String> = self
             .active_segments

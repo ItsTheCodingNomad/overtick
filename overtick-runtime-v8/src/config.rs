@@ -1,7 +1,8 @@
-use std::{collections::BTreeMap, fmt};
+use std::collections::BTreeMap;
 
 use overtick_types::{GlobalIntent, Intent, RoomName, UserId};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 /// Foreign memory segment payload delivered into `RawMemory.foreignSegment`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,26 +39,17 @@ impl Default for V8SandboxConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Error)]
 pub enum V8Error {
+    #[error("v8 init error: {0}")]
     Init(String),
+    #[error("v8 script compile error: {0}")]
     Compile(String),
+    #[error("v8 runtime error: {0}")]
     Runtime(String),
-    Encode(String),
+    #[error("v8 snapshot encode error: {0}")]
+    Encode(#[from] simd_json::Error),
 }
-
-impl fmt::Display for V8Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Init(e) => write!(f, "v8 init error: {e}"),
-            Self::Compile(e) => write!(f, "v8 script compile error: {e}"),
-            Self::Runtime(e) => write!(f, "v8 runtime error: {e}"),
-            Self::Encode(e) => write!(f, "v8 snapshot encode error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for V8Error {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum V8TickOutcome {

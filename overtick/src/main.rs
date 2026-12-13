@@ -12,12 +12,42 @@ use std::{
 };
 
 use overtick_engine::{SectorConfig, SimRunner, generate_sector_world};
-use overtick_runtime_wasm::{SandboxConfig, WasmEngine};
+use overtick_runtime_wasm::{SandboxConfig, WasmEngine, WasmError};
 use overtick_sdk::NativeBotAdapter;
-use overtick_server::{ServerConfig, ServerState, WorldStore};
+use overtick_server::{ServerConfig, ServerError, ServerState, StorageError, WorldStore};
 use overtick_types::{StructureData, UserId};
+use thiserror::Error;
 
 use crate::{bot::MultiRoomBot, scenario::build_colony_world};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[derive(Debug, Error)]
+enum CliError {
+    #[error("missing value for `{0}`")]
+    MissingValue(String),
+    #[error("invalid {flag} `{value}`")]
+    InvalidValue { flag: &'static str, value: String },
+    #[error("invalid --sectors `{0}`, expected WxH")]
+    InvalidSectors(String),
+    #[error("unknown flag `{0}`")]
+    UnknownFlag(String),
+    #[error("failed to read {path}: {source}")]
+    ReadFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to start compio runtime: {0}")]
+    RuntimeInit(#[source] std::io::Error),
+    #[error(transparent)]
+    Wasm(#[from] WasmError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Server(#[from] ServerError),
+}
 
 struct SimArgs {
     ticks: u32,
@@ -57,21 +87,25 @@ fn parse_sim_args(
     raw: &[String],
     default_ticks: u32,
     default_rooms: usize,
-) -> Result<SimArgs, String> {
+) -> Result<SimArgs, CliError> {
     let mut cfg = SimArgs { ticks: default_ticks, rooms: default_rooms, wasm_path: None };
     let mut i = 0;
     while i < raw.len() {
         let flag = raw[i].as_str();
-        let val = raw.get(i + 1).ok_or_else(|| format!("missing value for `{flag}`"))?;
+        let val = raw.get(i + 1).ok_or_else(|| CliError::MissingValue(flag.to_owned()))?;
         match flag {
             "--ticks" => {
-                cfg.ticks = val.parse().map_err(|_| format!("invalid --ticks `{val}`"))?;
+                cfg.ticks = val
+                    .parse()
+                    .map_err(|_| CliError::InvalidValue { flag: "--ticks", value: val.clone() })?;
             }
             "--rooms" => {
-                cfg.rooms = val.parse().map_err(|_| format!("invalid --rooms `{val}`"))?;
+                cfg.rooms = val
+                    .parse()
+                    .map_err(|_| CliError::InvalidValue { flag: "--rooms", value: val.clone() })?;
             }
             "--wasm" => cfg.wasm_path = Some(PathBuf::from(val)),
-            _ => return Err(format!("unknown flag `{flag}`")),
+            _ => return Err(CliError::UnknownFlag(flag.to_owned())),
         }
         i += 2;
     }
@@ -145,7 +179,7 @@ struct ServeArgs {
     season12: bool,
 }
 
-fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
+fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, CliError> {
     let default_bind = SocketAddr::from(([127, 0, 0, 1], 21025));
     let mut cfg = ServeArgs {
         bind: default_bind,
@@ -185,26 +219,40 @@ fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
             }
             _ => {}
         }
-        let val = raw.get(i + 1).ok_or_else(|| format!("missing value for `{flag}`"))?;
+        let val = raw.get(i + 1).ok_or_else(|| CliError::MissingValue(flag.to_owned()))?;
         match flag {
-            "--bind" => cfg.bind = val.parse().map_err(|_| format!("invalid --bind `{val}`"))?,
+            "--bind" => {
+                cfg.bind = val
+                    .parse()
+                    .map_err(|_| CliError::InvalidValue { flag: "--bind", value: val.clone() })?;
+            }
             "--db" => cfg.db_path = Some(PathBuf::from(val)),
             "--tick-ms" => {
-                cfg.tick_ms = val.parse().map_err(|_| format!("invalid --tick-ms `{val}`"))?;
+                cfg.tick_ms = val.parse().map_err(|_| CliError::InvalidValue {
+                    flag: "--tick-ms",
+                    value: val.clone(),
+                })?;
             }
             "--rooms" => {
-                cfg.rooms = val.parse().map_err(|_| format!("invalid --rooms `{val}`"))?;
+                cfg.rooms = val
+                    .parse()
+                    .map_err(|_| CliError::InvalidValue { flag: "--rooms", value: val.clone() })?;
             }
             "--sectors" => {
-                let (w, h) = val
-                    .split_once('x')
-                    .ok_or_else(|| format!("invalid --sectors `{val}`, expected WxH"))?;
-                let sx: u8 = w.parse().map_err(|_| format!("invalid --sectors width `{w}`"))?;
-                let sy: u8 = h.parse().map_err(|_| format!("invalid --sectors height `{h}`"))?;
+                let (w, h) =
+                    val.split_once('x').ok_or_else(|| CliError::InvalidSectors(val.clone()))?;
+                let sx: u8 = w.parse().map_err(|_| CliError::InvalidValue {
+                    flag: "--sectors width",
+                    value: w.to_owned(),
+                })?;
+                let sy: u8 = h.parse().map_err(|_| CliError::InvalidValue {
+                    flag: "--sectors height",
+                    value: h.to_owned(),
+                })?;
                 cfg.sectors = Some((sx, sy));
                 cfg.sector = true;
             }
-            _ => return Err(format!("unknown flag `{flag}`")),
+            _ => return Err(CliError::UnknownFlag(flag.to_owned())),
         }
         i += 2;
     }
@@ -212,23 +260,18 @@ fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
 }
 
 fn run_serve_command(raw: &[String]) -> ExitCode {
-    let cfg = match parse_serve_args(raw) {
-        Ok(c) => c,
+    match try_run_serve(raw) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
-            return ExitCode::FAILURE;
+            ExitCode::FAILURE
         }
-    };
-    let store = match cfg.db_path {
-        Some(ref p) => match WorldStore::open(p) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
-        None => None,
-    };
+    }
+}
+
+fn try_run_serve(raw: &[String]) -> Result<(), CliError> {
+    let cfg = parse_serve_args(raw)?;
+    let store = cfg.db_path.as_ref().map(WorldStore::open).transpose()?;
     let world = if cfg.sector {
         let mut sc = match cfg.sectors {
             Some((sx, sy)) => SectorConfig::multi_sector(sx, sy, SectorConfig::default().seed),
@@ -251,42 +294,26 @@ fn run_serve_command(raw: &[String]) -> ExitCode {
         enable_season12: cfg.season12,
         ..ServerConfig::default()
     };
-    let state = match ServerState::new(world, store, server_cfg) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let state = ServerState::new(world, store, server_cfg)?;
     println!(
         "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, terminal_nodes={}, season12={})",
         cfg.bind, cfg.tick_ms, room_count, cfg.director, cfg.terminal_nodes, cfg.season12
     );
-    let rt = match tokio::runtime::Runtime::new() {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("error: failed to start tokio runtime: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match rt.block_on(overtick_server::serve(
+    let rt = compio::runtime::Runtime::new().map_err(CliError::RuntimeInit)?;
+    rt.block_on(overtick_server::serve(
         state,
         cfg.bind,
         Duration::from_millis(cfg.tick_ms.max(1)),
-    )) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    ))?;
+    Ok(())
 }
 
-fn load_wasm_bot(path: &PathBuf) -> Result<overtick_runtime_wasm::WasmBotInstance, String> {
-    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let engine = WasmEngine::new().map_err(|e| e.to_string())?;
-    let module = engine.compile(&bytes).map_err(|e| e.to_string())?;
-    module.instantiate(SandboxConfig::default()).map_err(|e| e.to_string())
+fn load_wasm_bot(path: &PathBuf) -> Result<overtick_runtime_wasm::WasmBotInstance, CliError> {
+    let bytes =
+        fs::read(path).map_err(|source| CliError::ReadFile { path: path.clone(), source })?;
+    let engine = WasmEngine::new()?;
+    let module = engine.compile(&bytes)?;
+    Ok(module.instantiate(SandboxConfig::default())?)
 }
 
 fn print_summary(

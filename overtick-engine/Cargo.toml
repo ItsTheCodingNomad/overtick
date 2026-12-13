@@ -11,9 +11,10 @@ overtick-types.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+simd-json.workspace = true
 smallvec.workspace = true
 smol_str.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

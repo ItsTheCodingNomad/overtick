@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use overtick_types::{
     Creep, ResourceType, RoomName, RoomState, Store, Structure, StructureData, UserId,
 };
-use serde_json::{Map, Value, json};
+use simd_json::{OwnedValue as Value, StaticNode, json, owned::Object as Map, prelude::*};
 
 pub type ObjectMap = BTreeMap<String, Value>;
 
@@ -51,15 +51,15 @@ impl RoomDiffTracker {
     }
 }
 
-fn build_room_frame(objects: Map<String, Value>, game_time: u32) -> Value {
+fn build_room_frame(objects: Map, game_time: u32) -> Value {
     json!({
-        "objects": Value::Object(objects),
+        "objects": Value::from(objects),
         "gameTime": game_time,
         "info": { "mode": "world" },
     })
 }
 
-fn map_to_json_obj(map: &ObjectMap) -> Map<String, Value> {
+fn map_to_json_obj(map: &ObjectMap) -> Map {
     map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
@@ -68,11 +68,11 @@ fn map_to_json_obj(map: &ObjectMap) -> Map<String, Value> {
 /// - Removed object -> `null`
 /// - Modified object -> JSON object containing only changed keys (removed keys as `null`)
 #[must_use]
-pub fn compute_object_diff(prev: &ObjectMap, next: &ObjectMap) -> Map<String, Value> {
+pub fn compute_object_diff(prev: &ObjectMap, next: &ObjectMap) -> Map {
     let mut diff = Map::new();
     for id in prev.keys() {
         if !next.contains_key(id) {
-            diff.insert(id.clone(), Value::Null);
+            diff.insert(id.clone(), Value::Static(StaticNode::Null));
         }
     }
     for (id, next_val) in next {
@@ -95,16 +95,16 @@ fn diff_single_object(prev: &Value, next: &Value) -> Value {
     };
     let mut patch = Map::new();
     for k in p_obj.keys() {
-        if !n_obj.contains_key(k) {
-            patch.insert(k.clone(), Value::Null);
+        if !n_obj.contains_key(k.as_str()) {
+            patch.insert(k.clone(), Value::Static(StaticNode::Null));
         }
     }
     for (k, nv) in n_obj {
-        if p_obj.get(k) != Some(nv) {
+        if p_obj.get(k.as_str()) != Some(nv) {
             patch.insert(k.clone(), nv.clone());
         }
     }
-    Value::Object(patch)
+    Value::from(patch)
 }
 
 #[must_use]
@@ -123,7 +123,7 @@ pub fn serialize_room_objects(room: &RoomState) -> ObjectMap {
             "energyCapacity": src.energy_capacity,
         });
         if let Some(regen) = src.next_regeneration_time {
-            obj["nextRegenerationTime"] = json!(regen);
+            let _ = obj.insert("nextRegenerationTime", regen);
         }
         out.insert(src.id.to_string(), obj);
     }
@@ -135,12 +135,12 @@ pub fn serialize_room_objects(room: &RoomState) -> ObjectMap {
             "room": room_str,
             "x": min.pos.x(),
             "y": min.pos.y(),
-            "mineralType": serde_json::to_value(min.mineral_type).unwrap_or(Value::Null),
+            "mineralType": simd_json::serde::to_owned_value(min.mineral_type).unwrap_or(Value::Static(StaticNode::Null)),
             "mineralAmount": min.amount,
             "density": min.density,
         });
         if let Some(regen) = min.next_regeneration_time {
-            obj["nextRegenerationTime"] = json!(regen);
+            let _ = obj.insert("nextRegenerationTime", regen);
         }
         out.insert(min.id.to_string(), obj);
     }
@@ -179,7 +179,7 @@ pub fn serialize_room_objects(room: &RoomState) -> ObjectMap {
                 "room": room_str,
                 "x": dep.pos.x(),
                 "y": dep.pos.y(),
-                "depositType": serde_json::to_value(dep.deposit_type).unwrap_or(Value::Null),
+                "depositType": simd_json::serde::to_owned_value(dep.deposit_type).unwrap_or(Value::Static(StaticNode::Null)),
                 "harvested": dep.harvested,
                 "cooldownTime": dep.cooldown_time,
                 "decayTime": dep.decay_time,
@@ -250,9 +250,11 @@ fn attach_action_logs(room: &RoomState, out: &mut ObjectMap) {
     for (actor_key, field, (x, y)) in updates {
         if let Some(obj) = out.get_mut(&actor_key) {
             if !obj.get("actionLog").is_some_and(Value::is_object) {
-                obj["actionLog"] = json!({});
+                let _ = obj.insert("actionLog", Value::object());
             }
-            obj["actionLog"][field] = json!({ "x": x, "y": y });
+            if let Some(log) = obj.get_mut("actionLog") {
+                let _ = log.insert(field, json!({ "x": x, "y": y }));
+            }
         }
     }
 }
@@ -275,22 +277,20 @@ fn serialize_ephemeral_objects(room: &RoomState, room_str: &str, out: &mut Objec
         );
     }
     for r in &room.resources {
-        let res_key = serde_json::to_value(r.resource_type)
+        let res_key = simd_json::serde::to_owned_value(r.resource_type)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| "energy".to_owned());
-        out.insert(
-            r.id.to_string(),
-            json!({
-                "_id": r.id.to_string(),
-                "type": "energy",
-                "room": room_str,
-                "x": r.pos.x(),
-                "y": r.pos.y(),
-                "resourceType": res_key,
-                res_key: r.amount,
-            }),
-        );
+        let mut obj = json!({
+            "_id": r.id.to_string(),
+            "type": "energy",
+            "room": room_str,
+            "x": r.pos.x(),
+            "y": r.pos.y(),
+            "resourceType": res_key,
+        });
+        let _ = obj.insert(res_key, r.amount);
+        out.insert(r.id.to_string(), obj);
     }
     for tomb in &room.tombstones {
         out.insert(
@@ -346,7 +346,7 @@ fn serialize_creep(c: &Creep, room_str: &str) -> Value {
             Some(b) => json!({
                 "type": p.kind.screeps_name(),
                 "hits": p.hits,
-                "boost": serde_json::to_value(b).unwrap_or(Value::Null),
+                "boost": simd_json::serde::to_owned_value(b).unwrap_or(Value::Static(StaticNode::Null)),
             }),
             None => json!({ "type": p.kind.screeps_name(), "hits": p.hits }),
         })
@@ -368,10 +368,10 @@ fn serialize_creep(c: &Creep, room_str: &str) -> Value {
         "body": body,
     });
     if let Some(age) = c.age_time {
-        obj["ageTime"] = json!(age);
+        let _ = obj.insert("ageTime", age);
     }
     if let Some(sh) = c.stronghold_id {
-        obj["strongholdId"] = json!(sh.to_string());
+        let _ = obj.insert("strongholdId", sh.to_string());
     }
     obj
 }
@@ -388,10 +388,10 @@ fn serialize_structure(s: &Structure, room_str: &str) -> Value {
         "off": s.off,
     });
     if let Some(owner) = s.owner {
-        obj["user"] = json!(format_user_id(owner));
+        let _ = obj.insert("user", format_user_id(owner));
     }
     if !s.store.is_empty() || s.store.capacity_for(ResourceType::Energy).unwrap_or(0) > 0 {
-        obj["store"] = serialize_store(&s.store);
+        let _ = obj.insert("store", serialize_store(&s.store));
     }
     attach_structure_fields(&mut obj, &s.data);
     obj
@@ -400,42 +400,45 @@ fn serialize_structure(s: &Structure, room_str: &str) -> Value {
 fn attach_structure_fields(obj: &mut Value, data: &StructureData) {
     match data {
         StructureData::Spawn { name, spawning } => {
-            obj["name"] = json!(name);
+            let _ = obj.insert("name", name.as_str());
             if let Some(sp) = spawning {
-                obj["spawning"] = json!({
-                    "name": sp.name,
-                    "needTime": sp.need_time,
-                    "spawnTime": sp.spawn_time,
-                });
+                let _ = obj.insert(
+                    "spawning",
+                    json!({
+                        "name": sp.name,
+                        "needTime": sp.need_time,
+                        "spawnTime": sp.spawn_time,
+                    }),
+                );
             }
         }
         StructureData::Controller { level, progress, downgrade_time, safe_mode, .. } => {
             attach_controller_fields(obj, *level, *progress, *downgrade_time, *safe_mode);
         }
         StructureData::Rampart { is_public, next_decay_time } => {
-            obj["isPublic"] = json!(is_public);
-            obj["nextDecayTime"] = json!(next_decay_time);
+            let _ = obj.insert("isPublic", *is_public);
+            let _ = obj.insert("nextDecayTime", *next_decay_time);
         }
         StructureData::Road { next_decay_time } | StructureData::Container { next_decay_time } => {
-            obj["nextDecayTime"] = json!(next_decay_time);
+            let _ = obj.insert("nextDecayTime", *next_decay_time);
         }
         StructureData::Link { cooldown } | StructureData::Extractor { cooldown } => {
-            obj["cooldown"] = json!(cooldown);
+            let _ = obj.insert("cooldown", *cooldown);
         }
         StructureData::Lab { cooldown_time }
         | StructureData::Terminal { cooldown_time }
         | StructureData::Nuker { cooldown_time } => {
-            obj["cooldownTime"] = json!(cooldown_time);
+            let _ = obj.insert("cooldownTime", *cooldown_time);
         }
         StructureData::Factory { level, cooldown_time } => {
-            obj["level"] = json!(level);
-            obj["cooldownTime"] = json!(cooldown_time);
+            let _ = obj.insert("level", *level);
+            let _ = obj.insert("cooldownTime", *cooldown_time);
         }
         StructureData::KeeperLair { next_spawn_time: Some(t) } => {
-            obj["nextSpawnTime"] = json!(t);
+            let _ = obj.insert("nextSpawnTime", *t);
         }
         StructureData::TerminalNode { active } => {
-            obj["active"] = json!(active);
+            let _ = obj.insert("active", *active);
         }
         StructureData::InvaderCore { level, deploy_time, template_name, spawning, .. } => {
             attach_invader_core_fields(
@@ -457,19 +460,22 @@ fn attach_invader_core_fields(
     template_name: Option<&str>,
     spawning: Option<&overtick_types::SpawningCreep>,
 ) {
-    obj["level"] = json!(level);
+    let _ = obj.insert("level", level);
     if let Some(dt) = deploy_time {
-        obj["deployTime"] = json!(dt);
+        let _ = obj.insert("deployTime", dt);
     }
     if let Some(tpl) = template_name {
-        obj["templateName"] = json!(tpl);
+        let _ = obj.insert("templateName", tpl);
     }
     if let Some(sp) = spawning {
-        obj["spawning"] = json!({
-            "name": sp.name,
-            "needTime": sp.need_time,
-            "spawnTime": sp.spawn_time,
-        });
+        let _ = obj.insert(
+            "spawning",
+            json!({
+                "name": sp.name,
+                "needTime": sp.need_time,
+                "spawnTime": sp.spawn_time,
+            }),
+        );
     }
 }
 
@@ -480,24 +486,24 @@ fn attach_controller_fields(
     downgrade_time: Option<u32>,
     safe_mode: Option<u32>,
 ) {
-    obj["level"] = json!(level);
-    obj["progress"] = json!(progress);
+    let _ = obj.insert("level", level);
+    let _ = obj.insert("progress", progress);
     if let Some(dt) = downgrade_time {
-        obj["downgradeTime"] = json!(dt);
+        let _ = obj.insert("downgradeTime", dt);
     }
     if let Some(sm) = safe_mode {
-        obj["safeMode"] = json!(sm);
+        let _ = obj.insert("safeMode", sm);
     }
 }
 
 fn serialize_store(store: &Store) -> Value {
     let mut map = Map::new();
     for (res, amt) in store.iter() {
-        if let Ok(Value::String(key)) = serde_json::to_value(res) {
+        if let Ok(Value::String(key)) = simd_json::serde::to_owned_value(res) {
             map.insert(key, json!(amt));
         }
     }
-    Value::Object(map)
+    Value::from(map)
 }
 
 /// Builds official Screeps `roomMap2` minimap overlay coordinates for a room.
@@ -539,18 +545,18 @@ pub fn serialize_room_map2(room: &RoomState) -> Value {
         .chain(room.deposits.iter().map(|d| json!([d.pos.x(), d.pos.y()])))
         .collect();
 
-    map.insert("w".to_owned(), Value::Array(walls));
-    map.insert("r".to_owned(), Value::Array(roads));
-    map.insert("pb".to_owned(), Value::Array(pbs));
-    map.insert("p".to_owned(), Value::Array(portals));
-    map.insert("s".to_owned(), Value::Array(sources));
-    map.insert("c".to_owned(), Value::Array(ctrls));
-    map.insert("m".to_owned(), Value::Array(minerals));
-    map.insert("k".to_owned(), Value::Array(lairs));
+    map.insert("w".to_owned(), Value::from(walls));
+    map.insert("r".to_owned(), Value::from(roads));
+    map.insert("pb".to_owned(), Value::from(pbs));
+    map.insert("p".to_owned(), Value::from(portals));
+    map.insert("s".to_owned(), Value::from(sources));
+    map.insert("c".to_owned(), Value::from(ctrls));
+    map.insert("m".to_owned(), Value::from(minerals));
+    map.insert("k".to_owned(), Value::from(lairs));
     for (uid, pts) in by_user {
-        map.insert(uid, Value::Array(pts));
+        map.insert(uid, Value::from(pts));
     }
-    Value::Object(map)
+    Value::from(map)
 }
 
 #[must_use]
@@ -567,6 +573,7 @@ pub fn format_user_id(user: UserId) -> String {
 #[cfg(test)]
 mod tests {
     use overtick_types::{BodyPartType, Creep, ObjId, Pos, RoomName, RoomState, Terrain, UserId};
+    use simd_json::prelude::*;
 
     use super::RoomDiffTracker;
 
@@ -585,7 +592,7 @@ mod tests {
 
         let mut tracker = RoomDiffTracker::default();
         let snap = tracker.snapshot_for(&room, 1);
-        assert!(snap["objects"][id.to_string()].is_object());
+        assert!(snap["objects"][id.to_string().as_str()].is_object());
 
         // No change -> None (zero frame sent)
         assert!(tracker.diff_and_advance(&room, 2).is_none());
@@ -593,14 +600,14 @@ mod tests {
         // Move creep -> only `x` changes!
         room.creeps[0].pos = Pos::new(11, 10).unwrap();
         let delta = tracker.diff_and_advance(&room, 3).unwrap();
-        let patch = delta["objects"][id.to_string()].as_object().unwrap();
+        let patch = delta["objects"][id.to_string().as_str()].as_object().unwrap();
         assert_eq!(patch.len(), 1);
-        assert_eq!(patch.get("x").and_then(serde_json::Value::as_u64), Some(11));
+        assert_eq!(patch.get("x").and_then(simd_json::OwnedValue::as_u64), Some(11));
 
         // Remove creep -> `null` deletion marker!
         room.creeps.clear();
         let del = tracker.diff_and_advance(&room, 4).unwrap();
-        assert!(del["objects"][id.to_string()].is_null());
+        assert!(del["objects"][id.to_string().as_str()].is_null());
 
         // Unsubscribe -> evicts baseline cleanly
         tracker.evict(name);

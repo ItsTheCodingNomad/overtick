@@ -16,8 +16,9 @@ use overtick_types::{
         TOWER_CAPACITY, TOWER_HITS, WALL_HITS, WALL_HITS_MAX,
     },
 };
-use serde_json::Value;
+use simd_json::{OwnedValue as Value, StaticNode, owned::Object, prelude::*};
 use smallvec::SmallVec;
+use thiserror::Error;
 
 use crate::{
     state::{RoomState, World},
@@ -40,17 +41,36 @@ pub struct LoadedScreepsWorld {
     pub segments: BTreeMap<u8, String>,
 }
 
+#[derive(Debug, Error)]
+pub enum WorldLoadError {
+    #[error("invalid JSON: {0}")]
+    Json(#[from] simd_json::Error),
+    #[error("missing `rooms` array")]
+    MissingRooms,
+    #[error("room missing `name`")]
+    MissingRoomName,
+    #[error("invalid room name `{0}`")]
+    InvalidRoomName(String),
+    #[error("invalid terrain for `{room}`: {source}")]
+    InvalidTerrain {
+        room: String,
+        #[source]
+        source: overtick_types::TerrainParseError,
+    },
+}
+
 /// Parses a Screeps scenario/DB JSON string into a `LoadedScreepsWorld`.
-pub fn load_screeps_world_str(json_text: &str) -> Result<LoadedScreepsWorld, String> {
-    let root: Value = serde_json::from_str(json_text).map_err(|e| format!("invalid JSON: {e}"))?;
+pub fn load_screeps_world_str(json_text: &str) -> Result<LoadedScreepsWorld, WorldLoadError> {
+    let mut bytes = json_text.as_bytes().to_vec();
+    let root = simd_json::to_owned_value(&mut bytes)?;
     load_screeps_world_json(&root)
 }
 
-/// Parses a Screeps scenario/DB `serde_json::Value` into a `LoadedScreepsWorld`.
+/// Parses a Screeps scenario/DB `simd_json::OwnedValue` into a `LoadedScreepsWorld`.
 ///
 /// Supports both compact scenario worlds (e.g. `rooms: [{name, terrain, objects}]`,
 /// `users: {id: username}`, `marketOrders: [...]`) and full Screeps DB exports.
-pub fn load_screeps_world_json(root: &Value) -> Result<LoadedScreepsWorld, String> {
+pub fn load_screeps_world_json(root: &Value) -> Result<LoadedScreepsWorld, WorldLoadError> {
     let time = root.get("time").and_then(Value::as_u64).unwrap_or(0) as u32;
     let mut world = World::new(time);
     let mut mapper = UserMapper::new();
@@ -58,10 +78,7 @@ pub fn load_screeps_world_json(root: &Value) -> Result<LoadedScreepsWorld, Strin
 
     let mut closed_rooms = load_closed_rooms(root);
     let mut has_terminal_nodes = false;
-    let rooms = root
-        .get("rooms")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "missing `rooms` array".to_owned())?;
+    let rooms = root.get("rooms").and_then(Value::as_array).ok_or(WorldLoadError::MissingRooms)?;
     for room_doc in rooms {
         let (room, is_all_wall, room_has_nodes) =
             parse_room(room_doc, time, &mut world, &mut mapper)?;
@@ -162,17 +179,12 @@ fn load_users(root: &Value, world: &mut World, mapper: &mut UserMapper) {
     }
 }
 
-fn load_users_map(
-    obj: &serde_json::Map<String, Value>,
-    default_gcl: u64,
-    world: &mut World,
-    mapper: &mut UserMapper,
-) {
+fn load_users_map(obj: &Object, default_gcl: u64, world: &mut World, mapper: &mut UserMapper) {
     let mut keys: Vec<&String> = obj.keys().collect();
     keys.sort();
     for raw_id in keys {
         let uid = mapper.map_id(raw_id);
-        let username = obj.get(raw_id).and_then(Value::as_str).unwrap_or(raw_id);
+        let username = obj.get(raw_id.as_str()).and_then(Value::as_str).unwrap_or(raw_id);
         world.register_user(uid, username);
         if default_gcl > 0
             && !matches!(uid, UserId::INVADER | UserId::SOURCE_KEEPER)
@@ -219,9 +231,9 @@ fn load_closed_rooms(root: &Value) -> BTreeSet<RoomName> {
 fn extract_raw_memory(root: &Value) -> Option<String> {
     let val = root.get("simMemory").or_else(|| root.get("memory"))?;
     match val {
-        Value::Null => None,
+        Value::Static(StaticNode::Null) => None,
         Value::String(s) => Some(s.clone()),
-        other => Some(other.to_string()),
+        other => Some(other.encode()),
     }
 }
 
@@ -244,10 +256,11 @@ fn parse_room(
     time: u32,
     world: &mut World,
     mapper: &mut UserMapper,
-) -> Result<(RoomState, bool, bool), String> {
+) -> Result<(RoomState, bool, bool), WorldLoadError> {
     let name_str =
-        doc.get("name").and_then(Value::as_str).ok_or_else(|| "room missing `name`".to_owned())?;
-    let name: RoomName = name_str.parse().map_err(|_| format!("invalid room name `{name_str}`"))?;
+        doc.get("name").and_then(Value::as_str).ok_or(WorldLoadError::MissingRoomName)?;
+    let name: RoomName =
+        name_str.parse().map_err(|_| WorldLoadError::InvalidRoomName(name_str.to_owned()))?;
     let (terrain, is_all_wall) = parse_terrain(doc.get("terrain"), name_str)?;
     let mut room = RoomState::empty(name, terrain);
     let mut has_terminal_nodes = false;
@@ -262,7 +275,7 @@ fn parse_room(
     Ok((room, is_all_wall, has_terminal_nodes))
 }
 
-fn parse_terrain(val: Option<&Value>, room_name: &str) -> Result<(Terrain, bool), String> {
+fn parse_terrain(val: Option<&Value>, room_name: &str) -> Result<(Terrain, bool), WorldLoadError> {
     let encoded = match val {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(rows)) => rows.iter().filter_map(Value::as_str).collect::<String>(),
@@ -271,7 +284,7 @@ fn parse_terrain(val: Option<&Value>, room_name: &str) -> Result<(Terrain, bool)
     let is_all_wall =
         encoded.len() == 2500 && encoded.bytes().all(|b| (b.wrapping_sub(b'0') & 1) != 0);
     let terrain = Terrain::from_screeps_str(&encoded)
-        .map_err(|e| format!("invalid terrain for `{room_name}`: {e:?}"))?;
+        .map_err(|source| WorldLoadError::InvalidTerrain { room: room_name.to_owned(), source })?;
     Ok((terrain, is_all_wall))
 }
 
@@ -429,16 +442,15 @@ fn parse_body(val: Option<&Value>) -> Vec<BodyPart> {
         .filter_map(|item| {
             if let Some(s) = item.as_str() {
                 let kind: BodyPartType =
-                    serde_json::from_value(Value::String(s.to_owned())).ok()?;
+                    simd_json::serde::from_owned_value(Value::String(s.to_owned())).ok()?;
                 return Some(BodyPart::fresh(kind));
             }
-            let kind: BodyPartType = serde_json::from_value(item.get("type")?.clone()).ok()?;
+            let kind: BodyPartType =
+                simd_json::serde::from_refowned_value(item.get("type")?).ok()?;
             let hits =
                 item.get("hits").and_then(Value::as_u64).unwrap_or(u64::from(BODYPART_HITS)) as u8;
-            let boost = item
-                .get("boost")
-                .and_then(Value::as_str)
-                .and_then(|b| serde_json::from_value(Value::String(b.to_owned())).ok());
+            let boost =
+                item.get("boost").and_then(|v| simd_json::serde::from_refowned_value(v).ok());
             Some(BodyPart { kind, hits, boost })
         })
         .collect()
@@ -458,7 +470,7 @@ fn parse_source(id: ObjId, pos: Pos, obj: &Value) -> Source {
 
 fn parse_mineral(id: ObjId, pos: Pos, obj: &Value) -> Option<Mineral> {
     let mineral_type: ResourceType =
-        serde_json::from_value(obj.get("mineralType")?.clone()).ok()?;
+        simd_json::serde::from_refowned_value(obj.get("mineralType")?).ok()?;
     let amount = obj.get("mineralAmount").and_then(Value::as_u64).unwrap_or(0) as u32;
     let density = obj.get("density").and_then(Value::as_u64).unwrap_or(3) as u8;
     let next_regeneration_time =
@@ -468,7 +480,7 @@ fn parse_mineral(id: ObjId, pos: Pos, obj: &Value) -> Option<Mineral> {
 
 fn parse_deposit(id: ObjId, pos: Pos, obj: &Value, time: u32) -> Option<Deposit> {
     let deposit_type: ResourceType =
-        serde_json::from_value(obj.get("depositType")?.clone()).ok()?;
+        simd_json::serde::from_refowned_value(obj.get("depositType")?).ok()?;
     let harvested = obj.get("harvested").and_then(Value::as_u64).unwrap_or(0) as u32;
     let cooldown_time = obj.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0) as u32;
     let decay_time =
@@ -479,7 +491,7 @@ fn parse_deposit(id: ObjId, pos: Pos, obj: &Value, time: u32) -> Option<Deposit>
 fn parse_dropped(id: ObjId, pos: Pos, obj: &Value) -> Option<DroppedResource> {
     let res_str = obj.get("resourceType").and_then(Value::as_str).unwrap_or("energy");
     let resource_type: ResourceType =
-        serde_json::from_value(Value::String(res_str.to_owned())).ok()?;
+        simd_json::serde::from_owned_value(Value::String(res_str.to_owned())).ok()?;
     let amount = obj
         .get("amount")
         .or_else(|| obj.get(res_str))
@@ -595,7 +607,7 @@ fn parse_structure(
 }
 
 fn parse_structure_type(kind: &str) -> Option<StructureType> {
-    serde_json::from_value(Value::String(kind.to_owned())).ok()
+    simd_json::serde::from_owned_value(Value::String(kind.to_owned())).ok()
 }
 
 fn default_structure_stats(stype: StructureType) -> (u32, u32, StoreCapacity) {
@@ -715,8 +727,7 @@ fn parse_structure_data(
             template_name: obj.get("templateName").and_then(Value::as_str).map(Into::into),
             deposit_type: obj
                 .get("depositType")
-                .and_then(Value::as_str)
-                .and_then(|s| serde_json::from_value(Value::String(s.to_owned())).ok()),
+                .and_then(|v| simd_json::serde::from_refowned_value(v).ok()),
             spawning: parse_spawning(obj.get("spawning")),
         },
         StructureType::PowerBank => {
@@ -791,9 +802,12 @@ fn json_u64(v: &Value) -> Option<u64> {
 
 fn parse_store_capacity(obj: &Value, default_cap: StoreCapacity) -> StoreCapacity {
     if let Some(per) = obj.get("storeCapacityResource").and_then(Value::as_object) {
+        let mut entries: Vec<_> = per.iter().collect();
+        entries.sort_by_key(|(a, _)| *a);
         let mut caps = SmallVec::new();
-        for (k, v) in per {
-            if let Ok(res) = serde_json::from_value::<ResourceType>(Value::String(k.clone()))
+        for (k, v) in entries {
+            if let Ok(res) =
+                simd_json::serde::from_owned_value::<ResourceType>(Value::String(k.clone()))
                 && let Some(c) = json_u64(v)
             {
                 caps.push((res, c as u32));
@@ -811,8 +825,11 @@ fn parse_store(obj: &Value, default_cap: StoreCapacity) -> Store {
     let mut store = Store::with_capacities(parse_store_capacity(obj, default_cap));
     let is_lab = obj.get("type").and_then(Value::as_str) == Some("lab");
     if let Some(map) = obj.get("store").and_then(Value::as_object) {
-        for (k, v) in map {
-            if let Ok(res) = serde_json::from_value::<ResourceType>(Value::String(k.clone()))
+        let mut entries: Vec<_> = map.iter().collect();
+        entries.sort_by_key(|(a, _)| *a);
+        for (k, v) in entries {
+            if let Ok(res) =
+                simd_json::serde::from_owned_value::<ResourceType>(Value::String(k.clone()))
                 && let Some(amt) = json_u64(v)
                 && amt > 0
             {
@@ -834,7 +851,8 @@ fn load_market_orders(root: &Value, time: u32, world: &mut World, mapper: &mut U
         let Some(res_val) = doc.get("resourceType") else {
             continue;
         };
-        let Ok(resource_type) = serde_json::from_value::<ResourceType>(res_val.clone()) else {
+        let Ok(resource_type) = simd_json::serde::from_refowned_value::<ResourceType>(res_val)
+        else {
             continue;
         };
         let Some(room_name) =
@@ -879,7 +897,7 @@ fn load_market_orders(root: &Value, time: u32, world: &mut World, mapper: &mut U
 #[cfg(test)]
 mod tests {
     use overtick_types::{ResourceType, RoomName, StructureType, UserId};
-    use serde_json::json;
+    use simd_json::json;
 
     use super::*;
 

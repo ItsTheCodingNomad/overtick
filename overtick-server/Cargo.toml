@@ -7,6 +7,10 @@ publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+compio.workspace = true
+cyper-axum.workspace = true
+futures-channel.workspace = true
+futures-util.workspace = true
 overtick-engine.workspace = true
 overtick-runtime-v8.workspace = true
 overtick-runtime-wasm.workspace = true
@@ -14,8 +18,8 @@ overtick-types.workspace = true
 postcard.workspace = true
 redb.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-tokio.workspace = true
+simd-json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 overtick-sdk = { workspace = true, features = ["native"] }

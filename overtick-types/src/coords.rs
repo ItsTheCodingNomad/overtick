@@ -220,16 +220,9 @@ impl fmt::Display for RoomName {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("invalid room name")]
 pub struct RoomNameParseError;
-
-impl fmt::Display for RoomNameParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("invalid room name")
-    }
-}
-
-impl std::error::Error for RoomNameParseError {}
 
 impl FromStr for RoomName {
     type Err = RoomNameParseError;
@@ -313,16 +306,9 @@ impl TileTerrain {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Terrain([u8; TERRAIN_BYTES]);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("terrain must be 2500 characters of '0'..'3'")]
 pub struct TerrainParseError;
-
-impl fmt::Display for TerrainParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("terrain must be 2500 characters of '0'..'3'")
-    }
-}
-
-impl std::error::Error for TerrainParseError {}
 
 impl Terrain {
     #[must_use]

@@ -8,13 +8,13 @@ pub mod runtime;
 
 use std::{net::SocketAddr, time::Duration};
 
-use tokio::net::TcpListener;
+use compio::net::TcpListener;
 
 pub use crate::{
     diff::{RoomDiffTracker, compute_object_diff, serialize_room_objects},
     http::build_router,
     persistence::{StorageError, WorldStore},
-    runtime::{SeatedBot, ServerConfig, ServerState},
+    runtime::{SeatedBot, ServerConfig, ServerError, ServerState},
 };
 
 /// Runs the HTTP/SockJS server and background simulation tick loop until Ctrl-C,
@@ -23,15 +23,15 @@ pub async fn serve(
     state: ServerState,
     bind_addr: SocketAddr,
     tick_interval: Duration,
-) -> Result<(), String> {
+) -> Result<(), ServerError> {
     let listener = TcpListener::bind(bind_addr)
         .await
-        .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
+        .map_err(|source| ServerError::Bind { addr: bind_addr, source })?;
     let app = build_router(state.clone());
 
     let tick_state = state.clone();
-    let ticker = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(tick_interval);
+    let ticker = compio::runtime::spawn(async move {
+        let mut interval = compio::time::interval(tick_interval);
         loop {
             interval.tick().await;
             tick_state.step_once();
@@ -39,24 +39,23 @@ pub async fn serve(
     });
 
     let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
+        let _ = compio::signal::ctrl_c().await;
     };
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|e| format!("server error: {e}"))?;
+    cyper_axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
 
-    ticker.abort();
-    state.flush_snapshot().map_err(|e| e.to_string())
+    ticker.cancel().await;
+    state.flush_snapshot()?;
+    Ok(())
 }
 
 /// Runs the HTTP/SockJS server without an internal tick loop (driven externally via
 /// `ServerState::sync_world_snapshot`).
-pub async fn serve_passive(state: ServerState, bind_addr: SocketAddr) -> Result<(), String> {
+pub async fn serve_passive(state: ServerState, bind_addr: SocketAddr) -> Result<(), ServerError> {
     let listener = TcpListener::bind(bind_addr)
         .await
-        .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
+        .map_err(|source| ServerError::Bind { addr: bind_addr, source })?;
     let app = build_router(state);
-    axum::serve(listener, app).await.map_err(|e| format!("server error: {e}"))
+    cyper_axum::serve(listener, app).await?;
+    Ok(())
 }

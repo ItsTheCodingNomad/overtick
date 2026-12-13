@@ -10,6 +10,7 @@ overtick-engine.workspace = true
 overtick-sdk.workspace = true
 overtick-types.workspace = true
 postcard.workspace = true
+thiserror.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]

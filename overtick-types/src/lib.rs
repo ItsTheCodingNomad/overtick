@@ -20,13 +20,16 @@ pub use boosts::{
 };
 pub use commodities::{COMMODITIES, CommodityRecipe, commodity_recipe};
 pub use constants::{BodyPartType, Color, ErrorCode, ResourceType, StructureType};
-pub use coords::{Direction, Pos, ROOM_SIZE, RoomName, TERRAIN_BYTES, Terrain, TileTerrain};
+pub use coords::{
+    Direction, Pos, ROOM_SIZE, RoomName, RoomNameParseError, TERRAIN_BYTES, Terrain,
+    TerrainParseError, TileTerrain,
+};
 pub use effect::{Effect, EffectId};
 pub use entities::{
     BodyPart, ConstructionSite, ControllerSign, Creep, Deposit, DroppedResource, Flag, Mineral,
     Nuke, Reservation, Ruin, Say, Source, SpawningCreep, Structure, StructureData, Tombstone,
 };
-pub use ids::{ObjId, UserId};
+pub use ids::{ObjId, ObjIdParseError, UserId};
 pub use intent::{
     AttackType, ControllerAction, CreepAction, DestroyedObjectType, EventKind, HealType, Intent,
     LabAction, RoomAction, RoomEvent, SpawnAction, TowerAction,

@@ -397,6 +397,16 @@ pub fn core_reward_store(deposit_type: ResourceType, level: u8, seed: u64) -> St
     calc_reward_store(&pairs, CORE_AMOUNTS[lvl], pairs.len(), seed)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StrongholdError {
+    #[error("stronghold level must be 1..=5, got {0}")]
+    InvalidLevel(u8),
+    #[error("room {0} not found")]
+    RoomNotFound(RoomName),
+    #[error("no valid footprint for {template} in {room}")]
+    NoValidFootprint { template: &'static str, room: RoomName },
+}
+
 /// Spawns a Stronghold (`bunker1..5`) in `room` at a valid open footprint.
 /// If `deploy_delay` is `Some(d)` with `d > 0`, places a deploying `InvaderCore` with
 /// `EFFECT_INVULNERABILITY` until `world.time + d`; otherwise deploys all bunker structures immediately.
@@ -406,15 +416,13 @@ pub fn spawn_stronghold(
     level: u8,
     deploy_delay: Option<u32>,
     seed: u64,
-) -> Result<ObjId, String> {
-    let tpl = stronghold_template_for_level(level)
-        .ok_or_else(|| format!("stronghold level must be 1..=5, got {level}"))?;
+) -> Result<ObjId, StrongholdError> {
+    let tpl = stronghold_template_for_level(level).ok_or(StrongholdError::InvalidLevel(level))?;
     let time = world.time;
     let center = {
-        let room =
-            world.rooms.get(&room_name).ok_or_else(|| format!("room {room_name} not found"))?;
+        let room = world.rooms.get(&room_name).ok_or(StrongholdError::RoomNotFound(room_name))?;
         find_stronghold_center(room, tpl, seed ^ u64::from(time))
-            .ok_or_else(|| format!("no valid footprint for {} in {room_name}", tpl.name))?
+            .ok_or(StrongholdError::NoValidFootprint { template: tpl.name, room: room_name })?
     };
 
     let core_id = world.alloc_global_id(time);
@@ -422,7 +430,7 @@ pub fn spawn_stronghold(
     let deploy_time = deploy_delay.filter(|&d| d > 0).map(|d| time + d);
 
     let Some(room) = world.rooms.get_mut(&room_name) else {
-        return Err(format!("room {room_name} not found"));
+        return Err(StrongholdError::RoomNotFound(room_name));
     };
     room.structures.push(Structure {
         id: core_id,

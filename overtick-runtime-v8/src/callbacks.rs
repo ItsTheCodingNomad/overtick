@@ -88,12 +88,13 @@ fn cb_submit_intent(
     mut rv: v8::ReturnValue<'_>,
 ) {
     let room_str = args.get(0).to_rust_string_lossy(scope);
-    let intent_str = args.get(1).to_rust_string_lossy(scope);
+    let mut intent_bytes = args.get(1).to_rust_string_lossy(scope).into_bytes();
 
-    let code = match (room_str.parse::<RoomName>(), serde_json::from_str::<Intent>(&intent_str)) {
-        (Ok(room_name), Ok(intent)) => submit_validated_intent(scope, room_name, intent),
-        _ => Err(ErrorCode::InvalidArgs),
-    };
+    let code =
+        match (room_str.parse::<RoomName>(), simd_json::from_slice::<Intent>(&mut intent_bytes)) {
+            (Ok(room_name), Ok(intent)) => submit_validated_intent(scope, room_name, intent),
+            _ => Err(ErrorCode::InvalidArgs),
+        };
     let ret = match code {
         Ok(()) => 0,
         Err(err) => i32::from(err.as_i8()),
@@ -135,8 +136,8 @@ fn cb_submit_global_intent(
     args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
 ) {
-    let intent_str = args.get(0).to_rust_string_lossy(scope);
-    let code = match serde_json::from_str::<GlobalIntent>(&intent_str) {
+    let mut intent_bytes = args.get(0).to_rust_string_lossy(scope).into_bytes();
+    let code = match simd_json::from_slice::<GlobalIntent>(&mut intent_bytes) {
         Ok(intent) => submit_validated_global_intent(scope, intent),
         Err(_) => Err(ErrorCode::InvalidArgs),
     };
@@ -242,10 +243,10 @@ fn cb_pathfind(
     args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
 ) {
-    let req_str = args.get(0).to_rust_string_lossy(scope);
+    let mut req_bytes = args.get(0).to_rust_string_lossy(scope).into_bytes();
     let room_cb = v8::Local::<v8::Function>::try_from(args.get(1)).ok();
-    let resp = run_pathfind_request(scope, &req_str, room_cb);
-    let json = serde_json::to_string(&resp)
+    let resp = run_pathfind_request(scope, &mut req_bytes, room_cb);
+    let json = simd_json::to_string(&resp)
         .unwrap_or_else(|_| r#"{"path":[],"ops":0,"cost":0,"incomplete":true}"#.to_owned());
     if let Some(s) = v8::String::new(scope, &json) {
         rv.set(s.into());
@@ -254,11 +255,11 @@ fn cb_pathfind(
 
 fn run_pathfind_request(
     scope: &mut v8::PinScope<'_, '_>,
-    req_str: &str,
+    req_bytes: &mut [u8],
     room_cb: Option<v8::Local<'_, v8::Function>>,
 ) -> JsPathResp {
     let empty = JsPathResp { path: Vec::new(), ops: 0, cost: 0, incomplete: true };
-    let Ok(req) = serde_json::from_str::<JsPathReq>(req_str) else {
+    let Ok(req) = simd_json::from_slice::<JsPathReq>(req_bytes) else {
         return empty;
     };
     let Some(origin_pos) = Pos::new(req.origin.x, req.origin.y) else {
@@ -431,7 +432,7 @@ fn cb_describe_exits(
         let active = slot.active.as_ref()?;
         let terrain = active.terrains.get(&rname)?;
         let exits = compute_room_exits(rname, terrain, &active.terrains);
-        serde_json::to_string(&exits).ok()
+        simd_json::to_string(&exits).ok()
     });
     match exits_json.and_then(|s| v8::String::new(scope, &s)) {
         Some(val) => rv.set(val.into()),
@@ -473,7 +474,7 @@ fn cb_get_segments(
     let json = scope
         .get_slot_mut::<V8HostSlot>()
         .and_then(|s| s.active.as_ref())
-        .and_then(|a| serde_json::to_string(&a.segments).ok())
+        .and_then(|a| simd_json::to_string(&a.segments).ok())
         .unwrap_or_else(|| "{}".to_owned());
     if let Some(s) = v8::String::new(scope, &json) {
         rv.set(s.into());
@@ -485,8 +486,8 @@ fn cb_set_active_segments(
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_>,
 ) {
-    let raw = args.get(0).to_rust_string_lossy(scope);
-    if let Ok(ids) = serde_json::from_str::<Vec<u8>>(&raw)
+    let mut raw = args.get(0).to_rust_string_lossy(scope).into_bytes();
+    if let Ok(ids) = simd_json::from_slice::<Vec<u8>>(&mut raw)
         && ids.len() <= 10
         && ids.iter().all(|&id| id < 100)
         && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
@@ -500,8 +501,8 @@ fn cb_save_segments(
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_>,
 ) {
-    let raw = args.get(0).to_rust_string_lossy(scope);
-    if let Ok(map) = serde_json::from_str::<BTreeMap<u8, String>>(&raw)
+    let mut raw = args.get(0).to_rust_string_lossy(scope).into_bytes();
+    if let Ok(map) = simd_json::from_slice::<BTreeMap<u8, String>>(&mut raw)
         && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
     {
         for (id, val) in map {
@@ -521,7 +522,7 @@ fn cb_get_foreign_segment(
         .get_slot_mut::<V8HostSlot>()
         .and_then(|s| s.active.as_ref())
         .and_then(|a| a.foreign_segment.as_ref())
-        .and_then(|f| serde_json::to_string(f).ok())
+        .and_then(|f| simd_json::to_string(f).ok())
         .unwrap_or_default();
     if let Some(s) = v8::String::new(scope, &json) {
         rv.set(s.into());
@@ -533,8 +534,8 @@ fn cb_set_public_segments(
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_>,
 ) {
-    let raw = args.get(0).to_rust_string_lossy(scope);
-    if let Ok(ids) = serde_json::from_str::<Vec<u8>>(&raw)
+    let mut raw = args.get(0).to_rust_string_lossy(scope).into_bytes();
+    if let Ok(ids) = simd_json::from_slice::<Vec<u8>>(&mut raw)
         && ids.len() <= 10
         && ids.iter().all(|&id| id < 100)
         && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())

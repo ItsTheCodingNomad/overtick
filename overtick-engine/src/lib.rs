@@ -18,16 +18,18 @@ pub use director::{
 pub use meter::{ChainedMod, CpuMeter, IntentBudgetMeter, NoopMod, RuleMod, UnlimitedMeter};
 pub use processor::structures::destroy_structure_in_room;
 pub use runtime::{Bot, IntentSink, SimRunner, SimTickStats, WorldSnapshot};
-pub use screeps_json::{LoadedScreepsWorld, load_screeps_world_json, load_screeps_world_str};
+pub use screeps_json::{
+    LoadedScreepsWorld, WorldLoadError, load_screeps_world_json, load_screeps_world_str,
+};
 pub use season12::{
     SEASON12_TRADER_CATALOG, Season12Config, Season12Mod, highway_keeper_boosts,
     season12_commodity_tier,
 };
 pub use state::{CreepExit, Outbox, RoomState, TerminalTransfer, TickReport, UserState, World};
 pub use stronghold::{
-    STRONGHOLD_TEMPLATES, StrongholdTemplate, StrongholdTile, calc_reward_store, core_reward_store,
-    expand_strongholds, sector_deposit_type, spawn_satellite_core, spawn_stronghold,
-    stronghold_template, stronghold_template_for_level,
+    STRONGHOLD_TEMPLATES, StrongholdError, StrongholdTemplate, StrongholdTile, calc_reward_store,
+    core_reward_store, expand_strongholds, sector_deposit_type, spawn_satellite_core,
+    spawn_stronghold, stronghold_template, stronghold_template_for_level,
 };
 pub use validate::{
     GlobalValidationCtx, IntentValidationCtx, validate_global_intent,
