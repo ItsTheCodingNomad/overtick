@@ -1,0 +1,6 @@
+target/
+oracle/node_modules/
+.scratch/
+.env
+*.profraw
+*.profdata

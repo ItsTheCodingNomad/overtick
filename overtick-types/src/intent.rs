@@ -1,0 +1,91 @@
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+use smol_str::SmolStr;
+
+use crate::{
+    constants::{BodyPartType, ResourceType, StructureType},
+    coords::{Direction, Pos, RoomName},
+    ids::ObjId,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CreepAction {
+    Move(Direction),
+    Harvest(ObjId),
+    Attack(ObjId),
+    RangedAttack(ObjId),
+    RangedMassAttack,
+    Heal(ObjId),
+    RangedHeal(ObjId),
+    Drop { resource: ResourceType, amount: Option<u32> },
+    Pickup(ObjId),
+    Transfer { target: ObjId, resource: ResourceType, amount: Option<u32> },
+    Withdraw { target: ObjId, resource: ResourceType, amount: Option<u32> },
+    Say { message: SmolStr, is_public: bool },
+    Suicide,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpawnAction {
+    SpawnCreep {
+        name: SmolStr,
+        body: Vec<BodyPartType>,
+        directions: SmallVec<[Direction; 8]>,
+        energy_structures: Vec<ObjId>,
+    },
+    CancelSpawning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TowerAction {
+    Attack(ObjId),
+    Heal(ObjId),
+    Repair(ObjId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Intent {
+    Creep { actor: ObjId, action: CreepAction },
+    Spawn { actor: ObjId, action: SpawnAction },
+    Tower { actor: ObjId, action: TowerAction },
+    SetPublic { actor: ObjId, is_public: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum AttackType {
+    Melee = 1,
+    Ranged = 2,
+    RangedMass = 3,
+    Dismantle = 4,
+    HitBack = 5,
+    Nuke = 6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum HealType {
+    Melee = 1,
+    Ranged = 2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventKind {
+    Attack { target_id: ObjId, damage: u32, attack_type: AttackType },
+    ObjectDestroyed { object_type: DestroyedObjectType },
+    Harvest { target_id: ObjId, amount: u32 },
+    Heal { target_id: ObjId, amount: u32, heal_type: HealType },
+    Exit { room: RoomName, pos: Pos },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DestroyedObjectType {
+    Creep,
+    Structure(StructureType),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomEvent {
+    pub object_id: ObjId,
+    pub kind: EventKind,
+}

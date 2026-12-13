@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+  "overtick-types",
+  "overtick-engine",
+]
+exclude = ["oracle", ".scratch"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+overtick-types = { path = "overtick-types" }
+rayon = "1.10"
+rustc-hash = "2.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smallvec = { version = "1.15", features = ["const_generics", "serde", "union"] }
+smol_str = { version = "0.3", features = ["serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+bool_to_int_with_if = "warn"
+cast_lossless = "warn"
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+expect_used = "warn"
+explicit_into_iter_loop = "warn"
+explicit_iter_loop = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+needless_pass_by_ref_mut = "warn"
+redundant_closure_for_method_calls = "warn"
+single_match_else = "warn"
+todo = "warn"
+unimplemented = "warn"
+uninlined_format_args = "warn"
+unwrap_used = "warn"
+
+[profile.test]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

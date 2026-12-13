@@ -1,0 +1,324 @@
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+use smol_str::SmolStr;
+
+use crate::{
+    constants::{BODYPART_HITS, BodyPartType, CARRY_CAPACITY, ResourceType, StructureType},
+    coords::{Direction, Pos, RoomName},
+    ids::{ObjId, UserId},
+    store::Store,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyPart {
+    pub kind: BodyPartType,
+    pub hits: u8,
+    pub boost: Option<ResourceType>,
+}
+
+impl BodyPart {
+    #[must_use]
+    pub const fn fresh(kind: BodyPartType) -> Self {
+        Self { kind, hits: BODYPART_HITS, boost: None }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Say {
+    pub message: SmolStr,
+    pub is_public: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Creep {
+    pub id: ObjId,
+    pub name: SmolStr,
+    pub owner: UserId,
+    pub pos: Pos,
+    pub body: Vec<BodyPart>,
+    pub hits: u32,
+    pub hits_max: u32,
+    pub fatigue: u32,
+    pub age_time: Option<u32>,
+    pub spawning: bool,
+    pub store: Store,
+    pub say: Option<Say>,
+}
+
+impl Creep {
+    #[must_use]
+    pub fn new(
+        id: ObjId,
+        name: impl Into<SmolStr>,
+        owner: UserId,
+        pos: Pos,
+        parts: &[BodyPartType],
+    ) -> Self {
+        let body: Vec<BodyPart> = parts.iter().copied().map(BodyPart::fresh).collect();
+        let hits_max = (body.len() as u32) * u32::from(BODYPART_HITS);
+        let carry_cap =
+            (parts.iter().filter(|&&p| p == BodyPartType::Carry).count() as u32) * CARRY_CAPACITY;
+        Self {
+            id,
+            name: name.into(),
+            owner,
+            pos,
+            body,
+            hits: hits_max,
+            hits_max,
+            fatigue: 0,
+            age_time: None,
+            spawning: false,
+            store: Store::with_general_capacity(carry_cap),
+            say: None,
+        }
+    }
+
+    #[must_use]
+    pub fn active_parts(&self, kind: BodyPartType) -> u32 {
+        self.body.iter().filter(|p| p.kind == kind && p.hits > 0).count() as u32
+    }
+
+    #[must_use]
+    pub fn carry_capacity(&self) -> u32 {
+        self.active_parts(BodyPartType::Carry) * CARRY_CAPACITY
+    }
+
+    /// Official Screeps weight: non-MOVE, non-CARRY parts + `ceil(used_store / 50)`.
+    /// Note: damaged non-MOVE/non-CARRY parts STILL generate fatigue in `@screeps/engine`.
+    #[must_use]
+    pub fn movement_weight(&self) -> u32 {
+        let body_weight = self
+            .body
+            .iter()
+            .filter(|p| !matches!(p.kind, BodyPartType::Move | BodyPartType::Carry))
+            .count() as u32;
+        let carry_weight = self.store.used().div_ceil(CARRY_CAPACITY);
+        body_weight + carry_weight
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawningCreep {
+    pub name: SmolStr,
+    pub need_time: u32,
+    pub spawn_time: u32,
+    pub directions: SmallVec<[Direction; 8]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reservation {
+    pub user: UserId,
+    pub end_time: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StructureData {
+    Spawn {
+        name: SmolStr,
+        spawning: Option<SpawningCreep>,
+    },
+    Extension,
+    Road {
+        next_decay_time: u32,
+    },
+    ConstructedWall,
+    Rampart {
+        is_public: bool,
+        next_decay_time: u32,
+    },
+    Controller {
+        level: u8,
+        progress: u32,
+        downgrade_time: Option<u32>,
+        safe_mode: Option<u32>,
+        safe_mode_available: u16,
+        safe_mode_cooldown: Option<u32>,
+        upgrade_blocked: Option<u32>,
+        reservation: Option<Reservation>,
+    },
+    Tower,
+    Link {
+        cooldown: u16,
+    },
+    Storage,
+    Container {
+        next_decay_time: u32,
+    },
+    Lab {
+        cooldown_time: u32,
+    },
+    Terminal {
+        cooldown_time: u32,
+    },
+    Observer,
+    Extractor {
+        cooldown: u16,
+    },
+    PowerSpawn,
+    Nuker {
+        cooldown_time: u32,
+    },
+    Factory {
+        level: u8,
+        cooldown_time: u32,
+    },
+    KeeperLair {
+        next_spawn_time: Option<u32>,
+    },
+    InvaderCore {
+        level: u8,
+        deploy_time: Option<u32>,
+    },
+    PowerBank {
+        decay_time: u32,
+    },
+    Portal {
+        destination_room: RoomName,
+        destination_pos: Pos,
+        decay_time: Option<u32>,
+    },
+}
+
+impl StructureData {
+    #[must_use]
+    pub const fn structure_type(&self) -> StructureType {
+        match self {
+            Self::Spawn { .. } => StructureType::Spawn,
+            Self::Extension => StructureType::Extension,
+            Self::Road { .. } => StructureType::Road,
+            Self::ConstructedWall => StructureType::ConstructedWall,
+            Self::Rampart { .. } => StructureType::Rampart,
+            Self::Controller { .. } => StructureType::Controller,
+            Self::Tower => StructureType::Tower,
+            Self::Link { .. } => StructureType::Link,
+            Self::Storage => StructureType::Storage,
+            Self::Container { .. } => StructureType::Container,
+            Self::Lab { .. } => StructureType::Lab,
+            Self::Terminal { .. } => StructureType::Terminal,
+            Self::Observer => StructureType::Observer,
+            Self::Extractor { .. } => StructureType::Extractor,
+            Self::PowerSpawn => StructureType::PowerSpawn,
+            Self::Nuker { .. } => StructureType::Nuker,
+            Self::Factory { .. } => StructureType::Factory,
+            Self::KeeperLair { .. } => StructureType::KeeperLair,
+            Self::InvaderCore { .. } => StructureType::InvaderCore,
+            Self::PowerBank { .. } => StructureType::PowerBank,
+            Self::Portal { .. } => StructureType::Portal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Structure {
+    pub id: ObjId,
+    pub pos: Pos,
+    pub owner: Option<UserId>,
+    pub hits: u32,
+    pub hits_max: u32,
+    pub store: Store,
+    pub off: bool,
+    pub data: StructureData,
+}
+
+impl Structure {
+    #[must_use]
+    pub const fn structure_type(&self) -> StructureType {
+        self.data.structure_type()
+    }
+
+    #[must_use]
+    pub const fn is_walkable_for(&self, user: UserId) -> bool {
+        if self.structure_type().is_always_walkable() {
+            return true;
+        }
+        match self.data {
+            StructureData::Rampart { is_public, .. } => {
+                is_public || matches!(self.owner, Some(owner) if owner.0 == user.0)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    pub id: ObjId,
+    pub pos: Pos,
+    pub energy: u32,
+    pub energy_capacity: u32,
+    pub next_regeneration_time: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mineral {
+    pub id: ObjId,
+    pub pos: Pos,
+    pub mineral_type: ResourceType,
+    pub amount: u32,
+    pub density: u8,
+    pub next_regeneration_time: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deposit {
+    pub id: ObjId,
+    pub pos: Pos,
+    pub deposit_type: ResourceType,
+    pub harvested: u32,
+    pub cooldown_time: u32,
+    pub decay_time: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DroppedResource {
+    pub id: ObjId,
+    pub pos: Pos,
+    pub resource_type: ResourceType,
+    pub amount: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tombstone {
+    pub id: ObjId,
+    pub pos: Pos,
+    pub creep_id: ObjId,
+    pub creep_name: SmolStr,
+    pub creep_owner: UserId,
+    pub creep_body: Vec<BodyPartType>,
+    pub creep_ticks_to_live: u32,
+    pub death_time: u32,
+    pub decay_time: u32,
+    pub store: Store,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ruin {
+    pub id: ObjId,
+    pub pos: Pos,
+    pub structure_id: ObjId,
+    pub structure_type: StructureType,
+    pub structure_owner: Option<UserId>,
+    pub destroy_time: u32,
+    pub decay_time: u32,
+    pub store: Store,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConstructionSite {
+    pub id: ObjId,
+    pub pos: Pos,
+    pub owner: UserId,
+    pub structure_type: StructureType,
+    pub progress: u32,
+    pub progress_total: u32,
+    pub name: Option<SmolStr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nuke {
+    pub id: ObjId,
+    pub pos: Pos,
+    pub launch_room: RoomName,
+    pub land_time: u32,
+}

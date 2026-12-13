@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+RUSTFMT="${RUSTFMT:-$(rustup which --toolchain nightly rustfmt)}"
+export RUSTFMT
+
+echo "==> rustfmt --check"
+cargo fmt --all -- --check
+
+echo "==> clippy (native, all targets)"
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "==> clippy (wasm32, overtick-types)"
+cargo clippy -p overtick-types --target wasm32-unknown-unknown -- -D warnings
+
+echo "==> rustqual (complexity + DRY gate)"
+node scripts/qual-gate.mjs
+
+echo "==> cargo test"
+cargo test --workspace

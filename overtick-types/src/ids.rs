@@ -1,0 +1,95 @@
+use std::{fmt, str::FromStr};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ObjId(u128);
+
+impl ObjId {
+    const MASK_96: u128 = (1u128 << 96) - 1;
+
+    #[must_use]
+    pub const fn from_u64(value: u64) -> Self {
+        Self(value as u128)
+    }
+
+    #[must_use]
+    pub const fn from_u128(value: u128) -> Self {
+        Self(value & Self::MASK_96)
+    }
+
+    #[must_use]
+    pub const fn raw(self) -> u128 {
+        self.0
+    }
+}
+
+impl fmt::Display for ObjId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:024x}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjIdParseError;
+
+impl fmt::Display for ObjIdParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("expected 1..=24 hex digits for ObjId")
+    }
+}
+
+impl std::error::Error for ObjIdParseError {}
+
+impl FromStr for ObjId {
+    type Err = ObjIdParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty() || s.len() > 24 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ObjIdParseError);
+        }
+        let raw = u128::from_str_radix(s, 16).map_err(|_| ObjIdParseError)?;
+        Ok(Self(raw & Self::MASK_96))
+    }
+}
+
+impl Serialize for ObjId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for ObjId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct UserId(pub u64);
+
+impl UserId {
+    pub const INVADER: Self = Self(2);
+    pub const SOURCE_KEEPER: Self = Self(3);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ObjId;
+
+    #[test]
+    fn obj_id_round_trips_24_hex() {
+        let hex = "5bbcab129099fc012e632b8d";
+        let id: ObjId = hex.parse().unwrap();
+        assert_eq!(id.to_string(), hex);
+        assert_eq!(ObjId::from_u64(1).to_string(), "000000000000000000000001");
+    }
+
+    #[test]
+    fn obj_id_rejects_invalid_strings() {
+        assert!("".parse::<ObjId>().is_err());
+        assert!("zzzz".parse::<ObjId>().is_err());
+        assert!("0".repeat(25).parse::<ObjId>().is_err());
+    }
+}

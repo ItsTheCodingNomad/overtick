@@ -1,0 +1,1154 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+
+use overtick_engine::{RoomState, World, processor::process_room};
+use overtick_types::{
+    BodyPartType, Creep, CreepAction, DestroyedObjectType, Direction, ErrorCode, EventKind, Intent,
+    ObjId, Pos, ResourceType, RoomEvent, RoomName, Source, SpawnAction, Store, Structure,
+    StructureData, Terrain, TileTerrain, UserId,
+    constants::{SPAWN_ENERGY_CAPACITY, SPAWN_HITS},
+};
+use serde_json::{Value, json};
+use smallvec::SmallVec;
+
+const U1: UserId = UserId(10);
+const U2: UserId = UserId(20);
+
+fn uid_str(u: UserId) -> String {
+    format!("u{}", u.0)
+}
+
+fn oracle_script() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/step.cjs")
+}
+
+fn store_to_json(store: &Store) -> Value {
+    let mut map = serde_json::Map::new();
+    for (res, amt) in store.iter() {
+        let key = serde_json::to_value(res).unwrap().as_str().unwrap().to_owned();
+        map.insert(key, json!(amt));
+    }
+    if !map.contains_key("energy") {
+        map.insert("energy".to_owned(), json!(0));
+    }
+    Value::Object(map)
+}
+
+fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
+    let room_name = room.name.to_string();
+    let mut objs = Vec::new();
+
+    for s in &room.sources {
+        let mut obj = json!({
+            "_id": s.id.to_string(),
+            "type": "source",
+            "room": room_name,
+            "x": s.pos.x(),
+            "y": s.pos.y(),
+            "energy": s.energy,
+            "energyCapacity": s.energy_capacity,
+        });
+        if let Some(regen) = s.next_regeneration_time {
+            obj["nextRegenerationTime"] = json!(regen);
+        }
+        objs.push(obj);
+    }
+
+    for c in &room.creeps {
+        let body: Vec<Value> = c
+            .body
+            .iter()
+            .map(|p| json!({ "type": p.kind.screeps_name(), "hits": p.hits }))
+            .collect();
+        let mut obj = json!({
+            "_id": c.id.to_string(),
+            "type": "creep",
+            "room": room_name,
+            "x": c.pos.x(),
+            "y": c.pos.y(),
+            "user": uid_str(c.owner),
+            "name": c.name,
+            "hits": c.hits,
+            "hitsMax": c.hits_max,
+            "fatigue": c.fatigue,
+            "spawning": c.spawning,
+            "store": store_to_json(&c.store),
+            "storeCapacity": c.store.capacity_for(ResourceType::Energy).unwrap_or(0),
+            "body": body,
+        });
+        if let Some(age) = c.age_time {
+            obj["ageTime"] = json!(age);
+        }
+        objs.push(obj);
+    }
+
+    for st in &room.structures {
+        let mut obj = json!({
+            "_id": st.id.to_string(),
+            "type": st.structure_type().screeps_name(),
+            "room": room_name,
+            "x": st.pos.x(),
+            "y": st.pos.y(),
+            "hits": st.hits,
+            "hitsMax": st.hits_max,
+            "off": st.off,
+        });
+        if let Some(owner) = st.owner {
+            obj["user"] = json!(uid_str(owner));
+        }
+        match &st.data {
+            StructureData::Spawn { name, spawning } => {
+                obj["name"] = json!(name);
+                obj["store"] = store_to_json(&st.store);
+                obj["storeCapacityResource"] = json!({ "energy": SPAWN_ENERGY_CAPACITY });
+                if let Some(sp) = spawning {
+                    let mut sp_val = json!({
+                        "name": sp.name,
+                        "needTime": sp.need_time,
+                        "spawnTime": sp.spawn_time,
+                    });
+                    if !sp.directions.is_empty() {
+                        sp_val["directions"] =
+                            json!(sp.directions.iter().map(|d| d.as_u8()).collect::<Vec<_>>());
+                    }
+                    obj["spawning"] = sp_val;
+                }
+            }
+            StructureData::Extension => {
+                obj["store"] = store_to_json(&st.store);
+                let cap = st.store.capacity_for(ResourceType::Energy).unwrap_or(50);
+                obj["storeCapacityResource"] = json!({ "energy": cap });
+            }
+            StructureData::Road { next_decay_time } => {
+                obj["nextDecayTime"] = json!(next_decay_time);
+            }
+            StructureData::Rampart { is_public, next_decay_time } => {
+                obj["isPublic"] = json!(is_public);
+                obj["nextDecayTime"] = json!(next_decay_time);
+            }
+            StructureData::Controller { level, progress, safe_mode, .. } => {
+                obj["level"] = json!(level);
+                obj["progress"] = json!(progress);
+                if let Some(sm) = safe_mode {
+                    obj["safeMode"] = json!(sm);
+                }
+            }
+            _ => {}
+        }
+        objs.push(obj);
+    }
+
+    for r in &room.resources {
+        let key = serde_json::to_value(r.resource_type).unwrap().as_str().unwrap().to_owned();
+        objs.push(json!({
+            "_id": r.id.to_string(),
+            "type": "energy",
+            "room": room_name,
+            "x": r.pos.x(),
+            "y": r.pos.y(),
+            "resourceType": key,
+            key: r.amount,
+        }));
+    }
+
+    objs
+}
+
+fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
+    match intent {
+        Intent::Creep { actor, action } => {
+            let (method, payload) = match action {
+                CreepAction::Move(dir) => ("move", json!({ "direction": dir.as_u8() })),
+                CreepAction::Harvest(id) => ("harvest", json!({ "id": id.to_string() })),
+                CreepAction::Attack(id) => ("attack", json!({ "id": id.to_string() })),
+                CreepAction::RangedAttack(id) => ("rangedAttack", json!({ "id": id.to_string() })),
+                CreepAction::RangedMassAttack => ("rangedMassAttack", json!({})),
+                CreepAction::Heal(id) => ("heal", json!({ "id": id.to_string() })),
+                CreepAction::RangedHeal(id) => ("rangedHeal", json!({ "id": id.to_string() })),
+                CreepAction::Drop { resource, amount } => {
+                    let key = serde_json::to_value(resource).unwrap();
+                    ("drop", json!({ "resourceType": key, "amount": amount }))
+                }
+                CreepAction::Suicide => ("suicide", json!({})),
+                CreepAction::Say { message, is_public } => {
+                    ("say", json!({ "message": message, "isPublic": is_public }))
+                }
+                _ => panic!("unsupported oracle creep intent"),
+            };
+            json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": method,
+                "payload": payload,
+            })
+        }
+        Intent::Spawn { actor, action } => match action {
+            SpawnAction::SpawnCreep { name, body, directions, energy_structures } => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "spawnCreep",
+                "payload": {
+                    "name": name,
+                    "body": body.iter().map(|p| p.screeps_name()).collect::<Vec<_>>(),
+                    "directions": directions.iter().map(|d| d.as_u8()).collect::<Vec<_>>(),
+                    "energyStructures": energy_structures.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                },
+            }),
+            SpawnAction::CancelSpawning => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "cancelSpawning",
+                "payload": {},
+            }),
+        },
+        _ => panic!("unsupported oracle intent"),
+    }
+}
+
+fn run_oracle(room: &RoomState, start_time: u32, tick_intents: &[Vec<(UserId, Intent)>]) -> Value {
+    let payload = json!({
+        "time": start_time,
+        "roomName": room.name.to_string(),
+        "terrain": room.terrain.to_screeps_str(),
+        "users": {
+            uid_str(U1): { "_id": uid_str(U1), "username": "alice", "gcl": 0 },
+            uid_str(U2): { "_id": uid_str(U2), "username": "bob", "gcl": 0 },
+        },
+        "objects": room_to_oracle_objects(room),
+        "tickIntents": tick_intents
+            .iter()
+            .map(|batch| batch.iter().map(|(u, i)| intent_to_oracle(*u, i)).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+    });
+
+    let mut child = Command::new("node")
+        .arg(oracle_script())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node oracle");
+
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(serde_json::to_string(&payload).unwrap().as_bytes())
+        .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "oracle failed: {}", String::from_utf8_lossy(&output.stderr));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn normalize_event(ev: &RoomEvent) -> Value {
+    match &ev.kind {
+        EventKind::Attack { target_id, damage, attack_type } => json!({
+            "event": 1,
+            "objectId": ev.object_id.to_string(),
+            "data": { "targetId": target_id.to_string(), "damage": damage, "attackType": *attack_type as u8 },
+        }),
+        EventKind::ObjectDestroyed { object_type } => {
+            let t = match object_type {
+                DestroyedObjectType::Creep => "creep",
+                DestroyedObjectType::Structure(st) => st.screeps_name(),
+            };
+            json!({
+                "event": 2,
+                "objectId": ev.object_id.to_string(),
+                "data": { "type": t },
+            })
+        }
+        EventKind::Harvest { target_id, amount } => json!({
+            "event": 5,
+            "objectId": ev.object_id.to_string(),
+            "data": { "targetId": target_id.to_string(), "amount": amount },
+        }),
+        EventKind::Heal { target_id, amount, heal_type } => json!({
+            "event": 6,
+            "objectId": ev.object_id.to_string(),
+            "data": { "targetId": target_id.to_string(), "amount": amount, "healType": *heal_type as u8 },
+        }),
+        EventKind::Exit { room, pos } => json!({
+            "event": 10,
+            "objectId": ev.object_id.to_string(),
+            "data": { "room": room.to_string(), "x": pos.x(), "y": pos.y() },
+        }),
+    }
+}
+
+fn oracle_store_energy(obj: &Value) -> u64 {
+    obj.get("store").and_then(|s| s.get("energy")).and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(UserId, Intent)>]) {
+    let oracle = run_oracle(initial, start_time, tick_intents);
+    let mut room = initial.clone();
+
+    for (tick_idx, batch) in tick_intents.iter().enumerate() {
+        let (codes, _outbox) = process_room(&mut room, start_time + tick_idx as u32, batch);
+
+        let rust_codes: Vec<i64> = codes.iter().map(|c| i64::from(c.as_i8())).collect();
+        let oracle_codes: Vec<i64> = oracle["ticks"][tick_idx]["codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        assert_eq!(rust_codes, oracle_codes, "tick {tick_idx} sync error codes diverged");
+
+        let mut rust_events: Vec<Value> = room.events.iter().map(normalize_event).collect();
+        let mut oracle_events: Vec<Value> =
+            oracle["ticks"][tick_idx]["eventLog"].as_array().unwrap().clone();
+        rust_events.sort_by_key(ToString::to_string);
+        oracle_events.sort_by_key(ToString::to_string);
+        assert_eq!(rust_events, oracle_events, "tick {tick_idx} eventLog diverged");
+    }
+
+    let oracle_objs = oracle["objects"].as_array().unwrap();
+
+    // 1. Compare creeps by name (covers newly spawned creeps whose generated _id differs)
+    let mut rust_creeps: Vec<Value> = room
+        .creeps
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "user": uid_str(c.owner),
+                "x": c.pos.x(),
+                "y": c.pos.y(),
+                "hits": c.hits,
+                "hitsMax": c.hits_max,
+                "fatigue": c.fatigue,
+                "spawning": c.spawning,
+                "ageTime": c.age_time,
+                "energy": c.store.amount(ResourceType::Energy),
+                "body": c.body.iter().map(|p| json!({"type": p.kind.screeps_name(), "hits": p.hits})).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let mut oracle_creeps: Vec<Value> = oracle_objs
+        .iter()
+        .filter(|o| o["type"] == "creep")
+        .map(|o| {
+            json!({
+                "name": o["name"],
+                "user": o["user"],
+                "x": o["x"],
+                "y": o["y"],
+                "hits": o["hits"],
+                "hitsMax": o["hitsMax"],
+                "fatigue": o["fatigue"],
+                "spawning": o["spawning"],
+                "ageTime": o.get("ageTime").cloned().unwrap_or(Value::Null),
+                "energy": oracle_store_energy(o),
+                "body": o["body"],
+            })
+        })
+        .collect();
+    rust_creeps.sort_by_key(|v| v["name"].as_str().unwrap().to_owned());
+    oracle_creeps.sort_by_key(|v| v["name"].as_str().unwrap().to_owned());
+    assert_eq!(rust_creeps, oracle_creeps, "creeps state diverged");
+
+    // 2. Compare sources
+    let mut rust_sources: Vec<Value> = room
+        .sources
+        .iter()
+        .map(|s| {
+            json!({
+                "_id": s.id.to_string(),
+                "energy": s.energy,
+                "energyCapacity": s.energy_capacity,
+                "nextRegenerationTime": s.next_regeneration_time,
+            })
+        })
+        .collect();
+    let mut oracle_sources: Vec<Value> = oracle_objs
+        .iter()
+        .filter(|o| o["type"] == "source")
+        .map(|o| {
+            json!({
+                "_id": o["_id"],
+                "energy": o["energy"],
+                "energyCapacity": o["energyCapacity"],
+                "nextRegenerationTime": o.get("nextRegenerationTime").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    rust_sources.sort_by_key(|v| v["_id"].as_str().unwrap().to_owned());
+    oracle_sources.sort_by_key(|v| v["_id"].as_str().unwrap().to_owned());
+    assert_eq!(rust_sources, oracle_sources, "sources state diverged");
+
+    // 3. Compare structures
+    let mut rust_structs: Vec<Value> = room
+        .structures
+        .iter()
+        .map(|s| {
+            let mut v = json!({
+                "_id": s.id.to_string(),
+                "type": s.structure_type().screeps_name(),
+                "hits": s.hits,
+                "energy": s.store.amount(ResourceType::Energy),
+            });
+            if let StructureData::Spawn { spawning, .. } = &s.data {
+                v["spawning"] = match spawning {
+                    Some(sp) => json!({
+                        "name": sp.name,
+                        "needTime": sp.need_time,
+                        "spawnTime": sp.spawn_time,
+                    }),
+                    None => Value::Null,
+                };
+            }
+            if let StructureData::Road { next_decay_time } = &s.data {
+                v["nextDecayTime"] = json!(next_decay_time);
+            }
+            v
+        })
+        .collect();
+    let mut oracle_structs: Vec<Value> = oracle_objs
+        .iter()
+        .filter(|o| {
+            matches!(
+                o["type"].as_str().unwrap_or(""),
+                "spawn" | "extension" | "road" | "rampart" | "controller" | "constructedWall"
+            )
+        })
+        .map(|o| {
+            let mut v = json!({
+                "_id": o["_id"],
+                "type": o["type"],
+                "hits": o["hits"],
+                "energy": oracle_store_energy(o),
+            });
+            if o["type"] == "spawn" {
+                v["spawning"] = match o.get("spawning") {
+                    Some(sp) if !sp.is_null() => json!({
+                        "name": sp["name"],
+                        "needTime": sp["needTime"],
+                        "spawnTime": sp["spawnTime"],
+                    }),
+                    _ => Value::Null,
+                };
+            }
+            if o["type"] == "road" {
+                v["nextDecayTime"] = o["nextDecayTime"].clone();
+            }
+            v
+        })
+        .collect();
+    rust_structs.sort_by_key(|v| v["_id"].as_str().unwrap().to_owned());
+    oracle_structs.sort_by_key(|v| v["_id"].as_str().unwrap().to_owned());
+    assert_eq!(rust_structs, oracle_structs, "structures state diverged");
+
+    // 4. Compare dropped resources
+    let mut rust_drops: Vec<Value> = room
+        .resources
+        .iter()
+        .map(|r| {
+            json!({
+                "x": r.pos.x(),
+                "y": r.pos.y(),
+                "resourceType": r.resource_type,
+                "amount": r.amount,
+            })
+        })
+        .collect();
+    let mut oracle_drops: Vec<Value> = oracle_objs
+        .iter()
+        .filter(|o| o["type"] == "energy")
+        .map(|o| {
+            let rt = o["resourceType"].as_str().unwrap_or("energy");
+            json!({
+                "x": o["x"],
+                "y": o["y"],
+                "resourceType": rt,
+                "amount": o[rt],
+            })
+        })
+        .collect();
+    rust_drops.sort_by_key(ToString::to_string);
+    oracle_drops.sort_by_key(ToString::to_string);
+    assert_eq!(rust_drops, oracle_drops, "dropped resources diverged");
+
+    // 5. Compare tombstones
+    let mut rust_tombs: Vec<Value> = room
+        .tombstones
+        .iter()
+        .map(|t| {
+            json!({
+                "x": t.pos.x(),
+                "y": t.pos.y(),
+                "creepId": t.creep_id.to_string(),
+                "creepName": t.creep_name,
+                "deathTime": t.death_time,
+                "decayTime": t.decay_time,
+                "energy": t.store.amount(ResourceType::Energy),
+                "creepBody": t.creep_body.iter().map(|p| p.screeps_name()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let mut oracle_tombs: Vec<Value> = oracle_objs
+        .iter()
+        .filter(|o| o["type"] == "tombstone")
+        .map(|o| {
+            json!({
+                "x": o["x"],
+                "y": o["y"],
+                "creepId": o["creepId"],
+                "creepName": o["creepName"],
+                "deathTime": o["deathTime"],
+                "decayTime": o["decayTime"],
+                "energy": oracle_store_energy(o),
+                "creepBody": o["creepBody"],
+            })
+        })
+        .collect();
+    rust_tombs.sort_by_key(|v| v["creepId"].as_str().unwrap().to_owned());
+    oracle_tombs.sort_by_key(|v| v["creepId"].as_str().unwrap().to_owned());
+    assert_eq!(rust_tombs, oracle_tombs, "tombstones state diverged");
+}
+
+fn make_controller(
+    id: u64,
+    pos: Pos,
+    owner: Option<UserId>,
+    level: u8,
+    safe_mode: Option<u32>,
+) -> Structure {
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level,
+            progress: 0,
+            downgrade_time: None,
+            safe_mode,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+        },
+    }
+}
+
+fn make_spawn(id: u64, pos: Pos, owner: UserId, name: &str, energy: u32, off: bool) -> Structure {
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+    store.add(ResourceType::Energy, energy);
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner: Some(owner),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store,
+        off,
+        data: StructureData::Spawn { name: name.into(), spawning: None },
+    }
+}
+
+fn make_extension(id: u64, pos: Pos, owner: UserId, energy: u32) -> Structure {
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, 50);
+    store.add(ResourceType::Energy, energy);
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner: Some(owner),
+        hits: 1000,
+        hits_max: 1000,
+        store,
+        off: false,
+        data: StructureData::Extension,
+    }
+}
+
+#[test]
+fn diff_movement_terrain_fatigue_road_wall_and_conflict() {
+    let mut terrain = Terrain::plain();
+    // Swamp at (11,10), Wall at (12,10), Wall with road at (10,12)
+    terrain.set(Pos::new(11, 10).unwrap(), TileTerrain::Swamp);
+    terrain.set(Pos::new(12, 10).unwrap(), TileTerrain::Wall);
+    terrain.set(Pos::new(10, 12).unwrap(), TileTerrain::Wall);
+
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), terrain);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(10, 12).unwrap(),
+        owner: None,
+        hits: 5000,
+        hits_max: 5000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Road { next_decay_time: 1000 },
+    });
+
+    // c_swamp steps into swamp -> generates 10 fatigue, cools by 2 -> 8 fatigue
+    let mut c_swamp = Creep::new(
+        ObjId::from_u64(10),
+        "swamp",
+        U1,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Move],
+    );
+    c_swamp.age_time = Some(1000);
+
+    // c_road steps onto road-over-wall -> succeeds, 1 fatigue cooled to 0, wears road
+    let mut c_road = Creep::new(
+        ObjId::from_u64(11),
+        "road",
+        U1,
+        Pos::new(10, 11).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Move],
+    );
+    c_road.age_time = Some(1000);
+
+    // c_swap_a and c_swap_b swap tiles (20,20) <-> (21,20)
+    let mut c_swap_a = Creep::new(
+        ObjId::from_u64(12),
+        "swapA",
+        U1,
+        Pos::new(20, 20).unwrap(),
+        &[BodyPartType::Move],
+    );
+    c_swap_a.age_time = Some(1000);
+    let mut c_swap_b = Creep::new(
+        ObjId::from_u64(13),
+        "swapB",
+        U1,
+        Pos::new(21, 20).unwrap(),
+        &[BodyPartType::Move],
+    );
+    c_swap_b.age_time = Some(1000);
+
+    // Conflict: c_fast (2 MOVE, 1 WORK) vs c_slow (1 MOVE, 2 WORK) both targeting (30,30)
+    let mut c_slow = Creep::new(
+        ObjId::from_u64(14),
+        "slow",
+        U1,
+        Pos::new(29, 30).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Work, BodyPartType::Move],
+    );
+    c_slow.age_time = Some(1000);
+    let mut c_fast = Creep::new(
+        ObjId::from_u64(15),
+        "fast",
+        U1,
+        Pos::new(31, 30).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Move, BodyPartType::Move],
+    );
+    c_fast.age_time = Some(1000);
+
+    // Tired creep + zero-move creep for validation error codes
+    let mut c_tired = Creep::new(
+        ObjId::from_u64(16),
+        "tired",
+        U1,
+        Pos::new(5, 5).unwrap(),
+        &[BodyPartType::Move],
+    );
+    c_tired.fatigue = 4;
+    c_tired.age_time = Some(1000);
+
+    let mut c_nomove = Creep::new(
+        ObjId::from_u64(17),
+        "nomove",
+        U1,
+        Pos::new(6, 5).unwrap(),
+        &[BodyPartType::Work],
+    );
+    c_nomove.age_time = Some(1000);
+
+    room.creeps.extend([c_swamp, c_road, c_swap_a, c_swap_b, c_slow, c_fast, c_tired, c_nomove]);
+
+    let tick1 = vec![
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(11),
+                action: CreepAction::Move(Direction::Bottom),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(12),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(13),
+                action: CreepAction::Move(Direction::Left),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(14),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(15),
+                action: CreepAction::Move(Direction::Left),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(16),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(17),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+        (
+            U2,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::Move(Direction::Left),
+            },
+        ),
+    ];
+    // Tick 2: c_swamp is still tired (fatigue 8 -> 6); c_swamp blocked by wall if tried; c_tired cooled to 2 still tired.
+    let tick2 = vec![
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(16),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+    ];
+
+    assert_parity(&room, 100, &[tick1, tick2]);
+}
+
+#[test]
+fn diff_harvest_overflow_drop_and_source_regen() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 2, None));
+    room.sources.push(Source {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(10, 10).unwrap(),
+        energy: 3000,
+        energy_capacity: 3000,
+        next_regeneration_time: None,
+    });
+    // Nearly-empty source with regeneration right around the corner (tick 101 triggers regen at 102 -> 101 >= 102-1)
+    room.sources.push(Source {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(20, 20).unwrap(),
+        energy: 3,
+        energy_capacity: 3000,
+        next_regeneration_time: Some(102),
+    });
+
+    // Harvester with 3 WORK (6 energy/tick) and 48/50 energy -> overflows 4 energy onto ground!
+    let mut harv = Creep::new(
+        ObjId::from_u64(10),
+        "harv",
+        U1,
+        Pos::new(10, 11).unwrap(),
+        &[
+            BodyPartType::Work,
+            BodyPartType::Work,
+            BodyPartType::Work,
+            BodyPartType::Carry,
+            BodyPartType::Move,
+        ],
+    );
+    harv.store.add(ResourceType::Energy, 48);
+    harv.age_time = Some(1000);
+
+    // Harvester adjacent to nearly-empty source
+    let mut harv2 = Creep::new(
+        ObjId::from_u64(11),
+        "harv2",
+        U1,
+        Pos::new(20, 21).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
+    );
+    harv2.age_time = Some(1000);
+
+    // Enemy creep trying to harvest in U1's room -> ERR_NOT_OWNER
+    let mut enemy = Creep::new(
+        ObjId::from_u64(12),
+        "enemy",
+        U2,
+        Pos::new(11, 10).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Move],
+    );
+    enemy.age_time = Some(1000);
+
+    room.creeps.extend([harv, harv2, enemy]);
+
+    let tick1 = vec![
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::Harvest(ObjId::from_u64(2)),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(11),
+                action: CreepAction::Harvest(ObjId::from_u64(3)),
+            },
+        ),
+        (
+            U2,
+            Intent::Creep {
+                actor: ObjId::from_u64(12),
+                action: CreepAction::Harvest(ObjId::from_u64(2)),
+            },
+        ),
+    ];
+    // Tick 2: source 3 regenerates to 3000; harv2 tries harvesting empty source before regen (ERR_NOT_ENOUGH_RESOURCES)
+    let tick2 = vec![(
+        U1,
+        Intent::Creep {
+            actor: ObjId::from_u64(11),
+            action: CreepAction::Harvest(ObjId::from_u64(3)),
+        },
+    )];
+
+    assert_parity(&room, 100, &[tick1, tick2]);
+}
+
+#[test]
+fn diff_spawn_lifecycle_directions_energy_and_validation() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 2, None));
+    room.structures.push(make_spawn(2, Pos::new(25, 25).unwrap(), U1, "Spawn1", 200, false));
+    room.structures.push(make_extension(3, Pos::new(25, 27).unwrap(), U1, 50));
+    room.structures.push(make_extension(4, Pos::new(25, 29).unwrap(), U1, 50));
+    room.structures.push(make_spawn(5, Pos::new(30, 25).unwrap(), U1, "SpawnOff", 0, true));
+
+    // Body cost = WORK(100) + CARRY(50) + MOVE(50) = 200; needTime = 3*3 = 9 ticks
+    let body = vec![BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move];
+    let dirs = SmallVec::from_slice(&[Direction::BottomRight, Direction::Bottom]);
+
+    let tick0 = vec![
+        // Validation errors first: empty name, empty body, off spawn, not owner
+        (
+            U1,
+            Intent::Spawn {
+                actor: ObjId::from_u64(2),
+                action: SpawnAction::SpawnCreep {
+                    name: "".into(),
+                    body: body.clone(),
+                    directions: SmallVec::new(),
+                    energy_structures: Vec::new(),
+                },
+            },
+        ),
+        (
+            U1,
+            Intent::Spawn {
+                actor: ObjId::from_u64(5),
+                action: SpawnAction::SpawnCreep {
+                    name: "offCreep".into(),
+                    body: body.clone(),
+                    directions: SmallVec::new(),
+                    energy_structures: Vec::new(),
+                },
+            },
+        ),
+        (
+            U2,
+            Intent::Spawn {
+                actor: ObjId::from_u64(2),
+                action: SpawnAction::SpawnCreep {
+                    name: "stolen".into(),
+                    body: body.clone(),
+                    directions: SmallVec::new(),
+                    energy_structures: Vec::new(),
+                },
+            },
+        ),
+        // Valid spawn using explicit energyStructures (extension 4 then spawn 2)
+        (
+            U1,
+            Intent::Spawn {
+                actor: ObjId::from_u64(2),
+                action: SpawnAction::SpawnCreep {
+                    name: "worker1".into(),
+                    body: body.clone(),
+                    directions: dirs,
+                    energy_structures: vec![ObjId::from_u64(4), ObjId::from_u64(2)],
+                },
+            },
+        ),
+        // Duplicate name in same tick -> ERR_NAME_EXISTS
+        (
+            U1,
+            Intent::Spawn {
+                actor: ObjId::from_u64(2),
+                action: SpawnAction::SpawnCreep {
+                    name: "worker1".into(),
+                    body: vec![BodyPartType::Move],
+                    directions: SmallVec::new(),
+                    energy_structures: Vec::new(),
+                },
+            },
+        ),
+    ];
+
+    // Step 10 ticks total so worker1 finishes spawning at tick 100 + 9 - 1 = 108 and emerges!
+    let mut batches = vec![tick0];
+    for _ in 0..9 {
+        batches.push(Vec::new());
+    }
+
+    assert_parity(&room, 100, &batches);
+}
+
+#[test]
+fn diff_combat_melee_hitback_heal_ranged_mass_rampart_and_tombstone() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 3, None));
+
+    // Rampart at (22, 20) protecting U2's shielded creep
+    room.structures.push(Structure {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(22, 20).unwrap(),
+        owner: Some(U2),
+        hits: 500,
+        hits_max: 1_000_000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 1000 },
+    });
+
+    // U1 brawler: 2 ATTACK (60 dmg), 1 MOVE -> hits 300
+    let mut brawler = Creep::new(
+        ObjId::from_u64(10),
+        "brawler",
+        U1,
+        Pos::new(20, 20).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Attack, BodyPartType::Move],
+    );
+    brawler.age_time = Some(1200);
+
+    // U2 victim: 1 ATTACK (30 hit-back dmg!), 1 CARRY (holding 20 energy), 1 MOVE; low hits = 50 -> dies from 60 dmg!
+    let mut victim = Creep::new(
+        ObjId::from_u64(11),
+        "victim",
+        U2,
+        Pos::new(21, 20).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Attack, BodyPartType::Move],
+    );
+    victim.hits = 50;
+    victim.body[0].hits = 0;
+    victim.body[1].hits = 0;
+    victim.body[2].hits = 50;
+    victim.store.add(ResourceType::Energy, 20);
+    victim.age_time = Some(1100);
+
+    // U2 shielded under rampart at (22, 20)
+    let mut shielded = Creep::new(
+        ObjId::from_u64(12),
+        "shielded",
+        U2,
+        Pos::new(22, 20).unwrap(),
+        &[BodyPartType::Move],
+    );
+    shielded.age_time = Some(1100);
+
+    // U1 ranger at (20, 22): 2 RANGED_ATTACK + 1 HEAL; issues rangedMassAttack + rangedAttack (RMA wins!)
+    let mut ranger = Creep::new(
+        ObjId::from_u64(13),
+        "ranger",
+        U1,
+        Pos::new(20, 22).unwrap(),
+        &[
+            BodyPartType::RangedAttack,
+            BodyPartType::RangedAttack,
+            BodyPartType::Heal,
+            BodyPartType::Move,
+        ],
+    );
+    ranger.age_time = Some(1200);
+
+    // U1 medic at (19, 20): heals brawler (12) + tries attack (pruned by heal priority!)
+    let mut medic = Creep::new(
+        ObjId::from_u64(14),
+        "medic",
+        U1,
+        Pos::new(19, 20).unwrap(),
+        &[BodyPartType::Heal, BodyPartType::Attack, BodyPartType::Move],
+    );
+    medic.age_time = Some(1200);
+
+    room.creeps.extend([brawler, victim, shielded, ranger, medic]);
+
+    let tick1 = vec![
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::Attack(ObjId::from_u64(11)),
+            },
+        ),
+        (U1, Intent::Creep { actor: ObjId::from_u64(13), action: CreepAction::RangedMassAttack }),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(13),
+                action: CreepAction::RangedAttack(ObjId::from_u64(12)),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(14),
+                action: CreepAction::Heal(ObjId::from_u64(10)),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(14),
+                action: CreepAction::Attack(ObjId::from_u64(10)),
+            },
+        ),
+    ];
+
+    assert_parity(&room, 100, &[tick1]);
+}
+
+#[test]
+fn diff_combat_safe_mode_and_heal_saves_from_lethal() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    // U1 has active safeMode until tick 200
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 3, Some(200)));
+
+    let mut defender = Creep::new(
+        ObjId::from_u64(10),
+        "def",
+        U1,
+        Pos::new(20, 20).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Move],
+    );
+    defender.hits = 15;
+    defender.body[0].hits = 0;
+    defender.body[1].hits = 15;
+    defender.age_time = Some(1000);
+
+    let mut enemy = Creep::new(
+        ObjId::from_u64(11),
+        "foe",
+        U2,
+        Pos::new(21, 20).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Heal, BodyPartType::Move],
+    );
+    enemy.age_time = Some(1000);
+
+    room.creeps.extend([defender, enemy]);
+
+    let tick1 = vec![
+        // U2 attack and heal under U1 safeMode -> both return ERR_NO_BODYPART
+        (
+            U2,
+            Intent::Creep {
+                actor: ObjId::from_u64(11),
+                action: CreepAction::Attack(ObjId::from_u64(10)),
+            },
+        ),
+        (
+            U2,
+            Intent::Creep {
+                actor: ObjId::from_u64(11),
+                action: CreepAction::Heal(ObjId::from_u64(11)),
+            },
+        ),
+        // U1 attacks U2 under U1 safeMode -> no hit-back damage!
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::Attack(ObjId::from_u64(11)),
+            },
+        ),
+    ];
+
+    assert_parity(&room, 100, &[tick1]);
+}
+
+#[test]
+fn world_parallel_multi_room_edge_exit_determinism() {
+    let w1n1: RoomName = "W1N1".parse().unwrap();
+    let w0n1: RoomName = "W0N1".parse().unwrap();
+
+    let mut world = World::new(50);
+    let mut r_left = RoomState::empty(w1n1, Terrain::plain());
+    let mut traveler = Creep::new(
+        ObjId::from_u64(42),
+        "scout",
+        U1,
+        Pos::new(48, 25).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Move],
+    );
+    traveler.age_time = Some(1500);
+    r_left.creeps.push(traveler);
+
+    world.insert_room(r_left);
+    world.insert_room(RoomState::empty(w0n1, Terrain::plain()));
+
+    let mut intents = BTreeMap::new();
+    intents.insert(
+        w1n1,
+        vec![(
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(42),
+                action: CreepAction::Move(Direction::Right),
+            },
+        )],
+    );
+
+    let report = world.step(&intents);
+    assert_eq!(report.codes[&w1n1], vec![ErrorCode::Ok]);
+    assert_eq!(world.time, 51);
+    assert!(world.rooms[&w1n1].creeps.is_empty());
+    assert_eq!(world.rooms[&w0n1].creeps.len(), 1);
+    let arrived = &world.rooms[&w0n1].creeps[0];
+    assert_eq!(arrived.pos, Pos::new(0, 25).unwrap());
+    assert_eq!(arrived.fatigue, 0);
+}

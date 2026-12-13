@@ -1,0 +1,10 @@
+{
+  "name": "overtick-oracle",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Differential testing oracle running official @screeps/engine",
+  "dependencies": {
+    "@screeps/common": "^2.17.0",
+    "@screeps/engine": "^4.4.2"
+  }
+}

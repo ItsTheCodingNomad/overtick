@@ -1,0 +1,413 @@
+use std::{fmt, str::FromStr};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
+pub const ROOM_SIZE: u8 = 50;
+const TILE_COUNT: usize = (ROOM_SIZE as usize) * (ROOM_SIZE as usize);
+const TERRAIN_BYTES: usize = TILE_COUNT / 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Direction {
+    Top = 1,
+    TopRight = 2,
+    Right = 3,
+    BottomRight = 4,
+    Bottom = 5,
+    BottomLeft = 6,
+    Left = 7,
+    TopLeft = 8,
+}
+
+impl Direction {
+    pub const ALL: [Self; 8] = [
+        Self::Top,
+        Self::TopRight,
+        Self::Right,
+        Self::BottomRight,
+        Self::Bottom,
+        Self::BottomLeft,
+        Self::Left,
+        Self::TopLeft,
+    ];
+
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Top),
+            2 => Some(Self::TopRight),
+            3 => Some(Self::Right),
+            4 => Some(Self::BottomRight),
+            5 => Some(Self::Bottom),
+            6 => Some(Self::BottomLeft),
+            7 => Some(Self::Left),
+            8 => Some(Self::TopLeft),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    pub const fn dx_dy(self) -> (i8, i8) {
+        match self {
+            Self::Top => (0, -1),
+            Self::TopRight => (1, -1),
+            Self::Right => (1, 0),
+            Self::BottomRight => (1, 1),
+            Self::Bottom => (0, 1),
+            Self::BottomLeft => (-1, 1),
+            Self::Left => (-1, 0),
+            Self::TopLeft => (-1, -1),
+        }
+    }
+
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::TopRight => Self::BottomLeft,
+            Self::Right => Self::Left,
+            Self::BottomRight => Self::TopLeft,
+            Self::Bottom => Self::Top,
+            Self::BottomLeft => Self::TopRight,
+            Self::Left => Self::Right,
+            Self::TopLeft => Self::BottomRight,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Pos(u16);
+
+impl Pos {
+    #[must_use]
+    pub const fn new(x: u8, y: u8) -> Option<Self> {
+        if x < ROOM_SIZE && y < ROOM_SIZE {
+            Some(Self((y as u16) * (ROOM_SIZE as u16) + (x as u16)))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn from_index(index: u16) -> Option<Self> {
+        if (index as usize) < TILE_COUNT { Some(Self(index)) } else { None }
+    }
+
+    #[must_use]
+    pub const fn x(self) -> u8 {
+        (self.0 % (ROOM_SIZE as u16)) as u8
+    }
+
+    #[must_use]
+    pub const fn y(self) -> u8 {
+        (self.0 / (ROOM_SIZE as u16)) as u8
+    }
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    #[must_use]
+    pub const fn range_to(self, other: Self) -> u8 {
+        let dx = self.x().abs_diff(other.x());
+        let dy = self.y().abs_diff(other.y());
+        if dx > dy { dx } else { dy }
+    }
+
+    #[must_use]
+    pub const fn is_near_to(self, other: Self) -> bool {
+        self.range_to(other) <= 1
+    }
+
+    #[must_use]
+    pub const fn in_range_to(self, other: Self, range: u8) -> bool {
+        self.range_to(other) <= range
+    }
+
+    #[must_use]
+    pub const fn is_edge(self) -> bool {
+        let x = self.x();
+        let y = self.y();
+        x == 0 || x == ROOM_SIZE - 1 || y == 0 || y == ROOM_SIZE - 1
+    }
+
+    #[must_use]
+    pub const fn step(self, dir: Direction) -> Option<Self> {
+        let (dx, dy) = dir.dx_dy();
+        let nx = (self.x() as i16) + (dx as i16);
+        let ny = (self.y() as i16) + (dy as i16);
+        if nx >= 0 && nx < ROOM_SIZE as i16 && ny >= 0 && ny < ROOM_SIZE as i16 {
+            Self::new(nx as u8, ny as u8)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn direction_to(self, other: Self) -> Option<Direction> {
+        let dx = (other.x() as i16) - (self.x() as i16);
+        let dy = (other.y() as i16) - (self.y() as i16);
+        match (dx.signum(), dy.signum()) {
+            (0, -1) => Some(Direction::Top),
+            (1, -1) => Some(Direction::TopRight),
+            (1, 0) => Some(Direction::Right),
+            (1, 1) => Some(Direction::BottomRight),
+            (0, 1) => Some(Direction::Bottom),
+            (-1, 1) => Some(Direction::BottomLeft),
+            (-1, 0) => Some(Direction::Left),
+            (-1, -1) => Some(Direction::TopLeft),
+            _ => None,
+        }
+    }
+}
+
+/// Packed world room coordinates: `wx` increases eastward (`W0 = -1, E0 = 0`),
+/// `wy` increases southward (`N0 = -1, S0 = 0`) so crossing `y = 0` adds `-1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RoomName {
+    pub wx: i16,
+    pub wy: i16,
+}
+
+impl RoomName {
+    #[must_use]
+    pub const fn from_coords(wx: i16, wy: i16) -> Self {
+        Self { wx, wy }
+    }
+
+    #[must_use]
+    pub const fn offset(self, dx: i16, dy: i16) -> Option<Self> {
+        match (self.wx.checked_add(dx), self.wy.checked_add(dy)) {
+            (Some(wx), Some(wy)) => Some(Self { wx, wy }),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RoomName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (hx, ax) =
+            if self.wx < 0 { ('W', -(i32::from(self.wx) + 1)) } else { ('E', i32::from(self.wx)) };
+        let (hy, ay) =
+            if self.wy < 0 { ('N', -(i32::from(self.wy) + 1)) } else { ('S', i32::from(self.wy)) };
+        write!(f, "{hx}{ax}{hy}{ay}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomNameParseError;
+
+impl fmt::Display for RoomNameParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid room name")
+    }
+}
+
+impl std::error::Error for RoomNameParseError {}
+
+impl FromStr for RoomName {
+    type Err = RoomNameParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bytes = s.as_bytes();
+        let (hx, rest) = bytes.split_first().ok_or(RoomNameParseError)?;
+        let y_pos = rest.iter().position(|&b| b == b'N' || b == b'S').ok_or(RoomNameParseError)?;
+        let x_str = std::str::from_utf8(&rest[..y_pos]).map_err(|_| RoomNameParseError)?;
+        let hy = rest[y_pos];
+        let y_str = std::str::from_utf8(&rest[y_pos + 1..]).map_err(|_| RoomNameParseError)?;
+        let ax: i16 = x_str.parse().map_err(|_| RoomNameParseError)?;
+        let ay: i16 = y_str.parse().map_err(|_| RoomNameParseError)?;
+        if ax < 0 || ay < 0 {
+            return Err(RoomNameParseError);
+        }
+        let wx = match hx {
+            b'W' => -(ax + 1),
+            b'E' => ax,
+            _ => return Err(RoomNameParseError),
+        };
+        let wy = match hy {
+            b'N' => -(ay + 1),
+            b'S' => ay,
+            _ => return Err(RoomNameParseError),
+        };
+        Ok(Self { wx, wy })
+    }
+}
+
+impl Serialize for RoomName {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for RoomName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TileTerrain {
+    Plain = 0,
+    Wall = 1,
+    Swamp = 2,
+}
+
+impl TileTerrain {
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b11 {
+            1 | 3 => Self::Wall,
+            2 => Self::Swamp,
+            _ => Self::Plain,
+        }
+    }
+
+    #[must_use]
+    pub const fn fatigue_multiplier(self) -> u32 {
+        match self {
+            Self::Plain => 2,
+            Self::Swamp => 10,
+            Self::Wall => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Terrain([u8; TERRAIN_BYTES]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerrainParseError;
+
+impl fmt::Display for TerrainParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("terrain must be 2500 characters of '0'..'3'")
+    }
+}
+
+impl std::error::Error for TerrainParseError {}
+
+impl Terrain {
+    #[must_use]
+    pub const fn plain() -> Self {
+        Self([0; TERRAIN_BYTES])
+    }
+
+    #[must_use]
+    pub const fn get(&self, pos: Pos) -> TileTerrain {
+        let idx = pos.index();
+        let shift = (idx & 3) * 2;
+        TileTerrain::from_bits((self.0[idx >> 2] >> shift) & 0b11)
+    }
+
+    pub const fn set(&mut self, pos: Pos, tile: TileTerrain) {
+        let idx = pos.index();
+        let shift = (idx & 3) * 2;
+        let byte = &mut self.0[idx >> 2];
+        *byte = (*byte & !(0b11 << shift)) | ((tile as u8) << shift);
+    }
+
+    pub fn from_screeps_str(s: &str) -> Result<Self, TerrainParseError> {
+        let bytes = s.as_bytes();
+        if bytes.len() != TILE_COUNT {
+            return Err(TerrainParseError);
+        }
+        let mut terrain = Self::plain();
+        for (i, &b) in bytes.iter().enumerate() {
+            let tile = match b {
+                b'0' => TileTerrain::Plain,
+                b'1' | b'3' => TileTerrain::Wall,
+                b'2' => TileTerrain::Swamp,
+                _ => return Err(TerrainParseError),
+            };
+            if let Some(pos) = Pos::from_index(i as u16) {
+                terrain.set(pos, tile);
+            }
+        }
+        Ok(terrain)
+    }
+
+    #[must_use]
+    pub fn to_screeps_str(&self) -> String {
+        let mut out = String::with_capacity(TILE_COUNT);
+        for i in 0..TILE_COUNT {
+            let ch = match Pos::from_index(i as u16).map_or(TileTerrain::Plain, |p| self.get(p)) {
+                TileTerrain::Plain => '0',
+                TileTerrain::Wall => '1',
+                TileTerrain::Swamp => '2',
+            };
+            out.push(ch);
+        }
+        out
+    }
+}
+
+impl Default for Terrain {
+    fn default() -> Self {
+        Self::plain()
+    }
+}
+
+impl Serialize for Terrain {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_screeps_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Terrain {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::from_screeps_str(&s).map_err(de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Direction, Pos, RoomName, Terrain, TileTerrain};
+
+    #[test]
+    fn room_name_round_trip_and_neighbors() {
+        for name in ["W0N0", "E0S0", "W1N1", "E12S34", "W10S0", "E0N5"] {
+            let parsed: RoomName = name.parse().unwrap();
+            assert_eq!(parsed.to_string(), name);
+        }
+        let w0n0: RoomName = "W0N0".parse().unwrap();
+        assert_eq!(w0n0.offset(1, 0).unwrap().to_string(), "E0N0");
+        assert_eq!(w0n0.offset(-1, 0).unwrap().to_string(), "W1N0");
+        assert_eq!(w0n0.offset(0, -1).unwrap().to_string(), "W0N1");
+        assert_eq!(w0n0.offset(0, 1).unwrap().to_string(), "W0S0");
+    }
+
+    #[test]
+    fn pos_step_and_range() {
+        let p = Pos::new(10, 20).unwrap();
+        let ne = p.step(Direction::TopRight).unwrap();
+        assert_eq!((ne.x(), ne.y()), (11, 19));
+        assert_eq!(p.range_to(ne), 1);
+        assert_eq!(p.direction_to(ne), Some(Direction::TopRight));
+        assert!(Pos::new(0, 25).unwrap().step(Direction::Left).is_none());
+    }
+
+    #[test]
+    fn terrain_packs_2_bits_per_tile() {
+        let mut s = vec![b'0'; 2500];
+        s[0] = b'1';
+        s[1] = b'2';
+        s[2] = b'3';
+        s[2499] = b'2';
+        let terrain = Terrain::from_screeps_str(std::str::from_utf8(&s).unwrap()).unwrap();
+        assert_eq!(terrain.get(Pos::new(0, 0).unwrap()), TileTerrain::Wall);
+        assert_eq!(terrain.get(Pos::new(1, 0).unwrap()), TileTerrain::Swamp);
+        assert_eq!(terrain.get(Pos::new(2, 0).unwrap()), TileTerrain::Wall);
+        assert_eq!(terrain.get(Pos::new(49, 49).unwrap()), TileTerrain::Swamp);
+        assert_eq!(terrain.to_screeps_str().len(), 2500);
+    }
+}

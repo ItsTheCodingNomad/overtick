@@ -1,0 +1,384 @@
+use overtick_types::{
+    Creep, Direction, ObjId, Pos, ResourceType, SpawnAction, SpawningCreep, StructureData,
+    StructureType, TileTerrain, UserId,
+    constants::{
+        MAX_CREEP_SIZE, SPAWN_ENERGY_CAPACITY, body_cost, creep_life_time, creep_spawn_time,
+    },
+};
+use smallvec::SmallVec;
+
+use crate::{
+    processor::{
+        combat::{CombatLedger, kill_creep},
+        movement::MovementPlanner,
+    },
+    state::{RoomIdGen, RoomState},
+};
+
+pub(crate) fn exec_spawn_create(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    pending_creeps: &mut Vec<Creep>,
+    time: u32,
+    spawn_id: ObjId,
+    action: &SpawnAction,
+) {
+    let SpawnAction::SpawnCreep { name, body, directions, energy_structures } = action else {
+        return;
+    };
+    let Some(s_idx) = room.structures.iter().position(|s| s.id == spawn_id) else {
+        return;
+    };
+    if room.structures[s_idx].off {
+        return;
+    }
+    let Some(owner) = room.structures[s_idx].owner else {
+        return;
+    };
+    let spawn_pos = room.structures[s_idx].pos;
+    let is_busy =
+        matches!(room.structures[s_idx].data, StructureData::Spawn { spawning: Some(_), .. });
+    if is_busy {
+        return;
+    }
+
+    let trimmed = &body[..body.len().min(MAX_CREEP_SIZE)];
+    let cost = body_cost(trimmed);
+    if !charge_energy(room, owner, spawn_pos, cost, energy_structures) {
+        return;
+    }
+
+    let need_time = creep_spawn_time(trimmed.len());
+    let mut uniq_dirs: SmallVec<[Direction; 8]> = SmallVec::new();
+    for &d in directions {
+        if !uniq_dirs.contains(&d) {
+            uniq_dirs.push(d);
+        }
+    }
+
+    if let StructureData::Spawn { spawning, .. } = &mut room.structures[s_idx].data {
+        *spawning = Some(SpawningCreep {
+            name: name.clone(),
+            need_time,
+            spawn_time: time + need_time,
+            directions: uniq_dirs,
+        });
+    }
+
+    let mut creep = Creep::new(id_gen.alloc(), name.clone(), owner, spawn_pos, trimmed);
+    creep.spawning = true;
+    // Newly created spawning creeps are committed at end-of-tick (matches official `bulk.insert`).
+    pending_creeps.push(creep);
+}
+
+pub(crate) fn exec_spawn_cancel(room: &mut RoomState, spawn_id: ObjId) {
+    let Some(s_idx) = room.structures.iter().position(|s| s.id == spawn_id) else {
+        return;
+    };
+    let spawn_pos = room.structures[s_idx].pos;
+    let cancelled_name = match &mut room.structures[s_idx].data {
+        StructureData::Spawn { spawning, .. } => spawning.take().map(|sp| sp.name),
+        _ => None,
+    };
+    if let Some(name) = cancelled_name {
+        room.creeps.retain(|c| !(c.spawning && c.pos == spawn_pos && c.name == name));
+    }
+}
+
+fn charge_energy(
+    room: &mut RoomState,
+    owner: UserId,
+    spawn_pos: Pos,
+    cost: u32,
+    explicit: &[ObjId],
+) -> bool {
+    if !explicit.is_empty() {
+        return charge_explicit(room, owner, cost, explicit);
+    }
+    let mut spawn_indices: Vec<usize> = room
+        .structures
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            !s.off && s.owner == Some(owner) && s.structure_type() == StructureType::Spawn
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut ext_indices: Vec<usize> = room
+        .structures
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            !s.off && s.owner == Some(owner) && s.structure_type() == StructureType::Extension
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    let total: u32 = spawn_indices
+        .iter()
+        .chain(ext_indices.iter())
+        .map(|&i| room.structures[i].store.amount(ResourceType::Energy))
+        .sum();
+    if total < cost {
+        return false;
+    }
+
+    let mut cost = cost;
+    if drain_structures_by_distance(room, &mut spawn_indices, spawn_pos, &mut cost) {
+        return true;
+    }
+    drain_structures_by_distance(room, &mut ext_indices, spawn_pos, &mut cost);
+    true
+}
+
+fn drain_structures_by_distance(
+    room: &mut RoomState,
+    indices: &mut [usize],
+    origin: Pos,
+    cost: &mut u32,
+) -> bool {
+    indices.sort_by_key(|&i| origin.range_to(room.structures[i].pos));
+    for &i in indices.iter() {
+        let taken = room.structures[i].store.remove(ResourceType::Energy, *cost);
+        *cost -= taken;
+        if *cost == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn charge_explicit(room: &mut RoomState, owner: UserId, mut cost: u32, explicit: &[ObjId]) -> bool {
+    let mut indices = Vec::with_capacity(explicit.len());
+    for &id in explicit {
+        if let Some(idx) = room.structures.iter().position(|s| {
+            s.id == id
+                && !s.off
+                && s.owner == Some(owner)
+                && matches!(s.structure_type(), StructureType::Spawn | StructureType::Extension)
+        }) && !indices.contains(&idx)
+        {
+            indices.push(idx);
+        }
+    }
+    let total: u32 =
+        indices.iter().map(|&i| room.structures[i].store.amount(ResourceType::Energy)).sum();
+    if total < cost {
+        return false;
+    }
+    for i in indices {
+        let taken = room.structures[i].store.remove(ResourceType::Energy, cost);
+        cost -= taken;
+        if cost == 0 {
+            break;
+        }
+    }
+    true
+}
+
+pub(crate) fn tick_spawns(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    planner: &MovementPlanner,
+    ledger: &CombatLedger,
+    energy_available_snapshot: u32,
+    time: u32,
+) {
+    let spawn_ids: Vec<ObjId> = room
+        .structures
+        .iter()
+        .filter(|s| s.structure_type() == StructureType::Spawn)
+        .map(|s| s.id)
+        .collect();
+
+    for spawn_id in spawn_ids {
+        tick_single_spawn(room, id_gen, planner, ledger, energy_available_snapshot, time, spawn_id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tick_single_spawn(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    planner: &MovementPlanner,
+    ledger: &CombatLedger,
+    energy_available_snapshot: u32,
+    time: u32,
+    spawn_id: ObjId,
+) {
+    let Some(s_idx) = room.structures.iter().position(|s| s.id == spawn_id) else {
+        return;
+    };
+    let spawn_pos = room.structures[s_idx].pos;
+    let spawn_owner = room.structures[s_idx].owner;
+    let spawn_active = !room.structures[s_idx].off;
+
+    let ready_spawning = match &room.structures[s_idx].data {
+        StructureData::Spawn { spawning: Some(sp), .. }
+            if time >= sp.spawn_time.saturating_sub(1) =>
+        {
+            Some((sp.name.clone(), sp.directions.clone()))
+        }
+        _ => None,
+    };
+
+    if let Some((creep_name, dirs)) = ready_spawning {
+        let born_ok = try_born_creep(
+            room,
+            id_gen,
+            planner,
+            ledger,
+            spawn_pos,
+            spawn_owner,
+            &creep_name,
+            &dirs,
+            time,
+        );
+        update_spawn_after_birth(room, spawn_id, born_ok, time);
+    }
+
+    if spawn_active && energy_available_snapshot < SPAWN_ENERGY_CAPACITY {
+        regen_spawn_energy(room, spawn_id, spawn_owner);
+    }
+}
+
+fn update_spawn_after_birth(room: &mut RoomState, spawn_id: ObjId, born_ok: bool, time: u32) {
+    let Some(s) = room.structure_mut(spawn_id) else {
+        return;
+    };
+    if let StructureData::Spawn { spawning, .. } = &mut s.data {
+        if born_ok {
+            *spawning = None;
+        } else if let Some(sp) = spawning.as_mut() {
+            sp.spawn_time = time + 1;
+        }
+    }
+}
+
+fn regen_spawn_energy(room: &mut RoomState, spawn_id: ObjId, spawn_owner: Option<UserId>) {
+    let owned_ctrl = room.controller().is_some_and(|ctrl| {
+        ctrl.owner.is_some()
+            && ctrl.owner == spawn_owner
+            && matches!(ctrl.data, StructureData::Controller { level, .. } if level >= 1)
+    });
+    if owned_ctrl
+        && let Some(s) = room.structure_mut(spawn_id)
+        && s.store.amount(ResourceType::Energy) < SPAWN_ENERGY_CAPACITY
+    {
+        s.store.add(ResourceType::Energy, 1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_born_creep(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    planner: &MovementPlanner,
+    ledger: &CombatLedger,
+    spawn_pos: Pos,
+    spawn_owner: Option<UserId>,
+    creep_name: &str,
+    preferred: &[Direction],
+    time: u32,
+) -> bool {
+    let directions: SmallVec<[Direction; 8]> = if preferred.is_empty() {
+        SmallVec::from_slice(&Direction::ALL)
+    } else {
+        SmallVec::from_slice(preferred)
+    };
+
+    let mut hostile_on_preferred: Option<(ObjId, Pos)> = None;
+    for &dir in &directions {
+        let Some(pos) = spawn_pos.step(dir) else {
+            continue;
+        };
+        if !is_spawn_tile_blocked(room, planner, pos, true) {
+            return place_born_creep(room, spawn_pos, creep_name, pos, time);
+        }
+        if hostile_on_preferred.is_none() {
+            hostile_on_preferred = find_hostile_at(room, pos, spawn_owner);
+        }
+    }
+
+    let Some((hostile_id, hostile_pos)) = hostile_on_preferred else {
+        return false;
+    };
+    if has_alternative_open_tile(room, planner, spawn_pos, &directions) {
+        return false;
+    }
+    if let Some(h_idx) = room.creeps.iter().position(|c| c.id == hostile_id) {
+        let hostile = room.creeps.remove(h_idx);
+        let ttl = ledger.start_ttl.get(&hostile.id).copied().unwrap_or(0);
+        kill_creep(room, id_gen, hostile, ttl, time);
+    }
+    place_born_creep(room, spawn_pos, creep_name, hostile_pos, time)
+}
+
+fn find_hostile_at(
+    room: &RoomState,
+    pos: Pos,
+    spawn_owner: Option<UserId>,
+) -> Option<(ObjId, Pos)> {
+    let owner = spawn_owner?;
+    room.creeps.iter().find(|c| c.pos == pos && c.owner != owner).map(|c| (c.id, c.pos))
+}
+
+fn has_alternative_open_tile(
+    room: &RoomState,
+    planner: &MovementPlanner,
+    spawn_pos: Pos,
+    preferred: &[Direction],
+) -> bool {
+    Direction::ALL.iter().filter(|d| !preferred.contains(d)).any(|&dir| {
+        spawn_pos.step(dir).is_some_and(|pos| !is_spawn_tile_blocked(room, planner, pos, false))
+    })
+}
+
+fn is_spawn_tile_blocked(
+    room: &RoomState,
+    planner: &MovementPlanner,
+    pos: Pos,
+    allow_road_on_wall: bool,
+) -> bool {
+    if planner.is_tile_busy(pos) {
+        return true;
+    }
+    if room.creeps.iter().any(|c| c.pos == pos) {
+        return true;
+    }
+    if room.structures.iter().any(|s| {
+        s.pos == pos
+            && !s.structure_type().is_always_walkable()
+            && s.structure_type() != StructureType::Rampart
+    }) {
+        return true;
+    }
+    if room.sites.iter().any(|s| s.pos == pos && !s.structure_type.is_always_walkable()) {
+        return true;
+    }
+    if room.terrain.get(pos) == TileTerrain::Wall {
+        return !allow_road_on_wall || !room.has_road_at(pos);
+    }
+    false
+}
+
+fn place_born_creep(
+    room: &mut RoomState,
+    spawn_pos: Pos,
+    creep_name: &str,
+    dest: Pos,
+    time: u32,
+) -> bool {
+    if let Some(creep) =
+        room.creeps.iter_mut().find(|c| c.spawning && c.pos == spawn_pos && c.name == creep_name)
+    {
+        creep.pos = dest;
+        creep.spawning = false;
+        if creep.age_time.is_none() {
+            let parts: Vec<_> = creep.body.iter().map(|p| p.kind).collect();
+            creep.age_time = Some(time + creep_life_time(&parts));
+        }
+        return true;
+    }
+    false
+}

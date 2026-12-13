@@ -1,0 +1,30 @@
+exclude_files = ["oracle/**"]
+
+[complexity]
+enabled = true
+detect_magic_numbers = false
+detect_unsafe = false
+detect_error_handling = false
+
+[duplicates]
+enabled = true
+min_lines = 4
+detect_wildcard_imports = false
+
+[boilerplate]
+enabled = false
+
+[srp]
+enabled = false
+
+[coupling]
+enabled = false
+
+[structural]
+enabled = false
+
+[test_quality]
+enabled = false
+
+[architecture]
+enabled = false

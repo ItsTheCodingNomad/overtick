@@ -1,0 +1,468 @@
+use overtick_types::{
+    AttackType, BodyPartType, Creep, DestroyedObjectType, EventKind, HealType, ObjId, Pos,
+    ResourceType, RoomEvent, Store, StructureType, Tombstone, UserId,
+    constants::{
+        ATTACK_POWER, BODYPART_HITS, CARRY_CAPACITY, HEAL_POWER, RANGED_ATTACK_POWER,
+        RANGED_HEAL_POWER, creep_life_time, ranged_mass_attack_power, tombstone_decay_time,
+    },
+};
+use rustc_hash::FxHashMap;
+
+use crate::{
+    processor::harvest::create_dropped_resource,
+    state::{RoomIdGen, RoomState},
+};
+
+const CREEP_CORPSE_RATE: f64 = 0.2;
+const CREEP_PART_MAX_ENERGY: f64 = 125.0;
+
+#[derive(Debug, Default)]
+pub(crate) struct CombatLedger {
+    pub damage: FxHashMap<ObjId, u32>,
+    pub heal: FxHashMap<ObjId, u32>,
+    pub start_ttl: FxHashMap<ObjId, u32>,
+}
+
+impl CombatLedger {
+    pub(crate) fn record_start_ttl(&mut self, room: &RoomState, time: u32) {
+        for creep in &room.creeps {
+            if let Some(age) = creep.age_time {
+                self.start_ttl.insert(creep.id, age.saturating_sub(time));
+            }
+        }
+    }
+
+    fn add_damage(&mut self, id: ObjId, amount: u32) {
+        *self.damage.entry(id).or_default() += amount;
+    }
+
+    fn add_heal(&mut self, id: ObjId, amount: u32) {
+        *self.heal.entry(id).or_default() += amount;
+    }
+}
+
+fn safe_mode_blocks(room: &RoomState, time: u32, actor_owner: UserId) -> bool {
+    room.safe_mode_owner(time).is_some_and(|owner| owner != actor_owner)
+}
+
+pub(crate) fn exec_attack(
+    room: &mut RoomState,
+    ledger: &mut CombatLedger,
+    time: u32,
+    attacker_id: ObjId,
+    target_id: ObjId,
+) {
+    exec_targeted_attack(
+        room,
+        ledger,
+        time,
+        attacker_id,
+        target_id,
+        BodyPartType::Attack,
+        1,
+        ATTACK_POWER,
+        AttackType::Melee,
+    );
+}
+
+pub(crate) fn exec_ranged_attack(
+    room: &mut RoomState,
+    ledger: &mut CombatLedger,
+    time: u32,
+    attacker_id: ObjId,
+    target_id: ObjId,
+) {
+    exec_targeted_attack(
+        room,
+        ledger,
+        time,
+        attacker_id,
+        target_id,
+        BodyPartType::RangedAttack,
+        3,
+        RANGED_ATTACK_POWER,
+        AttackType::Ranged,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_targeted_attack(
+    room: &mut RoomState,
+    ledger: &mut CombatLedger,
+    time: u32,
+    attacker_id: ObjId,
+    target_id: ObjId,
+    part: BodyPartType,
+    range: u8,
+    power_per_part: u32,
+    attack_type: AttackType,
+) {
+    let Some(attacker) = room.creep(attacker_id) else {
+        return;
+    };
+    if attacker.spawning || attacker_id == target_id || safe_mode_blocks(room, time, attacker.owner)
+    {
+        return;
+    }
+    let attacker_pos = attacker.pos;
+    let attacker_owner = attacker.owner;
+    let power = attacker.active_parts(part) * power_per_part;
+    if let Some((resolved_id, target_pos, is_creep, target_attack_back)) =
+        resolve_attack_target(room, attacker_pos, range, target_id)
+    {
+        let hit_back_power = if attack_type == AttackType::Melee { target_attack_back } else { 0 };
+        apply_hit(
+            room,
+            ledger,
+            time,
+            attacker_id,
+            attacker_pos,
+            attacker_owner,
+            resolved_id,
+            target_pos,
+            is_creep,
+            power,
+            attack_type,
+            hit_back_power,
+        );
+    }
+}
+
+pub(crate) fn exec_ranged_mass_attack(
+    room: &mut RoomState,
+    ledger: &mut CombatLedger,
+    time: u32,
+    attacker_id: ObjId,
+) {
+    let Some(attacker) = room.creep(attacker_id) else {
+        return;
+    };
+    if attacker.spawning || safe_mode_blocks(room, time, attacker.owner) {
+        return;
+    }
+    let attacker_pos = attacker.pos;
+    let attacker_owner = attacker.owner;
+    let active_ranged = attacker.active_parts(BodyPartType::RangedAttack);
+    if active_ranged == 0 {
+        return;
+    }
+
+    let targets = collect_mass_attack_targets(room, attacker_pos, attacker_owner, active_ranged);
+    for (tid, tpos, is_creep, dmg) in targets {
+        apply_hit(
+            room,
+            ledger,
+            time,
+            attacker_id,
+            attacker_pos,
+            attacker_owner,
+            tid,
+            tpos,
+            is_creep,
+            dmg,
+            AttackType::RangedMass,
+            0,
+        );
+    }
+}
+
+fn collect_mass_attack_targets(
+    room: &RoomState,
+    origin: Pos,
+    owner: UserId,
+    active_ranged: u32,
+) -> Vec<(ObjId, Pos, bool, u32)> {
+    let mut targets = Vec::new();
+    for c in &room.creeps {
+        if is_mass_attack_creep(room, origin, owner, c) {
+            let dmg = active_ranged * ranged_mass_attack_power(origin.range_to(c.pos));
+            targets.push((c.id, c.pos, true, dmg));
+        }
+    }
+    for s in &room.structures {
+        if is_mass_attack_structure(room, origin, owner, s) {
+            let dmg = active_ranged * ranged_mass_attack_power(origin.range_to(s.pos));
+            targets.push((s.id, s.pos, false, dmg));
+        }
+    }
+    targets
+}
+
+fn is_mass_attack_creep(room: &RoomState, origin: Pos, owner: UserId, c: &Creep) -> bool {
+    c.owner != owner
+        && !c.spawning
+        && c.hits > 0
+        && origin.in_range_to(c.pos, 3)
+        && room.rampart_at(c.pos).is_none()
+}
+
+fn is_mass_attack_structure(
+    room: &RoomState,
+    origin: Pos,
+    owner: UserId,
+    s: &overtick_types::Structure,
+) -> bool {
+    let is_enemy = s.owner.is_some_and(|o| o != owner);
+    let unshielded =
+        s.structure_type() == StructureType::Rampart || room.rampart_at(s.pos).is_none();
+    is_enemy && s.hits > 0 && unshielded && origin.in_range_to(s.pos, 3)
+}
+
+pub(crate) fn exec_heal(
+    room: &mut RoomState,
+    ledger: &mut CombatLedger,
+    time: u32,
+    healer_id: ObjId,
+    target_id: ObjId,
+    ranged: bool,
+) {
+    let Some(healer) = room.creep(healer_id) else {
+        return;
+    };
+    if healer.spawning || safe_mode_blocks(room, time, healer.owner) {
+        return;
+    }
+    let max_range = if ranged { 3 } else { 1 };
+    let Some(target) = room.creep(target_id) else {
+        return;
+    };
+    if target.spawning || !healer.pos.in_range_to(target.pos, max_range) {
+        return;
+    }
+    let unit = if ranged { RANGED_HEAL_POWER } else { HEAL_POWER };
+    let amount = healer.active_parts(BodyPartType::Heal) * unit;
+    ledger.add_heal(target_id, amount);
+    room.events.push(RoomEvent {
+        object_id: healer_id,
+        kind: EventKind::Heal {
+            target_id,
+            amount,
+            heal_type: if ranged { HealType::Ranged } else { HealType::Melee },
+        },
+    });
+}
+
+fn resolve_attack_target(
+    room: &RoomState,
+    attacker_pos: Pos,
+    max_range: u8,
+    target_id: ObjId,
+) -> Option<(ObjId, Pos, bool, u32)> {
+    let (pos, is_creep, attack_back) = if let Some(c) = room.creep(target_id) {
+        if c.spawning || c.hits == 0 {
+            return None;
+        }
+        (c.pos, true, c.active_parts(BodyPartType::Attack) * ATTACK_POWER)
+    } else {
+        let s = room.structure(target_id)?;
+        if s.hits == 0 {
+            return None;
+        }
+        (s.pos, false, 0)
+    };
+    if !attacker_pos.in_range_to(pos, max_range) {
+        return None;
+    }
+    if let Some(rampart) = room.rampart_at(pos)
+        && rampart.hits > 0
+    {
+        return Some((rampart.id, rampart.pos, false, 0));
+    }
+    Some((target_id, pos, is_creep, attack_back))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_hit(
+    room: &mut RoomState,
+    ledger: &mut CombatLedger,
+    time: u32,
+    attacker_id: ObjId,
+    attacker_pos: Pos,
+    attacker_owner: UserId,
+    target_id: ObjId,
+    _target_pos: Pos,
+    target_is_creep: bool,
+    damage: u32,
+    attack_type: AttackType,
+    target_attack_back: u32,
+) {
+    if target_is_creep {
+        ledger.add_damage(target_id, damage);
+    } else if let Some(idx) = room.structures.iter().position(|s| s.id == target_id) {
+        if room.structures[idx].hits == 0 {
+            return;
+        }
+        room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
+        if room.structures[idx].hits == 0 {
+            let stype = room.structures[idx].structure_type();
+            room.structures.remove(idx);
+            room.events.push(RoomEvent {
+                object_id: target_id,
+                kind: EventKind::ObjectDestroyed {
+                    object_type: DestroyedObjectType::Structure(stype),
+                },
+            });
+        }
+    }
+
+    let attacker_in_safe_mode =
+        room.safe_mode_owner(time).is_some_and(|owner| owner == attacker_owner);
+    let hit_back = if target_is_creep
+        && attack_type == AttackType::Melee
+        && !attacker_in_safe_mode
+        && room.rampart_at(attacker_pos).is_none()
+    {
+        target_attack_back
+    } else {
+        0
+    };
+
+    if hit_back > 0 {
+        ledger.add_damage(attacker_id, hit_back);
+        room.events.push(RoomEvent {
+            object_id: target_id,
+            kind: EventKind::Attack {
+                target_id: attacker_id,
+                damage: hit_back,
+                attack_type: AttackType::HitBack,
+            },
+        });
+    }
+
+    room.events.push(RoomEvent {
+        object_id: attacker_id,
+        kind: EventKind::Attack { target_id, damage, attack_type },
+    });
+}
+
+/// Applies accumulated damage and healing to a single creep at end-of-tick.
+/// Returns `true` if the creep died and should be converted into a tombstone.
+pub(crate) fn settle_creep_vitals(
+    creep: &mut Creep,
+    damage: u32,
+    heal: u32,
+) -> (bool, Vec<(ResourceType, u32)>) {
+    let old_hits = creep.hits;
+    let signed_hits = i64::from(creep.hits) - i64::from(damage) + i64::from(heal);
+    if signed_hits <= 0 {
+        creep.hits = 0;
+        return (true, Vec::new());
+    }
+    let clamped = (signed_hits as u32).min(creep.hits_max);
+    creep.hits = clamped;
+    if clamped == old_hits {
+        return (false, Vec::new());
+    }
+    recalc_body(creep);
+    let dropped = if clamped < old_hits { drop_overflow_resources(creep) } else { Vec::new() };
+    (false, dropped)
+}
+
+fn recalc_body(creep: &mut Creep) {
+    let mut rem = creep.hits;
+    for part in creep.body.iter_mut().rev() {
+        let h = rem.min(u32::from(BODYPART_HITS)) as u8;
+        part.hits = h;
+        rem = rem.saturating_sub(u32::from(BODYPART_HITS));
+    }
+    let cap = creep.active_parts(BodyPartType::Carry) * CARRY_CAPACITY;
+    creep.store.set_general_capacity(cap);
+}
+
+fn drop_overflow_resources(creep: &mut Creep) -> Vec<(ResourceType, u32)> {
+    let cap = creep.store.capacity_for(ResourceType::Energy).unwrap_or(0);
+    let mut excess = creep.store.used().saturating_sub(cap);
+    if excess == 0 {
+        return Vec::new();
+    }
+    let held: Vec<(ResourceType, u32)> = creep.store.iter().collect();
+    let mut dropped = Vec::new();
+    for (res, amt) in held {
+        if excess == 0 {
+            break;
+        }
+        let drop_amt = amt.min(excess);
+        creep.store.remove(res, drop_amt);
+        dropped.push((res, drop_amt));
+        excess -= drop_amt;
+    }
+    dropped
+}
+
+pub(crate) fn kill_creep(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    creep: Creep,
+    start_ttl: u32,
+    time: u32,
+) {
+    let body_types: Vec<BodyPartType> = creep.body.iter().map(|p| p.kind).collect();
+    let life_time = creep_life_time(&body_types);
+    let life_rate = CREEP_CORPSE_RATE * f64::from(start_ttl) / f64::from(life_time);
+
+    let mut corpse_energy = 0.0_f64;
+    for part in &creep.body {
+        corpse_energy += (f64::from(part.kind.cost()) * life_rate).min(CREEP_PART_MAX_ENERGY);
+    }
+    let corpse_energy = corpse_energy.floor() as u32;
+
+    let mut tomb_store = Store::default();
+    let mut to_store = Vec::new();
+    if corpse_energy > 0 {
+        to_store.push((ResourceType::Energy, corpse_energy));
+    }
+    for (res, amt) in creep.store.iter() {
+        if amt > 0 {
+            to_store.push((res, amt));
+        }
+    }
+
+    for (res, mut amt) in to_store {
+        if let Some(container) = room.structures.iter_mut().find(|s| {
+            s.pos == creep.pos && s.structure_type() == StructureType::Container && s.hits > 0
+        }) {
+            let added = container.store.add(res, amt);
+            amt -= added;
+        }
+        if amt > 0 {
+            tomb_store.add_unchecked(res, amt);
+        }
+    }
+
+    let decay = tombstone_decay_time(creep.body.len());
+    let ttl_now = creep.age_time.map_or(0, |a| a.saturating_sub(time));
+    room.tombstones.push(Tombstone {
+        id: id_gen.alloc(),
+        pos: creep.pos,
+        creep_id: creep.id,
+        creep_name: creep.name,
+        creep_owner: creep.owner,
+        creep_body: body_types,
+        creep_ticks_to_live: ttl_now,
+        death_time: time,
+        decay_time: time + decay,
+        store: tomb_store,
+    });
+
+    room.events.push(RoomEvent {
+        object_id: creep.id,
+        kind: EventKind::ObjectDestroyed { object_type: DestroyedObjectType::Creep },
+    });
+}
+
+pub(crate) fn tick_tombstones(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
+    let mut expired = Vec::new();
+    let mut i = 0;
+    while i < room.tombstones.len() {
+        if time >= room.tombstones[i].decay_time.saturating_sub(1) {
+            expired.push(room.tombstones.remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    for tomb in expired {
+        for (res, amt) in tomb.store.iter() {
+            create_dropped_resource(room, id_gen, tomb.pos, res, amt);
+        }
+    }
+}
