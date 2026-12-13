@@ -4684,3 +4684,55 @@ fn diff_validation_order_mass_attack_rampart_and_mineral_regen() {
 
     assert_parity(&room, 100, &[tick0]);
 }
+
+#[test]
+fn diff_invader_fortification_breach_and_fresh_age_time() {
+    // Verify:
+    // 1. Invader walled off from a player creep falls through Pass 1 (incomplete) -> Pass 2
+    //    (ignore_fortifications) and attacks/dismantles the blocking wall/rampart.
+    // 2. Fresh Invader with `age_time: None` starts its TTL clock on tick 1 and drops full
+    //    corpse resources if killed on tick 1, matching official `@screeps/engine`.
+    let mut terrain = Terrain::plain();
+    for x in 20..=26u8 {
+        for y in 20..=26u8 {
+            if (x == 20 || x == 26 || y == 20 || y == 26) && !(x == 20 && y == 23) {
+                terrain.set(Pos::new(x, y).unwrap(), TileTerrain::Wall);
+            }
+        }
+    }
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), terrain);
+    // Gate at (20, 23) sealed by a player rampart
+    room.structures.push(Structure {
+        id: ObjId::from_u64(50),
+        pos: Pos::new(20, 23).unwrap(),
+        owner: Some(U1),
+        hits: 1000,
+        hits_max: 10000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 500 },
+    });
+    // Player creep sealed inside the fortress at (23, 23)
+    let mut target = Creep::new(
+        ObjId::from_u64(60),
+        "inside",
+        U1,
+        Pos::new(23, 23).unwrap(),
+        &[BodyPartType::Move],
+    );
+    target.age_time = Some(1000);
+    room.creeps.push(target);
+
+    // Fresh Invader (age_time: None!) standing right outside the sealed rampart at (19, 23)
+    let inv = Creep::new(
+        ObjId::from_u64(70),
+        "breacher",
+        UserId::INVADER,
+        Pos::new(19, 23).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Attack, BodyPartType::Move, BodyPartType::Move],
+    );
+    assert!(inv.age_time.is_none());
+    room.creeps.push(inv);
+
+    assert_parity(&room, 100, &[vec![], vec![]]);
+}

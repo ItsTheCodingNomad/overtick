@@ -27,6 +27,9 @@ impl CombatLedger {
         for creep in &room.creeps {
             if let Some(age) = creep.age_time {
                 self.start_ttl.insert(creep.id, age.saturating_sub(time));
+            } else if !creep.spawning {
+                let parts: Vec<BodyPartType> = creep.body.iter().map(|p| p.kind).collect();
+                self.start_ttl.insert(creep.id, creep_life_time(&parts));
             }
         }
     }

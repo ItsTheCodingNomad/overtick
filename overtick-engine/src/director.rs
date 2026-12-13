@@ -2,8 +2,8 @@ use overtick_types::{
     BodyPart, BodyPartType, Creep, Deposit, MarketOrder, ObjId, OrderType, Pos, ROOM_SIZE,
     ResourceType, RoomName, Store, Structure, StructureData, StructureType, TileTerrain, UserId,
     constants::{
-        BODYPART_HITS, CARRY_CAPACITY, CREEP_LIFE_TIME, DEPOSIT_DECAY_TIME,
-        POWER_BANK_CAPACITY_MAX, POWER_BANK_CAPACITY_MIN, POWER_BANK_DECAY, POWER_BANK_HITS,
+        BODYPART_HITS, CARRY_CAPACITY, DEPOSIT_DECAY_TIME, POWER_BANK_CAPACITY_MAX,
+        POWER_BANK_CAPACITY_MIN, POWER_BANK_DECAY, POWER_BANK_HITS,
     },
 };
 
@@ -195,7 +195,7 @@ pub fn spawn_invader_wave(
                 hits: hits_max,
                 hits_max,
                 fatigue: 0,
-                age_time: Some(time + CREEP_LIFE_TIME),
+                age_time: None,
                 spawning: false,
                 store: Store::with_general_capacity(carry_cap),
                 say: None,
