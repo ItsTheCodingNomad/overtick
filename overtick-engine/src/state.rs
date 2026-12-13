@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use overtick_types::{Creep, ErrorCode, Intent, ObjId, Pos, ResourceType, RoomName, UserId};
+use overtick_types::{
+    Creep, ErrorCode, GlobalIntent, Intent, MarketOrder, MarketTransaction, ObjId, Pos,
+    ResourceType, RoomName, UserId,
+};
 pub use overtick_types::{RoomState, UserState};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
@@ -68,6 +71,7 @@ impl RoomIdGen {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TickReport {
     pub codes: BTreeMap<RoomName, Vec<ErrorCode>>,
+    pub global_codes: Vec<ErrorCode>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +82,12 @@ pub struct World {
     pub users: BTreeMap<UserId, UserState>,
     /// Rooms granted observer vision for the current tick (reset each tick).
     pub observed_rooms: BTreeMap<UserId, BTreeSet<RoomName>>,
+    #[serde(default)]
+    pub orders: BTreeMap<ObjId, MarketOrder>,
+    #[serde(default)]
+    pub transactions: Vec<MarketTransaction>,
+    #[serde(default)]
+    next_global_seq: u32,
 }
 
 impl World {
@@ -89,11 +99,23 @@ impl World {
             active_rooms: BTreeSet::new(),
             users: BTreeMap::new(),
             observed_rooms: BTreeMap::new(),
+            orders: BTreeMap::new(),
+            transactions: Vec::new(),
+            next_global_seq: 1,
         }
     }
 
+    pub(crate) fn alloc_global_id(&mut self, time: u32) -> ObjId {
+        let seq = self.next_global_seq.max(1);
+        self.next_global_seq = seq.wrapping_add(1);
+        ObjId::from_u128((0x4D4B_u128 << 80) | (u128::from(time) << 32) | u128::from(seq))
+    }
+
     pub fn register_user(&mut self, id: UserId, username: impl Into<SmolStr>) {
-        self.users.insert(id, UserState { id, username: username.into(), gcl: 0, power: 0 });
+        self.users.insert(
+            id,
+            UserState { id, username: username.into(), gcl: 0, power: 0, credits_milli: 0 },
+        );
     }
 
     pub fn insert_room(&mut self, room: RoomState) {
@@ -117,7 +139,7 @@ impl World {
     }
 
     pub fn step(&mut self, intents: &BTreeMap<RoomName, Vec<(UserId, Intent)>>) -> TickReport {
-        self.step_with_mod(intents, &NoopMod)
+        self.step_with_global_and_mod(intents, &[], &NoopMod)
     }
 
     pub fn step_with_mod(
@@ -125,6 +147,23 @@ impl World {
         intents: &BTreeMap<RoomName, Vec<(UserId, Intent)>>,
         rule_mod: &dyn RuleMod,
     ) -> TickReport {
-        crate::processor::step_world(self, intents, rule_mod)
+        self.step_with_global_and_mod(intents, &[], rule_mod)
+    }
+
+    pub fn step_with_global(
+        &mut self,
+        intents: &BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+        global_intents: &[(UserId, GlobalIntent)],
+    ) -> TickReport {
+        self.step_with_global_and_mod(intents, global_intents, &NoopMod)
+    }
+
+    pub fn step_with_global_and_mod(
+        &mut self,
+        intents: &BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+        global_intents: &[(UserId, GlobalIntent)],
+        rule_mod: &dyn RuleMod,
+    ) -> TickReport {
+        crate::processor::step_world(self, intents, global_intents, rule_mod)
     }
 }

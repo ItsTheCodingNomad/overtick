@@ -1,15 +1,17 @@
 use std::collections::BTreeMap;
 
 use overtick_engine::{
-    Bot, IntentSink, IntentValidationCtx, World, WorldSnapshot, validate_intent,
+    Bot, GlobalValidationCtx, IntentSink, IntentValidationCtx, World, WorldSnapshot,
+    validate_global_intent_snapshot, validate_intent,
 };
 use overtick_sdk::wasm_abi::{
     ABI_MODULE, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED, FN_GET_TERRAIN, FN_LOG,
-    FN_RAW_MEMORY_LEN, FN_READ_RAW_MEMORY, FN_SUBMIT_INTENT, FN_WRITE_RAW_MEMORY, TICK_OK,
+    FN_RAW_MEMORY_LEN, FN_READ_RAW_MEMORY, FN_SUBMIT_GLOBAL_INTENT, FN_SUBMIT_INTENT,
+    FN_WRITE_RAW_MEMORY, TICK_OK,
 };
 use overtick_types::{
-    ErrorCode, Intent, IntentEnvelope, RoomName, SpawnAction, TERRAIN_BYTES, Terrain, TickSnapshot,
-    UserId, constants::RAW_MEMORY_MAX_BYTES,
+    ErrorCode, GlobalIntent, Intent, IntentEnvelope, RoomName, SpawnAction, TERRAIN_BYTES, Terrain,
+    TickSnapshot, UserId, constants::RAW_MEMORY_MAX_BYTES,
 };
 use wasmtime::{
     Caller, Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits,
@@ -77,7 +79,9 @@ struct ActiveTick {
     raw_memory: Vec<u8>,
     updated_raw_memory: Option<Vec<u8>>,
     validation_ctx: IntentValidationCtx,
+    global_ctx: GlobalValidationCtx,
     accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+    global_accepted: Vec<(UserId, GlobalIntent)>,
     accepted_count: u32,
     fuel_budget: u64,
     logs: Vec<String>,
@@ -166,7 +170,9 @@ impl WasmBotInstance {
             raw_memory: snapshot.raw_memory().to_vec(),
             updated_raw_memory: None,
             validation_ctx: IntentValidationCtx::default(),
+            global_ctx: GlobalValidationCtx::default(),
             accepted: BTreeMap::new(),
+            global_accepted: Vec::new(),
             accepted_count: 0,
             fuel_budget,
             logs: Vec::new(),
@@ -180,12 +186,16 @@ impl WasmBotInstance {
         let fuel_consumed = fuel_budget.saturating_sub(remaining_fuel);
         let cpu_used = config.fuel_to_cpu(fuel_consumed);
 
-        let (intents, accepted_intents, logs, updated_raw_memory) =
+        let (intents, global_intents, accepted_intents, logs, updated_raw_memory) =
             match self.store.data_mut().active.take() {
-                Some(active) => {
-                    (active.accepted, active.accepted_count, active.logs, active.updated_raw_memory)
-                }
-                None => (BTreeMap::new(), 0, Vec::new(), None),
+                Some(active) => (
+                    active.accepted,
+                    active.global_accepted,
+                    active.accepted_count,
+                    active.logs,
+                    active.updated_raw_memory,
+                ),
+                None => (BTreeMap::new(), Vec::new(), 0, Vec::new(), None),
             };
 
         let result = WasmTickResult {
@@ -194,6 +204,7 @@ impl WasmBotInstance {
             fuel_consumed,
             accepted_intents,
             intents,
+            global_intents,
             logs,
             updated_raw_memory,
         };
@@ -237,6 +248,9 @@ impl Bot for WasmBotInstance {
                 let _ = sink.submit(room_name, intent);
             }
         }
+        for (_user, intent) in res.global_intents {
+            let _ = sink.submit_global(intent);
+        }
     }
 }
 
@@ -254,6 +268,9 @@ fn classify_wasm_error(err: &wasmtime::Error) -> TickOutcome {
 fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), WasmError> {
     linker
         .func_wrap(ABI_MODULE, FN_SUBMIT_INTENT, host_submit_intent)
+        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
+    linker
+        .func_wrap(ABI_MODULE, FN_SUBMIT_GLOBAL_INTENT, host_submit_global_intent)
         .map_err(|e| WasmError::Instantiate(e.to_string()))?;
     linker
         .func_wrap(ABI_MODULE, FN_GET_TERRAIN, host_get_terrain)
@@ -293,29 +310,65 @@ fn read_guest_bytes(
     Some(buf)
 }
 
-fn host_submit_intent(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i32 {
+fn host_submit_intent(caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i32 {
+    host_submit_encoded(
+        caller,
+        ptr,
+        len,
+        |b| postcard::from_bytes::<IntentEnvelope>(b),
+        validate_and_record_intent,
+    )
+}
+
+fn host_submit_global_intent(caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i32 {
+    host_submit_encoded(
+        caller,
+        ptr,
+        len,
+        |b| postcard::from_bytes::<GlobalIntent>(b),
+        validate_and_record_global_intent,
+    )
+}
+
+fn host_submit_encoded<T>(
+    mut caller: Caller<'_, HostState>,
+    ptr: i32,
+    len: i32,
+    decode: impl FnOnce(&[u8]) -> Result<T, postcard::Error>,
+    record: impl FnOnce(&mut HostState, T) -> Result<(), ErrorCode>,
+) -> i32 {
     let config = caller.data().config;
     let intent_fuel = config.intent_fuel_cost();
     let remaining_fuel = caller.get_fuel().unwrap_or(0);
     if remaining_fuel < intent_fuel {
         return i32::from(ErrorCode::Busy.as_i8());
     }
-
     let Some(bytes) = read_guest_bytes(&mut caller, ptr, len, config.max_intent_bytes) else {
         return i32::from(ErrorCode::InvalidArgs.as_i8());
     };
-    let Ok(envelope) = postcard::from_bytes::<IntentEnvelope>(&bytes) else {
+    let Ok(payload) = decode(&bytes) else {
         return i32::from(ErrorCode::InvalidArgs.as_i8());
     };
-
-    let result = validate_and_record_intent(caller.data_mut(), envelope);
-    match result {
+    match record(caller.data_mut(), payload) {
         Ok(()) => {
             let _ = caller.set_fuel(remaining_fuel.saturating_sub(intent_fuel));
             0
         }
         Err(code) => i32::from(code.as_i8()),
     }
+}
+
+fn validate_and_record_global_intent(
+    state: &mut HostState,
+    intent: GlobalIntent,
+) -> Result<(), ErrorCode> {
+    let active = state.active.as_mut().ok_or(ErrorCode::Busy)?;
+    validate_global_intent_snapshot(&active.snapshot, &intent, &active.global_ctx)?;
+    let user = active.snapshot.user;
+    active.global_ctx.record(user, &intent);
+    active.accepted_count += 1;
+    active.global_accepted.push((user, intent));
+    Ok(())
 }
 
 fn validate_and_record_intent(

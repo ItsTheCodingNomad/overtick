@@ -2,7 +2,9 @@ use std::borrow::Cow;
 
 use overtick_engine::runtime::{Bot, IntentSink, WorldSnapshot};
 use overtick_pathfinder::TerrainProvider;
-use overtick_types::{ErrorCode, Intent, RoomName, RoomState, Terrain, UserId, UserState};
+use overtick_types::{
+    ErrorCode, GlobalIntent, Intent, MarketOrder, RoomName, RoomState, Terrain, UserId, UserState,
+};
 
 use crate::{GameCtx, HostBackend, SdkBot};
 
@@ -59,8 +61,16 @@ impl HostBackend for NativeBackend<'_, '_, '_> {
         self.snapshot.terrain(room)
     }
 
+    fn market_orders(&self) -> Vec<MarketOrder> {
+        self.snapshot.orders()
+    }
+
     fn submit_intent(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode> {
         self.sink.submit(room, intent)
+    }
+
+    fn submit_global(&mut self, intent: GlobalIntent) -> Result<(), ErrorCode> {
+        self.sink.submit_global(intent)
     }
 
     fn raw_memory(&self) -> Cow<'_, [u8]> {

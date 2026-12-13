@@ -4,9 +4,10 @@ use overtick_pathfinder::{
     Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
 };
 use overtick_types::{
-    BodyPartType, Creep, CreepAction, Direction, ErrorCode, Intent, ObjId, Pos, ResourceType,
-    RoomAction, RoomName, RoomState, Source, SpawnAction, Structure, StructureType, Terrain,
-    TowerAction, UserId, UserState, constants::gcl_level,
+    BodyPartType, Creep, CreepAction, Direction, ErrorCode, GlobalIntent, Intent, MarketAction,
+    MarketOrder, ObjId, OrderType, Pos, ResourceType, RoomAction, RoomName, RoomState, Source,
+    SpawnAction, Structure, StructureType, Terrain, TowerAction, UserId, UserState,
+    constants::gcl_level,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -19,7 +20,13 @@ pub trait HostBackend {
     fn room_names(&self) -> Vec<RoomName>;
     fn room(&self, name: RoomName) -> Option<&RoomState>;
     fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>>;
+    fn market_orders(&self) -> Vec<MarketOrder> {
+        Vec::new()
+    }
     fn submit_intent(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode>;
+    fn submit_global(&mut self, _intent: GlobalIntent) -> Result<(), ErrorCode> {
+        Err(ErrorCode::InvalidArgs)
+    }
     fn raw_memory(&self) -> Cow<'_, [u8]>;
     fn set_raw_memory(&mut self, bytes: &[u8]) -> Result<(), ErrorCode>;
     fn cpu_used(&self) -> f64;
@@ -164,6 +171,68 @@ impl<'a> GameCtx<'a> {
 
     pub fn submit(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode> {
         self.backend.submit_intent(room, intent)
+    }
+
+    #[must_use]
+    pub fn market_orders(&self) -> Vec<MarketOrder> {
+        self.backend.market_orders()
+    }
+
+    pub fn submit_global(&mut self, intent: GlobalIntent) -> Result<(), ErrorCode> {
+        self.backend.submit_global(intent)
+    }
+
+    pub fn market_create_order(
+        &mut self,
+        order_type: OrderType,
+        resource_type: ResourceType,
+        price_milli: u64,
+        total_amount: u32,
+        room_name: RoomName,
+    ) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::Market(MarketAction::CreateOrder {
+            order_type,
+            resource_type,
+            price_milli,
+            total_amount,
+            room_name,
+        }))
+    }
+
+    pub fn market_cancel_order(&mut self, order_id: ObjId) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::Market(MarketAction::CancelOrder(order_id)))
+    }
+
+    pub fn market_change_order_price(
+        &mut self,
+        order_id: ObjId,
+        new_price_milli: u64,
+    ) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::Market(MarketAction::ChangeOrderPrice {
+            order_id,
+            new_price_milli,
+        }))
+    }
+
+    pub fn market_extend_order(
+        &mut self,
+        order_id: ObjId,
+        add_amount: u32,
+    ) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::Market(MarketAction::ExtendOrder { order_id, add_amount }))
+    }
+
+    pub fn market_deal(
+        &mut self,
+        order_id: ObjId,
+        amount: u32,
+        target_room: RoomName,
+    ) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::Market(MarketAction::Deal {
+            order_id,
+            amount,
+            target_room,
+        }))
     }
 
     pub fn creep_move(

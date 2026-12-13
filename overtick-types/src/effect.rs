@@ -9,6 +9,7 @@ impl EffectId {
     pub const PWR_OPERATE_FACTORY: Self = Self(19);
     pub const PWR_OPERATE_LAB: Self = Self(5);
     pub const PWR_OPERATE_POWER: Self = Self(16);
+    pub const PWR_OPERATE_TERMINAL: Self = Self(8);
     pub const PWR_SHIELD: Self = Self(12);
 }
 

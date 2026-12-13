@@ -5,9 +5,9 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Intent, Mineral, Nuke, ObjId, Pos,
-    ResourceType, RoomEvent, RoomName, Ruin, Source, Structure, StructureData, StructureType,
-    Terrain, Tombstone, UserId, constants::controller_structures,
+    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Intent, MarketOrder, Mineral, Nuke,
+    ObjId, Pos, ResourceType, RoomEvent, RoomName, Ruin, Source, Structure, StructureData,
+    StructureType, Terrain, Tombstone, UserId, constants::controller_structures,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +209,9 @@ pub struct UserState {
     pub gcl: u64,
     #[serde(default)]
     pub power: u64,
+    /// Account credits in integer millicredits (`1000 == 1.000` credit).
+    #[serde(default)]
+    pub credits_milli: u64,
 }
 
 /// Vision-isolated snapshot serialized into sandboxed runtimes each tick.
@@ -218,6 +221,8 @@ pub struct TickSnapshot {
     pub user: UserId,
     pub user_state: Option<UserState>,
     pub rooms: BTreeMap<RoomName, RoomState>,
+    #[serde(default)]
+    pub orders: Vec<MarketOrder>,
 }
 
 /// Single intent envelope sent from a sandboxed guest to the host validation layer.

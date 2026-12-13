@@ -139,6 +139,8 @@ module.exports = {
   sendNotification() {},
   addRoomToUser() {},
   removeRoomFromUser() {},
+  clearMarketIntents() {},
+  _createBulk: createBulk,
   _resetIdCounter: resetIdCounter,
   _setActiveObjects: setActiveObjects,
 };

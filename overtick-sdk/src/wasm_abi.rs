@@ -1,6 +1,7 @@
 /// Shared Wasm ABI symbol names used by both `overtick-sdk` (guest) and `overtick-runtime-wasm` (host).
 pub const ABI_MODULE: &str = "overtick";
 pub const FN_SUBMIT_INTENT: &str = "submit_intent";
+pub const FN_SUBMIT_GLOBAL_INTENT: &str = "submit_global_intent";
 pub const FN_GET_TERRAIN: &str = "get_terrain";
 pub const FN_RAW_MEMORY_LEN: &str = "raw_memory_len";
 pub const FN_READ_RAW_MEMORY: &str = "read_raw_memory";
@@ -23,8 +24,8 @@ mod guest {
     use std::{borrow::Cow, cell::RefCell, collections::BTreeMap};
 
     use overtick_types::{
-        ErrorCode, Intent, IntentEnvelope, RoomName, RoomState, TERRAIN_BYTES, Terrain,
-        TickSnapshot, UserId, UserState,
+        ErrorCode, GlobalIntent, Intent, IntentEnvelope, MarketOrder, RoomName, RoomState,
+        TERRAIN_BYTES, Terrain, TickSnapshot, UserId, UserState,
     };
 
     use super::{TICK_ERR_DECODE, TICK_ERR_INVALID_PTR, TICK_OK};
@@ -33,6 +34,7 @@ mod guest {
     #[link(wasm_import_module = "overtick")]
     unsafe extern "C" {
         fn submit_intent(ptr: i32, len: i32) -> i32;
+        fn submit_global_intent(ptr: i32, len: i32) -> i32;
         fn get_terrain(wx: i32, wy: i32, out_ptr: i32) -> i32;
         fn raw_memory_len() -> i32;
         fn read_raw_memory(out_ptr: i32, out_len: i32) -> i32;
@@ -108,6 +110,10 @@ mod guest {
             })
         }
 
+        fn market_orders(&self) -> Vec<MarketOrder> {
+            self.snapshot.orders.clone()
+        }
+
         fn submit_intent(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode> {
             let envelope = IntentEnvelope { room, intent };
             let Ok(encoded) = postcard::to_allocvec(&envelope) else {
@@ -117,6 +123,17 @@ mod guest {
                 return Err(ErrorCode::InvalidArgs);
             };
             let code = unsafe { submit_intent(encoded.as_ptr() as usize as i32, len) };
+            ErrorCode::from_ffi_code(code)
+        }
+
+        fn submit_global(&mut self, intent: GlobalIntent) -> Result<(), ErrorCode> {
+            let Ok(encoded) = postcard::to_allocvec(&intent) else {
+                return Err(ErrorCode::InvalidArgs);
+            };
+            let Ok(len) = i32::try_from(encoded.len()) else {
+                return Err(ErrorCode::InvalidArgs);
+            };
+            let code = unsafe { submit_global_intent(encoded.as_ptr() as usize as i32, len) };
             ErrorCode::from_ffi_code(code)
         }
 

@@ -119,6 +119,9 @@ pub const DEPOSIT_DECAY_TIME: u32 = 50_000;
 pub const POWER_BANK_HITS: u32 = 2_000_000;
 pub const POWER_BANK_HIT_BACK: f64 = 0.5;
 pub const PORTAL_DECAY: u32 = 30_000;
+pub const MARKET_FEE: f64 = 0.05;
+pub const MARKET_MAX_ORDERS: usize = 300;
+pub const MARKET_MAX_DEALS_PER_TICK: usize = 10;
 
 pub const CONTROLLER_LEVELS: [u32; 9] =
     [0, 200, 45_000, 135_000, 405_000, 1_215_000, 3_645_000, 10_935_000, 0];
@@ -594,6 +597,11 @@ pub fn needed_gcl(level: u32) -> u64 {
         return 0;
     }
     (f64::from(GCL_MULTIPLY) * f64::from(level - 1).powf(GCL_POW)) as u64
+}
+
+#[must_use]
+pub fn market_fee_milli(price_milli: u64, amount: u32) -> u64 {
+    ((price_milli.saturating_mul(u64::from(amount)) as f64) * MARKET_FEE).ceil() as u64
 }
 
 #[must_use]

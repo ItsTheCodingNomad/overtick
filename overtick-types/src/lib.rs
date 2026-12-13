@@ -8,6 +8,7 @@ pub mod effect;
 pub mod entities;
 pub mod ids;
 pub mod intent;
+pub mod market;
 pub mod snapshot;
 pub mod store;
 
@@ -28,5 +29,6 @@ pub use intent::{
     AttackType, ControllerAction, CreepAction, DestroyedObjectType, EventKind, HealType, Intent,
     LabAction, RoomAction, RoomEvent, SpawnAction, TowerAction,
 };
+pub use market::{GlobalIntent, MarketAction, MarketOrder, MarketTransaction, OrderType};
 pub use snapshot::{IntentEnvelope, RoomState, TickSnapshot, UserState};
 pub use store::{Store, StoreCapacity};

@@ -1,14 +1,15 @@
 use overtick_types::{
-    BodyPartType, ControllerAction, Creep, CreepAction, EffectId, ErrorCode, Intent, LabAction,
-    ObjId, Pos, ResourceType, RoomAction, SpawnAction, Store, Structure, StructureData,
-    StructureType, TowerAction, UserId,
+    BodyPartType, ControllerAction, Creep, CreepAction, EffectId, ErrorCode, GlobalIntent, Intent,
+    LabAction, MarketAction, ObjId, OrderType, Pos, ResourceType, RoomAction, RoomName,
+    SpawnAction, Store, Structure, StructureData, StructureType, TowerAction, UserId,
     boosts::{can_boost_part, reaction_product, reverse_reaction_reagents},
     commodities::commodity_recipe,
     constants::{
         CONTROLLER_DOWNGRADE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD, CREEP_LIFE_TIME,
         LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, LAB_MINERAL_CAPACITY, LAB_REACTION_AMOUNT,
-        MAX_CREEP_SIZE, NUKE_RANGE, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, OBSERVER_RANGE,
-        POWER_SPAWN_ENERGY_RATIO, SAFE_MODE_COST, TOWER_ENERGY_COST, body_cost, renew_creep_cost,
+        MARKET_MAX_DEALS_PER_TICK, MARKET_MAX_ORDERS, MAX_CREEP_SIZE, NUKE_RANGE,
+        NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, OBSERVER_RANGE, POWER_SPAWN_ENERGY_RATIO,
+        SAFE_MODE_COST, TOWER_ENERGY_COST, body_cost, market_fee_milli, renew_creep_cost,
         renew_creep_effect, terminal_energy_cost,
     },
 };
@@ -17,9 +18,10 @@ use crate::{
     processor::{
         combat::{has_fortify_effect, is_invulnerable},
         labs::lab_mineral,
+        market::{find_room_terminal, terminal_cooldown_time},
         room_intents::can_place_construction_site,
     },
-    state::RoomState,
+    state::{RoomState, World},
 };
 
 /// Per-tick validation context tracking names already claimed by earlier
@@ -1422,4 +1424,248 @@ fn energy_structures_available(room: &RoomState, user: UserId, ids: &[ObjId]) ->
         }
     }
     total
+}
+
+/// Per-tick global intent validation context (mirrors `game/market.js` per-tick counters).
+#[derive(Debug, Default)]
+pub struct GlobalValidationCtx {
+    orders_created: std::collections::BTreeMap<UserId, usize>,
+    deals_queued: std::collections::BTreeMap<UserId, usize>,
+}
+
+impl GlobalValidationCtx {
+    pub fn record(&mut self, user: UserId, intent: &GlobalIntent) {
+        let GlobalIntent::Market(action) = intent;
+        match action {
+            MarketAction::CreateOrder { .. } => {
+                *self.orders_created.entry(user).or_default() += 1;
+            }
+            MarketAction::Deal { .. } => {
+                *self.deals_queued.entry(user).or_default() += 1;
+            }
+            MarketAction::CancelOrder(_)
+            | MarketAction::ChangeOrderPrice { .. }
+            | MarketAction::ExtendOrder { .. } => {}
+        }
+    }
+}
+
+pub fn validate_global_intent(
+    world: &World,
+    user: UserId,
+    intent: &GlobalIntent,
+    ctx: &GlobalValidationCtx,
+) -> Result<(), ErrorCode> {
+    let orders: Vec<&overtick_types::MarketOrder> = world.orders.values().collect();
+    validate_global_intent_view(
+        world.time,
+        user,
+        world.users.get(&user).map_or(0, |u| u.credits_milli),
+        |room_name| find_room_terminal(world, room_name),
+        &orders,
+        intent,
+        ctx,
+    )
+}
+
+pub fn validate_global_intent_snapshot(
+    snapshot: &overtick_types::TickSnapshot,
+    intent: &GlobalIntent,
+    ctx: &GlobalValidationCtx,
+) -> Result<(), ErrorCode> {
+    let orders: Vec<&overtick_types::MarketOrder> = snapshot.orders.iter().collect();
+    validate_global_intent_view(
+        snapshot.time,
+        snapshot.user,
+        snapshot.user_state.as_ref().map_or(0, |u| u.credits_milli),
+        |room_name| {
+            snapshot
+                .rooms
+                .get(&room_name)?
+                .structures
+                .iter()
+                .find(|s| s.structure_type() == StructureType::Terminal)
+        },
+        &orders,
+        intent,
+        ctx,
+    )
+}
+
+fn validate_global_intent_view<'a>(
+    time: u32,
+    user: UserId,
+    credits_milli: u64,
+    terminal_in: impl Fn(RoomName) -> Option<&'a Structure>,
+    orders: &[&overtick_types::MarketOrder],
+    intent: &GlobalIntent,
+    ctx: &GlobalValidationCtx,
+) -> Result<(), ErrorCode> {
+    let GlobalIntent::Market(action) = intent;
+    match *action {
+        MarketAction::CreateOrder { price_milli, total_amount, room_name, .. } => {
+            validate_create_order(
+                user,
+                credits_milli,
+                &terminal_in,
+                orders,
+                price_milli,
+                total_amount,
+                room_name,
+                ctx,
+            )
+        }
+        MarketAction::CancelOrder(order_id) => {
+            let owned = orders.iter().any(|o| o.id == order_id && o.user == Some(user));
+            if owned { Ok(()) } else { Err(ErrorCode::InvalidArgs) }
+        }
+        MarketAction::ChangeOrderPrice { order_id, new_price_milli } => {
+            validate_change_order_price(user, credits_milli, orders, order_id, new_price_milli)
+        }
+        MarketAction::ExtendOrder { order_id, add_amount } => {
+            validate_extend_order(user, credits_milli, orders, order_id, add_amount)
+        }
+        MarketAction::Deal { order_id, amount, target_room } => validate_market_deal(
+            time,
+            user,
+            credits_milli,
+            &terminal_in,
+            orders,
+            order_id,
+            amount,
+            target_room,
+            ctx,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_create_order<'a>(
+    user: UserId,
+    credits_milli: u64,
+    terminal_in: &impl Fn(RoomName) -> Option<&'a Structure>,
+    orders: &[&overtick_types::MarketOrder],
+    price_milli: u64,
+    total_amount: u32,
+    room_name: RoomName,
+    ctx: &GlobalValidationCtx,
+) -> Result<(), ErrorCode> {
+    if price_milli == 0 || total_amount == 0 {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    if market_fee_milli(price_milli, total_amount) > credits_milli {
+        return Err(ErrorCode::NotEnough);
+    }
+    if terminal_in(room_name).and_then(|t| t.owner) != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    let existing = orders.iter().filter(|o| o.user == Some(user)).count();
+    let created = ctx.orders_created.get(&user).copied().unwrap_or(0);
+    if existing + created >= MARKET_MAX_ORDERS {
+        return Err(ErrorCode::Full);
+    }
+    Ok(())
+}
+
+fn validate_change_order_price(
+    user: UserId,
+    credits_milli: u64,
+    orders: &[&overtick_types::MarketOrder],
+    order_id: ObjId,
+    new_price_milli: u64,
+) -> Result<(), ErrorCode> {
+    let Some(order) = orders.iter().find(|o| o.id == order_id && o.user == Some(user)) else {
+        return Err(ErrorCode::InvalidArgs);
+    };
+    if new_price_milli == 0 {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    if new_price_milli > order.price_milli
+        && market_fee_milli(new_price_milli - order.price_milli, order.remaining_amount)
+            > credits_milli
+    {
+        return Err(ErrorCode::NotEnough);
+    }
+    Ok(())
+}
+
+fn validate_extend_order(
+    user: UserId,
+    credits_milli: u64,
+    orders: &[&overtick_types::MarketOrder],
+    order_id: ObjId,
+    add_amount: u32,
+) -> Result<(), ErrorCode> {
+    let Some(order) = orders.iter().find(|o| o.id == order_id && o.user == Some(user)) else {
+        return Err(ErrorCode::InvalidArgs);
+    };
+    if add_amount == 0 {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    if market_fee_milli(order.price_milli, add_amount) > credits_milli {
+        return Err(ErrorCode::NotEnough);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_market_deal<'a>(
+    time: u32,
+    user: UserId,
+    credits_milli: u64,
+    terminal_in: &impl Fn(RoomName) -> Option<&'a Structure>,
+    orders: &[&overtick_types::MarketOrder],
+    order_id: ObjId,
+    amount: u32,
+    target_room: RoomName,
+    ctx: &GlobalValidationCtx,
+) -> Result<(), ErrorCode> {
+    let Some(order) = orders.iter().find(|o| o.id == order_id && o.active) else {
+        return Err(ErrorCode::InvalidArgs);
+    };
+    if amount == 0 {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    let Some(term) = terminal_in(target_room).filter(|t| t.owner == Some(user)) else {
+        return Err(ErrorCode::NotOwner);
+    };
+    let transfer_cost = terminal_energy_cost(amount, target_room.distance_to(order.room_name));
+    if term.store.amount(ResourceType::Energy) < transfer_cost {
+        return Err(ErrorCode::NotEnough);
+    }
+    if terminal_cooldown_time(term) > time {
+        return Err(ErrorCode::Tired);
+    }
+    check_deal_balances(credits_milli, term, order, amount, transfer_cost)?;
+    if ctx.deals_queued.get(&user).copied().unwrap_or(0) >= MARKET_MAX_DEALS_PER_TICK {
+        return Err(ErrorCode::Full);
+    }
+    Ok(())
+}
+
+fn check_deal_balances(
+    credits_milli: u64,
+    term: &Structure,
+    order: &overtick_types::MarketOrder,
+    amount: u32,
+    transfer_cost: u32,
+) -> Result<(), ErrorCode> {
+    match order.order_type {
+        OrderType::Buy => {
+            let ok = if order.resource_type == ResourceType::Energy {
+                term.store.amount(ResourceType::Energy) >= amount.saturating_add(transfer_cost)
+            } else {
+                term.store.amount(order.resource_type) >= amount
+            };
+            if !ok {
+                return Err(ErrorCode::NotEnough);
+            }
+        }
+        OrderType::Sell => {
+            if credits_milli < u64::from(amount).saturating_mul(order.price_milli) {
+                return Err(ErrorCode::NotEnough);
+            }
+        }
+    }
+    Ok(())
 }

@@ -651,6 +651,101 @@ globalThis.require = function (name) {
   return mod.exports;
 };
 
+globalThis.ORDER_BUY = 'buy';
+globalThis.ORDER_SELL = 'sell';
+globalThis.MARKET_FEE = 0.05;
+
+function submitGlobalIntent(intent) {
+  return __overtick_submit_global_intent(JSON.stringify(intent));
+}
+
+function hydrateMarket(snap) {
+  const allOrders = (snap.orders || []).map((o) => ({
+    id: o.id,
+    created: o.created,
+    active: o.active,
+    type: o.order_type,
+    resourceType: o.resource_type,
+    roomName: o.room_name,
+    amount: o.amount,
+    remainingAmount: o.remaining_amount,
+    totalAmount: o.total_amount,
+    price: o.price_milli / 1000,
+    _owner: o.user,
+  }));
+  const myOrders = Object.create(null);
+  for (const o of allOrders) {
+    if (o._owner === snap.user) myOrders[o.id] = o;
+  }
+  return {
+    credits: snap.user_state ? (snap.user_state.credits_milli || 0) / 1000 : 0,
+    orders: myOrders,
+    getAllOrders(filter) {
+      const active = allOrders.filter((o) => o.active);
+      if (!filter) return active;
+      if (typeof filter === 'function') return active.filter(filter);
+      return active.filter((o) =>
+        Object.entries(filter).every(([k, v]) => o[k] === v),
+      );
+    },
+    getOrderById(id) {
+      return allOrders.find((o) => o.id === id) || null;
+    },
+    createOrder(params, resourceType, price, totalAmount, roomName) {
+      const p =
+        params && typeof params === 'object'
+          ? params
+          : { type: params, resourceType, price, totalAmount, roomName };
+      const priceMilli = Math.round(Number(p.price) * 1000);
+      const total = Math.trunc(Number(p.totalAmount));
+      if (!Number.isFinite(priceMilli) || priceMilli <= 0 || !Number.isFinite(total) || total <= 0) {
+        return ERR_INVALID_ARGS;
+      }
+      return submitGlobalIntent({
+        Market: {
+          CreateOrder: {
+            order_type: p.type,
+            resource_type: p.resourceType,
+            price_milli: priceMilli,
+            total_amount: total,
+            room_name: String(p.roomName || ''),
+          },
+        },
+      });
+    },
+    cancelOrder(orderId) {
+      return submitGlobalIntent({ Market: { CancelOrder: String(orderId) } });
+    },
+    changeOrderPrice(orderId, newPrice) {
+      const priceMilli = Math.round(Number(newPrice) * 1000);
+      if (!Number.isFinite(priceMilli) || priceMilli <= 0) return ERR_INVALID_ARGS;
+      return submitGlobalIntent({
+        Market: { ChangeOrderPrice: { order_id: String(orderId), new_price_milli: priceMilli } },
+      });
+    },
+    extendOrder(orderId, addAmount) {
+      const add = Math.trunc(Number(addAmount));
+      if (!Number.isFinite(add) || add <= 0) return ERR_INVALID_ARGS;
+      return submitGlobalIntent({
+        Market: { ExtendOrder: { order_id: String(orderId), add_amount: add } },
+      });
+    },
+    deal(orderId, amount, targetRoomName) {
+      const amt = Math.trunc(Number(amount));
+      if (!Number.isFinite(amt) || amt <= 0) return ERR_INVALID_ARGS;
+      return submitGlobalIntent({
+        Market: {
+          Deal: {
+            order_id: String(orderId),
+            amount: amt,
+            target_room: String(targetRoomName || ''),
+          },
+        },
+      });
+    },
+  };
+}
+
 globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit) {
   __rawMemoryWrittenThisTick = false;
   if (!__memoryHydrated) {
@@ -688,6 +783,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit) {
     creeps,
     spawns,
     structures,
+    market: hydrateMarket(snap),
     getObjectById: (id) => objById[id] || null,
   };
 

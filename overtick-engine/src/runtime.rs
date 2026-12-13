@@ -4,16 +4,18 @@ use overtick_pathfinder::{
     Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
 };
 use overtick_types::{
-    Creep, ErrorCode, Intent, RoomName, SpawnAction, Structure, StructureType, Terrain,
-    TickSnapshot, UserId,
+    Creep, ErrorCode, GlobalIntent, Intent, MarketOrder, RoomName, SpawnAction, Structure,
+    StructureType, Terrain, TickSnapshot, UserId,
     constants::{RAW_MEMORY_MAX_BYTES, gcl_level},
 };
 
 use crate::{
     meter::{CpuMeter, NoopMod, RuleMod, UnlimitedMeter},
     state::{RoomState, TickReport, UserState, World},
-    validate::{IntentValidationCtx, validate_intent},
+    validate::{GlobalValidationCtx, IntentValidationCtx, validate_global_intent, validate_intent},
 };
+
+pub type RoomIntentsMap = BTreeMap<RoomName, Vec<(UserId, Intent)>>;
 
 /// Zero-copy read-only world snapshot scoped strictly to one user's visible rooms.
 #[derive(Debug)]
@@ -47,6 +49,16 @@ impl<'a> WorldSnapshot<'a> {
     }
 
     #[must_use]
+    pub fn orders(&self) -> Vec<MarketOrder> {
+        self.world
+            .orders
+            .values()
+            .filter(|o| o.active || o.user == Some(self.user))
+            .cloned()
+            .collect()
+    }
+
+    #[must_use]
     pub fn to_tick_snapshot(&self) -> TickSnapshot {
         let rooms = self.visible_rooms.iter().map(|(&name, &room)| (name, room.clone())).collect();
         TickSnapshot {
@@ -54,6 +66,7 @@ impl<'a> WorldSnapshot<'a> {
             user: self.user,
             user_state: self.user().cloned(),
             rooms,
+            orders: self.orders(),
         }
     }
 
@@ -134,7 +147,9 @@ pub struct IntentSink<'a> {
     snapshot: &'a WorldSnapshot<'a>,
     meter: &'a mut dyn CpuMeter,
     ctx: IntentValidationCtx,
+    global_ctx: GlobalValidationCtx,
     accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+    global_accepted: Vec<(UserId, GlobalIntent)>,
     updated_raw_memory: Option<Vec<u8>>,
 }
 
@@ -154,7 +169,9 @@ impl<'a> IntentSink<'a> {
             snapshot,
             meter,
             ctx: IntentValidationCtx::default(),
+            global_ctx: GlobalValidationCtx::default(),
             accepted: BTreeMap::new(),
+            global_accepted: Vec::new(),
             updated_raw_memory: None,
         }
     }
@@ -186,14 +203,31 @@ impl<'a> IntentSink<'a> {
         Ok(())
     }
 
+    pub fn submit_global(&mut self, intent: GlobalIntent) -> Result<(), ErrorCode> {
+        if self.meter.is_exhausted() {
+            return Err(ErrorCode::Busy);
+        }
+        let user = self.snapshot.user_id();
+        validate_global_intent(self.snapshot.world, user, &intent, &self.global_ctx)?;
+        self.global_ctx.record(user, &intent);
+        self.meter.charge_intent();
+        self.global_accepted.push((user, intent));
+        Ok(())
+    }
+
     #[must_use]
     pub fn cpu_used(&self) -> f64 {
         self.meter.used()
     }
 
     #[must_use]
-    pub fn into_intents(self) -> BTreeMap<RoomName, Vec<(UserId, Intent)>> {
+    pub fn into_intents(self) -> RoomIntentsMap {
         self.accepted
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (RoomIntentsMap, Vec<(UserId, GlobalIntent)>) {
+        (self.accepted, self.global_accepted)
     }
 }
 
@@ -274,10 +308,11 @@ impl SimRunner {
     pub fn step_tick(&mut self) -> SimTickStats {
         let time = self.world.time;
         let mut combined: BTreeMap<RoomName, Vec<(UserId, Intent)>> = BTreeMap::new();
+        let mut combined_global: Vec<(UserId, GlobalIntent)> = Vec::new();
         let mut bot_cpu = BTreeMap::new();
 
         for (&user, bot) in &mut self.bots {
-            let (used_cpu, updated_mem, intents) = {
+            let (used_cpu, updated_mem, (intents, globals)) = {
                 let mem = self.raw_memories.get(&user).map_or(&[][..], Vec::as_slice);
                 let snapshot = WorldSnapshot::for_user_with_memory(&self.world, user, mem);
                 let mut meter = UnlimitedMeter::default();
@@ -285,7 +320,7 @@ impl SimRunner {
                 bot.tick(&snapshot, &mut sink);
                 let used = sink.cpu_used();
                 let updated = sink.take_raw_memory();
-                (used, updated, sink.into_intents())
+                (used, updated, sink.into_parts())
             };
             bot_cpu.insert(user, used_cpu);
             if let Some(updated) = updated_mem {
@@ -294,9 +329,14 @@ impl SimRunner {
             for (room_name, list) in intents {
                 combined.entry(room_name).or_default().extend(list);
             }
+            combined_global.extend(globals);
         }
 
-        let report = self.world.step_with_mod(&combined, self.rule_mod.as_ref());
+        let report = self.world.step_with_global_and_mod(
+            &combined,
+            &combined_global,
+            self.rule_mod.as_ref(),
+        );
         SimTickStats { time, bot_cpu, report }
     }
 

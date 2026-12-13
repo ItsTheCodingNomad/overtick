@@ -5,7 +5,9 @@ use std::{
 };
 
 use overtick_engine::World;
-use overtick_types::{RoomName, RoomState, UserId, UserState};
+use overtick_types::{
+    MarketOrder, MarketTransaction, ObjId, RoomName, RoomState, UserId, UserState,
+};
 use redb::{Database, Key, ReadableTable, TableDefinition, Value as RedbValue};
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +28,8 @@ struct WorldMeta {
     active_rooms: BTreeSet<RoomName>,
     users: BTreeMap<UserId, UserState>,
     observed_rooms: BTreeMap<UserId, BTreeSet<RoomName>>,
+    orders: BTreeMap<ObjId, MarketOrder>,
+    transactions: Vec<MarketTransaction>,
 }
 
 const fn pack_room_key(name: RoomName) -> i32 {
@@ -89,6 +93,8 @@ impl WorldStore {
             active_rooms: world.active_rooms.clone(),
             users: world.users.clone(),
             observed_rooms: world.observed_rooms.clone(),
+            orders: world.orders.clone(),
+            transactions: world.transactions.clone(),
         };
         let meta_bytes =
             postcard::to_allocvec(&meta).map_err(|e| StorageError::Codec(e.to_string()))?;
@@ -132,13 +138,14 @@ impl WorldStore {
             rooms.insert(room.name, room);
         }
 
-        Ok(Some(World {
-            time: meta.time,
-            rooms,
-            active_rooms: meta.active_rooms,
-            users: meta.users,
-            observed_rooms: meta.observed_rooms,
-        }))
+        let mut world = World::new(meta.time);
+        world.rooms = rooms;
+        world.active_rooms = meta.active_rooms;
+        world.users = meta.users;
+        world.observed_rooms = meta.observed_rooms;
+        world.orders = meta.orders;
+        world.transactions = meta.transactions;
+        Ok(Some(world))
     }
 
     fn put_entry<'k, 'v, K, V>(

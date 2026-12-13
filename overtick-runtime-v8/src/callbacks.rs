@@ -1,9 +1,11 @@
 use std::{collections::BTreeMap, time::Instant};
 
-use overtick_engine::{IntentValidationCtx, validate_intent};
+use overtick_engine::{
+    GlobalValidationCtx, IntentValidationCtx, validate_global_intent_snapshot, validate_intent,
+};
 use overtick_pathfinder::{Goal, RoomDecision, SearchOpts, WorldPos, search};
 use overtick_types::{
-    ErrorCode, Intent, Pos, RoomName, SpawnAction, Terrain, TickSnapshot, UserId,
+    ErrorCode, GlobalIntent, Intent, Pos, RoomName, SpawnAction, Terrain, TickSnapshot, UserId,
     constants::{INTENT_CPU_COST, RAW_MEMORY_MAX_BYTES},
 };
 use serde::{Deserialize, Serialize};
@@ -16,7 +18,9 @@ pub(crate) struct ActiveV8Tick {
     pub updated_raw_memory: Option<Vec<u8>>,
     pub terrains: BTreeMap<RoomName, Terrain>,
     pub validation_ctx: IntentValidationCtx,
+    pub global_ctx: GlobalValidationCtx,
     pub accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+    pub global_accepted: Vec<(UserId, GlobalIntent)>,
     pub accepted_count: u32,
     pub logs: Vec<String>,
     pub start: Instant,
@@ -39,6 +43,7 @@ pub(crate) fn install_host_callbacks(
     global: v8::Local<'_, v8::Object>,
 ) {
     bind_fn(scope, global, "__overtick_submit_intent", cb_submit_intent);
+    bind_fn(scope, global, "__overtick_submit_global_intent", cb_submit_global_intent);
     bind_fn(scope, global, "__overtick_pathfind", cb_pathfind);
     bind_fn(scope, global, "__overtick_get_raw_memory", cb_get_raw_memory);
     bind_fn(scope, global, "__overtick_set_raw_memory", cb_set_raw_memory);
@@ -98,6 +103,41 @@ fn submit_validated_intent(
     }
     active.accepted_count += 1;
     active.accepted.entry(room_name).or_default().push((user, intent));
+    Ok(())
+}
+
+fn cb_submit_global_intent(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let intent_str = args.get(0).to_rust_string_lossy(scope);
+    let code = match serde_json::from_str::<GlobalIntent>(&intent_str) {
+        Ok(intent) => submit_validated_global_intent(scope, intent),
+        Err(_) => Err(ErrorCode::InvalidArgs),
+    };
+    let ret = match code {
+        Ok(()) => 0,
+        Err(err) => i32::from(err.as_i8()),
+    };
+    rv.set_int32(ret);
+}
+
+fn submit_validated_global_intent(
+    scope: &mut v8::PinScope<'_, '_>,
+    intent: GlobalIntent,
+) -> Result<(), ErrorCode> {
+    let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
+    let limit = slot.config.cpu_limit;
+    let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
+    if active.cpu_used() + INTENT_CPU_COST > limit {
+        return Err(ErrorCode::Busy);
+    }
+    validate_global_intent_snapshot(&active.snapshot, &intent, &active.global_ctx)?;
+    let user = active.snapshot.user;
+    active.global_ctx.record(user, &intent);
+    active.accepted_count += 1;
+    active.global_accepted.push((user, intent));
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt};
 
-use overtick_types::{Intent, RoomName, UserId};
+use overtick_types::{GlobalIntent, Intent, RoomName, UserId};
 
 /// Resource limits and CPU metering configuration for a V8 JS bot isolate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,6 +63,7 @@ pub struct V8TickResult {
     pub cpu_used: f64,
     pub accepted_intents: u32,
     pub intents: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+    pub global_intents: Vec<(UserId, GlobalIntent)>,
     pub logs: Vec<String>,
     pub updated_raw_memory: Option<Vec<u8>>,
 }

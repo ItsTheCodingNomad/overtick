@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt};
 
-use overtick_types::{Intent, RoomName, UserId, constants::INTENT_CPU_COST};
+use overtick_types::{GlobalIntent, Intent, RoomName, UserId, constants::INTENT_CPU_COST};
 
 /// Per-instance resource and metering configuration for a Wasmtime bot sandbox.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,6 +100,7 @@ pub struct WasmTickResult {
     pub fuel_consumed: u64,
     pub accepted_intents: u32,
     pub intents: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+    pub global_intents: Vec<(UserId, GlobalIntent)>,
     pub logs: Vec<String>,
     pub updated_raw_memory: Option<Vec<u8>>,
 }

@@ -6,6 +6,7 @@ pub(crate) mod harvest;
 pub(crate) mod intents;
 pub(crate) mod labs;
 pub(crate) mod logistics;
+pub(crate) mod market;
 pub(crate) mod movement;
 pub(crate) mod npc;
 pub(crate) mod room_intents;
@@ -16,8 +17,8 @@ pub(crate) mod work;
 use std::collections::BTreeMap;
 
 use overtick_types::{
-    BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, Intent,
-    LabAction, Nuke, ObjId, Pos, ROOM_SIZE, ResourceType, RoomAction, RoomEvent, RoomName,
+    BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, GlobalIntent,
+    Intent, LabAction, Nuke, ObjId, Pos, ROOM_SIZE, ResourceType, RoomAction, RoomEvent, RoomName,
     Structure, StructureData, StructureType, UserId,
     constants::{TERMINAL_COOLDOWN, creep_life_time},
 };
@@ -53,6 +54,7 @@ use crate::{
             exec_lab_unboost_creep,
         },
         logistics::{exec_pickup, exec_transfer, exec_withdraw},
+        market::process_global_market,
         movement::{FatigueLedger, MovementPlanner, execute_creep_move},
         npc::{run_npc_pretick, tick_keeper_lairs},
         room_intents::{
@@ -66,15 +68,18 @@ use crate::{
         work::{exec_build, exec_dismantle, exec_repair},
     },
     state::{CreepExit, Outbox, RoomIdGen, RoomState, TickReport, World},
-    validate::{IntentValidationCtx, validate_intent},
+    validate::{GlobalValidationCtx, IntentValidationCtx, validate_global_intent, validate_intent},
 };
 
 pub(crate) fn step_world(
     world: &mut World,
     intents: &BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+    global_intents: &[(UserId, GlobalIntent)],
     rule_mod: &dyn RuleMod,
 ) -> TickReport {
     let time = world.time;
+    let (global_codes, accepted_global) = collect_global_intents(world, global_intents);
+
     for &room_name in intents.keys() {
         if world.rooms.contains_key(&room_name) {
             world.active_rooms.insert(room_name);
@@ -100,10 +105,32 @@ pub(crate) fn step_world(
         })
         .collect();
 
-    let report = install_room_results(world, time, results);
+    let mut report = install_room_results(world, time, results);
+    report.global_codes = global_codes;
+    process_global_market(world, time, &accepted_global);
     world.time = time + 1;
     rule_mod.post_global_tick(world);
     report
+}
+
+fn collect_global_intents(
+    world: &World,
+    global_intents: &[(UserId, GlobalIntent)],
+) -> (Vec<ErrorCode>, Vec<(UserId, GlobalIntent)>) {
+    let mut ctx = GlobalValidationCtx::default();
+    let mut codes = Vec::with_capacity(global_intents.len());
+    let mut accepted = Vec::new();
+    for (user, intent) in global_intents {
+        match validate_global_intent(world, *user, intent, &ctx) {
+            Ok(()) => {
+                ctx.record(*user, intent);
+                codes.push(ErrorCode::Ok);
+                accepted.push((*user, intent.clone()));
+            }
+            Err(code) => codes.push(code),
+        }
+    }
+    (codes, accepted)
 }
 
 fn install_room_results(

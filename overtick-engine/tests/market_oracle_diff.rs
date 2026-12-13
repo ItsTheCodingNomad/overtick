@@ -1,0 +1,646 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+
+use overtick_engine::{RoomState, World};
+use overtick_types::{
+    Effect, EffectId, GlobalIntent, MarketAction, MarketOrder, ObjId, OrderType, Pos, ResourceType,
+    RoomName, Store, Structure, StructureData, StructureType, Terrain, UserId,
+    constants::{TERMINAL_CAPACITY, TERMINAL_HITS},
+};
+use serde_json::{Value, json};
+use smallvec::SmallVec;
+
+const U1: UserId = UserId(10);
+const U2: UserId = UserId(20);
+const U3: UserId = UserId(30);
+
+fn uid_str(u: UserId) -> String {
+    format!("u{}", u.0)
+}
+
+fn oracle_market_script() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/market_step.cjs")
+}
+
+fn store_to_json(store: &Store) -> Value {
+    let mut map = serde_json::Map::new();
+    for (res, amt) in store.iter() {
+        let key = serde_json::to_value(res).unwrap().as_str().unwrap().to_owned();
+        map.insert(key, json!(amt));
+    }
+    if !map.contains_key("energy") {
+        map.insert("energy".to_owned(), json!(0));
+    }
+    Value::Object(map)
+}
+
+fn world_to_oracle(world: &World) -> (Value, Vec<Value>, Vec<Value>) {
+    let mut users = serde_json::Map::new();
+    for (&uid, u) in &world.users {
+        users.insert(
+            uid_str(uid),
+            json!({
+                "_id": uid_str(uid),
+                "username": u.username,
+                "money": u.credits_milli,
+                "resources": {},
+            }),
+        );
+    }
+
+    let mut objects = Vec::new();
+    for (&rname, room) in &world.rooms {
+        for st in &room.structures {
+            if st.structure_type() != StructureType::Terminal {
+                continue;
+            }
+            let cooldown_time = match st.data {
+                StructureData::Terminal { cooldown_time } => cooldown_time,
+                _ => 0,
+            };
+            let mut obj = json!({
+                "_id": st.id.to_string(),
+                "type": "terminal",
+                "room": rname.to_string(),
+                "x": st.pos.x(),
+                "y": st.pos.y(),
+                "store": store_to_json(&st.store),
+                "storeCapacity": TERMINAL_CAPACITY,
+                "cooldownTime": cooldown_time,
+            });
+            if let Some(owner) = st.owner {
+                obj["user"] = json!(uid_str(owner));
+            }
+            if let Some(effects) = room.effects.get(&st.id) {
+                obj["effects"] = json!(
+                    effects
+                        .iter()
+                        .map(|e| json!({
+                            "power": e.id.0,
+                            "level": e.level,
+                            "endTime": e.end_time,
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            }
+            objects.push(obj);
+        }
+    }
+
+    let mut orders = Vec::new();
+    for o in world.orders.values() {
+        let mut obj = json!({
+            "_id": o.id.to_string(),
+            "created": o.created,
+            "createdTimestamp": 1_900_000_000_000_i64,
+            "active": o.active,
+            "type": serde_json::to_value(o.order_type).unwrap(),
+            "resourceType": serde_json::to_value(o.resource_type).unwrap(),
+            "roomName": o.room_name.to_string(),
+            "price": o.price_milli,
+            "totalAmount": o.total_amount,
+            "remainingAmount": o.remaining_amount,
+            "amount": o.amount,
+        });
+        if let Some(u) = o.user {
+            obj["user"] = json!(uid_str(u));
+        }
+        orders.push(obj);
+    }
+
+    (Value::Object(users), objects, orders)
+}
+
+fn global_intent_to_oracle(user: UserId, intent: &GlobalIntent) -> Value {
+    let GlobalIntent::Market(action) = intent;
+    let (method, payload) = match action {
+        MarketAction::CreateOrder {
+            order_type,
+            resource_type,
+            price_milli,
+            total_amount,
+            room_name,
+        } => (
+            "createOrder",
+            json!({
+                "type": serde_json::to_value(order_type).unwrap(),
+                "resourceType": serde_json::to_value(resource_type).unwrap(),
+                "price": (*price_milli as f64) / 1000.0,
+                "totalAmount": total_amount,
+                "roomName": room_name.to_string(),
+            }),
+        ),
+        MarketAction::CancelOrder(id) => ("cancelOrder", json!({ "orderId": id.to_string() })),
+        MarketAction::ChangeOrderPrice { order_id, new_price_milli } => (
+            "changeOrderPrice",
+            json!({
+                "orderId": order_id.to_string(),
+                "newPrice": (*new_price_milli as f64) / 1000.0,
+            }),
+        ),
+        MarketAction::ExtendOrder { order_id, add_amount } => (
+            "extendOrder",
+            json!({
+                "orderId": order_id.to_string(),
+                "addAmount": add_amount,
+            }),
+        ),
+        MarketAction::Deal { order_id, amount, target_room } => (
+            "deal",
+            json!({
+                "orderId": order_id.to_string(),
+                "amount": amount,
+                "targetRoomName": target_room.to_string(),
+            }),
+        ),
+    };
+    json!({
+        "user": uid_str(user),
+        "method": method,
+        "payload": payload,
+    })
+}
+
+fn run_market_oracle(world: &World, tick_intents: &[Vec<(UserId, GlobalIntent)>]) -> Value {
+    let (users, objects, orders) = world_to_oracle(world);
+    let payload = json!({
+        "time": world.time,
+        "users": users,
+        "objects": objects,
+        "orders": orders,
+        "tickIntents": tick_intents
+            .iter()
+            .map(|batch| batch.iter().map(|(u, i)| global_intent_to_oracle(*u, i)).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+    });
+
+    let mut child = Command::new("node")
+        .arg(oracle_market_script())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn market oracle");
+
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(serde_json::to_string(&payload).unwrap().as_bytes())
+        .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "market oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn assert_market_parity(initial: &World, tick_intents: &[Vec<(UserId, GlobalIntent)>]) {
+    let oracle = run_market_oracle(initial, tick_intents);
+    let mut world = initial.clone();
+    let empty_room_intents = BTreeMap::new();
+
+    for (tick_idx, batch) in tick_intents.iter().enumerate() {
+        let report = world.step_with_global(&empty_room_intents, batch);
+        let rust_codes: Vec<i64> =
+            report.global_codes.iter().map(|c| i64::from(c.as_i8())).collect();
+        let oracle_codes: Vec<i64> = oracle["ticks"][tick_idx]["codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        assert_eq!(rust_codes, oracle_codes, "tick {tick_idx} global error codes diverged");
+    }
+
+    // 1. Compare user credits (millicredits)
+    for (&uid, u) in &world.users {
+        let oracle_money = oracle["users"][uid_str(uid)]["money"].as_u64().unwrap();
+        assert_eq!(u.credits_milli, oracle_money, "user {} credits diverged", uid_str(uid));
+    }
+
+    // 2. Compare terminal stores & cooldowns
+    let oracle_objs = oracle["objects"].as_array().unwrap();
+    for (&rname, room) in &world.rooms {
+        for st in &room.structures {
+            if st.structure_type() != StructureType::Terminal {
+                continue;
+            }
+            let o = oracle_objs
+                .iter()
+                .find(|v| v["_id"].as_str() == Some(&st.id.to_string()))
+                .expect("oracle terminal missing");
+            let rust_cd = match st.data {
+                StructureData::Terminal { cooldown_time } => cooldown_time,
+                _ => 0,
+            };
+            assert_eq!(
+                u64::from(rust_cd),
+                o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0),
+                "terminal cooldown in {rname} diverged"
+            );
+            let mut rust_store = serde_json::Map::new();
+            for (r, a) in st.store.iter() {
+                if a > 0 {
+                    let k = serde_json::to_value(r).unwrap().as_str().unwrap().to_owned();
+                    rust_store.insert(k, json!(a));
+                }
+            }
+            let mut oracle_store = serde_json::Map::new();
+            if let Some(map) = o.get("store").and_then(Value::as_object) {
+                for (k, v) in map {
+                    if v.as_u64().unwrap_or(0) > 0 {
+                        oracle_store.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            assert_eq!(rust_store, oracle_store, "terminal store in {rname} diverged");
+        }
+    }
+
+    // 3. Compare orders (ignoring generated _id for newly created orders)
+    let mut rust_orders: Vec<Value> = world
+        .orders
+        .values()
+        .map(|o| {
+            json!({
+                "user": o.user.map(uid_str),
+                "type": serde_json::to_value(o.order_type).unwrap(),
+                "resourceType": serde_json::to_value(o.resource_type).unwrap(),
+                "roomName": o.room_name.to_string(),
+                "price": o.price_milli,
+                "totalAmount": o.total_amount,
+                "remainingAmount": o.remaining_amount,
+                "amount": o.amount,
+                "active": o.active,
+                "created": o.created,
+            })
+        })
+        .collect();
+    let mut oracle_orders: Vec<Value> = oracle["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            json!({
+                "user": o.get("user").cloned().unwrap_or(Value::Null),
+                "type": o["type"],
+                "resourceType": o["resourceType"],
+                "roomName": o["roomName"],
+                "price": o["price"],
+                "totalAmount": o["totalAmount"],
+                "remainingAmount": o["remainingAmount"],
+                "amount": o["amount"],
+                "active": o["active"],
+                "created": o["created"],
+            })
+        })
+        .collect();
+    rust_orders.sort_by_key(ToString::to_string);
+    oracle_orders.sort_by_key(ToString::to_string);
+    assert_eq!(rust_orders, oracle_orders, "market orders state diverged");
+}
+
+fn add_terminal_room(
+    world: &mut World,
+    room_name: &str,
+    term_id: u64,
+    owner: Option<UserId>,
+    resources: &[(ResourceType, u32)],
+) -> (RoomName, ObjId) {
+    let rname: RoomName = room_name.parse().unwrap();
+    let mut room = RoomState::empty(rname, Terrain::plain());
+    let mut store = Store::with_general_capacity(TERMINAL_CAPACITY);
+    for &(res, amt) in resources {
+        store.add(res, amt);
+    }
+    let id = ObjId::from_u64(term_id);
+    room.structures.push(Structure {
+        id,
+        pos: Pos::new(25, 25).unwrap(),
+        owner,
+        hits: TERMINAL_HITS,
+        hits_max: TERMINAL_HITS,
+        store,
+        off: false,
+        data: StructureData::Terminal { cooldown_time: 0 },
+    });
+    world.insert_room(room);
+    (rname, id)
+}
+
+#[test]
+fn diff_market_create_activate_extend_price_change_and_cancel() {
+    let mut world = World::new(100);
+    world.register_user(U1, "alice");
+    world.register_user(U2, "bob");
+    world.users.get_mut(&U1).unwrap().credits_milli = 500_000; // 500.0 credits
+    world.users.get_mut(&U2).unwrap().credits_milli = 500_000;
+
+    let (r1, _) = add_terminal_room(
+        &mut world,
+        "W0N0",
+        1,
+        Some(U1),
+        &[(ResourceType::Energy, 20_000), (ResourceType::Oxygen, 300)],
+    );
+    let (r2, _) =
+        add_terminal_room(&mut world, "W1N0", 2, Some(U2), &[(ResourceType::Energy, 20_000)]);
+
+    // Pre-existing active order to test extendOrder, changeOrderPrice + _skip, and cancelOrder
+    let ord_price_id = ObjId::from_u64(100);
+    world.orders.insert(
+        ord_price_id,
+        MarketOrder {
+            id: ord_price_id,
+            user: Some(U1),
+            order_type: OrderType::Sell,
+            resource_type: ResourceType::Oxygen,
+            room_name: r1,
+            price_milli: 2_000, // 2.000
+            total_amount: 100,
+            remaining_amount: 100,
+            amount: 100,
+            active: true,
+            created: 90,
+        },
+    );
+    let ord_cancel_id = ObjId::from_u64(101);
+    world.orders.insert(
+        ord_cancel_id,
+        MarketOrder {
+            id: ord_cancel_id,
+            user: Some(U1),
+            order_type: OrderType::Sell,
+            resource_type: ResourceType::Oxygen,
+            room_name: r1,
+            price_milli: 1_500,
+            total_amount: 50,
+            remaining_amount: 50,
+            amount: 50,
+            active: true,
+            created: 90,
+        },
+    );
+
+    // Tick 100:
+    // - U1 creates new Buy order (activates on tick 101!)
+    // - U1 tries creating order in U2's room -> NotOwner
+    // - U1 extends ord_price_id (+50, pays 5% fee)
+    // - U1 raises price of ord_price_id (2.0 -> 3.0, pays 5% delta fee on remaining, sets _skip!)
+    // - U2 attempts deal on ord_price_id same tick -> passes sync check, skipped by _skip!
+    // - U1 cancels ord_cancel_id; U2 attempts deal on ord_cancel_id -> skipped!
+    // Tick 101:
+    // - Newly created order activates; U1 lowers ord_price_id price (3.0 -> 2.5, 0 fee).
+    assert_market_parity(
+        &world,
+        &[
+            vec![
+                (
+                    U1,
+                    GlobalIntent::Market(MarketAction::CreateOrder {
+                        order_type: OrderType::Buy,
+                        resource_type: ResourceType::Hydrogen,
+                        price_milli: 1_000,
+                        total_amount: 200,
+                        room_name: r1,
+                    }),
+                ),
+                (
+                    U1,
+                    GlobalIntent::Market(MarketAction::CreateOrder {
+                        order_type: OrderType::Buy,
+                        resource_type: ResourceType::Hydrogen,
+                        price_milli: 1_000,
+                        total_amount: 50,
+                        room_name: r2,
+                    }),
+                ),
+                (
+                    U1,
+                    GlobalIntent::Market(MarketAction::ExtendOrder {
+                        order_id: ord_price_id,
+                        add_amount: 50,
+                    }),
+                ),
+                (
+                    U1,
+                    GlobalIntent::Market(MarketAction::ChangeOrderPrice {
+                        order_id: ord_price_id,
+                        new_price_milli: 3_000,
+                    }),
+                ),
+                (
+                    U2,
+                    GlobalIntent::Market(MarketAction::Deal {
+                        order_id: ord_price_id,
+                        amount: 10,
+                        target_room: r2,
+                    }),
+                ),
+                (U1, GlobalIntent::Market(MarketAction::CancelOrder(ord_cancel_id))),
+                (
+                    U2,
+                    GlobalIntent::Market(MarketAction::Deal {
+                        order_id: ord_cancel_id,
+                        amount: 10,
+                        target_room: r2,
+                    }),
+                ),
+            ],
+            vec![(
+                U1,
+                GlobalIntent::Market(MarketAction::ChangeOrderPrice {
+                    order_id: ord_price_id,
+                    new_price_milli: 2_500,
+                }),
+            )],
+        ],
+    );
+}
+
+#[test]
+fn diff_market_deals_distance_sort_energy_cost_cooldown_operate_and_npc() {
+    let mut world = World::new(200);
+    world.register_user(U1, "alice");
+    world.register_user(U2, "bob");
+    world.register_user(U3, "carol");
+    world.users.get_mut(&U1).unwrap().credits_milli = 1_000_000;
+    world.users.get_mut(&U2).unwrap().credits_milli = 1_000_000;
+    world.users.get_mut(&U3).unwrap().credits_milli = 1_000_000;
+
+    let (r0, _) = add_terminal_room(
+        &mut world,
+        "W0N0",
+        1,
+        Some(U1),
+        &[(ResourceType::Energy, 50_000), (ResourceType::Utrium, 1_000)],
+    );
+    let (r1, t1_id) =
+        add_terminal_room(&mut world, "W1N0", 2, Some(U2), &[(ResourceType::Energy, 50_000)]);
+    let (r2, _) =
+        add_terminal_room(&mut world, "W2N0", 3, Some(U3), &[(ResourceType::Energy, 50_000)]);
+    let (r_npc, _) = add_terminal_room(&mut world, "W3N0", 4, None, &[]);
+
+    // Apply PWR_OPERATE_TERMINAL level 2 (0.8x transfer cost & cooldown) to U2's terminal in W1N0
+    world.rooms.get_mut(&r1).unwrap().effects.insert(
+        t1_id,
+        SmallVec::from_slice(&[Effect {
+            id: EffectId::PWR_OPERATE_TERMINAL,
+            level: 2,
+            end_time: 500,
+        }]),
+    );
+
+    // Limited Sell order (1000 U) in W0N0: W2N0 (dist 2) submits BEFORE W1N0 (dist 1),
+    // but W1N0 must win priority because deals sort by distance!
+    let sell_u_id = ObjId::from_u64(200);
+    world.orders.insert(
+        sell_u_id,
+        MarketOrder {
+            id: sell_u_id,
+            user: Some(U1),
+            order_type: OrderType::Sell,
+            resource_type: ResourceType::Utrium,
+            room_name: r0,
+            price_milli: 500, // 0.500
+            total_amount: 1_000,
+            remaining_amount: 1_000,
+            amount: 1_000,
+            active: true,
+            created: 150,
+        },
+    );
+
+    // NPC Sell order (Energy) in W3N0
+    let npc_order_id = ObjId::from_u64(201);
+    world.orders.insert(
+        npc_order_id,
+        MarketOrder {
+            id: npc_order_id,
+            user: None,
+            order_type: OrderType::Sell,
+            resource_type: ResourceType::Keanium,
+            room_name: r_npc,
+            price_milli: 250,
+            total_amount: 5_000,
+            remaining_amount: 5_000,
+            amount: 5_000,
+            active: true,
+            created: 100,
+        },
+    );
+
+    // Tick 200:
+    // - U3 (W2N0, dist 2) requests 800 U, U2 (W1N0, dist 1, PWR_OPERATE_TERMINAL) requests 700 U.
+    //   Distance sort gives U2 700 U first (leaving 300 U for U3!), sets U2 cooldown = 200 + 8 = 208.
+    // - U1 buys 400 K from NPC order in W3N0.
+    // Tick 201:
+    // - U2 attempts another deal while terminal is on cooldown -> Tired!
+    assert_market_parity(
+        &world,
+        &[
+            vec![
+                (
+                    U3,
+                    GlobalIntent::Market(MarketAction::Deal {
+                        order_id: sell_u_id,
+                        amount: 800,
+                        target_room: r2,
+                    }),
+                ),
+                (
+                    U2,
+                    GlobalIntent::Market(MarketAction::Deal {
+                        order_id: sell_u_id,
+                        amount: 700,
+                        target_room: r1,
+                    }),
+                ),
+                (
+                    U1,
+                    GlobalIntent::Market(MarketAction::Deal {
+                        order_id: npc_order_id,
+                        amount: 400,
+                        target_room: r0,
+                    }),
+                ),
+            ],
+            vec![(
+                U2,
+                GlobalIntent::Market(MarketAction::Deal {
+                    order_id: npc_order_id,
+                    amount: 100,
+                    target_room: r1,
+                }),
+            )],
+        ],
+    );
+}
+
+#[test]
+fn diff_market_buy_energy_credit_clamp_and_order_deactivation() {
+    let mut world = World::new(300);
+    world.register_user(U1, "buyer");
+    world.register_user(U2, "seller");
+    // Buyer only has 100.5 credits (100_500 milli) -> at price 2.000 (2000 milli), can afford at most 50 units!
+    world.users.get_mut(&U1).unwrap().credits_milli = 100_500;
+    world.users.get_mut(&U2).unwrap().credits_milli = 0;
+
+    let (r_buy, _) = add_terminal_room(&mut world, "W0N0", 1, Some(U1), &[]);
+    let (r_sell, _) =
+        add_terminal_room(&mut world, "W2N0", 2, Some(U2), &[(ResourceType::Energy, 200)]);
+
+    let buy_energy_id = ObjId::from_u64(300);
+    world.orders.insert(
+        buy_energy_id,
+        MarketOrder {
+            id: buy_energy_id,
+            user: Some(U1),
+            order_type: OrderType::Buy,
+            resource_type: ResourceType::Energy,
+            room_name: r_buy,
+            price_milli: 2_000,
+            total_amount: 100,
+            remaining_amount: 100,
+            amount: 50,
+            active: true,
+            created: 250,
+        },
+    );
+
+    // Tick 300:
+    // - U2 tries selling 180 Energy (180 + transfer_cost > 200) -> NotEnough!
+    // - U2 sells 80 Energy -> clamped by buyer's 100.5 credits to 50 Energy!
+    //   After deal, buyer has 0.5 credits (< 2.0) -> Buy order auto-deactivates (`active: false, amount: 0`)!
+    assert_market_parity(
+        &world,
+        &[vec![
+            (
+                U2,
+                GlobalIntent::Market(MarketAction::Deal {
+                    order_id: buy_energy_id,
+                    amount: 180,
+                    target_room: r_sell,
+                }),
+            ),
+            (
+                U2,
+                GlobalIntent::Market(MarketAction::Deal {
+                    order_id: buy_energy_id,
+                    amount: 80,
+                    target_room: r_sell,
+                }),
+            ),
+        ]],
+    );
+}

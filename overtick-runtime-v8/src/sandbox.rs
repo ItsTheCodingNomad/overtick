@@ -108,7 +108,9 @@ impl V8BotInstance {
                 updated_raw_memory: None,
                 terrains,
                 validation_ctx: Default::default(),
+                global_ctx: Default::default(),
                 accepted: BTreeMap::new(),
+                global_accepted: Vec::new(),
                 accepted_count: 0,
                 logs: Vec::new(),
                 start: Instant::now(),
@@ -122,14 +124,30 @@ impl V8BotInstance {
             self.isolate.cancel_terminate_execution();
         }
 
-        let (cpu_used, accepted_intents, intents, logs, updated_raw_memory) =
+        let (cpu_used, accepted_intents, intents, global_intents, logs, updated_raw_memory) =
             self.isolate.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.take()).map_or_else(
-                || (0.0, 0, BTreeMap::new(), Vec::new(), None),
-                |a| (a.cpu_used(), a.accepted_count, a.accepted, a.logs, a.updated_raw_memory),
+                || (0.0, 0, BTreeMap::new(), Vec::new(), Vec::new(), None),
+                |a| {
+                    (
+                        a.cpu_used(),
+                        a.accepted_count,
+                        a.accepted,
+                        a.global_accepted,
+                        a.logs,
+                        a.updated_raw_memory,
+                    )
+                },
             );
 
-        let result =
-            V8TickResult { outcome, cpu_used, accepted_intents, intents, logs, updated_raw_memory };
+        let result = V8TickResult {
+            outcome,
+            cpu_used,
+            accepted_intents,
+            intents,
+            global_intents,
+            logs,
+            updated_raw_memory,
+        };
         self.last_result = Some(result.clone());
         Ok(result)
     }
@@ -174,14 +192,21 @@ impl Bot for V8BotInstance {
         let Ok(res) = self.run_snapshot(snapshot) else {
             return;
         };
-        if let Some(mem) = res.updated_raw_memory {
-            let _ = sink.set_raw_memory(mem);
+        forward_v8_result(res, sink);
+    }
+}
+
+fn forward_v8_result(res: V8TickResult, sink: &mut IntentSink<'_>) {
+    if let Some(mem) = res.updated_raw_memory {
+        let _ = sink.set_raw_memory(mem);
+    }
+    for (room_name, list) in res.intents {
+        for (_user, intent) in list {
+            let _ = sink.submit(room_name, intent);
         }
-        for (room_name, list) in res.intents {
-            for (_user, intent) in list {
-                let _ = sink.submit(room_name, intent);
-            }
-        }
+    }
+    for (_user, intent) in res.global_intents {
+        let _ = sink.submit_global(intent);
     }
 }
 
@@ -342,13 +367,6 @@ impl Bot for V8BotWorker {
         let Ok(res) = self.run_snapshot(snapshot) else {
             return;
         };
-        if let Some(mem) = res.updated_raw_memory {
-            let _ = sink.set_raw_memory(mem);
-        }
-        for (room_name, list) in res.intents {
-            for (_user, intent) in list {
-                let _ = sink.submit(room_name, intent);
-            }
-        }
+        forward_v8_result(res, sink);
     }
 }
