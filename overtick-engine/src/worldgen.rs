@@ -191,6 +191,16 @@ fn generate_room(name: RoomName, cfg: SectorConfig) -> RoomState {
         RoomKind::SourceKeeper => populate_sk_room(&mut room, &mut terrain, &mut id_gen, &mut rng),
         RoomKind::Center => populate_center_room(&mut room, &mut terrain, &mut id_gen, &mut rng),
     }
+    // Official Screeps mapgen places natural obstacles on wall tiles so PathFinder routes around them.
+    for s in &room.sources {
+        terrain.set(s.pos, TileTerrain::Wall);
+    }
+    for m in &room.minerals {
+        terrain.set(m.pos, TileTerrain::Wall);
+    }
+    if let Some(ctrl) = room.controller() {
+        terrain.set(ctrl.pos, TileTerrain::Wall);
+    }
     room.terrain = terrain;
 
     if cfg.enable_terminal_nodes
@@ -704,6 +714,16 @@ mod tests {
                     assert!((1..=2).contains(&room.sources.len()));
                     assert_eq!(room.minerals.len(), 1);
                 }
+            }
+            // Natural obstacles (Sources, Minerals, Controllers) sit on wall tiles with walkable neighbors.
+            for s in &room.sources {
+                assert_eq!(room.terrain.get(s.pos), TileTerrain::Wall);
+            }
+            for m in &room.minerals {
+                assert_eq!(room.terrain.get(m.pos), TileTerrain::Wall);
+            }
+            if let Some(ctrl) = room.controller() {
+                assert_eq!(room.terrain.get(ctrl.pos), TileTerrain::Wall);
             }
             // Every room gets an active S12 TerminalNode on a valid wall tile
             assert!(
