@@ -9,7 +9,7 @@ use overtick_types::{
 use rustc_hash::FxHashMap;
 
 use crate::{
-    processor::harvest::create_dropped_resource,
+    processor::structures::destroy_structure,
     state::{RoomIdGen, RoomState},
 };
 
@@ -47,6 +47,7 @@ fn safe_mode_blocks(room: &RoomState, time: u32, actor_owner: UserId) -> bool {
 
 pub(crate) fn exec_attack(
     room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
     ledger: &mut CombatLedger,
     time: u32,
     attacker_id: ObjId,
@@ -54,6 +55,7 @@ pub(crate) fn exec_attack(
 ) {
     exec_targeted_attack(
         room,
+        id_gen,
         ledger,
         time,
         attacker_id,
@@ -67,6 +69,7 @@ pub(crate) fn exec_attack(
 
 pub(crate) fn exec_ranged_attack(
     room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
     ledger: &mut CombatLedger,
     time: u32,
     attacker_id: ObjId,
@@ -74,6 +77,7 @@ pub(crate) fn exec_ranged_attack(
 ) {
     exec_targeted_attack(
         room,
+        id_gen,
         ledger,
         time,
         attacker_id,
@@ -88,6 +92,7 @@ pub(crate) fn exec_ranged_attack(
 #[allow(clippy::too_many_arguments)]
 fn exec_targeted_attack(
     room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
     ledger: &mut CombatLedger,
     time: u32,
     attacker_id: ObjId,
@@ -113,6 +118,7 @@ fn exec_targeted_attack(
         let hit_back_power = if attack_type == AttackType::Melee { target_attack_back } else { 0 };
         apply_hit(
             room,
+            id_gen,
             ledger,
             time,
             attacker_id,
@@ -130,6 +136,7 @@ fn exec_targeted_attack(
 
 pub(crate) fn exec_ranged_mass_attack(
     room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
     ledger: &mut CombatLedger,
     time: u32,
     attacker_id: ObjId,
@@ -151,6 +158,7 @@ pub(crate) fn exec_ranged_mass_attack(
     for (tid, tpos, is_creep, dmg) in targets {
         apply_hit(
             room,
+            id_gen,
             ledger,
             time,
             attacker_id,
@@ -274,6 +282,7 @@ fn resolve_attack_target(
 #[allow(clippy::too_many_arguments)]
 fn apply_hit(
     room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
     ledger: &mut CombatLedger,
     time: u32,
     attacker_id: ObjId,
@@ -294,14 +303,7 @@ fn apply_hit(
         }
         room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
         if room.structures[idx].hits == 0 {
-            let stype = room.structures[idx].structure_type();
-            room.structures.remove(idx);
-            room.events.push(RoomEvent {
-                object_id: target_id,
-                kind: EventKind::ObjectDestroyed {
-                    object_type: DestroyedObjectType::Structure(stype),
-                },
-            });
+            destroy_structure(room, id_gen, target_id, time);
         }
     }
 
@@ -448,21 +450,4 @@ pub(crate) fn kill_creep(
         object_id: creep.id,
         kind: EventKind::ObjectDestroyed { object_type: DestroyedObjectType::Creep },
     });
-}
-
-pub(crate) fn tick_tombstones(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
-    let mut expired = Vec::new();
-    let mut i = 0;
-    while i < room.tombstones.len() {
-        if time >= room.tombstones[i].decay_time.saturating_sub(1) {
-            expired.push(room.tombstones.remove(i));
-        } else {
-            i += 1;
-        }
-    }
-    for tomb in expired {
-        for (res, amt) in tomb.store.iter() {
-            create_dropped_resource(room, id_gen, tomb.pos, res, amt);
-        }
-    }
 }

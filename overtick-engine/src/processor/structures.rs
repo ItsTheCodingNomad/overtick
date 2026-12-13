@@ -1,0 +1,211 @@
+use overtick_types::{
+    DestroyedObjectType, EventKind, ObjId, RoomEvent, Ruin, StructureData, StructureType,
+    constants::{
+        CONTAINER_DECAY, CONTAINER_DECAY_TIME, CONTAINER_DECAY_TIME_OWNED, RAMPART_DECAY_AMOUNT,
+        RAMPART_DECAY_TIME, RAMPART_HITS_MAX, ROAD_DECAY_AMOUNT, ROAD_DECAY_TIME, RUIN_DECAY,
+        RUIN_DECAY_POWER_BANK,
+    },
+};
+
+use crate::{
+    processor::{harvest::create_dropped_resource, work::road_terrain_multiplier},
+    state::{RoomIdGen, RoomState},
+};
+
+/// Official `structures/_destroy.js`: removes structure, clears spawning creep if spawn,
+/// spawns a `Ruin` holding the structure's store, and emits `ObjectDestroyed`.
+pub(crate) fn destroy_structure(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    target_id: ObjId,
+    time: u32,
+) {
+    let Some(idx) = room.structures.iter().position(|s| s.id == target_id) else {
+        return;
+    };
+    let structure = room.structures.remove(idx);
+    let stype = structure.structure_type();
+
+    if let StructureData::Spawn { spawning: Some(ref sp), .. } = structure.data
+        && let Some(owner) = structure.owner
+    {
+        room.creeps.retain(|c| !(c.owner == owner && c.name == sp.name && c.spawning));
+    }
+
+    let decay = if stype == StructureType::PowerBank { RUIN_DECAY_POWER_BANK } else { RUIN_DECAY };
+    room.ruins.push(Ruin {
+        id: id_gen.alloc(),
+        pos: structure.pos,
+        structure_id: structure.id,
+        structure_type: stype,
+        structure_owner: structure.owner,
+        destroy_time: time,
+        decay_time: time + decay,
+        store: structure.store,
+    });
+
+    room.events.push(RoomEvent {
+        object_id: target_id,
+        kind: EventKind::ObjectDestroyed { object_type: DestroyedObjectType::Structure(stype) },
+    });
+}
+
+pub(crate) fn tick_structures_decay(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
+    tick_roads(room, time);
+    tick_ramparts(room, time);
+    tick_containers(room, id_gen, time);
+    tick_ruins(room, id_gen, time);
+}
+
+fn tick_roads(room: &mut RoomState, time: u32) {
+    let mut i = 0;
+    while i < room.structures.len() {
+        let pos = room.structures[i].pos;
+        let is_due = matches!(
+            room.structures[i].data,
+            StructureData::Road { next_decay_time } if time >= next_decay_time.saturating_sub(1)
+        );
+        if !is_due {
+            i += 1;
+            continue;
+        }
+        let decay = ROAD_DECAY_AMOUNT * road_terrain_multiplier(room, pos);
+        room.structures[i].hits = room.structures[i].hits.saturating_sub(decay);
+        if room.structures[i].hits == 0 {
+            room.structures.remove(i);
+        } else {
+            if let StructureData::Road { next_decay_time } = &mut room.structures[i].data {
+                *next_decay_time = time + ROAD_DECAY_TIME;
+            }
+            i += 1;
+        }
+    }
+}
+
+fn tick_ramparts(room: &mut RoomState, time: u32) {
+    let ctrl_info = room.controller().map(|c| match c.data {
+        StructureData::Controller { level, .. } => (c.owner, level),
+        _ => (c.owner, 0),
+    });
+
+    let mut i = 0;
+    while i < room.structures.len() {
+        if room.structures[i].structure_type() != StructureType::Rampart {
+            i += 1;
+            continue;
+        }
+        sync_rampart_hits_max(&mut room.structures[i], ctrl_info);
+        if decay_rampart(&mut room.structures[i], time) {
+            room.structures.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn sync_rampart_hits_max(
+    rampart: &mut overtick_types::Structure,
+    ctrl_info: Option<(Option<overtick_types::UserId>, u8)>,
+) {
+    if let Some((ctrl_owner, level)) = ctrl_info {
+        rampart.hits_max = if rampart.owner == ctrl_owner {
+            RAMPART_HITS_MAX[usize::from(level.min(8))]
+        } else {
+            0
+        };
+    }
+}
+
+fn decay_rampart(rampart: &mut overtick_types::Structure, time: u32) -> bool {
+    let is_due = matches!(
+        rampart.data,
+        StructureData::Rampart { next_decay_time, .. } if time >= next_decay_time.saturating_sub(1)
+    );
+    if !is_due {
+        return false;
+    }
+    rampart.hits = rampart.hits.saturating_sub(RAMPART_DECAY_AMOUNT);
+    if rampart.hits == 0 {
+        return true;
+    }
+    if let StructureData::Rampart { next_decay_time, .. } = &mut rampart.data {
+        *next_decay_time = time + RAMPART_DECAY_TIME;
+    }
+    false
+}
+
+fn tick_containers(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
+    let owned_room = room
+        .controller()
+        .is_some_and(|c| matches!(c.data, StructureData::Controller { level, .. } if level > 0));
+    let decay_period = if owned_room { CONTAINER_DECAY_TIME_OWNED } else { CONTAINER_DECAY_TIME };
+
+    let mut dropped = Vec::new();
+    let mut i = 0;
+    while i < room.structures.len() {
+        let is_due = matches!(
+            room.structures[i].data,
+            StructureData::Container { next_decay_time } if time >= next_decay_time.saturating_sub(1)
+        );
+        if !is_due {
+            i += 1;
+            continue;
+        }
+        room.structures[i].hits = room.structures[i].hits.saturating_sub(CONTAINER_DECAY);
+        if room.structures[i].hits == 0 {
+            let cont = room.structures.remove(i);
+            for (res, amt) in cont.store.iter() {
+                dropped.push((cont.pos, res, amt));
+            }
+        } else {
+            if let StructureData::Container { next_decay_time } = &mut room.structures[i].data {
+                *next_decay_time = time + decay_period;
+            }
+            i += 1;
+        }
+    }
+    for (pos, res, amt) in dropped {
+        create_dropped_resource(room, id_gen, pos, res, amt);
+    }
+}
+
+pub(crate) fn tick_ruins(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
+    let dropped = collect_expired(&mut room.ruins, time, |r| r.decay_time, |r| (r.pos, r.store));
+    drop_collected_stores(room, id_gen, dropped);
+}
+
+pub(crate) fn tick_tombstones(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
+    let dropped =
+        collect_expired(&mut room.tombstones, time, |t| t.decay_time, |t| (t.pos, t.store));
+    drop_collected_stores(room, id_gen, dropped);
+}
+
+fn collect_expired<T>(
+    items: &mut Vec<T>,
+    time: u32,
+    decay_time: impl Fn(&T) -> u32,
+    extract: impl Fn(T) -> (overtick_types::Pos, overtick_types::Store),
+) -> Vec<(overtick_types::Pos, overtick_types::Store)> {
+    let mut expired = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        if time >= decay_time(&items[i]).saturating_sub(1) {
+            expired.push(extract(items.remove(i)));
+        } else {
+            i += 1;
+        }
+    }
+    expired
+}
+
+fn drop_collected_stores(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    expired: Vec<(overtick_types::Pos, overtick_types::Store)>,
+) {
+    for (pos, store) in expired {
+        for (res, amt) in store.iter() {
+            create_dropped_resource(room, id_gen, pos, res, amt);
+        }
+    }
+}

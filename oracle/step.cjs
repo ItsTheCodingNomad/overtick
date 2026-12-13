@@ -21,9 +21,12 @@ const tickHandlers = {
   creep: require(path.join(engineSrc, 'processor/intents/creeps/tick')),
   spawn: require(path.join(engineSrc, 'processor/intents/spawns/tick')),
   tombstone: require(path.join(engineSrc, 'processor/intents/tombstones/tick')),
+  ruin: require(path.join(engineSrc, 'processor/intents/ruins/tick')),
   road: require(path.join(engineSrc, 'processor/intents/roads/tick')),
   rampart: require(path.join(engineSrc, 'processor/intents/ramparts/tick')),
+  container: require(path.join(engineSrc, 'processor/intents/containers/tick')),
   extension: require(path.join(engineSrc, 'processor/intents/extensions/tick')),
+  controller: require(path.join(engineSrc, 'processor/intents/controllers/tick')),
 };
 
 const gameMod = require(path.join(engineSrc, 'game/game'));
@@ -125,6 +128,24 @@ function invokeIntent(Game, intent) {
       return actor.rangedHeal(Game.getObjectById(p.id));
     case 'drop':
       return actor.drop(p.resourceType, p.amount);
+    case 'pickup':
+      return actor.pickup(Game.getObjectById(p.id));
+    case 'transfer':
+      return actor.transfer(Game.getObjectById(p.id), p.resourceType, p.amount);
+    case 'withdraw':
+      return actor.withdraw(Game.getObjectById(p.id), p.resourceType, p.amount);
+    case 'build':
+      return actor.build(Game.getObjectById(p.id));
+    case 'repair':
+      return actor.repair(Game.getObjectById(p.id));
+    case 'dismantle':
+      return actor.dismantle(Game.getObjectById(p.id));
+    case 'upgradeController':
+      return actor.upgradeController(Game.getObjectById(p.id));
+    case 'reserveController':
+      return actor.reserveController(Game.getObjectById(p.id));
+    case 'attackController':
+      return actor.attackController(Game.getObjectById(p.id));
     case 'suicide':
       return actor.suicide();
     case 'say':
@@ -260,6 +281,21 @@ function stepTick(state, tickIntents) {
   }
 
   bulk.execute();
+  // Remove temporary build.js keys and strip transient `_`-prefixed fields (DB reloads clean each tick)
+  for (const key of Object.keys(roomObjects)) {
+    if (key.startsWith('createdStructure')) {
+      delete roomObjects[key];
+      continue;
+    }
+    const obj = roomObjects[key];
+    if (obj) {
+      for (const field of Object.keys(obj)) {
+        if (field.startsWith('_') && field !== '_id') {
+          delete obj[field];
+        }
+      }
+    }
+  }
   state.time += 1;
 
   return { codes, eventLog };

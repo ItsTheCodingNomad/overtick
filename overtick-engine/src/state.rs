@@ -75,6 +75,55 @@ impl RoomState {
     }
 
     #[must_use]
+    pub fn site(&self, id: ObjId) -> Option<&ConstructionSite> {
+        self.sites.iter().find(|s| s.id == id)
+    }
+
+    #[must_use]
+    pub fn dropped_resource(&self, id: ObjId) -> Option<&DroppedResource> {
+        self.resources.iter().find(|r| r.id == id)
+    }
+
+    #[must_use]
+    pub fn tombstone(&self, id: ObjId) -> Option<&Tombstone> {
+        self.tombstones.iter().find(|t| t.id == id)
+    }
+
+    #[must_use]
+    pub fn ruin(&self, id: ObjId) -> Option<&Ruin> {
+        self.ruins.iter().find(|r| r.id == id)
+    }
+
+    #[must_use]
+    pub fn has_hostile_closed_rampart(&self, pos: Pos, user: UserId) -> bool {
+        self.structures.iter().any(|s| {
+            s.pos == pos
+                && s.owner != Some(user)
+                && matches!(s.data, StructureData::Rampart { is_public: false, .. })
+        })
+    }
+
+    #[must_use]
+    pub fn is_build_tile_blocked(
+        &self,
+        pos: Pos,
+        structure_type: StructureType,
+        builder: UserId,
+        time: u32,
+    ) -> bool {
+        if !structure_type.is_obstacle() {
+            return false;
+        }
+        let has_obstacle_struct =
+            self.structures.iter().any(|s| s.pos == pos && s.structure_type().is_obstacle());
+        if has_obstacle_struct {
+            return true;
+        }
+        let my_safe_mode = self.safe_mode_owner(time) == Some(builder);
+        self.creeps.iter().any(|c| c.pos == pos && (!my_safe_mode || c.owner == builder))
+    }
+
+    #[must_use]
     pub fn controller(&self) -> Option<&Structure> {
         self.structures.iter().find(|s| s.structure_type() == StructureType::Controller)
     }

@@ -17,6 +17,12 @@ pub enum CreepAction {
     RangedMassAttack,
     Heal(ObjId),
     RangedHeal(ObjId),
+    Build(ObjId),
+    Repair(ObjId),
+    Dismantle(ObjId),
+    UpgradeController(ObjId),
+    ReserveController(ObjId),
+    AttackController(ObjId),
     Drop { resource: ResourceType, amount: Option<u32> },
     Pickup(ObjId),
     Transfer { target: ObjId, resource: ResourceType, amount: Option<u32> },
@@ -71,11 +77,52 @@ pub enum HealType {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
-    Attack { target_id: ObjId, damage: u32, attack_type: AttackType },
-    ObjectDestroyed { object_type: DestroyedObjectType },
-    Harvest { target_id: ObjId, amount: u32 },
-    Heal { target_id: ObjId, amount: u32, heal_type: HealType },
-    Exit { room: RoomName, pos: Pos },
+    Attack {
+        target_id: ObjId,
+        damage: u32,
+        attack_type: AttackType,
+    },
+    ObjectDestroyed {
+        object_type: DestroyedObjectType,
+    },
+    AttackController,
+    Build {
+        target_id: ObjId,
+        amount: u32,
+        structure_type: StructureType,
+        pos: Pos,
+        incomplete: bool,
+    },
+    Harvest {
+        target_id: ObjId,
+        amount: u32,
+    },
+    Heal {
+        target_id: ObjId,
+        amount: u32,
+        heal_type: HealType,
+    },
+    Repair {
+        target_id: ObjId,
+        amount: u32,
+        energy_spent: u32,
+    },
+    ReserveController {
+        amount: u32,
+    },
+    UpgradeController {
+        amount: u32,
+        energy_spent: u32,
+    },
+    Exit {
+        room: RoomName,
+        pos: Pos,
+    },
+    Transfer {
+        target_id: ObjId,
+        resource_type: ResourceType,
+        amount: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

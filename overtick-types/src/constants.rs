@@ -30,8 +30,68 @@ pub const ENERGY_DECAY: u32 = 1000;
 pub const SPAWN_HITS: u32 = 5000;
 pub const SPAWN_ENERGY_START: u32 = 300;
 pub const SPAWN_ENERGY_CAPACITY: u32 = 300;
+pub const EXTENSION_HITS: u32 = 1000;
+pub const ROAD_HITS: u32 = 5000;
+pub const ROAD_DECAY_AMOUNT: u32 = 100;
+pub const ROAD_DECAY_TIME: u32 = 1000;
+pub const CONSTRUCTION_COST_ROAD_SWAMP_RATIO: u32 = 5;
+pub const CONSTRUCTION_COST_ROAD_WALL_RATIO: u32 = 150;
+pub const WALL_HITS: u32 = 1;
+pub const WALL_HITS_MAX: u32 = 300_000_000;
+pub const RAMPART_HITS: u32 = 1;
+pub const RAMPART_DECAY_AMOUNT: u32 = 300;
+pub const RAMPART_DECAY_TIME: u32 = 100;
+pub const CONTAINER_HITS: u32 = 250_000;
+pub const CONTAINER_CAPACITY: u32 = 2000;
+pub const CONTAINER_DECAY: u32 = 5000;
+pub const CONTAINER_DECAY_TIME: u32 = 100;
+pub const CONTAINER_DECAY_TIME_OWNED: u32 = 500;
+pub const STORAGE_HITS: u32 = 10_000;
+pub const STORAGE_CAPACITY: u32 = 1_000_000;
+pub const TOWER_HITS: u32 = 3000;
+pub const TOWER_CAPACITY: u32 = 1000;
+pub const LINK_HITS: u32 = 1000;
+pub const LINK_CAPACITY: u32 = 800;
+pub const OBSERVER_HITS: u32 = 500;
+pub const EXTRACTOR_HITS: u32 = 500;
+pub const LAB_HITS: u32 = 500;
+pub const LAB_ENERGY_CAPACITY: u32 = 2000;
+pub const TERMINAL_HITS: u32 = 3000;
+pub const TERMINAL_CAPACITY: u32 = 300_000;
+pub const POWER_SPAWN_HITS: u32 = 5000;
+pub const POWER_SPAWN_ENERGY_CAPACITY: u32 = 5000;
+pub const POWER_SPAWN_POWER_CAPACITY: u32 = 100;
+pub const NUKER_HITS: u32 = 1000;
+pub const NUKER_ENERGY_CAPACITY: u32 = 300_000;
+pub const NUKER_GHODIUM_CAPACITY: u32 = 5000;
+pub const NUKER_COOLDOWN: u32 = 100_000;
+pub const FACTORY_HITS: u32 = 1000;
+pub const FACTORY_CAPACITY: u32 = 50_000;
+
+pub const RUIN_DECAY: u32 = 500;
+pub const RUIN_DECAY_POWER_BANK: u32 = 100_000;
 pub const TOMBSTONE_DECAY_PER_PART: u32 = 5;
 pub const ROAD_FATIGUE_MULTIPLIER: u32 = 1;
+
+pub const CONTROLLER_RESERVE: u32 = 1;
+pub const CONTROLLER_RESERVE_MAX: u32 = 5000;
+pub const CONTROLLER_MAX_UPGRADE_PER_TICK: u32 = 15;
+pub const CONTROLLER_ATTACK_BLOCKED_UPGRADE: u32 = 1000;
+pub const CONTROLLER_CLAIM_DOWNGRADE: u32 = 300;
+pub const CONTROLLER_DOWNGRADE_RESTORE: u32 = 100;
+pub const SAFE_MODE_DURATION: u32 = 20_000;
+pub const SAFE_MODE_COOLDOWN: u32 = 50_000;
+
+pub const CONTROLLER_LEVELS: [u32; 9] =
+    [0, 200, 45_000, 135_000, 405_000, 1_215_000, 3_645_000, 10_935_000, 0];
+
+pub const CONTROLLER_DOWNGRADE: [u32; 9] =
+    [0, 20_000, 10_000, 20_000, 40_000, 80_000, 100_000, 150_000, 200_000];
+
+pub const RAMPART_HITS_MAX: [u32; 9] =
+    [0, 0, 300_000, 1_000_000, 3_000_000, 10_000_000, 30_000_000, 100_000_000, 300_000_000];
+
+pub const EXTENSION_ENERGY_CAPACITY: [u32; 9] = [50, 50, 50, 50, 50, 50, 50, 100, 200];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(i8)]
@@ -232,6 +292,43 @@ pub enum StructureType {
 }
 
 impl StructureType {
+    #[must_use]
+    pub const fn is_constructible(self) -> bool {
+        self.construction_cost() > 0
+    }
+
+    #[must_use]
+    pub const fn construction_cost(self) -> u32 {
+        match self {
+            Self::Spawn => 15_000,
+            Self::Extension => 3000,
+            Self::Road => 300,
+            Self::ConstructedWall => 1,
+            Self::Rampart => 1,
+            Self::Link => 5000,
+            Self::Storage => 30_000,
+            Self::Tower => 5000,
+            Self::Observer => 8000,
+            Self::PowerSpawn => 100_000,
+            Self::Extractor => 5000,
+            Self::Lab => 50_000,
+            Self::Terminal => 100_000,
+            Self::Container => 5000,
+            Self::Nuker => 100_000,
+            Self::Factory => 100_000,
+            Self::KeeperLair
+            | Self::Portal
+            | Self::Controller
+            | Self::PowerBank
+            | Self::InvaderCore => 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_obstacle(self) -> bool {
+        !matches!(self, Self::Road | Self::Container | Self::Portal | Self::Rampart)
+    }
+
     #[must_use]
     pub const fn is_always_walkable(self) -> bool {
         matches!(self, Self::Road | Self::Container | Self::Portal)

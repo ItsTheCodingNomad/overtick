@@ -1,0 +1,259 @@
+use overtick_types::{
+    BodyPartType, EventKind, ObjId, Reservation, ResourceType, RoomEvent, StructureData,
+    StructureType,
+    constants::{
+        CONTROLLER_ATTACK_BLOCKED_UPGRADE, CONTROLLER_CLAIM_DOWNGRADE, CONTROLLER_DOWNGRADE,
+        CONTROLLER_DOWNGRADE_RESTORE, CONTROLLER_LEVELS, CONTROLLER_MAX_UPGRADE_PER_TICK,
+        CONTROLLER_RESERVE, CONTROLLER_RESERVE_MAX, SAFE_MODE_COOLDOWN, UPGRADE_CONTROLLER_POWER,
+    },
+};
+
+use crate::state::RoomState;
+
+#[derive(Debug, Default)]
+pub(crate) struct ControllerTickState {
+    pub upgraded: u32,
+    pub pending_upgrade_blocked: Option<u32>,
+}
+
+pub(crate) fn exec_upgrade_controller(
+    room: &mut RoomState,
+    ctrl_state: &mut ControllerTickState,
+    time: u32,
+    creep_id: ObjId,
+    target_id: ObjId,
+) {
+    let Some(c_idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
+        return;
+    };
+    let energy = room.creeps[c_idx].store.amount(ResourceType::Energy);
+    if room.creeps[c_idx].spawning || energy == 0 {
+        return;
+    }
+    let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) else {
+        return;
+    };
+    if room.structures[s_idx].owner != Some(room.creeps[c_idx].owner)
+        || !room.creeps[c_idx].pos.in_range_to(room.structures[s_idx].pos, 3)
+    {
+        return;
+    }
+
+    let power = room.creeps[c_idx].active_parts(BodyPartType::Work) * UPGRADE_CONTROLLER_POWER;
+    let mut amount = power.min(energy);
+    let StructureData::Controller {
+        ref mut level,
+        ref mut progress,
+        ref mut downgrade_time,
+        ref mut safe_mode_available,
+        upgrade_blocked,
+        ..
+    } = room.structures[s_idx].data
+    else {
+        return;
+    };
+    if *level == 0 || upgrade_blocked.is_some_and(|end| end > time) {
+        return;
+    }
+    if *level == 8 {
+        if ctrl_state.upgraded >= CONTROLLER_MAX_UPGRADE_PER_TICK {
+            return;
+        }
+        amount = amount.min(CONTROLLER_MAX_UPGRADE_PER_TICK - ctrl_state.upgraded);
+    }
+    if amount == 0 {
+        return;
+    }
+
+    apply_upgrade_progress(level, progress, downgrade_time, safe_mode_available, amount, time);
+    ctrl_state.upgraded += amount;
+    room.creeps[c_idx].store.remove(ResourceType::Energy, amount);
+    room.events.push(RoomEvent {
+        object_id: creep_id,
+        kind: EventKind::UpgradeController { amount, energy_spent: amount },
+    });
+}
+
+fn apply_upgrade_progress(
+    level: &mut u8,
+    progress: &mut u32,
+    downgrade_time: &mut Option<u32>,
+    safe_mode_available: &mut u16,
+    amount: u32,
+    time: u32,
+) {
+    if *level >= 8 {
+        return;
+    }
+    let next_req = CONTROLLER_LEVELS[usize::from(*level)];
+    let max_dt = CONTROLLER_DOWNGRADE[usize::from(*level)];
+    let can_level_up =
+        downgrade_time.is_some_and(|dt| dt + CONTROLLER_DOWNGRADE_RESTORE >= time + max_dt);
+    if *progress + amount >= next_req && can_level_up {
+        *progress = *progress + amount - next_req;
+        *level += 1;
+        *downgrade_time = Some(time + CONTROLLER_DOWNGRADE[usize::from(*level)] / 2);
+        if *level == 8 {
+            *progress = 0;
+        }
+        *safe_mode_available = safe_mode_available.saturating_add(1);
+    } else {
+        *progress += amount;
+    }
+}
+
+pub(crate) fn exec_reserve_controller(
+    room: &mut RoomState,
+    time: u32,
+    creep_id: ObjId,
+    target_id: ObjId,
+) {
+    let Some(c_idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
+        return;
+    };
+    if room.creeps[c_idx].spawning {
+        return;
+    }
+    let creep_owner = room.creeps[c_idx].owner;
+    let effect = room.creeps[c_idx].active_parts(BodyPartType::Claim) * CONTROLLER_RESERVE;
+    if effect == 0 {
+        return;
+    }
+    let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) else {
+        return;
+    };
+    if room.structures[s_idx].owner.is_some()
+        || !room.creeps[c_idx].pos.is_near_to(room.structures[s_idx].pos)
+    {
+        return;
+    }
+    let StructureData::Controller { ref mut reservation, .. } = room.structures[s_idx].data else {
+        return;
+    };
+    if reservation.as_ref().is_some_and(|r| r.user != creep_owner) {
+        return;
+    }
+    let res = reservation.get_or_insert(Reservation { user: creep_owner, end_time: time + 1 });
+    if res.end_time + effect > time + CONTROLLER_RESERVE_MAX {
+        return;
+    }
+    res.end_time += effect;
+    room.events.push(RoomEvent {
+        object_id: creep_id,
+        kind: EventKind::ReserveController { amount: effect },
+    });
+}
+
+pub(crate) fn exec_attack_controller(
+    room: &mut RoomState,
+    ctrl_state: &mut ControllerTickState,
+    time: u32,
+    creep_id: ObjId,
+    target_id: ObjId,
+) {
+    let Some(c_idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
+        return;
+    };
+    if room.creeps[c_idx].spawning
+        || room.safe_mode_owner(time).is_some_and(|o| o != room.creeps[c_idx].owner)
+    {
+        return;
+    }
+    let claim_parts = room.creeps[c_idx].active_parts(BodyPartType::Claim);
+    if claim_parts == 0 {
+        return;
+    }
+    let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) else {
+        return;
+    };
+    if !room.creeps[c_idx].pos.is_near_to(room.structures[s_idx].pos) {
+        return;
+    }
+    let owned = room.structures[s_idx].owner.is_some();
+    let StructureData::Controller {
+        ref mut reservation,
+        ref mut downgrade_time,
+        upgrade_blocked,
+        ..
+    } = room.structures[s_idx].data
+    else {
+        return;
+    };
+    if (!owned && reservation.is_none()) || upgrade_blocked.is_some_and(|end| end > time) {
+        return;
+    }
+    if let Some(res) = reservation.as_mut() {
+        res.end_time = res.end_time.saturating_sub(claim_parts * CONTROLLER_RESERVE);
+    }
+    if owned {
+        if let Some(dt) = downgrade_time.as_mut() {
+            *dt = dt.saturating_sub(claim_parts * CONTROLLER_CLAIM_DOWNGRADE);
+        }
+        ctrl_state.pending_upgrade_blocked = Some(time + CONTROLLER_ATTACK_BLOCKED_UPGRADE);
+    }
+    room.events.push(RoomEvent { object_id: creep_id, kind: EventKind::AttackController });
+}
+
+pub(crate) fn tick_controller(room: &mut RoomState, ctrl_state: &ControllerTickState, time: u32) {
+    let Some(idx) =
+        room.structures.iter().position(|s| s.structure_type() == StructureType::Controller)
+    else {
+        return;
+    };
+    let is_owned = room.structures[idx].owner.is_some();
+    let StructureData::Controller {
+        ref mut level,
+        ref mut progress,
+        ref mut downgrade_time,
+        ref mut safe_mode,
+        ref mut safe_mode_available,
+        ref mut safe_mode_cooldown,
+        ref mut upgrade_blocked,
+        ref mut reservation,
+    } = room.structures[idx].data
+    else {
+        return;
+    };
+
+    if reservation.as_ref().is_some_and(|r| time >= r.end_time.saturating_sub(1) || is_owned) {
+        *reservation = None;
+    }
+    if !is_owned {
+        return;
+    }
+    if let Some(ub) = ctrl_state.pending_upgrade_blocked {
+        *upgrade_blocked = Some(ub);
+    }
+
+    let max_dt = CONTROLLER_DOWNGRADE[usize::from((*level).min(8))];
+    let Some(dt) = *downgrade_time else {
+        *downgrade_time = Some(time + max_dt + 1);
+        return;
+    };
+    if ctrl_state.upgraded > 0 && !upgrade_blocked.is_some_and(|end| end > time) {
+        *downgrade_time = Some((dt + CONTROLLER_DOWNGRADE_RESTORE + 1).min(time + max_dt + 1));
+        return;
+    }
+
+    let mut lost_ownership = false;
+    while *level > 0 && downgrade_time.is_some_and(|t| time >= t.saturating_sub(1)) {
+        *level -= 1;
+        *safe_mode_available = 0;
+        *safe_mode_cooldown = Some(time + SAFE_MODE_COOLDOWN);
+        if *level == 0 {
+            lost_ownership = true;
+            *progress = 0;
+            *downgrade_time = None;
+            *upgrade_blocked = None;
+            *safe_mode = None;
+        } else {
+            let new_max = CONTROLLER_DOWNGRADE[usize::from(*level)];
+            let prev_dt = downgrade_time.unwrap_or(time);
+            *downgrade_time = Some(prev_dt + new_max / 2 + 1);
+            *progress += (f64::from(CONTROLLER_LEVELS[usize::from(*level)]) * 0.9).round() as u32;
+        }
+    }
+    if lost_ownership {
+        room.structures[idx].owner = None;
+    }
+}

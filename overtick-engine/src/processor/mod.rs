@@ -1,14 +1,18 @@
 pub(crate) mod combat;
+pub(crate) mod controller;
 pub(crate) mod harvest;
 pub(crate) mod intents;
+pub(crate) mod logistics;
 pub(crate) mod movement;
 pub(crate) mod spawn;
+pub(crate) mod structures;
+pub(crate) mod work;
 
 use std::collections::BTreeMap;
 
 use overtick_types::{
-    BodyPartType, ErrorCode, EventKind, Intent, Pos, ROOM_SIZE, RoomEvent, RoomName, StructureType,
-    UserId, constants::creep_life_time,
+    BodyPartType, CreepAction, ErrorCode, EventKind, Intent, ObjId, Pos, ROOM_SIZE, ResourceType,
+    RoomEvent, RoomName, Structure, StructureType, UserId, constants::creep_life_time,
 };
 use rayon::prelude::*;
 
@@ -17,14 +21,21 @@ use crate::{
     processor::{
         combat::{
             CombatLedger, exec_attack, exec_heal, exec_ranged_attack, exec_ranged_mass_attack,
-            kill_creep, settle_creep_vitals, tick_tombstones,
+            kill_creep, settle_creep_vitals,
+        },
+        controller::{
+            ControllerTickState, exec_attack_controller, exec_reserve_controller,
+            exec_upgrade_controller, tick_controller,
         },
         harvest::{
             create_dropped_resource, exec_drop, exec_harvest, tick_dropped_resources, tick_sources,
         },
-        intents::RoomIntentTable,
+        intents::{CreepIntentSet, RoomIntentTable},
+        logistics::{exec_pickup, exec_transfer, exec_withdraw},
         movement::{MovementPlanner, execute_creep_move},
         spawn::{exec_spawn_cancel, exec_spawn_create, tick_spawns},
+        structures::{tick_structures_decay, tick_tombstones},
+        work::{exec_build, exec_dismantle, exec_repair},
     },
     state::{CreepExit, Outbox, RoomIdGen, RoomState, TickReport, World},
     validate::{IntentValidationCtx, validate_intent},
@@ -103,49 +114,70 @@ fn deliver_exit(world: &mut World, exit: CreepExit) {
     }
 }
 
+struct RoomExecCtx {
+    id_gen: RoomIdGen,
+    ledger: CombatLedger,
+    planner: MovementPlanner,
+    ctrl_state: ControllerTickState,
+    pending_creeps: Vec<overtick_types::Creep>,
+    pending_structures: Vec<Structure>,
+}
+
 pub fn process_room(
     room: &mut RoomState,
     time: u32,
     intents: &[(UserId, Intent)],
 ) -> (Vec<ErrorCode>, Outbox) {
     room.events.clear();
-    let mut id_gen = RoomIdGen::new(room.name, time);
-    let mut ledger = CombatLedger::default();
-    ledger.record_start_ttl(room, time);
+    let mut exec = RoomExecCtx {
+        id_gen: RoomIdGen::new(room.name, time),
+        ledger: CombatLedger::default(),
+        planner: MovementPlanner::default(),
+        ctrl_state: ControllerTickState::default(),
+        pending_creeps: Vec::new(),
+        pending_structures: Vec::new(),
+    };
+    exec.ledger.record_start_ttl(room, time);
 
-    // 1. Validate intents against start-of-tick state and collect accepted intents.
     let (codes, table) = collect_intents(room, time, intents);
 
-    // 2. Execute object intents (matches official processor.js order).
-    let mut planner = MovementPlanner::default();
-    let mut pending_creeps = Vec::new();
-    execute_creep_intents(room, &mut id_gen, &mut ledger, &mut planner, time, &table);
-    execute_spawn_intents(room, &mut id_gen, &mut pending_creeps, time, &table);
+    execute_creep_intents(room, &mut exec, time, &table);
+    execute_spawn_intents(room, &mut exec, time, &table);
 
-    // 3. Resolve movement graph.
     let safe_mode_owner = room.safe_mode_owner(time);
-    planner.resolve(room, safe_mode_owner);
+    exec.planner.resolve(room, safe_mode_owner);
 
-    let energy_available_snapshot: u32 = room
-        .structures
+    let energy_available_snapshot = room_spawn_energy_snapshot(room);
+
+    tick_dropped_resources(room);
+    tick_sources(room, time);
+    let outbox = tick_creeps(room, &mut exec, time);
+    tick_spawns(
+        room,
+        &mut exec.id_gen,
+        &exec.planner,
+        &exec.ledger,
+        energy_available_snapshot,
+        time,
+    );
+    tick_structures_decay(room, &mut exec.id_gen, time);
+    tick_controller(room, &exec.ctrl_state, time);
+    tick_tombstones(room, &mut exec.id_gen, time);
+
+    room.creeps.extend(exec.pending_creeps);
+    room.structures.extend(exec.pending_structures);
+
+    (codes, outbox)
+}
+
+fn room_spawn_energy_snapshot(room: &RoomState) -> u32 {
+    room.structures
         .iter()
         .filter(|s| {
             !s.off && matches!(s.structure_type(), StructureType::Spawn | StructureType::Extension)
         })
-        .map(|s| s.store.amount(overtick_types::ResourceType::Energy))
-        .sum();
-
-    // 4. Object ticks: dropped energy, sources, creeps (move + cooldown + vitals), spawns, tombstones.
-    tick_dropped_resources(room);
-    tick_sources(room, time);
-    let outbox = tick_creeps(room, &mut id_gen, &planner, &ledger, time);
-    tick_spawns(room, &mut id_gen, &planner, &ledger, energy_available_snapshot, time);
-    tick_tombstones(room, &mut id_gen, time);
-
-    // 5. Commit newly inserted spawning creeps (matches official bulk.execute).
-    room.creeps.extend(pending_creeps);
-
-    (codes, outbox)
+        .map(|s| s.store.amount(ResourceType::Energy))
+        .sum()
 }
 
 fn collect_intents(
@@ -161,19 +193,7 @@ fn collect_intents(
         match validate_intent(room, time, *user, intent, &ctx) {
             Ok(()) => {
                 codes.push(ErrorCode::Ok);
-                match intent {
-                    Intent::Creep { actor, action } => table.record_creep(*actor, action),
-                    Intent::Spawn { actor, action } => {
-                        if let overtick_types::SpawnAction::SpawnCreep { name, .. } = action {
-                            ctx.record_spawn_name(*user, name);
-                        }
-                        table.record_spawn(*actor, action);
-                    }
-                    Intent::SetPublic { actor, is_public } => {
-                        let _ = (actor, is_public);
-                    }
-                    Intent::Tower { .. } => {}
-                }
+                record_valid_intent(room, *user, intent, &mut ctx, &mut table);
             }
             Err(code) => codes.push(code),
         }
@@ -182,83 +202,148 @@ fn collect_intents(
     (codes, table)
 }
 
+fn record_valid_intent(
+    room: &RoomState,
+    user: UserId,
+    intent: &Intent,
+    ctx: &mut IntentValidationCtx,
+    table: &mut RoomIntentTable,
+) {
+    match intent {
+        Intent::Creep { actor, action } => {
+            let redirect = matches!(
+                action,
+                CreepAction::Transfer { target, resource: ResourceType::Energy, .. }
+                    if room.structure(*target).is_some_and(|s| s.structure_type() == StructureType::Controller)
+            );
+            table.record_creep(*actor, action, redirect);
+        }
+        Intent::Spawn { actor, action } => {
+            if let overtick_types::SpawnAction::SpawnCreep { name, .. } = action {
+                ctx.record_spawn_name(user, name);
+            }
+            table.record_spawn(*actor, action);
+        }
+        Intent::SetPublic { .. } | Intent::Tower { .. } => {}
+    }
+}
+
 fn execute_creep_intents(
     room: &mut RoomState,
-    id_gen: &mut RoomIdGen,
-    ledger: &mut CombatLedger,
-    planner: &mut MovementPlanner,
+    exec: &mut RoomExecCtx,
     time: u32,
     table: &RoomIntentTable,
 ) {
     for &creep_id in &table.creep_order {
         if let Some(set) = table.creeps.get(&creep_id) {
-            execute_single_creep_intents(room, id_gen, ledger, planner, time, creep_id, set);
+            execute_single_creep_intents(room, exec, time, creep_id, set);
         }
     }
 }
 
 fn execute_single_creep_intents(
     room: &mut RoomState,
-    id_gen: &mut RoomIdGen,
-    ledger: &mut CombatLedger,
-    planner: &mut MovementPlanner,
+    exec: &mut RoomExecCtx,
     time: u32,
-    creep_id: overtick_types::ObjId,
-    set: &crate::processor::intents::CreepIntentSet,
+    creep_id: ObjId,
+    set: &CreepIntentSet,
 ) {
-    if let Some((res, amt)) = set.drop {
-        exec_drop(room, id_gen, creep_id, res, amt);
-    }
-    exec_creep_combat_and_work(room, id_gen, ledger, time, creep_id, set);
+    exec_creep_logistics(room, exec, time, creep_id, set);
+    exec_creep_melee_and_harvest(room, exec, time, creep_id, set);
     if let Some(dir) = set.mv {
-        planner.record_move(room, creep_id, dir);
+        exec.planner.record_move(room, creep_id, dir);
     }
-    exec_creep_misc(room, id_gen, ledger, time, creep_id, set);
+    exec_creep_work_and_ranged(room, exec, time, creep_id, set);
+    exec_creep_misc(room, exec, time, creep_id, set);
+    exec_creep_controller(room, exec, time, creep_id, set);
 }
 
-fn exec_creep_combat_and_work(
+fn exec_creep_logistics(
     room: &mut RoomState,
-    id_gen: &mut RoomIdGen,
-    ledger: &mut CombatLedger,
+    exec: &mut RoomExecCtx,
     time: u32,
-    creep_id: overtick_types::ObjId,
-    set: &crate::processor::intents::CreepIntentSet,
+    creep_id: ObjId,
+    set: &CreepIntentSet,
+) {
+    if let Some((res, amt)) = set.drop {
+        exec_drop(room, &mut exec.id_gen, creep_id, res, amt);
+    }
+    if let Some((target, res, amt)) = set.transfer {
+        exec_transfer(room, creep_id, target, res, amt);
+    }
+    if let Some((target, res, amt)) = set.withdraw {
+        exec_withdraw(room, time, creep_id, target, res, amt);
+    }
+    if let Some(target) = set.pickup {
+        exec_pickup(room, creep_id, target);
+    }
+}
+
+fn exec_creep_melee_and_harvest(
+    room: &mut RoomState,
+    exec: &mut RoomExecCtx,
+    time: u32,
+    creep_id: ObjId,
+    set: &CreepIntentSet,
 ) {
     if let Some(target) = set.heal {
-        exec_heal(room, ledger, time, creep_id, target, false);
+        exec_heal(room, &mut exec.ledger, time, creep_id, target, false);
     }
     if set.allow_ranged_heal()
         && let Some(target) = set.ranged_heal
     {
-        exec_heal(room, ledger, time, creep_id, target, true);
+        exec_heal(room, &mut exec.ledger, time, creep_id, target, true);
+    }
+    if set.allow_dismantle()
+        && let Some(target) = set.dismantle
+    {
+        exec_dismantle(room, &mut exec.id_gen, time, creep_id, target);
     }
     if set.allow_attack()
         && let Some(target) = set.attack
     {
-        exec_attack(room, ledger, time, creep_id, target);
+        exec_attack(room, &mut exec.id_gen, &mut exec.ledger, time, creep_id, target);
     }
     if set.allow_harvest()
         && let Some(target) = set.harvest
     {
-        exec_harvest(room, id_gen, creep_id, target);
+        exec_harvest(room, &mut exec.id_gen, creep_id, target);
+    }
+}
+
+fn exec_creep_work_and_ranged(
+    room: &mut RoomState,
+    exec: &mut RoomExecCtx,
+    time: u32,
+    creep_id: ObjId,
+    set: &CreepIntentSet,
+) {
+    if set.allow_repair()
+        && let Some(target) = set.repair
+    {
+        exec_repair(room, creep_id, target);
+    }
+    if set.allow_build()
+        && let Some(target) = set.build
+    {
+        exec_build(room, &mut exec.id_gen, &mut exec.pending_structures, time, creep_id, target);
     }
     if set.allow_ranged_mass_attack() {
-        exec_ranged_mass_attack(room, ledger, time, creep_id);
+        exec_ranged_mass_attack(room, &mut exec.id_gen, &mut exec.ledger, time, creep_id);
     }
     if set.allow_ranged_attack()
         && let Some(target) = set.ranged_attack
     {
-        exec_ranged_attack(room, ledger, time, creep_id, target);
+        exec_ranged_attack(room, &mut exec.id_gen, &mut exec.ledger, time, creep_id, target);
     }
 }
 
 fn exec_creep_misc(
     room: &mut RoomState,
-    id_gen: &mut RoomIdGen,
-    ledger: &CombatLedger,
+    exec: &mut RoomExecCtx,
     time: u32,
-    creep_id: overtick_types::ObjId,
-    set: &crate::processor::intents::CreepIntentSet,
+    creep_id: ObjId,
+    set: &CreepIntentSet,
 ) {
     if let Some((ref msg, is_public)) = set.say
         && let Some(creep) = room.creep_mut(creep_id)
@@ -269,15 +354,34 @@ fn exec_creep_misc(
         && let Some(idx) = room.creeps.iter().position(|c| c.id == creep_id)
     {
         let creep = room.creeps.remove(idx);
-        let ttl = ledger.start_ttl.get(&creep.id).copied().unwrap_or(0);
-        kill_creep(room, id_gen, creep, ttl, time);
+        let ttl = exec.ledger.start_ttl.get(&creep.id).copied().unwrap_or(0);
+        kill_creep(room, &mut exec.id_gen, creep, ttl, time);
+    }
+}
+
+fn exec_creep_controller(
+    room: &mut RoomState,
+    exec: &mut RoomExecCtx,
+    time: u32,
+    creep_id: ObjId,
+    set: &CreepIntentSet,
+) {
+    if let Some(target) = set.upgrade_controller {
+        exec_upgrade_controller(room, &mut exec.ctrl_state, time, creep_id, target);
+    }
+    if let Some(target) = set.reserve_controller {
+        exec_reserve_controller(room, time, creep_id, target);
+    }
+    if set.allow_attack_controller()
+        && let Some(target) = set.attack_controller
+    {
+        exec_attack_controller(room, &mut exec.ctrl_state, time, creep_id, target);
     }
 }
 
 fn execute_spawn_intents(
     room: &mut RoomState,
-    id_gen: &mut RoomIdGen,
-    pending_creeps: &mut Vec<overtick_types::Creep>,
+    exec: &mut RoomExecCtx,
     time: u32,
     table: &RoomIntentTable,
 ) {
@@ -286,7 +390,14 @@ fn execute_spawn_intents(
             continue;
         };
         if let Some(ref action) = set.create_creep {
-            exec_spawn_create(room, id_gen, pending_creeps, time, spawn_id, action);
+            exec_spawn_create(
+                room,
+                &mut exec.id_gen,
+                &mut exec.pending_creeps,
+                time,
+                spawn_id,
+                action,
+            );
         }
         if set.cancel_spawning {
             exec_spawn_cancel(room, spawn_id);
@@ -294,36 +405,26 @@ fn execute_spawn_intents(
     }
 }
 
-fn tick_creeps(
-    room: &mut RoomState,
-    id_gen: &mut RoomIdGen,
-    planner: &MovementPlanner,
-    ledger: &CombatLedger,
-    time: u32,
-) -> Outbox {
+fn tick_creeps(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32) -> Outbox {
     let mut outbox = Outbox::default();
     let creep_ids: Vec<_> = room.creeps.iter().map(|c| c.id).collect();
     for creep_id in creep_ids {
-        tick_single_creep(room, id_gen, planner, ledger, &mut outbox, time, creep_id);
+        tick_single_creep(room, exec, &mut outbox, time, creep_id);
     }
     outbox
 }
 
 fn tick_single_creep(
     room: &mut RoomState,
-    id_gen: &mut RoomIdGen,
-    planner: &MovementPlanner,
-    ledger: &CombatLedger,
+    exec: &mut RoomExecCtx,
     outbox: &mut Outbox,
     time: u32,
-    creep_id: overtick_types::ObjId,
+    creep_id: ObjId,
 ) {
     let Some(idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
         return;
     };
-    if !room.creeps[idx].spawning
-        && !tick_active_creep_motion(room, id_gen, planner, ledger, outbox, time, idx)
-    {
+    if !room.creeps[idx].spawning && !tick_active_creep_motion(room, exec, outbox, time, idx) {
         return;
     }
 
@@ -332,17 +433,17 @@ fn tick_single_creep(
         room.creeps[idx].fatigue = room.creeps[idx].fatigue.saturating_sub(2 * moves);
     }
 
-    let dmg = ledger.damage.get(&creep_id).copied().unwrap_or(0);
-    let heal = ledger.heal.get(&creep_id).copied().unwrap_or(0);
+    let dmg = exec.ledger.damage.get(&creep_id).copied().unwrap_or(0);
+    let heal = exec.ledger.heal.get(&creep_id).copied().unwrap_or(0);
     let pos = room.creeps[idx].pos;
     let (died, overflow) = settle_creep_vitals(&mut room.creeps[idx], dmg, heal);
     if died {
         let creep = room.creeps.remove(idx);
-        let ttl = ledger.start_ttl.get(&creep.id).copied().unwrap_or(0);
-        kill_creep(room, id_gen, creep, ttl, time);
+        let ttl = exec.ledger.start_ttl.get(&creep.id).copied().unwrap_or(0);
+        kill_creep(room, &mut exec.id_gen, creep, ttl, time);
     } else {
         for (res, amt) in overflow {
-            create_dropped_resource(room, id_gen, pos, res, amt);
+            create_dropped_resource(room, &mut exec.id_gen, pos, res, amt);
         }
     }
 }
@@ -350,14 +451,12 @@ fn tick_single_creep(
 /// Returns `false` if the creep exited the room or expired from old age.
 fn tick_active_creep_motion(
     room: &mut RoomState,
-    id_gen: &mut RoomIdGen,
-    planner: &MovementPlanner,
-    ledger: &CombatLedger,
+    exec: &mut RoomExecCtx,
     outbox: &mut Outbox,
     time: u32,
     idx: usize,
 ) -> bool {
-    execute_creep_move(room, planner, idx);
+    execute_creep_move(room, &mut exec.id_gen, &exec.planner, time, idx);
 
     let creep_id = room.creeps[idx].id;
     if let Some((dest_room, dest_pos)) = edge_exit_target(room.name, &room.creeps[idx]) {
@@ -378,8 +477,8 @@ fn tick_active_creep_motion(
         && time >= age.saturating_sub(1)
     {
         let creep = room.creeps.remove(idx);
-        let ttl = ledger.start_ttl.get(&creep.id).copied().unwrap_or(0);
-        kill_creep(room, id_gen, creep, ttl, time);
+        let ttl = exec.ledger.start_ttl.get(&creep.id).copied().unwrap_or(0);
+        kill_creep(room, &mut exec.id_gen, creep, ttl, time);
         return false;
     }
     true

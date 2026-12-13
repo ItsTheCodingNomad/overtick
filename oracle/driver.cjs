@@ -101,6 +101,8 @@ module.exports = {
     return { inc() {}, merge() {} };
   },
   sendNotification() {},
+  addRoomToUser() {},
+  removeRoomFromUser() {},
   _resetIdCounter: resetIdCounter,
   _setActiveObjects: setActiveObjects,
 };

@@ -1,10 +1,14 @@
 use overtick_types::{
-    BodyPartType, Creep, Direction, ObjId, Pos, StructureData, StructureType, TileTerrain, UserId,
+    BodyPartType, Creep, Direction, ObjId, Pos, ResourceType, StructureData, StructureType,
+    TileTerrain, UserId,
     constants::{CARRY_CAPACITY, ROAD_FATIGUE_MULTIPLIER},
 };
 use rustc_hash::FxHashMap;
 
-use crate::state::RoomState;
+use crate::{
+    processor::harvest::create_dropped_resource,
+    state::{RoomIdGen, RoomState},
+};
 
 #[derive(Debug, Default)]
 pub(crate) struct MovementPlanner {
@@ -186,7 +190,9 @@ pub(crate) fn calc_movement_weight(creep: &Creep) -> u32 {
 
 pub(crate) fn execute_creep_move(
     room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
     planner: &MovementPlanner,
+    time: u32,
     creep_idx: usize,
 ) {
     let creep_id = room.creeps[creep_idx].id;
@@ -194,6 +200,7 @@ pub(crate) fn execute_creep_move(
         return;
     };
     let old_pos = room.creeps[creep_idx].pos;
+    let creep_owner = room.creeps[creep_idx].owner;
     let has_road = room.has_road_at(dest);
     let fatigue_rate = if has_road {
         ROAD_FATIGUE_MULTIPLIER
@@ -213,6 +220,8 @@ pub(crate) fn execute_creep_move(
         }
     }
 
+    trample_hostile_site(room, id_gen, dest, creep_owner, time);
+
     let add_fatigue = if dest.is_edge() && !old_pos.is_edge() {
         0
     } else {
@@ -224,5 +233,23 @@ pub(crate) fn execute_creep_move(
         room.creeps[creep_idx].fatigue = 0;
     } else {
         room.creeps[creep_idx].fatigue = room.creeps[creep_idx].fatigue.saturating_add(add_fatigue);
+    }
+}
+
+fn trample_hostile_site(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    dest: Pos,
+    mover_owner: UserId,
+    time: u32,
+) {
+    if room.safe_mode_owner(time).is_some_and(|sm| sm != mover_owner) {
+        return;
+    }
+    if let Some(s_idx) = room.sites.iter().position(|s| s.pos == dest && s.owner != mover_owner) {
+        let site = room.sites.remove(s_idx);
+        if site.progress > 1 {
+            create_dropped_resource(room, id_gen, dest, ResourceType::Energy, site.progress / 2);
+        }
     }
 }
