@@ -1,0 +1,93 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+process.env.DRIVER_MODULE = path.resolve(__dirname, 'driver.cjs');
+
+const _ = require('lodash');
+const engineRoot = path.dirname(require.resolve('@screeps/engine/package.json'));
+const engineSrc = path.join(engineRoot, 'src');
+const gameMod = require(path.join(engineSrc, 'game/game'));
+const utils = require(path.join(engineSrc, 'utils'));
+
+function terrainStringToUint8(terrainStr) {
+  const arr = new Uint8Array(2500);
+  for (let i = 0; i < 2500; i++) arr[i] = terrainStr.charCodeAt(i) - 48;
+  return arr;
+}
+
+function normalizeUndefinedToNull(val) {
+  if (val === undefined) return null;
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map(normalizeUndefinedToNull);
+  const out = {};
+  for (const k of Object.keys(val)) {
+    out[k] = normalizeUndefinedToNull(val[k]);
+  }
+  return out;
+}
+
+function runGetDiff(req) {
+  const raw = utils.getDiff(req.prev, req.next);
+  return normalizeUndefinedToNull(raw);
+}
+
+function runGameApi(req) {
+  const roomName = req.roomName;
+  const userId = req.userId;
+  const runtimeData = {
+    time: req.time,
+    user: req.users[userId],
+    users: req.users,
+    rooms: { [roomName]: { _id: roomName, status: 'normal' } },
+    roomObjects: _.cloneDeep(req.roomObjects),
+    roomTerrain: { [roomName]: req.terrain },
+    staticTerrainData: { [roomName]: terrainStringToUint8(req.terrain) },
+    flags: [],
+    accessibleRooms: JSON.stringify([roomName]),
+    roomStatusData: { novice: {}, respawn: {} },
+    transactions: { incoming: [], outgoing: [] },
+    userPowerCreeps: {},
+    userCodeTimestamp: 1,
+    cpu: 100,
+    cpuBucket: 10000,
+    customObjectPrototypes: [],
+  };
+  const intentsApi = {
+    set() {},
+    push() {},
+    pushByName() {},
+    remove() {},
+    cpu: 0,
+  };
+  const globals = {
+    RoomVisual: function () {},
+    PathFinder: { search() { return { path: [], ops: 0, cost: 0, incomplete: false }; } },
+  };
+  const memory = { get() { return '{}'; }, set() {} };
+  const silentConsole = { log() {}, warn() {}, error() {} };
+  const cache = gameMod.init(
+    globals,
+    {},
+    runtimeData,
+    intentsApi,
+    memory,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    silentConsole,
+    undefined,
+  );
+  // Expose all official globals (`Game`, constants, prototypes, `_`) to the probe function.
+  const keys = Object.keys(globals);
+  const vals = keys.map((k) => globals[k]);
+  const fn = new Function(...keys, `return (${req.probeFn})();`);
+  const result = fn(...vals);
+  void cache;
+  return result;
+}
+
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const output = input.mode === 'get_diff' ? runGetDiff(input) : runGameApi(input);
+process.stdout.write(JSON.stringify(output));

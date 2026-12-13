@@ -867,3 +867,322 @@ fn js_bot_loads_binary_wasm_module_via_require() {
     assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.logs);
     assert_eq!(res.logs, vec!["wasm=42|len=41"]);
 }
+
+#[test]
+fn js_game_api_matches_official_engine_oracle() {
+    use std::{io::Write, process::Stdio};
+
+    use simd_json::{json, prelude::*};
+
+    let user = UserId(1);
+    let enemy = UserId(2);
+    let r0: RoomName = "W0N0".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(user, "p1");
+    world.register_user(enemy, "enemy");
+    world.users.get_mut(&user).unwrap().gcl = 2_500_000;
+    world.users.get_mut(&user).unwrap().power = 4_500;
+
+    let mut room = make_colony_room(r0, 100, user);
+    let mut c1 = Creep::new(
+        ObjId::from_u64(601),
+        "miner",
+        user,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
+    );
+    c1.body[0].boost = Some(ResourceType::UtriumOxide);
+    c1.age_time = Some(1500);
+    c1.store.add(ResourceType::Energy, 10);
+    room.creeps.push(c1);
+
+    let mut c2 = Creep::new(
+        ObjId::from_u64(602),
+        "newborn",
+        user,
+        Pos::new(25, 20).unwrap(),
+        &[BodyPartType::Move],
+    );
+    c2.spawning = true;
+    room.creeps.push(c2);
+
+    room.structures.push(Structure {
+        id: ObjId::from_u64(610),
+        pos: Pos::new(15, 15).unwrap(),
+        owner: None,
+        hits: 250_000,
+        hits_max: 250_000,
+        store: Store::with_general_capacity(2000),
+        off: false,
+        data: StructureData::Container { next_decay_time: 5000 },
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(611),
+        pos: Pos::new(16, 15).unwrap(),
+        owner: Some(enemy),
+        hits: 1000,
+        hits_max: 1000,
+        store: Store::with_resource_capacity(ResourceType::Energy, 50),
+        off: false,
+        data: StructureData::Extension,
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(613),
+        pos: Pos::new(17, 15).unwrap(),
+        owner: Some(user),
+        hits: 5000,
+        hits_max: 5000,
+        store: Store::with_resource_capacity(
+            ResourceType::Energy,
+            overtick_types::constants::LAB_ENERGY_CAPACITY,
+        ),
+        off: false,
+        data: StructureData::Lab { cooldown_time: 0 },
+    });
+    room.deposits.push(overtick_types::Deposit {
+        id: ObjId::from_u64(614),
+        pos: Pos::new(18, 15).unwrap(),
+        deposit_type: ResourceType::Mist,
+        harvested: 1000,
+        cooldown_time: 103,
+        decay_time: 50_000,
+    });
+    world.insert_room(room.clone());
+
+    let probe_fn = r#"function() {
+      const r = Game.rooms['W0N0'];
+      const c = Game.creeps['miner'];
+      const sp = Game.spawns['Spawn100'];
+      const ctrl = r.controller;
+      const lab = r.find(FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_LAB } })[0];
+      const cont = r.find(FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } })[0];
+      const dep = r.find(FIND_DEPOSITS)[0];
+      const p0 = new RoomPosition(10, 10, 'W0N0');
+      return {
+        body: c.body,
+        workParts: c.getActiveBodyparts(WORK),
+        ttl: c.ticksToLive,
+        creepStore: {
+          energy: c.store[RESOURCE_ENERGY],
+          H: c.store[RESOURCE_HYDROGEN],
+          usedAll: c.store.getUsedCapacity(),
+          usedE: c.store.getUsedCapacity(RESOURCE_ENERGY),
+          capAll: c.store.getCapacity(),
+          freeE: c.store.getFreeCapacity(RESOURCE_ENERGY),
+        },
+        spawnStore: {
+          usedAll: sp.store.getUsedCapacity(),
+          usedE: sp.store.getUsedCapacity(RESOURCE_ENERGY),
+          capAll: sp.store.getCapacity(),
+          capE: sp.store.getCapacity(RESOURCE_ENERGY),
+          freeE: sp.store.getFreeCapacity(RESOURCE_ENERGY),
+        },
+        labFreeU: lab.store.getFreeCapacity(RESOURCE_UTRIUM),
+        contMy: cont.my === undefined ? 'undef' : cont.my,
+        ctrl: {
+          level: ctrl.level,
+          progress: ctrl.progress,
+          progressTotal: ctrl.progressTotal,
+          safeModeAvailable: ctrl.safeModeAvailable,
+          isPowerEnabled: ctrl.isPowerEnabled,
+        },
+        deposit: { cooldown: dep.cooldown, lastCooldown: dep.lastCooldown, ticksToDecay: dep.ticksToDecay },
+        findCounts: {
+          creeps: r.find(FIND_CREEPS).length,
+          myCreeps: r.find(FIND_MY_CREEPS).length,
+          hostileStructs: r.find(FIND_HOSTILE_STRUCTURES).length,
+          containers: r.find(FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } }).length,
+          sources: r.find(FIND_SOURCES).length,
+        },
+        dirs: [
+          p0.getDirectionTo(12, 11),
+          p0.getDirectionTo(13, 11),
+          p0.getDirectionTo(10, 5),
+          p0.getRangeTo(13, 15),
+          p0.isNearTo(11, 11),
+          p0.inRangeTo(13, 13, 3),
+        ],
+        gcl: { level: Game.gcl.level, progress: Math.round(Game.gcl.progress), progressTotal: Math.round(Game.gcl.progressTotal) },
+        gpl: { level: Game.gpl.level, progress: Math.round(Game.gpl.progress), progressTotal: Math.round(Game.gpl.progressTotal) },
+        txCost: Game.market.calcTransactionCost(1000, 'W0N0', 'W1N0'),
+        reactions: [REACTIONS.H.O, REACTIONS.O.H, REACTION_TIME.OH],
+        boosts: [BOOSTS.work.UO.harvest, BOOSTS.tough.XGHO2.damage],
+        ctrlStructsWall: [CONTROLLER_STRUCTURES.constructedWall[1], CONTROLLER_STRUCTURES.constructedWall[2]],
+        obstacles: OBSTACLE_OBJECT_TYPES.slice().sort(),
+      };
+    }"#;
+
+    // 1. Run probe inside our V8 shim.js
+    let v8_src = format!(
+        "module.exports.loop = function() {{ console.log(JSON.stringify(({probe_fn})())); }};"
+    );
+    let mut bot = V8BotInstance::from_main_js(&v8_src, V8SandboxConfig::default()).unwrap();
+    let res = bot.run_tick(&world, user).unwrap();
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "v8 logs: {:?}", res.logs);
+    let mut v8_bytes = res.logs[0].clone().into_bytes();
+    let v8_report = simd_json::to_owned_value(&mut v8_bytes).unwrap();
+
+    // 2. Run EXACT SAME probe against official @screeps/engine/src/game/game.js
+    let room_objs = json!({
+        "000000000000000000000065": {
+            "_id": "000000000000000000000065", "type": "source", "room": "W0N0", "x": 20, "y": 20,
+            "energy": 3000, "energyCapacity": 3000
+        },
+        "000000000000000000000066": {
+            "_id": "000000000000000000000066", "type": "spawn", "room": "W0N0", "x": 25, "y": 20,
+            "user": "1", "name": "Spawn100", "hits": 5000, "hitsMax": 5000,
+            "store": { "energy": 300 }, "storeCapacityResource": { "energy": 300 }
+        },
+        "000000000000000000000067": {
+            "_id": "000000000000000000000067", "type": "controller", "room": "W0N0", "x": 29, "y": 20,
+            "user": "1", "level": 1, "progress": 0, "downgradeTime": 20100, "safeModeAvailable": 1
+        },
+        "000000000000000000000259": {
+            "_id": "000000000000000000000259", "type": "creep", "room": "W0N0", "x": 10, "y": 10,
+            "user": "1", "name": "miner", "hits": 300, "hitsMax": 300, "fatigue": 0, "spawning": false,
+            "ageTime": 1500, "store": { "energy": 10 }, "storeCapacity": 50,
+            "body": [
+                { "type": "work", "hits": 100, "boost": "UO" },
+                { "type": "carry", "hits": 100 },
+                { "type": "move", "hits": 100 }
+            ]
+        },
+        "00000000000000000000025a": {
+            "_id": "00000000000000000000025a", "type": "creep", "room": "W0N0", "x": 25, "y": 20,
+            "user": "1", "name": "newborn", "hits": 100, "hitsMax": 100, "fatigue": 0, "spawning": true,
+            "store": {}, "storeCapacity": 0, "body": [{ "type": "move", "hits": 100 }]
+        },
+        "000000000000000000000262": {
+            "_id": "000000000000000000000262", "type": "container", "room": "W0N0", "x": 15, "y": 15,
+            "hits": 250000, "hitsMax": 250000, "store": {}, "storeCapacity": 2000, "nextDecayTime": 5000
+        },
+        "000000000000000000000263": {
+            "_id": "000000000000000000000263", "type": "extension", "room": "W0N0", "x": 16, "y": 15,
+            "user": "2", "hits": 1000, "hitsMax": 1000,
+            "store": {}, "storeCapacityResource": { "energy": 50 }
+        },
+        "000000000000000000000265": {
+            "_id": "000000000000000000000265", "type": "lab", "room": "W0N0", "x": 17, "y": 15,
+            "user": "1", "hits": 5000, "hitsMax": 5000,
+            "store": {}, "storeCapacity": 5000, "storeCapacityResource": { "energy": 2000 }
+        },
+        "000000000000000000000266": {
+            "_id": "000000000000000000000266", "type": "deposit", "room": "W0N0", "x": 18, "y": 15,
+            "depositType": "mist", "harvested": 1000, "cooldownTime": 103, "decayTime": 50000
+        }
+    });
+    let req = json!({
+        "mode": "game_api",
+        "time": 100,
+        "roomName": "W0N0",
+        "userId": "1",
+        "users": {
+            "1": { "_id": "1", "username": "p1", "gcl": 2_500_000, "power": 4_500 },
+            "2": { "_id": "2", "username": "enemy", "gcl": 0, "power": 0 }
+        },
+        "terrain": room.terrain.to_screeps_str(),
+        "roomObjects": room_objs,
+        "probeFn": probe_fn,
+    })
+    .encode();
+
+    let probe_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("oracle/api_diff_probe.cjs");
+    let mut child = Command::new("node")
+        .arg(probe_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn node oracle probe");
+    child.stdin.take().unwrap().write_all(req.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "oracle stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let mut oracle_bytes = out.stdout;
+    let oracle_report = simd_json::to_owned_value(&mut oracle_bytes).unwrap();
+
+    assert_eq!(
+        v8_report, oracle_report,
+        "V8 shim.js diverged from official @screeps/engine/src/game/*"
+    );
+}
+
+#[test]
+fn js_runtime_global_constants_memhack_segments_and_lodash_parity() {
+    use std::process::Command;
+
+    let user = UserId(1);
+    let mut world = World::new(1);
+    world.register_user(user, "hive");
+    world.insert_room(make_colony_room("W0N0".parse().unwrap(), 100, user));
+
+    let oracle_keys_out = Command::new("node")
+        .arg("-e")
+        .arg("console.log(JSON.stringify(Object.keys(require('./oracle/node_modules/@screeps/common/lib/constants'))))")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+        .output()
+        .expect("query @screeps/common constants");
+    assert!(oracle_keys_out.status.success());
+    let expected_keys_json = String::from_utf8(oracle_keys_out.stdout).unwrap();
+
+    let script = format!(
+        r#"
+        const EXPECTED_KEYS = {expected_keys_json};
+        module.exports.loop = function() {{
+          if (Game.time === 1) {{
+            const missing = EXPECTED_KEYS.filter((k) => !(k in global));
+            const heap = Game.cpu.getHeapStatistics();
+            const best = _.max({{ a: {{ score: {{ total: 2 }} }}, b: {{ score: {{ total: 9 }} }} }}, 'score.total');
+            console.log(JSON.stringify({{
+              missing,
+              globalAlias: global === globalThis,
+              memParsed: RawMemory._parsed === Memory,
+              interShardNull: InterShardMemory.getLocal() === null,
+              heapLimitOk: typeof heap.heap_size_limit === 'number' && heap.heap_size_limit > 0,
+              escaped: _.escape('<a>&"b"'),
+              pad: _.padLeft('7', 3, '0') + '|' + _.padRight('7', 3, '0'),
+              reduceEmpty: _.reduce([], (a, b) => a + b, undefined) === undefined,
+              nestedMax: best && best.score && best.score.total,
+              order: _.sortByOrder([{{a:1,b:2}},{{a:1,b:5}},{{a:2,b:1}}], ['a','b'], ['asc','desc']).map((x) => x.a * 10 + x.b),
+              cap: _.capitalize('hIVE'),
+              rnd: _.round(12.3456, 2),
+              powerMax: POWER_BANK_CAPACITY_MAX,
+              nukeCenter: NUKE_DAMAGE[0],
+            }}));
+            RawMemory.setActiveSegments([0]);
+          }} else {{
+            console.log('seg0=' + JSON.stringify(RawMemory.segments[0]));
+          }}
+        }};
+        "#
+    );
+
+    let modules = BTreeMap::from([("main".to_owned(), script)]);
+    let mut bot = V8BotInstance::new(&modules, V8SandboxConfig::default()).unwrap();
+    let r1 = bot.run_tick(&world, user).unwrap();
+    assert_eq!(r1.outcome, V8TickOutcome::Ok, "tick1 logs: {:?}", r1.logs);
+    assert_eq!(r1.logs.len(), 1);
+    let mut raw = r1.logs[0].as_bytes().to_vec();
+    let val = simd_json::to_owned_value(&mut raw).unwrap();
+    let expected = simd_json::json!({
+        "missing": [],
+        "globalAlias": true,
+        "memParsed": true,
+        "interShardNull": true,
+        "heapLimitOk": true,
+        "escaped": "&lt;a&gt;&amp;&quot;b&quot;",
+        "pad": "007|700",
+        "reduceEmpty": true,
+        "nestedMax": 9u64,
+        "order": [15u64, 12u64, 21u64],
+        "cap": "Hive",
+        "rnd": 12.35,
+        "powerMax": 5000u64,
+        "nukeCenter": 10_000_000u64,
+    });
+    assert_eq!(val, expected);
+
+    world.time = 2;
+    let r2 = bot.run_tick(&world, user).unwrap();
+    assert_eq!(r2.outcome, V8TickOutcome::Ok, "tick2 logs: {:?}", r2.logs);
+    assert_eq!(r2.logs, vec!["seg0=\"\""]);
+}

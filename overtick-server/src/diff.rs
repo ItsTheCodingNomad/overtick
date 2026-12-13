@@ -1119,4 +1119,86 @@ mod tests {
         );
         assert_eq!(vis_delta["visual"], r#"{"t":"c","x":10,"y":10}"#);
     }
+
+    #[test]
+    fn diff_matches_official_engine_utils_get_diff() {
+        use std::{
+            io::Write,
+            path::Path,
+            process::{Command, Stdio},
+        };
+
+        use overtick_types::{ResourceType, Store, Structure, StructureData};
+        use simd_json::{OwnedValue as Value, json};
+
+        use super::{compute_object_diff, serialize_room_objects};
+
+        let rname: RoomName = "W0N0".parse().unwrap();
+        let mut room = RoomState::empty(rname, Terrain::plain());
+        let cid = ObjId::from_u64(1);
+        let mut c1 = Creep::new(
+            cid,
+            "c1",
+            UserId(1),
+            Pos::new(10, 10).unwrap(),
+            &[BodyPartType::Carry, BodyPartType::Move],
+        );
+        c1.store.add(ResourceType::Energy, 25);
+        c1.store.add(ResourceType::Hydrogen, 10);
+        room.creeps.push(c1);
+        let doomed_id = ObjId::from_u64(2);
+        room.creeps.push(Creep::new(
+            doomed_id,
+            "doomed",
+            UserId(1),
+            Pos::new(12, 12).unwrap(),
+            &[BodyPartType::Move],
+        ));
+        let prev = serialize_room_objects(&room);
+
+        // Mutate room: move c1, drop H from store, remove doomed, add new container
+        room.creeps[0].pos = Pos::new(11, 10).unwrap();
+        room.creeps[0].store.remove(ResourceType::Hydrogen, 10);
+        room.creeps[0].store.add(ResourceType::Energy, 5);
+        room.creeps.retain(|c| c.id != doomed_id);
+        room.structures.push(Structure {
+            id: ObjId::from_u64(3),
+            pos: Pos::new(15, 15).unwrap(),
+            owner: None,
+            hits: 250_000,
+            hits_max: 250_000,
+            store: Store::with_general_capacity(2000),
+            off: false,
+            data: StructureData::Container { next_decay_time: 5000 },
+        });
+        let next = serialize_room_objects(&room);
+
+        let rust_diff = Value::from(compute_object_diff(&prev, &next));
+
+        let probe = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("oracle/api_diff_probe.cjs");
+        let req = json!({
+            "mode": "get_diff",
+            "prev": prev.values().cloned().collect::<Vec<_>>(),
+            "next": next.values().cloned().collect::<Vec<_>>(),
+        })
+        .encode();
+        let mut child = Command::new("node")
+            .arg(probe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn node oracle probe");
+        child.stdin.take().unwrap().write_all(req.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "oracle stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let mut stdout = out.stdout;
+        let oracle_diff = simd_json::to_owned_value(&mut stdout).unwrap();
+        assert_eq!(
+            rust_diff, oracle_diff,
+            "compute_object_diff diverged from official utils.getDiff"
+        );
+    }
 }

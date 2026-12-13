@@ -164,7 +164,7 @@ impl V8BotInstance {
         let active_segs: BTreeMap<u8, String> = self
             .active_segments
             .iter()
-            .filter_map(|id| self.segments.get(id).map(|v| (*id, v.clone())))
+            .map(|id| (*id, self.segments.get(id).cloned().unwrap_or_default()))
             .collect();
 
         if let Some(slot) = self.isolate.get_slot_mut::<V8HostSlot>() {

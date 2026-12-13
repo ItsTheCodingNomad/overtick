@@ -1,5 +1,8 @@
 'use strict';
 
+// Official Screeps/Node alias: bots store isolate caches on `global.*`
+globalThis.global = globalThis;
+
 // Official Screeps global constants
 const CONSTANTS = {
   OK: 0,
@@ -272,11 +275,50 @@ const STRUCTURE_PROTOTYPES = {
 
 // Callable lodash 3.10 compat (`_(col).filter(...).value()` + `require('lodash')`)
 (function installLodashCompat() {
+  const getPath = (o, path) => {
+    if (o == null) return undefined;
+    if (typeof path === 'string' && !path.includes('.') && !path.includes('[')) return o[path];
+    const parts = Array.isArray(path) ? path : String(path).replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
+    let cur = o;
+    for (let i = 0; i < parts.length; i++) {
+      if (cur == null) return undefined;
+      cur = cur[parts[i]];
+    }
+    return cur;
+  };
+  const isMatch = (o, src) => {
+    if (o === src) return true;
+    if (o == null || src == null || typeof src !== 'object') return false;
+    for (const k of Object.keys(src)) {
+      const sv = src[k], ov = o[k];
+      if (sv && typeof sv === 'object') {
+        if (!isMatch(ov, sv)) return false;
+      } else if (ov !== sv) {
+        return false;
+      }
+    }
+    return true;
+  };
   const toIter = (pred) => {
     if (typeof pred === 'function') return pred;
-    if (typeof pred === 'string') return (o) => (o ? o[pred] : undefined);
+    if (typeof pred === 'string') {
+      if (!pred.includes('.') && !pred.includes('[')) return (o) => (o != null ? o[pred] : undefined);
+      const parts = pred.replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
+      return (o) => {
+        let cur = o;
+        for (let i = 0; i < parts.length; i++) {
+          if (cur == null) return undefined;
+          cur = cur[parts[i]];
+        }
+        return cur;
+      };
+    }
+    if (Array.isArray(pred)) {
+      const [k, v] = pred;
+      return (o) => getPath(o, k) === v;
+    }
     if (pred && typeof pred === 'object') {
-      return (o) => !!o && Object.entries(pred).every(([k, v]) => o[k] === v);
+      return (o) => isMatch(o, pred);
     }
     return (x) => x;
   };
@@ -321,21 +363,91 @@ const STRUCTURE_PROTOTYPES = {
       }
       return c;
     },
-    map: (c, p) => vals(c).map(toIter(p)),
-    mapValues(o, p) {
-      const fn = toIter(p), out = {};
-      if (o && typeof o === 'object') for (const [k, v] of Object.entries(o)) out[k] = fn(v, k, o);
+    map(c, p) {
+      const fn = toIter(p), out = [];
+      if (Array.isArray(c)) {
+        for (let i = 0; i < c.length; i++) out.push(fn(c[i], i, c));
+      } else if (c && typeof c === 'object') {
+        for (const k of Object.keys(c)) out.push(fn(c[k], k, c));
+      }
       return out;
     },
-    filter: (c, p) => vals(c).filter(toIter(p)),
-    reject: (c, p) => { const fn = toIter(p); return vals(c).filter((x, i, a) => !fn(x, i, a)); },
-    find: (c, p) => vals(c).find(toIter(p)),
+    mapValues(o, p) {
+      const fn = toIter(p), out = {};
+      if (o && typeof o === 'object') for (const k of Object.keys(o)) out[k] = fn(o[k], k, o);
+      return out;
+    },
+    filter(c, p) {
+      const fn = toIter(p), out = [];
+      if (Array.isArray(c)) {
+        for (let i = 0; i < c.length; i++) if (fn(c[i], i, c)) out.push(c[i]);
+      } else if (c && typeof c === 'object') {
+        for (const k of Object.keys(c)) if (fn(c[k], k, c)) out.push(c[k]);
+      }
+      return out;
+    },
+    reject(c, p) {
+      const fn = toIter(p), out = [];
+      if (Array.isArray(c)) {
+        for (let i = 0; i < c.length; i++) if (!fn(c[i], i, c)) out.push(c[i]);
+      } else if (c && typeof c === 'object') {
+        for (const k of Object.keys(c)) if (!fn(c[k], k, c)) out.push(c[k]);
+      }
+      return out;
+    },
+    find(c, p) {
+      const fn = toIter(p);
+      if (Array.isArray(c)) {
+        for (let i = 0; i < c.length; i++) if (fn(c[i], i, c)) return c[i];
+      } else if (c && typeof c === 'object') {
+        for (const k of Object.keys(c)) if (fn(c[k], k, c)) return c[k];
+      }
+      return undefined;
+    },
     findIndex: (c, p) => vals(c).findIndex(toIter(p)),
-    some: (c, p) => vals(c).some(toIter(p)),
-    every: (c, p) => vals(c).every(toIter(p)),
+    some(c, p) {
+      const fn = toIter(p);
+      if (Array.isArray(c)) {
+        for (let i = 0; i < c.length; i++) if (fn(c[i], i, c)) return true;
+      } else if (c && typeof c === 'object') {
+        for (const k of Object.keys(c)) if (fn(c[k], k, c)) return true;
+      }
+      return false;
+    },
+    every(c, p) {
+      const fn = toIter(p);
+      if (Array.isArray(c)) {
+        for (let i = 0; i < c.length; i++) if (!fn(c[i], i, c)) return false;
+      } else if (c && typeof c === 'object') {
+        for (const k of Object.keys(c)) if (!fn(c[k], k, c)) return false;
+      }
+      return true;
+    },
     includes: (c, v) => (typeof c === 'string' ? c.includes(v) : vals(c).includes(v)),
-    reduce: (c, fn, acc) => (acc === undefined ? vals(c).reduce(fn) : vals(c).reduce(fn, acc)),
-    sum: (c, p) => vals(c).reduce((a, x) => a + (p ? Number(toIter(p)(x)) || 0 : Number(x) || 0), 0),
+    reduce(c, fn, acc) {
+      let hasAcc = arguments.length >= 3;
+      let res = acc;
+      if (Array.isArray(c)) {
+        for (let i = 0; i < c.length; i++) {
+          if (!hasAcc) { res = c[i]; hasAcc = true; } else { res = fn(res, c[i], i, c); }
+        }
+      } else if (c && typeof c === 'object') {
+        for (const k of Object.keys(c)) {
+          if (!hasAcc) { res = c[k]; hasAcc = true; } else { res = fn(res, c[k], k, c); }
+        }
+      }
+      return res;
+    },
+    sum(c, p) {
+      const fn = p ? toIter(p) : null;
+      let total = 0;
+      if (Array.isArray(c)) {
+        for (let i = 0; i < c.length; i++) total += Number(fn ? fn(c[i], i, c) : c[i]) || 0;
+      } else if (c && typeof c === 'object') {
+        for (const k of Object.keys(c)) total += Number(fn ? fn(c[k], k, c) : c[k]) || 0;
+      }
+      return total;
+    },
     min(c, p) {
       const fn = p ? toIter(p) : (x) => x;
       let best = Infinity, bestVal = Infinity;
@@ -485,10 +597,110 @@ const STRUCTURE_PROTOTYPES = {
         return res;
       };
     },
-    range(start, end, step = 1) {
+    range(start, end, step) {
       if (end === undefined) { end = start; start = 0; }
+      const s = step === undefined ? (start < end ? 1 : -1) : step;
+      if (s === 0) return [];
       const out = [];
-      for (let i = start; step > 0 ? i < end : i > end; i += step) out.push(i);
+      for (let i = start; s > 0 ? i < end : i > end; i += s) out.push(i);
+      return out;
+    },
+    escape(str) {
+      return str == null ? '' : String(str).replace(/[&<>"'`]/g, (c) => (
+        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' }[c]
+      ));
+    },
+    unescape(str) {
+      return str == null ? '' : String(str).replace(/&(?:amp|lt|gt|quot|#39|#96);/g, (m) => (
+        { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&#96;': '`' }[m]
+      ));
+    },
+    padLeft(str, len = 0, chars = ' ') {
+      return String(str == null ? '' : str).padStart(len, chars);
+    },
+    padRight(str, len = 0, chars = ' ') {
+      return String(str == null ? '' : str).padEnd(len, chars);
+    },
+    pad(str, len = 0, chars = ' ') {
+      const s = String(str == null ? '' : str);
+      if (s.length >= len) return s;
+      const total = len - s.length;
+      const left = Math.floor(total / 2);
+      return s.padStart(s.length + left, chars).padEnd(len, chars);
+    },
+    capitalize(str) {
+      const s = str == null ? '' : String(str);
+      return s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : '';
+    },
+    startsWith: (s, t, pos = 0) => String(s == null ? '' : s).startsWith(String(t), pos),
+    endsWith: (s, t, pos) => String(s == null ? '' : s).endsWith(String(t), pos),
+    trim: (s) => (s == null ? '' : String(s).trim()),
+    repeat: (s, n = 1) => (s == null || n < 1 ? '' : String(s).repeat(n)),
+    round(n, precision = 0) {
+      const f = Math.pow(10, precision);
+      return Math.round(Number(n) * f) / f;
+    },
+    random(lower = 0, upper, floating) {
+      if (typeof upper === 'boolean') { floating = upper; upper = undefined; }
+      if (upper === undefined) { upper = lower; lower = 0; }
+      if (lower > upper) { const t = lower; lower = upper; upper = t; }
+      const fl = floating || !Number.isInteger(lower) || !Number.isInteger(upper);
+      return fl ? lower + Math.random() * (upper - lower) : lower + Math.floor(Math.random() * (upper - lower + 1));
+    },
+    slice: (a, start = 0, end) => vals(a).slice(start, end),
+    sortByOrder(c, iteratees, orders) {
+      const iters = (Array.isArray(iteratees) ? iteratees : [iteratees]).map(toIter);
+      const ords = Array.isArray(orders) ? orders : [orders];
+      return vals(c).slice().sort((a, b) => {
+        for (let i = 0; i < iters.length; i++) {
+          const va = iters[i](a), vb = iters[i](b);
+          if (va !== vb) {
+            const desc = ords[i] === false || ords[i] === 'desc';
+            return (va < vb ? -1 : 1) * (desc ? -1 : 1);
+          }
+        }
+        return 0;
+      });
+    },
+    sortByAll(c, ...iteratees) {
+      return methods.sortByOrder(c, iteratees.flat(), []);
+    },
+    where: (c, props) => methods.filter(c, props),
+    findWhere: (c, props) => methods.find(c, props),
+    has: (o, path) => {
+      if (!o) return false;
+      const parts = Array.isArray(path) ? path : String(path).replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
+      let cur = o;
+      for (const k of parts) {
+        if (cur == null || !Object.prototype.hasOwnProperty.call(cur, k)) return false;
+        cur = cur[k];
+      }
+      return parts.length > 0;
+    },
+    toArray: vals,
+    isFinite: Number.isFinite,
+    isNaN: Number.isNaN,
+    isNil: (v) => v == null,
+    transform(c, fn, acc) {
+      const out = acc !== undefined ? acc : (Array.isArray(c) ? [] : {});
+      if (Array.isArray(c)) {
+        for (let i = 0; i < c.length; i++) if (fn(out, c[i], i, c) === false) break;
+      } else if (c && typeof c === 'object') {
+        for (const [k, v] of Object.entries(c)) if (fn(out, v, k, c) === false) break;
+      }
+      return out;
+    },
+    chunk(a, size = 1) {
+      const arr = vals(a), out = [], n = Math.max(1, Math.trunc(size));
+      for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
+      return out;
+    },
+    uniqBy(a, p) {
+      const fn = toIter(p), seen = new Set(), out = [];
+      for (const x of vals(a)) {
+        const k = fn(x);
+        if (!seen.has(k)) { seen.add(k); out.push(x); }
+      }
       return out;
     },
   };
@@ -500,6 +712,14 @@ const STRUCTURE_PROTOTYPES = {
   methods.pluck = methods.map;
   methods.extend = methods.assign;
   methods.sumBy = methods.sum;
+  methods.minBy = methods.min;
+  methods.maxBy = methods.max;
+  methods.orderBy = methods.sortByOrder;
+  methods.head = methods.first;
+  methods.tail = methods.drop;
+  methods.rest = methods.drop;
+  methods.padStart = methods.padLeft;
+  methods.padEnd = methods.padRight;
   methods.minBy = methods.min;
   methods.maxBy = methods.max;
   methods.head = methods.first;
@@ -1851,12 +2071,13 @@ let __rawMemoryWrittenThisTick = false;
 
 globalThis.Memory = { creeps: {}, rooms: {}, spawns: {}, flags: {} };
 globalThis.InterShardMemory = {
-  _local: '',
+  _local: null,
   getLocal() { return this._local; },
-  setLocal(v) { this._local = String(v); },
+  setLocal(v) { this._local = v == null ? null : String(v); },
   getRemote() { return null; },
 };
 globalThis.RawMemory = {
+  _parsed: globalThis.Memory,
   segments: {},
   foreignSegment: undefined,
   get() {
@@ -2402,6 +2623,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
       globalThis.Memory = { creeps: {}, rooms: {}, spawns: {}, flags: {} };
     }
   }
+  globalThis.RawMemory._parsed = globalThis.Memory;
   __lastIncomingRawMemory = rawMemNow;
 
   const snap = JSON.parse(snapshotJson);
@@ -2431,7 +2653,17 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
       tickLimit: Math.max(cpuLimit, 500),
       bucket: 10000,
       getUsed: () => __overtick_cpu_used(),
-      getHeapStatistics: () => ({}),
+      getHeapStatistics: () => ({
+        total_heap_size: 16777216,
+        total_heap_size_executable: 1048576,
+        total_physical_size: 16777216,
+        total_available_size: 251658240,
+        used_heap_size: 8388608,
+        heap_size_limit: 268435456,
+        malloced_memory: 0,
+        peak_malloced_memory: 0,
+        externally_allocated_size: 0,
+      }),
       halt: () => {},
       generatePixel: () => ERR_NOT_ENOUGH_RESOURCES,
     },
