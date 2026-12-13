@@ -255,6 +255,9 @@ fn damage_structure_by_nuke(room: &mut RoomState, nuke_id: ObjId, target_id: Obj
     let stype = room.structures[idx].structure_type();
     if room.structures[idx].hits <= damage {
         room.structures.remove(idx);
+        if stype == StructureType::InvaderCore {
+            crate::processor::structures::reset_controller_after_core(room);
+        }
         // Official structures/_destroy.js skips Ruin creation when attackType == EVENT_ATTACK_TYPE_NUKE.
         room.events.push(RoomEvent {
             object_id: target_id,

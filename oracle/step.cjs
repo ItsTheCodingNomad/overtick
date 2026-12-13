@@ -113,13 +113,14 @@ function buildRuntimeForUser(userId, roomName, roomObjects, roomTerrain, users, 
     PathFinder: { search() { return { path: [], ops: 0, cost: 0, incomplete: false }; } },
   };
   const memory = { get() { return '{}'; }, set() {} };
+  const silentConsole = { log() {}, warn() {}, error() {} };
   const cache = gameMod.init(
     globals,
     {},
     runtimeData,
     intentsApi,
     memory,
-    console,
+    silentConsole,
     [],
     1000,
     () => 0,

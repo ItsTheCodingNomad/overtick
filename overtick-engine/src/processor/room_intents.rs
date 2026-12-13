@@ -57,7 +57,7 @@ pub(crate) fn can_place_construction_site(
 }
 
 fn controller_allows_site(room: &RoomState, user: UserId, stype: StructureType) -> bool {
-    if let Some(ctrl) = room.controller() {
+    let rcl = if let Some(ctrl) = room.controller() {
         let hostile_owner = ctrl.owner.is_some_and(|o| o != user);
         let hostile_res = matches!(
             ctrl.data,
@@ -66,21 +66,20 @@ fn controller_allows_site(room: &RoomState, user: UserId, stype: StructureType) 
         if hostile_owner || hostile_res {
             return false;
         }
-        let rcl = match ctrl.data {
+        match ctrl.data {
             StructureData::Controller { level, .. } if ctrl.owner == Some(user) => level,
             _ => 0,
-        };
-        let cap = controller_structures(stype, rcl);
-        if cap == 0 {
-            return false;
         }
-        let existing = room.structures.iter().filter(|s| s.structure_type() == stype).count()
-            + room.sites.iter().filter(|s| s.structure_type == stype).count();
-        if existing >= usize::from(cap) {
-            return false;
-        }
+    } else {
+        0
+    };
+    let cap = controller_structures(stype, rcl);
+    if cap == 0 {
+        return false;
     }
-    true
+    let existing = room.structures.iter().filter(|s| s.structure_type() == stype).count()
+        + room.sites.iter().filter(|s| s.structure_type == stype).count();
+    existing < usize::from(cap)
 }
 
 pub(crate) fn tile_accepts_site(room: &RoomState, pos: Pos, stype: StructureType) -> bool {
@@ -175,7 +174,9 @@ pub(crate) fn exec_destroy_structure(
     if room.controller().and_then(|c| c.owner) != Some(user) {
         return;
     }
-    if room.creeps.iter().any(|c| c.owner != user) {
+    if room.creeps.iter().any(|c| c.owner != user)
+        || room.power_creeps.iter().any(|pc| pc.owner != user)
+    {
         return;
     }
     destroy_structure(room, id_gen, structure_id, time, false);

@@ -36,23 +36,49 @@ use crate::{
 pub struct IntentValidationCtx {
     created_names: Vec<(UserId, String)>,
     safe_mode_active_users: BTreeSet<UserId>,
+    gcl_capped_users: BTreeSet<UserId>,
 }
 
 impl IntentValidationCtx {
     #[must_use]
     pub fn with_safe_mode_users(users: BTreeSet<UserId>) -> Self {
-        Self { created_names: Vec::new(), safe_mode_active_users: users }
+        Self {
+            created_names: Vec::new(),
+            safe_mode_active_users: users,
+            gcl_capped_users: BTreeSet::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_world_limits(
+        safe_mode_users: BTreeSet<UserId>,
+        gcl_capped_users: BTreeSet<UserId>,
+    ) -> Self {
+        Self {
+            created_names: Vec::new(),
+            safe_mode_active_users: safe_mode_users,
+            gcl_capped_users,
+        }
     }
 
     #[must_use]
     pub fn from_snapshot(snapshot: &overtick_types::TickSnapshot) -> Self {
-        let mut users = BTreeSet::new();
+        let mut safe_mode_users = BTreeSet::new();
+        let mut claimed = 0u32;
         for room in snapshot.rooms.values() {
             if let Some(owner) = room.safe_mode_owner(snapshot.time) {
-                users.insert(owner);
+                safe_mode_users.insert(owner);
+            }
+            if room.controller().and_then(|c| c.owner) == Some(snapshot.user) {
+                claimed += 1;
             }
         }
-        Self::with_safe_mode_users(users)
+        let mut gcl_capped_users = BTreeSet::new();
+        let gcl = snapshot.user_state.as_ref().map_or(0, |u| u.gcl);
+        if gcl < overtick_types::constants::needed_gcl(claimed + 1) {
+            gcl_capped_users.insert(snapshot.user);
+        }
+        Self::with_world_limits(safe_mode_users, gcl_capped_users)
     }
 
     pub fn record_spawn_name(&mut self, user: UserId, name: &str) {
@@ -66,6 +92,11 @@ impl IntentValidationCtx {
     #[must_use]
     pub fn is_safe_mode_active(&self, user: UserId) -> bool {
         self.safe_mode_active_users.contains(&user)
+    }
+
+    #[must_use]
+    pub fn is_gcl_capped(&self, user: UserId) -> bool {
+        self.gcl_capped_users.contains(&user)
     }
 
     #[must_use]
@@ -98,7 +129,7 @@ pub fn validate_intent_with_network(
     match intent {
         Intent::Creep { actor, action } => {
             let creep = room.creep(*actor).ok_or(ErrorCode::NotFound)?;
-            validate_creep_action(room, time, user, creep, action)
+            validate_creep_action(room, time, user, creep, action, ctx)
         }
         Intent::Spawn { actor, action } => {
             let spawn = room.structure(*actor).ok_or(ErrorCode::NotFound)?;
@@ -610,7 +641,9 @@ fn validate_room_action(
             if room.controller().and_then(|c| c.owner) != Some(user) {
                 return Err(ErrorCode::NotOwner);
             }
-            if room.creeps.iter().any(|c| c.owner != user) {
+            if room.creeps.iter().any(|c| c.owner != user)
+                || room.power_creeps.iter().any(|pc| pc.owner != user)
+            {
                 return Err(ErrorCode::Busy);
             }
             Ok(())
@@ -736,6 +769,7 @@ fn validate_creep_action(
     user: UserId,
     creep: &Creep,
     action: &CreepAction,
+    ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
     check_creep_ready(user, creep)?;
     match action {
@@ -751,7 +785,7 @@ fn validate_creep_action(
             validate_withdraw(room, time, user, creep, *target, *resource, *amount)
         }
         CreepAction::Suicide | CreepAction::Say { .. } => Ok(()),
-        _ => validate_creep_combat_or_work(room, time, user, creep, action),
+        _ => validate_creep_combat_or_work(room, time, user, creep, action, ctx),
     }
 }
 
@@ -761,6 +795,7 @@ fn validate_creep_combat_or_work(
     user: UserId,
     creep: &Creep,
     action: &CreepAction,
+    ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
     match action {
         CreepAction::Harvest(id) => validate_harvest(room, time, user, creep, *id),
@@ -777,7 +812,7 @@ fn validate_creep_combat_or_work(
         CreepAction::Repair(id) => validate_repair(room, creep, *id),
         CreepAction::Dismantle(id) => validate_dismantle(room, time, user, creep, *id),
         CreepAction::UpgradeController(id) => validate_upgrade(room, time, user, creep, *id),
-        CreepAction::ClaimController(id) => validate_claim(room, time, user, creep, *id),
+        CreepAction::ClaimController(id) => validate_claim(room, time, user, creep, *id, ctx),
         CreepAction::ReserveController(id) => validate_reserve(room, user, creep, *id),
         CreepAction::AttackController(id) => {
             validate_attack_controller(room, time, user, creep, *id)
@@ -869,10 +904,14 @@ fn validate_claim(
     user: UserId,
     creep: &Creep,
     target_id: ObjId,
+    ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
     let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if creep.active_parts(BodyPartType::Claim) == 0 {
         return Err(ErrorCode::NoBodypart);
+    }
+    if ctx.is_gcl_capped(user) {
+        return Err(ErrorCode::GclNotEnough);
     }
     if !creep.pos.is_near_to(target.pos) {
         return Err(ErrorCode::NotInRange);
@@ -1322,7 +1361,9 @@ fn validate_withdraw_actor(
 ) -> Result<(), ErrorCode> {
     let (target_pos, target_owner, target_store, is_remains) =
         withdraw_target(room, time, target_id)?;
-    let hostile = target_owner != Some(user);
+    // Official game/creeps.js:525 checks `target.my === false` synchronously, while
+    // processor/intents/creeps/withdraw.js:25 blocks ownerless containers/tombstones/ruins too.
+    let hostile = target_owner.is_some_and(|o| o != user);
     if hostile && room.has_hostile_closed_rampart(target_pos, user) {
         return Err(ErrorCode::NotOwner);
     }

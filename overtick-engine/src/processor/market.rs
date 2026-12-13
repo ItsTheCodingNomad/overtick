@@ -30,11 +30,18 @@ pub(crate) fn process_global_market(
     intents: &[(UserId, GlobalIntent)],
 ) {
     let mut scratch = MarketTickScratch::default();
-    for (user, intent) in intents {
-        let GlobalIntent::Market(action) = intent else {
-            continue;
-        };
-        dispatch_market_action(world, time, *user, action, &mut scratch);
+    // Official global-intents/market.js executes per-tick stages in fixed order:
+    // createOrder -> changeOrderPrice -> extendOrder -> cancelOrder -> deal.
+    let mut ordered: Vec<(u8, UserId, &MarketAction)> = intents
+        .iter()
+        .filter_map(|(user, intent)| match intent {
+            GlobalIntent::Market(action) => Some((market_action_stage(action), *user, action)),
+            _ => None,
+        })
+        .collect();
+    ordered.sort_by_key(|&(stage, ..)| stage);
+    for (_, user, action) in ordered {
+        dispatch_market_action(world, time, user, action, &mut scratch);
     }
 
     scratch.deals.sort_by_key(|d| {
@@ -50,6 +57,16 @@ pub(crate) fn process_global_market(
     // Newly created orders enter the book inactive and activate on the next tick (official parity).
     for order in scratch.new_orders {
         world.orders.insert(order.id, order);
+    }
+}
+
+fn market_action_stage(action: &MarketAction) -> u8 {
+    match action {
+        MarketAction::CreateOrder { .. } => 0,
+        MarketAction::ChangeOrderPrice { .. } => 1,
+        MarketAction::ExtendOrder { .. } => 2,
+        MarketAction::CancelOrder { .. } => 3,
+        MarketAction::Deal { .. } => 4,
     }
 }
 

@@ -34,7 +34,7 @@ use crate::{
         },
         combat::{
             CombatLedger, exec_attack, exec_heal, exec_ranged_attack, exec_ranged_mass_attack,
-            kill_creep, settle_creep_vitals,
+            kill_creep, kill_creep_with_rate, settle_creep_vitals,
         },
         controller::{
             ControllerTickState, exec_attack_controller, exec_claim_controller,
@@ -59,7 +59,8 @@ use crate::{
         movement::{FatigueLedger, MovementPlanner, execute_creep_move},
         npc::{run_npc_pretick, tick_keeper_lairs},
         power_creeps::{
-            execute_power_creep_intents, process_global_power_creeps, tick_power_creeps,
+            execute_power_creep_intents, flush_power_creep_exits, process_global_power_creeps,
+            tick_power_creeps,
         },
         room_intents::{
             exec_create_construction_site, exec_destroy_structure, exec_remove_construction_site,
@@ -92,6 +93,7 @@ pub(crate) fn step_world(
     let terminal_network = world.terminal_network.clone();
     let respawn_nodes = world.terminal_nodes_enabled;
     let safe_mode_users = world.users_with_active_safe_mode();
+    let gcl_capped_users = world.users_at_gcl_cap();
     let (global_codes, accepted_global) = collect_global_intents(world, global_intents);
 
     for &room_name in intents.keys() {
@@ -123,6 +125,7 @@ pub(crate) fn step_world(
                 terminal_network.as_ref(),
                 respawn_nodes,
                 &safe_mode_users,
+                &gcl_capped_users,
             );
             rule_mod.post_room_tick(&mut room, time);
             (name, room, codes, outbox)
@@ -529,6 +532,8 @@ struct RoomExecCtx {
     deposit_cooldowns: Vec<(ObjId, u32)>,
     pending_creeps: Vec<overtick_types::Creep>,
     pending_structures: Vec<Structure>,
+    pending_exits: Vec<(ObjId, RoomName, Pos)>,
+    pending_pc_exits: Vec<(ObjId, RoomName, Pos)>,
 }
 
 pub fn process_room(
@@ -555,9 +560,11 @@ pub fn process_room_with_network(
         terminal_network,
         respawn_terminal_node,
         &empty,
+        &empty,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_room_with_context(
     room: &mut RoomState,
     time: u32,
@@ -566,8 +573,15 @@ fn process_room_with_context(
     terminal_network: Option<&TerminalNetwork>,
     respawn_terminal_node: bool,
     safe_mode_users: &std::collections::BTreeSet<UserId>,
+    gcl_capped_users: &std::collections::BTreeSet<UserId>,
 ) -> (Vec<ErrorCode>, Outbox) {
     room.events.clear();
+    for c in &mut room.creeps {
+        c.say = None;
+    }
+    for pc in &mut room.power_creeps {
+        pc.say = None;
+    }
     let mut exec = RoomExecCtx {
         id_gen: RoomIdGen::new(room.name, time),
         ledger: CombatLedger::default(),
@@ -578,6 +592,8 @@ fn process_room_with_context(
         deposit_cooldowns: Vec::new(),
         pending_creeps: Vec::new(),
         pending_structures: Vec::new(),
+        pending_exits: Vec::new(),
+        pending_pc_exits: Vec::new(),
     };
     let pre_tick_node_ids: Vec<ObjId> = room
         .structures
@@ -593,7 +609,7 @@ fn process_room_with_context(
     exec.fatigue.init(room);
 
     let (codes, mut table) =
-        collect_intents(room, time, intents, terminal_network, safe_mode_users);
+        collect_intents(room, time, intents, terminal_network, safe_mode_users, gcl_capped_users);
     pretick_nukes(room, time, &mut table);
     run_npc_pretick(room, &mut table);
     let mut extra_ctx = IntentValidationCtx::default();
@@ -603,7 +619,7 @@ fn process_room_with_context(
 
     let mut outbox = Outbox::default();
     sync_spawn_and_extension_active(room);
-    execute_creep_intents(room, &mut exec, time, &table);
+    execute_creep_intents(room, &mut exec, time, &table, gcl_capped_users);
     execute_power_creep_intents(
         room,
         &mut exec.id_gen,
@@ -625,8 +641,15 @@ fn process_room_with_context(
     tick_sources(room, time);
     tick_deposits(room, &exec.deposit_cooldowns, time);
     tick_minerals_and_extractors(room, &exec.extractor_cooldowns, time);
-    tick_creeps(room, &mut exec, &mut outbox, time);
-    tick_power_creeps(room, &mut exec.id_gen, &exec.planner, &exec.ledger, time, &mut outbox);
+    tick_creeps(room, &mut exec, time);
+    tick_power_creeps(
+        room,
+        &mut exec.id_gen,
+        &exec.planner,
+        &exec.ledger,
+        time,
+        &mut exec.pending_pc_exits,
+    );
     exec.fatigue.commit(room);
     tick_spawns(
         room,
@@ -642,6 +665,8 @@ fn process_room_with_context(
     tick_tombstones(room, &mut exec.id_gen, time);
     tick_keeper_lairs(room, &mut exec.id_gen, time);
     tick_nukes(room, &mut outbox, time);
+    flush_creep_exits(room, exec.pending_exits, &mut outbox);
+    flush_power_creep_exits(room, exec.pending_pc_exits, &mut outbox);
     tick_terminal_nodes(room, &pre_tick_node_ids);
 
     collect_gcl_gains(room, &mut outbox);
@@ -685,8 +710,10 @@ fn collect_intents(
     intents: &[(UserId, Intent)],
     terminal_network: Option<&TerminalNetwork>,
     safe_mode_users: &std::collections::BTreeSet<UserId>,
+    gcl_capped_users: &std::collections::BTreeSet<UserId>,
 ) -> (Vec<ErrorCode>, RoomIntentTable) {
-    let mut ctx = IntentValidationCtx::with_safe_mode_users(safe_mode_users.clone());
+    let mut ctx =
+        IntentValidationCtx::with_world_limits(safe_mode_users.clone(), gcl_capped_users.clone());
     let mut table = RoomIntentTable::default();
     let mut codes = Vec::with_capacity(intents.len());
 
@@ -757,10 +784,11 @@ fn execute_creep_intents(
     exec: &mut RoomExecCtx,
     time: u32,
     table: &RoomIntentTable,
+    gcl_capped_users: &std::collections::BTreeSet<UserId>,
 ) {
     for &creep_id in &table.creep_order {
         if let Some(set) = table.creeps.get(&creep_id) {
-            execute_single_creep_intents(room, exec, time, creep_id, set);
+            execute_single_creep_intents(room, exec, time, creep_id, set, gcl_capped_users);
         }
     }
 }
@@ -771,6 +799,7 @@ fn execute_single_creep_intents(
     time: u32,
     creep_id: ObjId,
     set: &CreepIntentSet,
+    gcl_capped_users: &std::collections::BTreeSet<UserId>,
 ) {
     exec_creep_logistics(room, exec, time, creep_id, set);
     exec_creep_melee_and_harvest(room, exec, time, creep_id, set);
@@ -782,7 +811,7 @@ fn execute_single_creep_intents(
     }
     exec_creep_work_and_ranged(room, exec, time, creep_id, set);
     exec_creep_misc(room, exec, time, creep_id, set);
-    exec_creep_controller(room, exec, time, creep_id, set);
+    exec_creep_controller(room, exec, time, creep_id, set, gcl_capped_users);
     if let Some(target) = set.pull {
         exec.planner.record_pull(room, creep_id, target);
     }
@@ -886,14 +915,19 @@ fn exec_creep_misc(
     if let Some((ref msg, is_public)) = set.say
         && let Some(creep) = room.creep_mut(creep_id)
     {
-        creep.say = Some(overtick_types::Say { message: msg.clone(), is_public });
+        let truncated: smol_str::SmolStr = msg.chars().take(10).collect();
+        creep.say = Some(overtick_types::Say { message: truncated, is_public });
     }
     if set.suicide
         && let Some(idx) = room.creeps.iter().position(|c| c.id == creep_id)
     {
         let creep = room.creeps.remove(idx);
         let ttl = exec.ledger.start_ttl.get(&creep.id).copied().unwrap_or(0);
-        kill_creep(room, &mut exec.id_gen, creep, ttl, time);
+        if creep.owner == UserId::INVADER {
+            kill_creep_with_rate(room, &mut exec.id_gen, creep, ttl, time, 0.0);
+        } else {
+            kill_creep(room, &mut exec.id_gen, creep, ttl, time);
+        }
     }
 }
 
@@ -903,9 +937,10 @@ fn exec_creep_controller(
     time: u32,
     creep_id: ObjId,
     set: &CreepIntentSet,
+    gcl_capped_users: &std::collections::BTreeSet<UserId>,
 ) {
     if let Some(target) = set.claim_controller {
-        exec_claim_controller(room, creep_id, target);
+        exec_claim_controller(room, creep_id, target, gcl_capped_users);
     }
     if let Some(target) = set.upgrade_controller {
         exec_upgrade_controller(room, &mut exec.ctrl_state, time, creep_id, target);
@@ -947,7 +982,7 @@ fn execute_spawn_intents(
             );
         }
         if let Some(target) = set.renew_creep {
-            exec_spawn_renew(room, time, spawn_id, target);
+            exec_spawn_renew(room, &mut exec.id_gen, time, spawn_id, target);
         }
         if let Some(target) = set.recycle_creep {
             exec_spawn_recycle(room, &mut exec.id_gen, &exec.ledger, time, spawn_id, target);
@@ -1056,24 +1091,23 @@ fn execute_room_intents(
     }
 }
 
-fn tick_creeps(room: &mut RoomState, exec: &mut RoomExecCtx, outbox: &mut Outbox, time: u32) {
+fn tick_creeps(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32) {
     let creep_ids: Vec<_> = room.creeps.iter().map(|c| c.id).collect();
     for creep_id in creep_ids {
-        tick_single_creep(room, exec, outbox, time, creep_id);
+        tick_single_creep(room, exec, time, creep_id);
     }
 }
 
-fn tick_single_creep(
-    room: &mut RoomState,
-    exec: &mut RoomExecCtx,
-    outbox: &mut Outbox,
-    time: u32,
-    creep_id: ObjId,
-) {
+fn tick_single_creep(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32, creep_id: ObjId) {
     let Some(idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
         return;
     };
-    if !room.creeps[idx].spawning && !tick_active_creep_motion(room, exec, outbox, time, idx) {
+    if room.creeps[idx].spawning {
+        if !has_spawner_at(room, room.creeps[idx].pos) {
+            room.creeps.remove(idx);
+            return;
+        }
+    } else if !tick_active_creep_motion(room, exec, time, idx) {
         return;
     }
 
@@ -1081,6 +1115,13 @@ fn tick_single_creep(
         room.creeps[idx].part_effectiveness(BodyPartType::Move, BoostAction::Fatigue, 1, false);
     if moves > 0 {
         exec.fatigue.add_fatigue(&exec.planner, creep_id, -(2 * moves as i32));
+    }
+
+    if room.creeps[idx].hits == 0 {
+        let creep = room.creeps.remove(idx);
+        let ttl = exec.ledger.start_ttl.get(&creep.id).copied().unwrap_or(0);
+        kill_creep(room, &mut exec.id_gen, creep, ttl, time);
+        return;
     }
 
     let dmg = exec.ledger.damage.get(&creep_id).copied().unwrap_or(0);
@@ -1098,33 +1139,36 @@ fn tick_single_creep(
     }
 }
 
-/// Returns `false` if the creep exited the room or expired from old age.
+fn has_spawner_at(room: &RoomState, pos: Pos) -> bool {
+    room.structures.iter().any(|s| {
+        s.pos == pos
+            && matches!(s.structure_type(), StructureType::Spawn | StructureType::InvaderCore)
+    })
+}
+
+/// Returns `false` only if the creep expired from old age.
+/// Exiting creeps remain in `room.creeps` through vitals, fatigue commit, and nuke detonation.
 fn tick_active_creep_motion(
     room: &mut RoomState,
     exec: &mut RoomExecCtx,
-    outbox: &mut Outbox,
     time: u32,
     idx: usize,
 ) -> bool {
     execute_creep_move(room, &mut exec.id_gen, &exec.planner, &mut exec.fatigue, time, idx);
 
     let creep_id = room.creeps[idx].id;
+    let mut exit = None;
     if let Some((dest_room, dest_pos)) = edge_exit_target(room.name, &room.creeps[idx]) {
         room.events.push(RoomEvent {
             object_id: creep_id,
             kind: EventKind::Exit { room: dest_room, pos: dest_pos },
         });
-        let creep = room.creeps.remove(idx);
-        outbox.exits.push(CreepExit { creep, dest_room, dest_pos });
-        return false;
+        exit = Some((dest_room, dest_pos));
     }
-
     if room.creeps[idx].age_time.is_some()
         && let Some((dest_room, dest_pos)) = portal_exit_target(room, room.creeps[idx].pos)
     {
-        let creep = room.creeps.remove(idx);
-        outbox.exits.push(CreepExit { creep, dest_room, dest_pos });
-        return false;
+        exit = Some((dest_room, dest_pos));
     }
 
     if room.creeps[idx].age_time.is_none() {
@@ -1139,7 +1183,23 @@ fn tick_active_creep_motion(
         kill_creep(room, &mut exec.id_gen, creep, ttl, time);
         return false;
     }
+    if let Some((dest_room, dest_pos)) = exit {
+        exec.pending_exits.push((creep_id, dest_room, dest_pos));
+    }
     true
+}
+
+fn flush_creep_exits(
+    room: &mut RoomState,
+    pending_exits: Vec<(ObjId, RoomName, Pos)>,
+    outbox: &mut Outbox,
+) {
+    for (creep_id, dest_room, dest_pos) in pending_exits {
+        if let Some(idx) = room.creeps.iter().position(|c| c.id == creep_id) {
+            let creep = room.creeps.remove(idx);
+            outbox.exits.push(CreepExit { creep, dest_room, dest_pos });
+        }
+    }
 }
 
 fn portal_exit_target(room: &RoomState, pos: Pos) -> Option<(RoomName, Pos)> {

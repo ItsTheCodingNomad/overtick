@@ -386,10 +386,9 @@ pub(crate) fn tick_power_creeps(
     planner: &MovementPlanner,
     ledger: &CombatLedger,
     time: u32,
-    outbox: &mut Outbox,
+    pending_pc_exits: &mut Vec<(ObjId, RoomName, Pos)>,
 ) {
-    let mut i = 0;
-    while i < room.power_creeps.len() {
+    for i in 0..room.power_creeps.len() {
         execute_power_creep_move(room, id_gen, planner, time, i);
 
         let pc_id = room.power_creeps[i].id;
@@ -401,7 +400,6 @@ pub(crate) fn tick_power_creeps(
 
         // Dead or expiring PowerCreeps stay in this room so `sweep_dying_power_creeps` kills them here.
         if hits == 0 || time >= room.power_creeps[i].age_time.saturating_sub(1) {
-            i += 1;
             continue;
         }
         if let Some((dest_room, dest_pos)) = room.name.exit_transition(room.power_creeps[i].pos) {
@@ -409,16 +407,23 @@ pub(crate) fn tick_power_creeps(
                 object_id: pc_id,
                 kind: EventKind::Exit { room: dest_room, pos: dest_pos },
             });
-            let pc = room.power_creeps.remove(i);
-            outbox.power_creep_exits.push(PowerCreepExit { power_creep: pc, dest_room, dest_pos });
-            continue;
+            pending_pc_exits.push((pc_id, dest_room, dest_pos));
+        } else if let Some((dest_room, dest_pos)) = pc_portal_exit(room, room.power_creeps[i].pos) {
+            pending_pc_exits.push((pc_id, dest_room, dest_pos));
         }
-        if let Some((dest_room, dest_pos)) = pc_portal_exit(room, room.power_creeps[i].pos) {
-            let pc = room.power_creeps.remove(i);
+    }
+}
+
+pub(crate) fn flush_power_creep_exits(
+    room: &mut RoomState,
+    pending_pc_exits: Vec<(ObjId, RoomName, Pos)>,
+    outbox: &mut Outbox,
+) {
+    for (pc_id, dest_room, dest_pos) in pending_pc_exits {
+        if let Some(idx) = room.power_creeps.iter().position(|p| p.id == pc_id && p.hits > 0) {
+            let pc = room.power_creeps.remove(idx);
             outbox.power_creep_exits.push(PowerCreepExit { power_creep: pc, dest_room, dest_pos });
-            continue;
         }
-        i += 1;
     }
 }
 

@@ -84,6 +84,7 @@ pub(crate) fn destroy_structure(
 pub(crate) fn tick_structures_decay(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
     tick_roads(room, time);
     tick_ramparts(room, time);
+    tick_extensions_terminals_factories_walls(room);
     tick_storages(room, time);
     tick_containers(room, id_gen, time);
     tick_portals(room, time);
@@ -332,6 +333,47 @@ fn tick_ramparts(room: &mut RoomState, time: u32) {
             room.structures.remove(i);
         } else {
             i += 1;
+        }
+    }
+}
+
+fn tick_extensions_terminals_factories_walls(room: &mut RoomState) {
+    let Some((ctrl_owner, level)) = room.controller().map(|c| match c.data {
+        StructureData::Controller { level, .. } => (c.owner, level),
+        _ => (c.owner, 0),
+    }) else {
+        return;
+    };
+    let lvl = usize::from(level.min(8));
+    let ext_cap = overtick_types::constants::EXTENSION_ENERGY_CAPACITY[lvl];
+    let wall_max = if controller_structures(StructureType::ConstructedWall, level) > 0 {
+        overtick_types::constants::WALL_HITS_MAX
+    } else {
+        0
+    };
+    for s in &mut room.structures {
+        match s.structure_type() {
+            StructureType::Extension => {
+                s.store.set_resource_capacity(overtick_types::ResourceType::Energy, ext_cap);
+            }
+            StructureType::Terminal => {
+                let active = level > 0
+                    && ctrl_owner == s.owner
+                    && controller_structures(StructureType::Terminal, level) > 0;
+                let cap = if active { overtick_types::constants::TERMINAL_CAPACITY } else { 0 };
+                s.store.set_general_capacity(cap);
+            }
+            StructureType::Factory => {
+                let active = level > 0
+                    && ctrl_owner == s.owner
+                    && controller_structures(StructureType::Factory, level) > 0;
+                let cap = if active { overtick_types::constants::FACTORY_CAPACITY } else { 0 };
+                s.store.set_general_capacity(cap);
+            }
+            StructureType::ConstructedWall => {
+                s.hits_max = wall_max;
+            }
+            _ => {}
         }
     }
 }

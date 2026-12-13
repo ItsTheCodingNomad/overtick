@@ -19,42 +19,54 @@ use crate::{
 /// Official `_calc_spawns.js`: updates `off` on spawns and extensions by RCL cap
 /// and distance to room controller.
 pub(crate) fn sync_spawn_and_extension_active(room: &mut RoomState) {
-    let Some((ctrl_pos, rcl)) = room.controller().map(|c| match c.data {
-        StructureData::Controller { level, .. } => (c.pos, level),
-        _ => (c.pos, 0),
+    let Some((ctrl_owner, ctrl_pos, rcl)) = room.controller().map(|c| match c.data {
+        StructureData::Controller { level, .. } => (c.owner, c.pos, level),
+        _ => (c.owner, c.pos, 0),
     }) else {
         return;
     };
     sync_structure_kind_off(
         room,
+        ctrl_owner,
         ctrl_pos,
         StructureType::Spawn,
         controller_structures(StructureType::Spawn, rcl),
     );
     sync_structure_kind_off(
         room,
+        ctrl_owner,
         ctrl_pos,
         StructureType::Extension,
         controller_structures(StructureType::Extension, rcl),
     );
 }
 
-fn sync_structure_kind_off(room: &mut RoomState, ctrl_pos: Pos, stype: StructureType, cap: u16) {
-    let mut indices: Vec<usize> = room
-        .structures
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.structure_type() == stype)
-        .map(|(i, _)| i)
-        .collect();
-    if indices.len() <= usize::from(cap) {
-        for i in indices {
+fn sync_structure_kind_off(
+    room: &mut RoomState,
+    ctrl_owner: Option<UserId>,
+    ctrl_pos: Pos,
+    stype: StructureType,
+    cap: u16,
+) {
+    let mut owned_indices = Vec::new();
+    for (i, s) in room.structures.iter_mut().enumerate() {
+        if s.structure_type() != stype {
+            continue;
+        }
+        if ctrl_owner.is_none() || s.owner != ctrl_owner {
+            s.off = true;
+        } else {
+            owned_indices.push(i);
+        }
+    }
+    if owned_indices.len() <= usize::from(cap) {
+        for i in owned_indices {
             room.structures[i].off = false;
         }
         return;
     }
-    indices.sort_by_key(|&i| ctrl_pos.range_to(room.structures[i].pos));
-    for (rank, i) in indices.into_iter().enumerate() {
+    owned_indices.sort_by_key(|&i| ctrl_pos.range_to(room.structures[i].pos));
+    for (rank, i) in owned_indices.into_iter().enumerate() {
         room.structures[i].off = rank >= usize::from(cap);
     }
 }
@@ -157,7 +169,13 @@ pub(crate) fn exec_spawn_set_directions(
     }
 }
 
-pub(crate) fn exec_spawn_renew(room: &mut RoomState, time: u32, spawn_id: ObjId, target_id: ObjId) {
+pub(crate) fn exec_spawn_renew(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    time: u32,
+    spawn_id: ObjId,
+    target_id: ObjId,
+) {
     let Some(s_idx) = room.structures.iter().position(|s| s.id == spawn_id) else {
         return;
     };
@@ -194,12 +212,52 @@ pub(crate) fn exec_spawn_renew(room: &mut RoomState, time: u32, spawn_id: ObjId,
     if !charge_energy(room, owner, spawn_pos, cost, &[]) {
         return;
     }
-    if let Some(creep) = room.creep_mut(target_id) {
-        creep.age_time = Some(age + effect);
-        for part in &mut creep.body {
-            part.boost = None;
-        }
+    let (creep_pos, overflow) = strip_boosts_and_renew(room, target_id, age + effect, spawn_pos);
+    for (res, amt) in overflow {
+        crate::processor::harvest::create_dropped_resource(room, id_gen, creep_pos, res, amt);
     }
+}
+
+fn strip_boosts_and_renew(
+    room: &mut RoomState,
+    target_id: ObjId,
+    new_age: u32,
+    fallback_pos: Pos,
+) -> (Pos, Vec<(ResourceType, u32)>) {
+    let Some(creep) = room.creep_mut(target_id) else {
+        return (fallback_pos, Vec::new());
+    };
+    creep.age_time = Some(new_age);
+    for part in &mut creep.body {
+        part.boost = None;
+    }
+    let new_cap = creep.carry_capacity();
+    creep.store.set_general_capacity(new_cap);
+    let overflow = if creep.store.used() > new_cap {
+        drain_creep_overflow(&mut creep.store, new_cap)
+    } else {
+        Vec::new()
+    };
+    (creep.pos, overflow)
+}
+
+fn drain_creep_overflow(
+    store: &mut overtick_types::Store,
+    new_cap: u32,
+) -> Vec<(ResourceType, u32)> {
+    let mut excess = store.used().saturating_sub(new_cap);
+    let mut dropped = Vec::new();
+    let held: Vec<(ResourceType, u32)> = store.iter().collect();
+    for (res, amt) in held {
+        if excess == 0 {
+            break;
+        }
+        let drop = amt.min(excess);
+        store.remove(res, drop);
+        dropped.push((res, drop));
+        excess -= drop;
+    }
+    dropped
 }
 
 pub(crate) fn exec_spawn_recycle(

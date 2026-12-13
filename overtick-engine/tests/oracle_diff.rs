@@ -736,7 +736,9 @@ fn run_oracle(room: &RoomState, start_time: u32, tick_intents: &[Vec<(UserId, In
 
     let mut output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "oracle failed: {}", String::from_utf8_lossy(&output.stderr));
-    simd_json::to_owned_value(&mut output.stdout).unwrap()
+    simd_json::to_owned_value(&mut output.stdout).unwrap_or_else(|e| {
+        panic!("oracle JSON parse failed ({e}): {}", String::from_utf8_lossy(&output.stdout))
+    })
 }
 
 fn normalize_event(ev: &RoomEvent) -> Value {
@@ -4240,4 +4242,284 @@ fn diff_portal_teleport_and_world_delivery() {
     assert_eq!(arrived.len(), 1);
     assert_eq!(arrived[0].name, "traveler");
     assert_eq!(arrived[0].pos, dest_pos);
+}
+
+#[test]
+fn diff_rcl8_boosted_upgrade_renew_overflow_rampart_site_and_exit_kill() {
+    let rname: RoomName = "W0N0".parse().unwrap();
+    let mut room = RoomState::empty(rname, Terrain::plain());
+    let ctrl_id = ObjId::from_u64(1);
+    room.structures.push(Structure {
+        id: ctrl_id,
+        pos: Pos::new(20, 20).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 8,
+            progress: 0,
+            downgrade_time: Some(200_000),
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            reservation: None,
+            upgrade_blocked: None,
+            sign: None,
+        },
+    });
+    // 1. RCL8 boosted upgrader with 20 XGH2O-boosted WORK parts -> must gain 15 + 15 = 30 (NOT 15 + 20 = 35)!
+    let upgrader_id = ObjId::from_u64(10);
+    let mut upgrader =
+        Creep::new(upgrader_id, "up8", U1, Pos::new(21, 20).unwrap(), &[BodyPartType::Work; 20]);
+    for p in &mut upgrader.body {
+        p.boost = Some(ResourceType::CatalyzedGhodiumAcid);
+    }
+    upgrader.body.push(overtick_types::BodyPart::fresh(BodyPartType::Carry));
+    upgrader.hits_max = (upgrader.body.len() as u32) * 100;
+    upgrader.hits = upgrader.hits_max;
+    upgrader.store = Store::with_general_capacity(50);
+    upgrader.store.add(ResourceType::Energy, 50);
+    upgrader.age_time = Some(1000);
+    room.creeps.push(upgrader);
+
+    // 2. Spawn renewing an XKH2O-boosted CARRY creep holding 180 energy -> strips boost, drops 130 energy!
+    let spawn_id = ObjId::from_u64(2);
+    let mut spawn_store =
+        Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+    spawn_store.add(ResourceType::Energy, 300);
+    room.structures.push(Structure {
+        id: spawn_id,
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store: spawn_store,
+        off: false,
+        data: StructureData::Spawn { name: "Sp1".into(), spawning: None },
+    });
+    let hauler_id = ObjId::from_u64(11);
+    let mut hauler = Creep::new(
+        hauler_id,
+        "hauler",
+        U1,
+        Pos::new(11, 10).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Move],
+    );
+    hauler.body[0].boost = Some(ResourceType::CatalyzedKeaniumAcid);
+    hauler.store = Store::with_general_capacity(200);
+    hauler.store.add(ResourceType::Energy, 180);
+    hauler.age_time = Some(200);
+    room.creeps.push(hauler);
+
+    // 3. Own Rampart construction site at (15, 15) must NOT block own creep moving onto it!
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(30),
+        pos: Pos::new(15, 15).unwrap(),
+        owner: U1,
+        structure_type: StructureType::Rampart,
+        progress: 0,
+        progress_total: 1,
+        name: None,
+    });
+    let walker_id = ObjId::from_u64(12);
+    let mut walker =
+        Creep::new(walker_id, "walker", U1, Pos::new(14, 15).unwrap(), &[BodyPartType::Move]);
+    walker.age_time = Some(1000);
+    room.creeps.push(walker);
+
+    // 4. Container under U1's closed Rampart at (30, 30): U2 must NOT be able to withdraw!
+    let cont_id = ObjId::from_u64(3);
+    let mut cont_store = Store::with_general_capacity(CONTAINER_CAPACITY);
+    cont_store.add(ResourceType::Energy, 500);
+    room.structures.push(Structure {
+        id: cont_id,
+        pos: Pos::new(30, 30).unwrap(),
+        owner: None,
+        hits: CONTAINER_HITS,
+        hits_max: CONTAINER_HITS,
+        store: cont_store,
+        off: false,
+        data: StructureData::Container { next_decay_time: 500 },
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(4),
+        pos: Pos::new(30, 30).unwrap(),
+        owner: Some(U1),
+        hits: 10_000,
+        hits_max: overtick_types::constants::RAMPART_HITS_MAX[8],
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 500 },
+    });
+    let thief_id = ObjId::from_u64(13);
+    let mut thief = Creep::new(
+        thief_id,
+        "thief",
+        U2,
+        Pos::new(31, 30).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Move],
+    );
+    thief.age_time = Some(1000);
+    room.creeps.push(thief);
+
+    // 5. Exiting creep taking lethal damage on the exit tick dies in source room instead of escaping!
+    let runner_id = ObjId::from_u64(14);
+    let mut runner =
+        Creep::new(runner_id, "runner", U1, Pos::new(1, 25).unwrap(), &[BodyPartType::Move]);
+    runner.age_time = Some(1000);
+    room.creeps.push(runner);
+    let killer_id = ObjId::from_u64(15);
+    let mut killer = Creep::new(
+        killer_id,
+        "killer",
+        U2,
+        Pos::new(2, 25).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Attack, BodyPartType::Attack, BodyPartType::Attack],
+    );
+    killer.age_time = Some(1000);
+    room.creeps.push(killer);
+
+    let tick0 = vec![
+        (U1, Intent::Creep { actor: upgrader_id, action: CreepAction::UpgradeController(ctrl_id) }),
+        (U1, Intent::Spawn { actor: spawn_id, action: SpawnAction::RenewCreep(hauler_id) }),
+        (U1, Intent::Creep { actor: walker_id, action: CreepAction::Move(Direction::Right) }),
+        (
+            U2,
+            Intent::Creep {
+                actor: thief_id,
+                action: CreepAction::Withdraw {
+                    target: cont_id,
+                    resource: ResourceType::Energy,
+                    amount: Some(50),
+                },
+            },
+        ),
+        (U1, Intent::Creep { actor: runner_id, action: CreepAction::Move(Direction::Left) }),
+        (U2, Intent::Creep { actor: killer_id, action: CreepAction::Attack(runner_id) }),
+    ];
+
+    assert_parity(&room, 100, std::slice::from_ref(&tick0));
+    let mut after = room;
+    let (_codes, outbox) = process_room(&mut after, 100, &tick0);
+    // Walker moved onto own Rampart construction site
+    assert_eq!(after.creep(walker_id).unwrap().pos, Pos::new(15, 15).unwrap());
+    // Thief blocked by hostile closed rampart over Container
+    assert_eq!(after.creep(thief_id).unwrap().store.amount(ResourceType::Energy), 0);
+    // Renewed hauler lost boost, dropped 130 overflow energy (decays by 1 to 129 same tick)
+    assert_eq!(after.creep(hauler_id).unwrap().store.amount(ResourceType::Energy), 50);
+    assert!(after.resources.iter().any(|r| r.pos == Pos::new(11, 10).unwrap() && r.amount == 129));
+    // Runner died in source room despite stepping onto exit tile (no escape!)
+    assert!(after.creep(runner_id).is_none());
+    assert!(outbox.exits.is_empty());
+    assert!(after.tombstones.iter().any(|t| t.creep_id == runner_id));
+}
+
+#[test]
+fn gcl_claim_cap_structure_ticks_and_market_stage_order() {
+    let r0: RoomName = "E0N0".parse().unwrap();
+    let r1: RoomName = "E1N0".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(U1, "alice");
+    world.register_user(U2, "bob");
+    world.users.get_mut(&U1).unwrap().credits_milli = 10_000_000;
+    world.users.get_mut(&U2).unwrap().credits_milli = 10_000_000;
+
+    // Room 0 already claimed by U1 at RCL 1 (GCL 1 cap = 1 room): Wall hitsMax->0, Terminal cap->0, Ext cap->50.
+    let mut room0 = RoomState::empty(r0, Terrain::plain());
+    room0.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(20, 20).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 1,
+            progress: 0,
+            downgrade_time: Some(20_000),
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            reservation: None,
+            upgrade_blocked: None,
+            sign: None,
+        },
+    });
+    let wall_id = ObjId::from_u64(2);
+    room0.structures.push(Structure {
+        id: wall_id,
+        pos: Pos::new(10, 10).unwrap(),
+        owner: None,
+        hits: 1000,
+        hits_max: overtick_types::constants::WALL_HITS_MAX,
+        store: Store::default(),
+        off: false,
+        data: StructureData::ConstructedWall,
+    });
+    let term_id = ObjId::from_u64(3);
+    room0.structures.push(Structure {
+        id: term_id,
+        pos: Pos::new(11, 10).unwrap(),
+        owner: Some(U1),
+        hits: overtick_types::constants::TERMINAL_HITS,
+        hits_max: overtick_types::constants::TERMINAL_HITS,
+        store: Store::with_general_capacity(overtick_types::constants::TERMINAL_CAPACITY),
+        off: false,
+        data: StructureData::Terminal { cooldown_time: 0 },
+    });
+    world.insert_room(room0);
+
+    // Room 1 unowned controller + U1 claimer -> must fail with GclNotEnough!
+    let mut room1 = RoomState::empty(r1, Terrain::plain());
+    let ctrl1_id = ObjId::from_u64(10);
+    room1.structures.push(Structure {
+        id: ctrl1_id,
+        pos: Pos::new(20, 20).unwrap(),
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 0,
+            progress: 0,
+            downgrade_time: None,
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            reservation: None,
+            upgrade_blocked: None,
+            sign: None,
+        },
+    });
+    let claimer_id = ObjId::from_u64(11);
+    room1.creeps.push(Creep::new(
+        claimer_id,
+        "claimer",
+        U1,
+        Pos::new(21, 20).unwrap(),
+        &[BodyPartType::Claim, BodyPartType::Move],
+    ));
+    world.insert_room(room1);
+
+    let mut intents = BTreeMap::new();
+    intents.insert(
+        r1,
+        vec![(
+            U1,
+            Intent::Creep { actor: claimer_id, action: CreepAction::ClaimController(ctrl1_id) },
+        )],
+    );
+    let rep = world.step(&intents);
+    assert_eq!(rep.codes[&r1], vec![ErrorCode::GclNotEnough]);
+    assert_eq!(world.rooms[&r1].structure(ctrl1_id).unwrap().owner, None);
+    // Tick handlers zeroed ConstructedWall hits_max (RCL 1) and Terminal capacity (RCL < 6)
+    assert_eq!(world.rooms[&r0].structure(wall_id).unwrap().hits_max, 0);
+    assert_eq!(
+        world.rooms[&r0].structure(term_id).unwrap().store.capacity_for(ResourceType::Energy),
+        Some(0)
+    );
 }

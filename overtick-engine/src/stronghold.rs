@@ -569,9 +569,11 @@ fn deploy_stronghold_structures(
         Effect { id: EffectId::COLLAPSE_TIMER, level: tpl.reward_level, end_time: decay_time };
     room.effects.insert(core_id, SmallVec::from_slice(&[collapse]));
 
-    // Official deployStronghold removes existing ramparts and clears objects on template tiles
-    // before placing the new stronghold structures.
-    room.structures.retain(|s| s.structure_type() != StructureType::Rampart);
+    // Official deployStronghold removes Invader's own ramparts and clears objects on template tiles
+    // without touching player ramparts elsewhere in the room.
+    room.structures.retain(|s| {
+        !(s.structure_type() == StructureType::Rampart && s.owner == Some(UserId::INVADER))
+    });
     for tile in tpl.structures {
         if let Some(pos) = offset_pos(center, tile.dx, tile.dy) {
             clear_tile_for_stronghold(room, id_gen, pos, time);
@@ -601,8 +603,38 @@ fn deploy_stronghold_structures(
 }
 
 fn clear_tile_for_stronghold(room: &mut RoomState, id_gen: &mut RoomIdGen, pos: Pos, time: u32) {
-    room.creeps.retain(|c| c.pos != pos || c.stronghold_id.is_some());
-    room.sites.retain(|s| s.pos != pos);
+    let mut i = 0;
+    while i < room.creeps.len() {
+        if room.creeps[i].pos == pos && room.creeps[i].stronghold_id.is_none() {
+            let creep = room.creeps.remove(i);
+            let ttl = creep.age_time.map_or(0, |a| a.saturating_sub(time));
+            crate::processor::combat::kill_creep(room, id_gen, creep, ttl, time);
+        } else {
+            i += 1;
+        }
+    }
+    for pc in &mut room.power_creeps {
+        if pc.pos == pos {
+            pc.hits = 0;
+        }
+    }
+    let mut s_idx = 0;
+    while s_idx < room.sites.len() {
+        if room.sites[s_idx].pos == pos {
+            let site = room.sites.remove(s_idx);
+            if site.progress > 1 {
+                crate::processor::harvest::create_dropped_resource(
+                    room,
+                    id_gen,
+                    pos,
+                    ResourceType::Energy,
+                    site.progress / 2,
+                );
+            }
+        } else {
+            s_idx += 1;
+        }
+    }
     let to_destroy: Vec<ObjId> = room
         .structures
         .iter()
@@ -772,6 +804,8 @@ fn population_for_level(level: u8) -> &'static [DefenderKind] {
             DefenderKind::FullBoostedMelee,
             DefenderKind::FullBoostedMelee,
             DefenderKind::FullBoostedMelee,
+            DefenderKind::FullBoostedMelee,
+            DefenderKind::FullBoostedRanger,
             DefenderKind::FullBoostedRanger,
             DefenderKind::FullBoostedRanger,
             DefenderKind::FullBoostedRanger,
@@ -1254,6 +1288,9 @@ pub fn expand_strongholds(world: &mut World, seed: u64) -> Vec<(RoomName, ObjId)
             .filter(|(rname, room)| {
                 sector_key(**rname) == sector
                     && classify_room(**rname) == RoomKind::Normal
+                    && world.room_status_of(**rname).status
+                        == overtick_types::RoomStatusKind::Normal
+                    && room.controller().is_none_or(|c| c.owner.is_none())
                     && room.safe_mode_owner(time).is_none()
                     && !room
                         .structures

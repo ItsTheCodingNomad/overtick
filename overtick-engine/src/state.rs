@@ -174,6 +174,24 @@ impl World {
         self.rooms.values().filter_map(|r| r.safe_mode_owner(self.time)).collect()
     }
 
+    #[must_use]
+    pub fn users_at_gcl_cap(&self) -> BTreeSet<UserId> {
+        let mut counts: BTreeMap<UserId, u32> = BTreeMap::new();
+        for room in self.rooms.values() {
+            if let Some(owner) = room.controller().and_then(|c| c.owner) {
+                *counts.entry(owner).or_default() += 1;
+            }
+        }
+        let mut capped = BTreeSet::new();
+        for (&uid, &claimed) in &counts {
+            let gcl = self.users.get(&uid).map_or(0, |u| u.gcl);
+            if gcl < overtick_types::constants::needed_gcl(claimed + 1) {
+                capped.insert(uid);
+            }
+        }
+        capped
+    }
+
     pub fn alloc_global_id(&mut self, time: u32) -> ObjId {
         let seq = self.next_global_seq.max(1);
         self.next_global_seq = seq.wrapping_add(1);

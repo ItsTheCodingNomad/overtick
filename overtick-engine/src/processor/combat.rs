@@ -553,9 +553,13 @@ pub(crate) fn kill_creep_with_rate(
     drop_rate: f64,
 ) {
     let body_types: Vec<BodyPartType> = creep.body.iter().map(|p| p.kind).collect();
-    let life_rate = drop_rate * f64::from(start_ttl) / f64::from(creep_life_time(&body_types));
-    let to_store = collect_corpse_resources(&creep, life_rate);
-    let tomb_store = distribute_corpse_store(room, creep.pos, to_store);
+    let tomb_store = if drop_rate > 0.0 && creep.stronghold_id.is_none() {
+        let life_rate = drop_rate * f64::from(start_ttl) / f64::from(creep_life_time(&body_types));
+        let to_store = collect_corpse_resources(&creep, life_rate);
+        distribute_corpse_store(room, creep.pos, to_store)
+    } else {
+        Store::default()
+    };
 
     let decay = tombstone_decay_time(creep.body.len());
     let ttl_now = creep.age_time.map_or(0, |a| a.saturating_sub(time));
