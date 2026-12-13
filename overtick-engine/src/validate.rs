@@ -1225,14 +1225,25 @@ fn validate_transfer(
     {
         return validate_upgrade(room, time, user, creep, target_id);
     }
-    let (target_pos, target_store) = transfer_target_store(room, target_id)?;
-    if target_store.capacity_for(resource).unwrap_or(0) == 0 {
+    let (target_pos, target_store, is_lab) = transfer_target_store(room, target_id)?;
+    let (cap, free) = if is_lab && resource != ResourceType::Energy {
+        match lab_mineral(target_store) {
+            Some((cur, _)) if cur != resource => (0, 0),
+            _ => {
+                let cap = LAB_MINERAL_CAPACITY;
+                (cap, cap.saturating_sub(target_store.amount(resource)))
+            }
+        }
+    } else {
+        (target_store.capacity_for(resource).unwrap_or(0), target_store.free_for(resource))
+    };
+    if cap == 0 {
         return Err(ErrorCode::InvalidTarget);
     }
     if !creep.pos.is_near_to(target_pos) {
         return Err(ErrorCode::NotInRange);
     }
-    check_transfer_quantities(creep.store.amount(resource), target_store.free_for(resource), amount)
+    check_transfer_quantities(creep.store.amount(resource), free, amount)
 }
 
 fn check_transfer_quantities(held: u32, free: u32, amount: Option<u32>) -> Result<(), ErrorCode> {
@@ -1252,15 +1263,18 @@ fn check_transfer_quantities(held: u32, free: u32, amount: Option<u32>) -> Resul
     Ok(())
 }
 
-fn transfer_target_store(room: &RoomState, target_id: ObjId) -> Result<(Pos, &Store), ErrorCode> {
+fn transfer_target_store(
+    room: &RoomState,
+    target_id: ObjId,
+) -> Result<(Pos, &Store, bool), ErrorCode> {
     if let Some(c) = room.creep(target_id) {
         if c.spawning {
             return Err(ErrorCode::InvalidTarget);
         }
-        return Ok((c.pos, &c.store));
+        return Ok((c.pos, &c.store, false));
     }
     if let Some(s) = room.structure(target_id) {
-        return Ok((s.pos, &s.store));
+        return Ok((s.pos, &s.store, s.structure_type() == StructureType::Lab));
     }
     Err(ErrorCode::InvalidTarget)
 }

@@ -237,29 +237,33 @@ fn exec_deal(world: &mut World, time: u32, deal: &PendingDeal) {
 fn plan_deal(world: &World, time: u32, deal: &PendingDeal) -> Option<DealPlan> {
     let order = world.orders.get(&deal.order_id)?;
     let target_term = find_room_terminal(world, deal.target_room)?;
-    let order_term = find_room_terminal(world, order.room_name)?;
+    let order_term = find_room_terminal(world, order.room_name);
+    // Player orders require a terminal in the order room; NPC orders (user == None) do not.
+    if order.user.is_some() && order_term.is_none() {
+        return None;
+    }
     if terminal_cooldown_time(target_term) > time {
         return None;
     }
     let (seller_room, buyer_room, seller_term, buyer_term) = match order.order_type {
-        OrderType::Sell => (order.room_name, deal.target_room, order_term, target_term),
-        OrderType::Buy => (deal.target_room, order.room_name, target_term, order_term),
+        OrderType::Sell => (order.room_name, deal.target_room, order_term, Some(target_term)),
+        OrderType::Buy => (deal.target_room, order.room_name, Some(target_term), order_term),
     };
     if !world.has_terminal_connection(seller_room, buyer_room) {
         return None;
     }
-    let mut amount = deal.amount.min(order.remaining_amount);
-    if seller_term.owner.is_some() {
-        amount = amount.min(seller_term.store.amount(order.resource_type));
-    }
-    if buyer_term.owner.is_some() {
-        amount = amount.min(buyer_term.store.free_for(order.resource_type));
-    }
+    let seller_user = seller_term.and_then(|t| t.owner);
+    let buyer_user = buyer_term.and_then(|t| t.owner);
+    let amount = clamp_terminal_capacity(
+        seller_term,
+        buyer_term,
+        order.resource_type,
+        deal.amount.min(order.remaining_amount),
+    );
     if amount == 0 {
         return None;
     }
-    let (amount, deal_cost) =
-        clamp_by_buyer_credits(world, buyer_term.owner, amount, order.price_milli)?;
+    let (amount, deal_cost) = clamp_by_buyer_credits(world, buyer_user, amount, order.price_milli)?;
     let mult = operate_terminal_multiplier(world, deal.target_room, target_term.id, time);
     let dist = seller_room.distance_to(buyer_room);
     let base_cost = terminal_energy_cost(amount, dist);
@@ -281,14 +285,33 @@ fn plan_deal(world: &World, time: u32, deal: &PendingDeal) -> Option<DealPlan> {
         seller_room,
         buyer_room,
         fee_room: deal.target_room,
-        seller_user: seller_term.owner,
-        buyer_user: buyer_term.owner,
+        seller_user,
+        buyer_user,
         resource: order.resource_type,
         amount,
         deal_cost,
         transfer_cost,
         cooldown,
     })
+}
+
+fn clamp_terminal_capacity(
+    seller: Option<&overtick_types::Structure>,
+    buyer: Option<&overtick_types::Structure>,
+    resource: ResourceType,
+    mut amount: u32,
+) -> u32 {
+    if let Some(st) = seller
+        && st.owner.is_some()
+    {
+        amount = amount.min(st.store.amount(resource));
+    }
+    if let Some(bt) = buyer
+        && bt.owner.is_some()
+    {
+        amount = amount.min(bt.store.free_for(resource));
+    }
+    amount
 }
 
 fn clamp_by_buyer_credits(
@@ -312,7 +335,9 @@ fn clamp_by_buyer_credits(
 }
 
 fn commit_deal(world: &mut World, time: u32, plan: &DealPlan) {
-    if let Some(seller) = find_room_terminal_mut(world, plan.seller_room) {
+    if plan.seller_user.is_some()
+        && let Some(seller) = find_room_terminal_mut(world, plan.seller_room)
+    {
         seller.store.remove(plan.resource, plan.amount);
     }
     if plan.buyer_user.is_some()

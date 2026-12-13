@@ -1,8 +1,9 @@
 use overtick_types::{
     EventKind, ObjId, Pos, PowerId, ResourceType, RoomEvent, StructureType, UserId,
+    constants::LAB_MINERAL_CAPACITY,
 };
 
-use crate::state::RoomState;
+use crate::{processor::labs::lab_mineral, state::RoomState};
 
 pub(crate) fn exec_transfer(
     room: &mut RoomState,
@@ -66,6 +67,14 @@ fn transfer_into_target(
         let target = &mut room.structures[s_idx];
         if !creep_pos.is_near_to(target.pos) {
             return 0;
+        }
+        if target.structure_type() == StructureType::Lab && resource != ResourceType::Energy {
+            if let Some((cur, _)) = lab_mineral(&target.store)
+                && cur != resource
+            {
+                return 0;
+            }
+            target.store.set_resource_capacity(resource, LAB_MINERAL_CAPACITY);
         }
         let qty = requested.unwrap_or(held).min(held).min(target.store.free_for(resource));
         return target.store.add(resource, qty);
@@ -160,7 +169,17 @@ fn take_from_structure(
         || disrupted
         || (s_owner.is_some_and(|o| o != creep_owner)
             && room.has_hostile_closed_rampart(s_pos, creep_owner));
-    if blocked { 0 } else { room.structures[s_idx].store.remove(resource, max_take) }
+    if blocked {
+        return 0;
+    }
+    let taken = room.structures[s_idx].store.remove(resource, max_take);
+    if s_type == StructureType::Lab
+        && resource != ResourceType::Energy
+        && room.structures[s_idx].store.amount(resource) == 0
+    {
+        room.structures[s_idx].store.remove_resource_capacity(resource);
+    }
+    taken
 }
 
 pub(crate) fn exec_pickup(room: &mut RoomState, creep_id: ObjId, target_id: ObjId) {

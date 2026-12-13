@@ -37,8 +37,8 @@ impl Default for DirectorConfig {
             seed: 0x00D1_EC70_0000_0001,
             power_bank_interval: 500,
             deposit_interval: 1000,
-            stronghold_interval: 5000,
-            invader_interval: 2000,
+            stronghold_interval: 50_000,
+            invader_interval: 0,
             invader_harvest_threshold: 100_000,
             expand_strongholds: true,
             npc_market_interval: 500,
@@ -499,7 +499,8 @@ fn spawn_sk_stronghold(world: &mut World, seed: u64, time: u32) {
         return;
     };
     let level = 1 + (mix64(seed ^ u64::from(time)) % 3) as u8;
-    let _ = spawn_stronghold(world, rname, level, None, seed ^ 0x3334);
+    // Official `genStrongholds` spawns strongholds with a 5000-tick deploy countdown.
+    let _ = spawn_stronghold(world, rname, level, Some(5_000), seed ^ 0x3334);
 }
 
 fn spawn_normal_invader_raid(world: &mut World, seed: u64, time: u32) {

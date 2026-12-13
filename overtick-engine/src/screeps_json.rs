@@ -31,6 +31,9 @@ pub struct LoadedScreepsWorld {
     /// Deterministic mapping from raw Screeps JSON user IDs (e.g. `"2"`, `"3"`, `"6253e4..."`)
     /// to typed `UserId` values.
     pub user_ids: BTreeMap<String, UserId>,
+    /// Deterministic, collision-free mapping from raw Screeps JSON object/order `_id` strings
+    /// to typed `ObjId` values.
+    pub object_ids: BTreeMap<String, ObjId>,
     /// Rooms marked closed in JSON or consisting entirely of solid wall tiles.
     pub closed_rooms: BTreeSet<RoomName>,
     pub raw_memory: Option<String>,
@@ -82,12 +85,21 @@ pub fn load_screeps_world_json(root: &Value) -> Result<LoadedScreepsWorld, Strin
     let raw_memory = extract_raw_memory(root);
     let segments = extract_segments(root);
 
-    Ok(LoadedScreepsWorld { world, user_ids: mapper.map, closed_rooms, raw_memory, segments })
+    Ok(LoadedScreepsWorld {
+        world,
+        user_ids: mapper.map,
+        object_ids: mapper.obj_ids,
+        closed_rooms,
+        raw_memory,
+        segments,
+    })
 }
 
 struct UserMapper {
     map: BTreeMap<String, UserId>,
     next_id: u64,
+    obj_ids: BTreeMap<String, ObjId>,
+    used_obj_ids: BTreeSet<ObjId>,
 }
 
 impl UserMapper {
@@ -95,7 +107,28 @@ impl UserMapper {
         let mut map = BTreeMap::new();
         map.insert("2".to_owned(), UserId::INVADER);
         map.insert("3".to_owned(), UserId::SOURCE_KEEPER);
-        Self { map, next_id: 10 }
+        Self { map, next_id: 10, obj_ids: BTreeMap::new(), used_obj_ids: BTreeSet::new() }
+    }
+
+    fn map_obj_id(&mut self, val: Option<&Value>, world: &mut World, time: u32) -> ObjId {
+        if let Some(raw) = val.and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(&id) = self.obj_ids.get(raw) {
+                return id;
+            }
+            let mut candidate = raw.parse::<ObjId>().unwrap_or_else(|_| hash_str_obj_id(raw));
+            let mut salt = 0u64;
+            while !self.used_obj_ids.insert(candidate) {
+                salt += 1;
+                candidate = hash_str_obj_id(&format!("{salt}:{}:{raw}", raw.len()));
+            }
+            self.obj_ids.insert(raw.to_owned(), candidate);
+            return candidate;
+        }
+        let mut id = world.alloc_global_id(time);
+        while !self.used_obj_ids.insert(id) {
+            id = world.alloc_global_id(time);
+        }
+        id
     }
 
     fn map_id(&mut self, raw: &str) -> UserId {
@@ -255,7 +288,7 @@ fn insert_room_object(
     let Some(pos) = parse_pos(obj) else {
         return false;
     };
-    let id = parse_obj_id(obj.get("_id"), world, time);
+    let id = mapper.map_obj_id(obj.get("_id"), world, time);
     if let Some(effects) = parse_effects(obj.get("effects")) {
         room.effects.insert(id, effects);
     }
@@ -317,16 +350,6 @@ fn parse_pos(obj: &Value) -> Option<Pos> {
     Pos::new(x, y)
 }
 
-fn parse_obj_id(val: Option<&Value>, world: &mut World, time: u32) -> ObjId {
-    if let Some(raw) = val.and_then(Value::as_str) {
-        if let Ok(id) = raw.parse::<ObjId>() {
-            return id;
-        }
-        return hash_str_obj_id(raw);
-    }
-    world.alloc_global_id(time)
-}
-
 fn hash_str_obj_id(raw: &str) -> ObjId {
     let mut h1 = 0x517C_C1B7_2722_0A95_u64;
     let mut h2 = 0x9E37_79B9_7F4A_7C15_u64;
@@ -379,7 +402,7 @@ fn parse_creep(
         .get("strongholdId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(|s| parse_obj_id(Some(&Value::String(s.to_owned())), world, time));
+        .map(|s| mapper.map_obj_id(Some(&Value::String(s.to_owned())), world, time));
 
     Some(Creep {
         id,
@@ -475,7 +498,7 @@ fn parse_tombstone(
     mapper: &mut UserMapper,
 ) -> Option<Tombstone> {
     let creep_owner = mapper.optional_id(obj, "user")?;
-    let creep_id = parse_obj_id(obj.get("creepId"), world, time);
+    let creep_id = mapper.map_obj_id(obj.get("creepId"), world, time);
     let creep_name = obj.get("creepName").and_then(Value::as_str).unwrap_or("creep");
     let creep_body = parse_body(obj.get("creepBody")).into_iter().map(|p| p.kind).collect();
     let creep_ticks_to_live =
@@ -509,7 +532,7 @@ fn parse_ruin(
     let sdoc = obj.get("structure");
     let stype_str = sdoc.and_then(|s| s.get("type")).and_then(Value::as_str).unwrap_or("container");
     let structure_type = parse_structure_type(stype_str)?;
-    let structure_id = parse_obj_id(sdoc.and_then(|s| s.get("id")), world, time);
+    let structure_id = mapper.map_obj_id(sdoc.and_then(|s| s.get("id")), world, time);
     let structure_owner = sdoc
         .and_then(|s| mapper.optional_id(s, "user"))
         .or_else(|| mapper.optional_id(obj, "user"));
@@ -601,9 +624,7 @@ fn default_structure_stats(stype: StructureType) -> (u32, u32, StoreCapacity) {
         StructureType::Container => {
             (CONTAINER_HITS, CONTAINER_HITS, StoreCapacity::General(CONTAINER_CAPACITY))
         }
-        StructureType::Lab => {
-            (LAB_HITS, LAB_HITS, StoreCapacity::General(LAB_ENERGY_CAPACITY + LAB_MINERAL_CAPACITY))
-        }
+        StructureType::Lab => (LAB_HITS, LAB_HITS, per(ResourceType::Energy, LAB_ENERGY_CAPACITY)),
         StructureType::Terminal => {
             (TERMINAL_HITS, TERMINAL_HITS, StoreCapacity::General(TERMINAL_CAPACITY))
         }
@@ -764,29 +785,40 @@ fn parse_spawning(val: Option<&Value>) -> Option<SpawningCreep> {
     Some(SpawningCreep { name: name.into(), need_time, spawn_time, directions })
 }
 
-fn parse_store(obj: &Value, default_cap: StoreCapacity) -> Store {
-    let cap = if let Some(per) = obj.get("storeCapacityResource").and_then(Value::as_object) {
+fn json_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f.round() as u64))
+}
+
+fn parse_store_capacity(obj: &Value, default_cap: StoreCapacity) -> StoreCapacity {
+    if let Some(per) = obj.get("storeCapacityResource").and_then(Value::as_object) {
         let mut caps = SmallVec::new();
         for (k, v) in per {
             if let Ok(res) = serde_json::from_value::<ResourceType>(Value::String(k.clone()))
-                && let Some(c) = v.as_u64()
+                && let Some(c) = json_u64(v)
             {
                 caps.push((res, c as u32));
             }
         }
         StoreCapacity::PerResource(caps)
-    } else if let Some(c) = obj.get("storeCapacity").and_then(Value::as_u64) {
+    } else if let Some(c) = obj.get("storeCapacity").and_then(json_u64) {
         StoreCapacity::General(c as u32)
     } else {
         default_cap
-    };
-    let mut store = Store::with_capacities(cap);
+    }
+}
+
+fn parse_store(obj: &Value, default_cap: StoreCapacity) -> Store {
+    let mut store = Store::with_capacities(parse_store_capacity(obj, default_cap));
+    let is_lab = obj.get("type").and_then(Value::as_str) == Some("lab");
     if let Some(map) = obj.get("store").and_then(Value::as_object) {
         for (k, v) in map {
             if let Ok(res) = serde_json::from_value::<ResourceType>(Value::String(k.clone()))
-                && let Some(amt) = v.as_u64()
+                && let Some(amt) = json_u64(v)
                 && amt > 0
             {
+                if is_lab && res != ResourceType::Energy {
+                    store.set_resource_capacity(res, LAB_MINERAL_CAPACITY);
+                }
                 store.add_unchecked(res, amt as u32);
             }
         }
@@ -816,15 +848,15 @@ fn load_market_orders(root: &Value, time: u32, world: &mut World, mapper: &mut U
         };
         let price = doc.get("price").and_then(Value::as_f64).unwrap_or(0.0);
         let price_milli = (price.max(0.0) * 1000.0).round() as u64;
-        let amount = doc.get("amount").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let amount = doc.get("amount").and_then(json_u64).unwrap_or(0) as u32;
         let remaining_amount =
-            doc.get("remainingAmount").and_then(Value::as_u64).map_or(amount, |v| v as u32);
+            doc.get("remainingAmount").and_then(json_u64).map_or(amount, |v| v as u32);
         let total_amount =
-            doc.get("totalAmount").and_then(Value::as_u64).map_or(remaining_amount, |v| v as u32);
+            doc.get("totalAmount").and_then(json_u64).map_or(remaining_amount, |v| v as u32);
         let active = doc.get("active").and_then(Value::as_bool).unwrap_or(true);
-        let created = doc.get("created").and_then(Value::as_u64).map_or(time, |v| v as u32);
+        let created = doc.get("created").and_then(json_u64).map_or(time, |v| v as u32);
         let user = mapper.optional_id(doc, "user");
-        let id = parse_obj_id(doc.get("_id"), world, time);
+        let id = mapper.map_obj_id(doc.get("_id"), world, time);
         world.orders.insert(
             id,
             MarketOrder {

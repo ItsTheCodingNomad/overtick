@@ -50,3 +50,13 @@ pub async fn serve(
     ticker.abort();
     state.flush_snapshot().map_err(|e| e.to_string())
 }
+
+/// Runs the HTTP/SockJS server without an internal tick loop (driven externally via
+/// `ServerState::sync_world_snapshot`).
+pub async fn serve_passive(state: ServerState, bind_addr: SocketAddr) -> Result<(), String> {
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
+    let app = build_router(state);
+    axum::serve(listener, app).await.map_err(|e| format!("server error: {e}"))
+}

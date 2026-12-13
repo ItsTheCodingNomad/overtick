@@ -200,10 +200,12 @@ fn engage_keeper_hostiles(room: &RoomState, creep: &Creep, table: &mut RoomInten
 }
 
 fn find_keeper_resource_pos(room: &RoomState, from: Pos) -> Option<Pos> {
-    if let Some(src) = room.sources.iter().find(|s| from.range_to(s.pos) <= 5) {
-        return Some(src.pos);
-    }
-    room.minerals.iter().find(|m| from.range_to(m.pos) <= 5).map(|m| m.pos)
+    room.sources
+        .iter()
+        .map(|s| s.pos)
+        .chain(room.minerals.iter().map(|m| m.pos))
+        .filter(|&p| from.range_to(p) <= 5)
+        .min_by_key(|&p| from.range_to(p))
 }
 
 fn run_invader(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
@@ -306,6 +308,14 @@ fn move_healer_toward(
     targets: &[Pos],
     table: &mut RoomIntentTable,
 ) {
+    // Official `invaders/healer.js`: at range 1, step into the target's tile so the healer
+    // pulls/swaps past its fighter instead of blocking it in a corridor or along a room edge.
+    if let Some(&adj) = targets.iter().find(|&&p| p != creep.pos && creep.pos.range_to(p) <= 1)
+        && let Some(dir) = creep.pos.direction_to(adj)
+    {
+        table.record_creep(creep.id, &CreepAction::Move(dir), false);
+        return;
+    }
     let goals: Vec<Goal> = targets
         .iter()
         .copied()
@@ -329,6 +339,27 @@ fn run_invader_attacker(room: &RoomState, creep: &Creep, table: &mut RoomIntentT
     {
         table.record_creep(creep.id, &CreepAction::Move(dir), false);
         return;
+    }
+
+    // Official `invaders/findAttack.js`: wounded ranged attackers retreat to nearby healers.
+    if !have_attack && creep.hits < creep.hits_max / 2 {
+        let healers = invader_allies(room, creep, |c| c.active_parts(BodyPartType::Heal) > 0);
+        if !healers.is_empty() {
+            let goals: Vec<Goal> = healers
+                .iter()
+                .copied()
+                .map(|pos| Goal { pos: WorldPos::new(room.name, pos), range: 1 })
+                .collect();
+            let opts = PathOpts {
+                ignore_creeps: false,
+                ignore_fortifications: false,
+                ignore_destructible: false,
+            };
+            if let Some((dir, _)) = step_toward(room, creep.owner, creep.pos, &goals, opts) {
+                table.record_creep(creep.id, &CreepAction::Move(dir), false);
+                return;
+            }
+        }
     }
 
     if have_attack {
@@ -445,7 +476,9 @@ pub(crate) fn tick_keeper_lairs(room: &mut RoomState, id_gen: &mut RoomIdGen, ti
 
         if next_spawn_time.is_none() {
             let healthy = room.creeps.iter().any(|c| {
-                c.owner == UserId::SOURCE_KEEPER && c.name == keeper_name && c.hits >= 5000
+                c.owner == UserId::SOURCE_KEEPER
+                    && is_lair_keeper(&c.name, lair_id)
+                    && c.hits >= 5000
             });
             if !healthy {
                 next_spawn_time = Some(time + ENERGY_REGEN_TIME);
@@ -455,13 +488,19 @@ pub(crate) fn tick_keeper_lairs(room: &mut RoomState, id_gen: &mut RoomIdGen, ti
         if let Some(spawn_t) = next_spawn_time
             && time + 1 >= spawn_t
         {
-            room.creeps.retain(|c| !(c.owner == UserId::SOURCE_KEEPER && c.name == keeper_name));
+            room.creeps.retain(|c| {
+                !(c.owner == UserId::SOURCE_KEEPER && is_lair_keeper(&c.name, lair_id))
+            });
             room.creeps.push(make_source_keeper(id_gen.alloc(), keeper_name, lair_pos));
             next_spawn_time = None;
         }
 
         room.structures[idx].data = StructureData::KeeperLair { next_spawn_time };
     }
+}
+
+fn is_lair_keeper(name: &str, lair_id: ObjId) -> bool {
+    name.strip_prefix("Keeper").and_then(|s| s.parse::<ObjId>().ok()) == Some(lair_id)
 }
 
 fn make_source_keeper(id: ObjId, name: String, pos: Pos) -> Creep {

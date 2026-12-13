@@ -534,7 +534,8 @@ fn place_born_creep(
             let parts: Vec<_> = creep.body.iter().map(|p| p.kind).collect();
             creep.age_time = Some(time + creep_life_time(&parts));
         }
-        return true;
     }
-    false
+    // Official `_born-creep.js` returns true once a free tile is found even if the spawning
+    // creep object is absent (e.g., stripped in captured snapshots), clearing `spawn.spawning`.
+    true
 }
