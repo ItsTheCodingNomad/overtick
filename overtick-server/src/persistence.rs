@@ -6,7 +6,7 @@ use std::{
 
 use overtick_engine::World;
 use overtick_types::{
-    MarketOrder, MarketTransaction, ObjId, PowerCreepAccount, RoomName, RoomState, UserId,
+    Flag, MarketOrder, MarketTransaction, ObjId, PowerCreepAccount, RoomName, RoomState, UserId,
     UserState,
 };
 use redb::{Database, Key, ReadableTable, TableDefinition, Value as RedbValue};
@@ -33,6 +33,8 @@ struct WorldMeta {
     transactions: Vec<MarketTransaction>,
     #[serde(default)]
     power_creeps: BTreeMap<ObjId, PowerCreepAccount>,
+    #[serde(default)]
+    flags: Vec<Flag>,
     #[serde(default)]
     terminal_nodes_enabled: bool,
 }
@@ -101,6 +103,7 @@ impl WorldStore {
             orders: world.orders.clone(),
             transactions: world.transactions.clone(),
             power_creeps: world.power_creeps.clone(),
+            flags: world.flags.values().cloned().collect(),
             terminal_nodes_enabled: world.terminal_nodes_enabled,
         };
         let meta_bytes =
@@ -153,6 +156,7 @@ impl WorldStore {
         world.orders = meta.orders;
         world.transactions = meta.transactions;
         world.power_creeps = meta.power_creeps;
+        world.flags = meta.flags.into_iter().map(|f| ((f.owner, f.name.clone()), f)).collect();
         if meta.terminal_nodes_enabled {
             world.enable_terminal_nodes();
         } else {

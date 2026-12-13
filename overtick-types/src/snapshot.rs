@@ -5,9 +5,9 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Intent, MarketOrder, Mineral, Nuke,
-    ObjId, Pos, PowerCreep, PowerCreepAccount, ResourceType, RoomEvent, RoomName, Ruin, Source,
-    Structure, StructureData, StructureType, TerminalNetwork, Terrain, Tombstone, UserId,
+    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, Intent, MarketOrder, Mineral,
+    Nuke, ObjId, Pos, PowerCreep, PowerCreepAccount, ResourceType, RoomEvent, RoomName, Ruin,
+    Source, Structure, StructureData, StructureType, TerminalNetwork, Terrain, Tombstone, UserId,
     constants::controller_structures,
 };
 
@@ -242,6 +242,8 @@ pub struct TickSnapshot {
     pub orders: Vec<MarketOrder>,
     #[serde(default)]
     pub power_creeps: Vec<PowerCreepAccount>,
+    #[serde(default)]
+    pub flags: Vec<Flag>,
     /// Present when S12 terminal-node connectivity enforcement is enabled in the world.
     #[serde(default)]
     pub terminal_network: Option<TerminalNetwork>,

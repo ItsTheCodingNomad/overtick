@@ -1,18 +1,20 @@
+use std::collections::BTreeSet;
+
 use overtick_types::{
-    BodyPartType, ControllerAction, Creep, CreepAction, EffectId, ErrorCode, GlobalIntent, Intent,
-    LabAction, MarketAction, ObjId, OrderType, POWER_CREEP_MAX_LEVEL, Pos, PowerCreep,
-    PowerCreepAccount, PowerCreepAction, PowerCreepGlobalAction, PowerId, ResourceType, RoomAction,
-    RoomName, SpawnAction, Store, Structure, StructureData, StructureType, TerminalNetwork,
-    TowerAction, UserId,
+    BodyPartType, ControllerAction, Creep, CreepAction, EffectId, ErrorCode, Flag, FlagAction,
+    GlobalIntent, Intent, LabAction, MarketAction, ObjId, OrderType, POWER_CREEP_MAX_LEVEL, Pos,
+    PowerCreep, PowerCreepAccount, PowerCreepAction, PowerCreepGlobalAction, PowerId, ResourceType,
+    RoomAction, RoomName, SpawnAction, Store, Structure, StructureData, StructureType,
+    TerminalNetwork, TowerAction, UserId,
     boosts::{can_boost_part, reaction_product, reverse_reaction_reagents},
     commodities::commodity_recipe,
     constants::{
         CONTROLLER_DOWNGRADE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD, CREEP_LIFE_TIME,
-        LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, LAB_MINERAL_CAPACITY, LAB_REACTION_AMOUNT,
-        MARKET_MAX_DEALS_PER_TICK, MARKET_MAX_ORDERS, MAX_CREEP_SIZE, NUKE_RANGE,
-        NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, OBSERVER_RANGE, POWER_SPAWN_ENERGY_RATIO,
-        SAFE_MODE_COST, TOWER_ENERGY_COST, body_cost, market_fee_milli, renew_creep_cost,
-        renew_creep_effect, terminal_energy_cost,
+        FLAG_NAME_MAX_LEN, FLAGS_LIMIT, LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, LAB_MINERAL_CAPACITY,
+        LAB_REACTION_AMOUNT, MARKET_MAX_DEALS_PER_TICK, MARKET_MAX_ORDERS, MAX_CREEP_SIZE,
+        NUKE_RANGE, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, OBSERVER_RANGE,
+        POWER_SPAWN_ENERGY_RATIO, SAFE_MODE_COST, TOWER_ENERGY_COST, body_cost, market_fee_milli,
+        renew_creep_cost, renew_creep_effect, terminal_energy_cost,
     },
     power_level,
 };
@@ -29,15 +31,41 @@ use crate::{
 };
 
 /// Per-tick validation context tracking names already claimed by earlier
-/// `spawnCreep` intents in the same tick.
+/// `spawnCreep` intents and users with an active SafeMode across the world.
 #[derive(Debug, Default)]
 pub struct IntentValidationCtx {
     created_names: Vec<(UserId, String)>,
+    safe_mode_active_users: BTreeSet<UserId>,
 }
 
 impl IntentValidationCtx {
+    #[must_use]
+    pub fn with_safe_mode_users(users: BTreeSet<UserId>) -> Self {
+        Self { created_names: Vec::new(), safe_mode_active_users: users }
+    }
+
+    #[must_use]
+    pub fn from_snapshot(snapshot: &overtick_types::TickSnapshot) -> Self {
+        let mut users = BTreeSet::new();
+        for room in snapshot.rooms.values() {
+            if let Some(owner) = room.safe_mode_owner(snapshot.time) {
+                users.insert(owner);
+            }
+        }
+        Self::with_safe_mode_users(users)
+    }
+
     pub fn record_spawn_name(&mut self, user: UserId, name: &str) {
         self.created_names.push((user, name.to_owned()));
+    }
+
+    pub fn mark_safe_mode_active(&mut self, user: UserId) {
+        self.safe_mode_active_users.insert(user);
+    }
+
+    #[must_use]
+    pub fn is_safe_mode_active(&self, user: UserId) -> bool {
+        self.safe_mode_active_users.contains(&user)
     }
 
     #[must_use]
@@ -82,7 +110,7 @@ pub fn validate_intent_with_network(
         Intent::Tower { actor, action } => validate_tower_action(room, user, *actor, action),
         Intent::Lab { actor, action } => validate_lab_action(room, time, user, *actor, action),
         Intent::Controller { actor, action } => {
-            validate_controller_action(room, time, user, *actor, action)
+            validate_controller_action(room, time, user, *actor, action, ctx)
         }
         Intent::LinkTransfer { actor, target, amount } => {
             validate_link_transfer(room, user, *actor, *target, *amount)
@@ -98,7 +126,7 @@ pub fn validate_intent_with_network(
             terminal_network,
         ),
         Intent::ObserveRoom { actor, target_room } => {
-            validate_observe_room(room, user, *actor, *target_room)
+            validate_observe_room(room, time, user, *actor, *target_room)
         }
         Intent::ProcessPower { actor } => validate_process_power(room, time, user, *actor),
         Intent::LaunchNuke { actor, target_room, .. } => {
@@ -155,6 +183,7 @@ fn validate_terminal_send(
 
 fn validate_observe_room(
     room: &RoomState,
+    time: u32,
     user: UserId,
     actor: ObjId,
     target_room: overtick_types::RoomName,
@@ -169,7 +198,10 @@ fn validate_observe_room(
     if !room.is_structure_active(obs) {
         return Err(ErrorCode::RclNotEnough);
     }
-    if room.name.distance_to(target_room) > OBSERVER_RANGE {
+    let unlimited = room.effects.get(&actor).is_some_and(|list| {
+        list.iter().any(|e| e.id == PowerId::OperateObserver.effect_id() && e.end_time > time)
+    });
+    if !unlimited && room.name.distance_to(target_room) > OBSERVER_RANGE {
         return Err(ErrorCode::NotInRange);
     }
     Ok(())
@@ -508,6 +540,7 @@ fn validate_controller_action(
     user: UserId,
     actor: ObjId,
     action: &ControllerAction,
+    ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
     let ctrl = room.structure(actor).ok_or(ErrorCode::NotFound)?;
     if ctrl.owner != Some(user) {
@@ -540,6 +573,9 @@ fn validate_controller_action(
                     .saturating_sub(CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD);
             if downgrade_time.is_some_and(|dt| dt < min_dt) {
                 return Err(ErrorCode::Tired);
+            }
+            if ctx.is_safe_mode_active(user) || room.safe_mode_owner(time) == Some(user) {
+                return Err(ErrorCode::Busy);
             }
             Ok(())
         }
@@ -1238,7 +1274,8 @@ fn validate_withdraw(
     resource: ResourceType,
     amount: Option<u32>,
 ) -> Result<(), ErrorCode> {
-    let (target_pos, target_owner, target_store, is_remains) = withdraw_target(room, target_id)?;
+    let (target_pos, target_owner, target_store, is_remains) =
+        withdraw_target(room, time, target_id)?;
     let hostile = target_owner.is_some_and(|o| o != user);
     if hostile && room.has_hostile_closed_rampart(target_pos, user) {
         return Err(ErrorCode::NotOwner);
@@ -1272,10 +1309,19 @@ fn check_withdraw_quantities(empty: u32, held: u32, amount: Option<u32>) -> Resu
 
 fn withdraw_target(
     room: &RoomState,
+    time: u32,
     target_id: ObjId,
 ) -> Result<(Pos, Option<UserId>, &Store, bool), ErrorCode> {
     if let Some(s) = room.structure(target_id) {
         if matches!(s.structure_type(), StructureType::Nuker | StructureType::PowerBank) {
+            return Err(ErrorCode::InvalidTarget);
+        }
+        if s.structure_type() == StructureType::Terminal
+            && room.effects.get(&target_id).is_some_and(|list| {
+                list.iter()
+                    .any(|e| e.id == PowerId::DisruptTerminal.effect_id() && e.end_time > time)
+            })
+        {
             return Err(ErrorCode::InvalidTarget);
         }
         return Ok((s.pos, s.owner, &s.store, false));
@@ -1463,22 +1509,25 @@ fn energy_structures_available(room: &RoomState, user: UserId, ids: &[ObjId]) ->
 pub struct GlobalValidationCtx {
     orders_created: std::collections::BTreeMap<UserId, usize>,
     deals_queued: std::collections::BTreeMap<UserId, usize>,
+    flags_created: BTreeSet<(UserId, String)>,
 }
 
 impl GlobalValidationCtx {
     pub fn record(&mut self, user: UserId, intent: &GlobalIntent) {
-        if let GlobalIntent::Market(action) = intent {
-            match action {
-                MarketAction::CreateOrder { .. } => {
-                    *self.orders_created.entry(user).or_default() += 1;
-                }
-                MarketAction::Deal { .. } => {
-                    *self.deals_queued.entry(user).or_default() += 1;
-                }
-                MarketAction::CancelOrder(_)
-                | MarketAction::ChangeOrderPrice { .. }
-                | MarketAction::ExtendOrder { .. } => {}
+        match intent {
+            GlobalIntent::Market(MarketAction::CreateOrder { .. }) => {
+                *self.orders_created.entry(user).or_default() += 1;
             }
+            GlobalIntent::Market(MarketAction::Deal { .. }) => {
+                *self.deals_queued.entry(user).or_default() += 1;
+            }
+            GlobalIntent::Flag(FlagAction::Create { name, .. }) => {
+                self.flags_created.insert((user, name.to_string()));
+            }
+            GlobalIntent::Flag(FlagAction::Remove { name }) => {
+                self.flags_created.remove(&(user, name.to_string()));
+            }
+            _ => {}
         }
     }
 }
@@ -1491,6 +1540,7 @@ pub fn validate_global_intent(
 ) -> Result<(), ErrorCode> {
     let orders: Vec<&overtick_types::MarketOrder> = world.orders.values().collect();
     let pcs: Vec<&PowerCreepAccount> = world.power_creeps.values().collect();
+    let flags: Vec<&Flag> = world.flags.values().collect();
     let (credits, power) = world.users.get(&user).map_or((0, 0), |u| (u.credits_milli, u.power));
     validate_global_intent_view(
         world.time,
@@ -1500,6 +1550,7 @@ pub fn validate_global_intent(
         |room_name| world.rooms.get(&room_name),
         &orders,
         &pcs,
+        &flags,
         world.terminal_network.as_ref(),
         intent,
         ctx,
@@ -1513,6 +1564,7 @@ pub fn validate_global_intent_snapshot(
 ) -> Result<(), ErrorCode> {
     let orders: Vec<&overtick_types::MarketOrder> = snapshot.orders.iter().collect();
     let pcs: Vec<&PowerCreepAccount> = snapshot.power_creeps.iter().collect();
+    let flags: Vec<&Flag> = snapshot.flags.iter().collect();
     let (credits, power) =
         snapshot.user_state.as_ref().map_or((0, 0), |u| (u.credits_milli, u.power));
     validate_global_intent_view(
@@ -1523,6 +1575,7 @@ pub fn validate_global_intent_snapshot(
         |room_name| snapshot.rooms.get(&room_name),
         &orders,
         &pcs,
+        &flags,
         snapshot.terminal_network.as_ref(),
         intent,
         ctx,
@@ -1538,6 +1591,7 @@ fn validate_global_intent_view<'a>(
     room_in: impl Fn(RoomName) -> Option<&'a RoomState>,
     orders: &[&overtick_types::MarketOrder],
     power_creeps: &[&PowerCreepAccount],
+    flags: &[&Flag],
     terminal_network: Option<&TerminalNetwork>,
     intent: &GlobalIntent,
     ctx: &GlobalValidationCtx,
@@ -1567,6 +1621,39 @@ fn validate_global_intent_view<'a>(
             power_creeps,
             action,
         ),
+        GlobalIntent::Flag(action) => validate_flag_global_action(user, flags, action, ctx),
+    }
+}
+
+fn validate_flag_global_action(
+    user: UserId,
+    flags: &[&Flag],
+    action: &FlagAction,
+    ctx: &GlobalValidationCtx,
+) -> Result<(), ErrorCode> {
+    match action {
+        FlagAction::Create { name, .. } => {
+            if name.is_empty() || name.len() > FLAG_NAME_MAX_LEN {
+                return Err(ErrorCode::InvalidArgs);
+            }
+            let existing = flags.iter().filter(|f| f.owner == user).count();
+            let pending = ctx.flags_created.iter().filter(|(u, _)| *u == user).count();
+            if existing + pending >= FLAGS_LIMIT {
+                return Err(ErrorCode::Full);
+            }
+            let dup = flags.iter().any(|f| f.owner == user && f.name == *name)
+                || ctx.flags_created.contains(&(user, name.to_string()));
+            if dup {
+                return Err(ErrorCode::NameExists);
+            }
+            Ok(())
+        }
+        FlagAction::Remove { name }
+        | FlagAction::SetPosition { name, .. }
+        | FlagAction::SetColor { name, .. } => {
+            let exists = flags.iter().any(|f| f.owner == user && f.name == *name);
+            if exists { Ok(()) } else { Err(ErrorCode::NotFound) }
+        }
     }
 }
 

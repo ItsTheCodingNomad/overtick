@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 
-use crate::{ObjId, PowerCreepGlobalAction, ResourceType, RoomName, UserId};
+use crate::{Color, ObjId, Pos, PowerCreepGlobalAction, ResourceType, RoomName, UserId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,9 +64,18 @@ pub enum MarketAction {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlagAction {
+    Create { room: RoomName, pos: Pos, name: SmolStr, color: Color, secondary_color: Color },
+    Remove { name: SmolStr },
+    SetPosition { name: SmolStr, room: RoomName, pos: Pos },
+    SetColor { name: SmolStr, color: Color, secondary_color: Color },
+}
+
 /// Global-scope player intent processed once per world tick after room ticks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlobalIntent {
     Market(MarketAction),
     PowerCreep(PowerCreepGlobalAction),
+    Flag(FlagAction),
 }

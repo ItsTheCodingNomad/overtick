@@ -1,6 +1,6 @@
 use overtick_types::{
-    BodyPartType, BoostAction, ControllerSign, EventKind, ObjId, Reservation, ResourceType,
-    RoomEvent, StructureData, StructureType,
+    BodyPartType, BoostAction, ControllerSign, EventKind, ObjId, PowerId, Reservation,
+    ResourceType, RoomEvent, StructureData, StructureType,
     constants::{
         CONTROLLER_ATTACK_BLOCKED_UPGRADE, CONTROLLER_CLAIM_DOWNGRADE, CONTROLLER_DOWNGRADE,
         CONTROLLER_DOWNGRADE_RESTORE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD, CONTROLLER_LEVELS,
@@ -53,6 +53,14 @@ pub(crate) fn exec_upgrade_controller(
         UPGRADE_CONTROLLER_POWER,
         base_effect,
     );
+    let operate_bonus = room
+        .effects
+        .get(&target_id)
+        .and_then(|list| {
+            list.iter()
+                .find(|e| e.id == PowerId::OperateController.effect_id() && e.end_time >= time)
+        })
+        .map_or(0, |e| PowerId::OperateController.info().effect_for(e.level) as u32);
     let StructureData::Controller {
         ref mut level,
         ref mut progress,
@@ -68,10 +76,11 @@ pub(crate) fn exec_upgrade_controller(
         return;
     }
     if *level == 8 {
-        if ctrl_state.upgraded >= CONTROLLER_MAX_UPGRADE_PER_TICK {
+        let limit = CONTROLLER_MAX_UPGRADE_PER_TICK + operate_bonus;
+        if ctrl_state.upgraded >= limit {
             return;
         }
-        base_effect = base_effect.min(CONTROLLER_MAX_UPGRADE_PER_TICK - ctrl_state.upgraded);
+        base_effect = base_effect.min(limit - ctrl_state.upgraded);
     }
     if base_effect == 0 {
         return;

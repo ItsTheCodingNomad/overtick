@@ -102,12 +102,14 @@ impl V8BotInstance {
             serde_json::to_string(&tick_snapshot).map_err(|e| V8Error::Encode(e.to_string()))?;
 
         if let Some(slot) = self.isolate.get_slot_mut::<V8HostSlot>() {
+            let validation_ctx =
+                overtick_engine::IntentValidationCtx::from_snapshot(&tick_snapshot);
             slot.active = Some(ActiveV8Tick {
                 snapshot: tick_snapshot,
                 raw_memory,
                 updated_raw_memory: None,
                 terrains,
-                validation_ctx: Default::default(),
+                validation_ctx,
                 global_ctx: Default::default(),
                 accepted: BTreeMap::new(),
                 global_accepted: Vec::new(),

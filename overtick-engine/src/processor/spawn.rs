@@ -1,5 +1,5 @@
 use overtick_types::{
-    BodyPartType, Creep, Direction, ObjId, Pos, ResourceType, SpawnAction, SpawningCreep,
+    BodyPartType, Creep, Direction, ObjId, Pos, PowerId, ResourceType, SpawnAction, SpawningCreep,
     StructureData, StructureType, TileTerrain, UserId,
     constants::{
         CREEP_LIFE_TIME, MAX_CREEP_SIZE, SPAWN_ENERGY_CAPACITY, body_cost, controller_structures,
@@ -92,7 +92,13 @@ pub(crate) fn exec_spawn_create(
         return;
     }
 
-    let need_time = creep_spawn_time(trimmed.len());
+    let mut need_time = creep_spawn_time(trimmed.len());
+    if let Some(effect) = room.effects.get(&spawn_id).and_then(|list| {
+        list.iter().find(|e| e.id == PowerId::OperateSpawn.effect_id() && e.end_time > time)
+    }) {
+        let ratio = PowerId::OperateSpawn.info().effect_for(effect.level);
+        need_time = (f64::from(need_time) * ratio).ceil() as u32;
+    }
     let mut uniq_dirs: SmallVec<[Direction; 8]> = SmallVec::new();
     for &d in directions {
         if !uniq_dirs.contains(&d) {
@@ -353,28 +359,38 @@ fn tick_single_spawn(
     let spawn_owner = room.structures[s_idx].owner;
     let spawn_active = !room.structures[s_idx].off;
 
-    let ready_spawning = match &room.structures[s_idx].data {
-        StructureData::Spawn { spawning: Some(sp), .. }
-            if time >= sp.spawn_time.saturating_sub(1) =>
+    let disrupted = room.effects.get(&spawn_id).is_some_and(|list| {
+        list.iter().any(|e| e.id == PowerId::DisruptSpawn.effect_id() && e.end_time > time)
+    });
+    if disrupted {
+        if let StructureData::Spawn { spawning: Some(ref mut sp), .. } = room.structures[s_idx].data
         {
-            Some((sp.name.clone(), sp.directions.clone()))
+            sp.spawn_time = sp.spawn_time.saturating_add(1);
         }
-        _ => None,
-    };
+    } else {
+        let ready_spawning = match &room.structures[s_idx].data {
+            StructureData::Spawn { spawning: Some(sp), .. }
+                if time >= sp.spawn_time.saturating_sub(1) =>
+            {
+                Some((sp.name.clone(), sp.directions.clone()))
+            }
+            _ => None,
+        };
 
-    if let Some((creep_name, dirs)) = ready_spawning {
-        let born_ok = try_born_creep(
-            room,
-            id_gen,
-            planner,
-            ledger,
-            spawn_pos,
-            spawn_owner,
-            &creep_name,
-            &dirs,
-            time,
-        );
-        update_spawn_after_birth(room, spawn_id, born_ok, time);
+        if let Some((creep_name, dirs)) = ready_spawning {
+            let born_ok = try_born_creep(
+                room,
+                id_gen,
+                planner,
+                ledger,
+                spawn_pos,
+                spawn_owner,
+                &creep_name,
+                &dirs,
+                time,
+            );
+            update_spawn_after_birth(room, spawn_id, born_ok, time);
+        }
     }
 
     if spawn_active && energy_available_snapshot < SPAWN_ENERGY_CAPACITY {

@@ -264,7 +264,15 @@ pub(crate) fn exec_terminal_send(
     if matches!(term.data, StructureData::Terminal { cooldown_time } if cooldown_time > time) {
         return;
     }
-    let energy_cost = terminal_energy_cost(amount, room.name.distance_to(target_room));
+    let mut energy_cost = terminal_energy_cost(amount, room.name.distance_to(target_room));
+    let mut cooldown = overtick_types::constants::TERMINAL_COOLDOWN;
+    if let Some(eff) = room.effects.get(&actor_id).and_then(|list| {
+        list.iter().find(|e| e.id == PowerId::OperateTerminal.effect_id() && e.end_time >= time)
+    }) {
+        let factor = PowerId::OperateTerminal.info().effect_for(eff.level);
+        energy_cost = (f64::from(energy_cost) * factor).ceil() as u32;
+        cooldown = (f64::from(cooldown) * factor).round() as u32;
+    }
     let needed_energy =
         if resource == ResourceType::Energy { amount + energy_cost } else { energy_cost };
     if term.store.amount(ResourceType::Energy) < needed_energy {
@@ -277,12 +285,14 @@ pub(crate) fn exec_terminal_send(
         resource,
         amount,
         energy_cost,
+        cooldown,
     });
 }
 
 pub(crate) fn exec_observe_room(
     room: &RoomState,
     outbox: &mut Outbox,
+    time: u32,
     actor_id: ObjId,
     target_room: RoomName,
 ) {
@@ -292,9 +302,12 @@ pub(crate) fn exec_observe_room(
     let Some(owner) = obs.owner else {
         return;
     };
+    let unlimited_range = room.effects.get(&actor_id).is_some_and(|list| {
+        list.iter().any(|e| e.id == PowerId::OperateObserver.effect_id() && e.end_time > time)
+    });
     if obs.structure_type() != StructureType::Observer
         || !room.is_structure_active(obs)
-        || room.name.distance_to(target_room) > OBSERVER_RANGE
+        || (!unlimited_range && room.name.distance_to(target_room) > OBSERVER_RANGE)
     {
         return;
     }

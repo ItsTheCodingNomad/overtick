@@ -1,4 +1,6 @@
-use overtick_types::{EventKind, ObjId, Pos, ResourceType, RoomEvent, StructureType, UserId};
+use overtick_types::{
+    EventKind, ObjId, Pos, PowerId, ResourceType, RoomEvent, StructureType, UserId,
+};
 
 use crate::state::RoomState;
 
@@ -95,7 +97,7 @@ pub(crate) fn exec_withdraw(
         return;
     }
     let max_take = requested.map_or(empty, |r| r.min(empty));
-    let taken = take_from_target(room, creep_pos, creep_owner, target_id, resource, max_take);
+    let taken = take_from_target(room, time, creep_pos, creep_owner, target_id, resource, max_take);
     if taken == 0 {
         return;
     }
@@ -108,6 +110,7 @@ pub(crate) fn exec_withdraw(
 
 fn take_from_target(
     room: &mut RoomState,
+    time: u32,
     creep_pos: Pos,
     creep_owner: UserId,
     target_id: ObjId,
@@ -115,31 +118,49 @@ fn take_from_target(
     max_take: u32,
 ) -> u32 {
     if let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) {
-        let s_pos = room.structures[s_idx].pos;
-        let s_owner = room.structures[s_idx].owner;
-        let s_type = room.structures[s_idx].structure_type();
-        if !creep_pos.is_near_to(s_pos)
-            || matches!(s_type, StructureType::Nuker | StructureType::PowerBank)
-            || (s_owner.is_some_and(|o| o != creep_owner)
-                && room.has_hostile_closed_rampart(s_pos, creep_owner))
-        {
-            return 0;
-        }
-        return room.structures[s_idx].store.remove(resource, max_take);
+        return take_from_structure(room, time, creep_pos, creep_owner, s_idx, resource, max_take);
     }
     if let Some(t_idx) = room.tombstones.iter().position(|t| t.id == target_id) {
-        if !creep_pos.is_near_to(room.tombstones[t_idx].pos) {
-            return 0;
-        }
-        return room.tombstones[t_idx].store.remove(resource, max_take);
+        return if creep_pos.is_near_to(room.tombstones[t_idx].pos) {
+            room.tombstones[t_idx].store.remove(resource, max_take)
+        } else {
+            0
+        };
     }
     if let Some(r_idx) = room.ruins.iter().position(|r| r.id == target_id) {
-        if !creep_pos.is_near_to(room.ruins[r_idx].pos) {
-            return 0;
-        }
-        return room.ruins[r_idx].store.remove(resource, max_take);
+        return if creep_pos.is_near_to(room.ruins[r_idx].pos) {
+            room.ruins[r_idx].store.remove(resource, max_take)
+        } else {
+            0
+        };
     }
     0
+}
+
+fn take_from_structure(
+    room: &mut RoomState,
+    time: u32,
+    creep_pos: Pos,
+    creep_owner: UserId,
+    s_idx: usize,
+    resource: ResourceType,
+    max_take: u32,
+) -> u32 {
+    let s = &room.structures[s_idx];
+    let s_id = s.id;
+    let s_pos = s.pos;
+    let s_owner = s.owner;
+    let s_type = s.structure_type();
+    let disrupted = s_type == StructureType::Terminal
+        && room.effects.get(&s_id).is_some_and(|list| {
+            list.iter().any(|e| e.id == PowerId::DisruptTerminal.effect_id() && e.end_time > time)
+        });
+    let blocked = !creep_pos.is_near_to(s_pos)
+        || matches!(s_type, StructureType::Nuker | StructureType::PowerBank)
+        || disrupted
+        || (s_owner.is_some_and(|o| o != creep_owner)
+            && room.has_hostile_closed_rampart(s_pos, creep_owner));
+    if blocked { 0 } else { room.structures[s_idx].store.remove(resource, max_take) }
 }
 
 pub(crate) fn exec_pickup(room: &mut RoomState, creep_id: ObjId, target_id: ObjId) {

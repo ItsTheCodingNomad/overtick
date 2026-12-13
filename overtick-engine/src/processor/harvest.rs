@@ -251,24 +251,47 @@ pub(crate) fn tick_minerals_and_extractors(
     extractor_cooldowns: &[ObjId],
     time: u32,
 ) {
-    for mineral in &mut room.minerals {
-        if mineral.amount == 0 {
-            let regen = *mineral.next_regeneration_time.get_or_insert(time + MINERAL_REGEN_TIME);
-            if time >= regen.saturating_sub(1) {
-                mineral.next_regeneration_time = None;
-                let idx = usize::from(mineral.density.min(4));
-                mineral.amount = MINERAL_DENSITY[idx];
-            }
-        }
+    let regens: Vec<Option<(u8, u32)>> =
+        room.minerals.iter().map(|m| active_mineral_regen(room, m.id, time)).collect();
+    for (mineral, regen_eff) in room.minerals.iter_mut().zip(regens) {
+        tick_single_mineral(mineral, regen_eff, time);
     }
     for s in &mut room.structures {
         if let StructureData::Extractor { ref mut cooldown } = s.data {
-            if *cooldown > 0 {
-                *cooldown -= 1;
-            }
+            *cooldown = cooldown.saturating_sub(1);
             if extractor_cooldowns.contains(&s.id) {
                 *cooldown = EXTRACTOR_COOLDOWN;
             }
+        }
+    }
+}
+
+fn active_mineral_regen(room: &RoomState, id: ObjId, time: u32) -> Option<(u8, u32)> {
+    room.effects.get(&id)?.iter().find_map(|e| {
+        (e.id == PowerId::RegenMineral.effect_id() && e.end_time > time)
+            .then_some((e.level, e.end_time))
+    })
+}
+
+fn tick_single_mineral(
+    mineral: &mut overtick_types::Mineral,
+    regen_eff: Option<(u8, u32)>,
+    time: u32,
+) {
+    if mineral.amount == 0 {
+        let regen = *mineral.next_regeneration_time.get_or_insert(time + MINERAL_REGEN_TIME);
+        if time >= regen.saturating_sub(1) {
+            mineral.next_regeneration_time = None;
+            mineral.amount = MINERAL_DENSITY[usize::from(mineral.density.min(4))];
+        }
+        return;
+    }
+    if mineral.next_regeneration_time.is_none()
+        && let Some((lvl, end_time)) = regen_eff
+    {
+        let info = PowerId::RegenMineral.info();
+        if (end_time - time - 1).is_multiple_of(info.period) {
+            mineral.amount = mineral.amount.saturating_add(info.effect_for(lvl) as u32);
         }
     }
 }

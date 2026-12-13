@@ -164,12 +164,13 @@ impl WasmBotInstance {
         let config = self.store.data().config;
         let fuel_budget = config.total_fuel_budget();
 
+        let validation_ctx = IntentValidationCtx::from_snapshot(&tick_snapshot);
         self.store.data_mut().terrains = terrains;
         self.store.data_mut().active = Some(ActiveTick {
             snapshot: tick_snapshot,
             raw_memory: snapshot.raw_memory().to_vec(),
             updated_raw_memory: None,
-            validation_ctx: IntentValidationCtx::default(),
+            validation_ctx,
             global_ctx: GlobalValidationCtx::default(),
             accepted: BTreeMap::new(),
             global_accepted: Vec::new(),

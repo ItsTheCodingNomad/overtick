@@ -1,9 +1,10 @@
 use overtick_types::{
-    DestroyedObjectType, EventKind, ObjId, RoomEvent, Ruin, StructureData, StructureType,
+    DestroyedObjectType, EffectId, EventKind, ObjId, PowerId, RoomEvent, Ruin, StructureData,
+    StructureType,
     constants::{
         CONTAINER_DECAY, CONTAINER_DECAY_TIME, CONTAINER_DECAY_TIME_OWNED, RAMPART_DECAY_AMOUNT,
         RAMPART_DECAY_TIME, RAMPART_HITS_MAX, ROAD_DECAY_AMOUNT, ROAD_DECAY_TIME, RUIN_DECAY,
-        RUIN_DECAY_POWER_BANK,
+        RUIN_DECAY_POWER_BANK, STORAGE_CAPACITY, controller_structures,
     },
 };
 
@@ -56,6 +57,7 @@ pub(crate) fn destroy_structure(
 pub(crate) fn tick_structures_decay(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
     tick_roads(room, time);
     tick_ramparts(room, time);
+    tick_storages(room, time);
     tick_containers(room, id_gen, time);
     tick_portals(room, time);
     tick_power_banks(room, time);
@@ -135,12 +137,60 @@ fn tick_ramparts(room: &mut RoomState, time: u32) {
             i += 1;
             continue;
         }
+        let rid = room.structures[i].id;
+        if let Some(end_time) = room
+            .effects
+            .get(&rid)
+            .and_then(|list| list.iter().find(|e| e.id == EffectId::PWR_SHIELD))
+            .map(|e| e.end_time)
+        {
+            if end_time <= time {
+                room.structures.remove(i);
+                room.effects.remove(&rid);
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         sync_rampart_hits_max(&mut room.structures[i], ctrl_info);
         if decay_rampart(&mut room.structures[i], time) {
             room.structures.remove(i);
         } else {
             i += 1;
         }
+    }
+}
+
+fn tick_storages(room: &mut RoomState, time: u32) {
+    let Some((ctrl_owner, level)) = room.controller().map(|c| match c.data {
+        StructureData::Controller { level, .. } => (c.owner, level),
+        _ => (c.owner, 0),
+    }) else {
+        return;
+    };
+    let updates: Vec<(usize, u32)> = room
+        .structures
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.structure_type() == StructureType::Storage)
+        .map(|(i, s)| {
+            let active = level > 0
+                && ctrl_owner == s.owner
+                && controller_structures(StructureType::Storage, level) > 0;
+            let mut cap = if active { STORAGE_CAPACITY } else { 0 };
+            if cap > 0
+                && let Some(eff) = room.effects.get(&s.id).and_then(|list| {
+                    list.iter()
+                        .find(|e| e.id == PowerId::OperateStorage.effect_id() && e.end_time > time)
+                })
+            {
+                cap += PowerId::OperateStorage.info().effect_for(eff.level) as u32;
+            }
+            (i, cap)
+        })
+        .collect();
+    for (i, cap) in updates {
+        room.structures[i].store.set_general_capacity(cap);
     }
 }
 

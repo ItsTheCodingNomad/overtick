@@ -36,7 +36,7 @@ pub(crate) fn process_global_power_creeps(
         .iter()
         .filter_map(|(user, intent)| match intent {
             GlobalIntent::PowerCreep(action) => Some((global_power_stage(action), *user, action)),
-            GlobalIntent::Market(_) => None,
+            GlobalIntent::Market(_) | GlobalIntent::Flag(_) => None,
         })
         .collect();
     // Official `global-intents/power.js` executes power lifecycle stages in fixed order.

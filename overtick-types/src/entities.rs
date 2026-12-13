@@ -3,7 +3,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    constants::{BODYPART_HITS, BodyPartType, CARRY_CAPACITY, ResourceType, StructureType},
+    constants::{BODYPART_HITS, BodyPartType, CARRY_CAPACITY, Color, ResourceType, StructureType},
     coords::{Direction, Pos, RoomName},
     ids::{ObjId, UserId},
     store::Store,
@@ -359,4 +359,14 @@ pub struct Nuke {
     pub pos: Pos,
     pub launch_room: RoomName,
     pub land_time: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flag {
+    pub name: SmolStr,
+    pub owner: UserId,
+    pub room: RoomName,
+    pub pos: Pos,
+    pub color: Color,
+    pub secondary_color: Color,
 }

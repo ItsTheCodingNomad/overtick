@@ -125,6 +125,8 @@ pub const PORTAL_DECAY: u32 = 30_000;
 pub const MARKET_FEE: f64 = 0.05;
 pub const MARKET_MAX_ORDERS: usize = 300;
 pub const MARKET_MAX_DEALS_PER_TICK: usize = 10;
+pub const FLAGS_LIMIT: usize = 10_000;
+pub const FLAG_NAME_MAX_LEN: usize = 100;
 
 pub const CONTROLLER_LEVELS: [u32; 9] =
     [0, 200, 45_000, 135_000, 405_000, 1_215_000, 3_645_000, 10_935_000, 0];
@@ -197,6 +199,45 @@ impl ErrorCode {
             Some(Self::Ok) => Ok(()),
             Some(err) => Err(err),
             None => Err(Self::InvalidArgs),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Color {
+    Red = 1,
+    Purple = 2,
+    Blue = 3,
+    Cyan = 4,
+    Green = 5,
+    Yellow = 6,
+    Orange = 7,
+    Brown = 8,
+    Grey = 9,
+    White = 10,
+}
+
+impl Color {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Red),
+            2 => Some(Self::Purple),
+            3 => Some(Self::Blue),
+            4 => Some(Self::Cyan),
+            5 => Some(Self::Green),
+            6 => Some(Self::Yellow),
+            7 => Some(Self::Orange),
+            8 => Some(Self::Brown),
+            9 => Some(Self::Grey),
+            10 => Some(Self::White),
+            _ => None,
         }
     }
 }

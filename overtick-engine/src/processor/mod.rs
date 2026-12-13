@@ -21,8 +21,7 @@ use std::collections::BTreeMap;
 use overtick_types::{
     BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, GlobalIntent,
     Intent, LabAction, Nuke, ObjId, Pos, ResourceType, RoomAction, RoomEvent, RoomName, Structure,
-    StructureData, StructureType, TerminalNetwork, UserId,
-    constants::{TERMINAL_COOLDOWN, creep_life_time},
+    StructureData, StructureType, TerminalNetwork, UserId, constants::creep_life_time,
 };
 use rayon::prelude::*;
 
@@ -92,6 +91,7 @@ pub(crate) fn step_world(
     rebuild_terminal_network(world);
     let terminal_network = world.terminal_network.clone();
     let respawn_nodes = world.terminal_nodes_enabled;
+    let safe_mode_users = world.users_with_active_safe_mode();
     let (global_codes, accepted_global) = collect_global_intents(world, global_intents);
 
     for &room_name in intents.keys() {
@@ -113,12 +113,13 @@ pub(crate) fn step_world(
         .into_par_iter()
         .map(|(name, mut room, room_intents)| {
             rule_mod.pre_room_tick(&mut room, time);
-            let (codes, outbox) = process_room_with_network(
+            let (codes, outbox) = process_room_with_context(
                 &mut room,
                 time,
                 &room_intents,
                 terminal_network.as_ref(),
                 respawn_nodes,
+                &safe_mode_users,
             );
             rule_mod.post_room_tick(&mut room, time);
             (name, room, codes, outbox)
@@ -129,10 +130,54 @@ pub(crate) fn step_world(
     report.global_codes = global_codes;
     process_global_power_creeps(world, time, &accepted_global);
     process_global_market(world, time, &accepted_global);
+    process_global_flags(world, &accepted_global);
     world.time = time + 1;
     rebuild_terminal_network(world);
     rule_mod.post_global_tick(world);
     report
+}
+
+fn process_global_flags(world: &mut World, intents: &[(UserId, GlobalIntent)]) {
+    use overtick_types::{Flag, FlagAction, constants::FLAGS_LIMIT};
+    for (user, intent) in intents {
+        let GlobalIntent::Flag(action) = intent else {
+            continue;
+        };
+        match action {
+            FlagAction::Create { room, pos, name, color, secondary_color } => {
+                let count = world.flags.keys().filter(|(u, _)| u == user).count();
+                if count >= FLAGS_LIMIT || world.flags.contains_key(&(*user, name.clone())) {
+                    continue;
+                }
+                world.flags.insert(
+                    (*user, name.clone()),
+                    Flag {
+                        name: name.clone(),
+                        owner: *user,
+                        room: *room,
+                        pos: *pos,
+                        color: *color,
+                        secondary_color: *secondary_color,
+                    },
+                );
+            }
+            FlagAction::Remove { name } => {
+                world.flags.remove(&(*user, name.clone()));
+            }
+            FlagAction::SetPosition { name, room, pos } => {
+                if let Some(flag) = world.flags.get_mut(&(*user, name.clone())) {
+                    flag.room = *room;
+                    flag.pos = *pos;
+                }
+            }
+            FlagAction::SetColor { name, color, secondary_color } => {
+                if let Some(flag) = world.flags.get_mut(&(*user, name.clone())) {
+                    flag.color = *color;
+                    flag.secondary_color = *secondary_color;
+                }
+            }
+        }
+    }
 }
 
 fn collect_global_intents(
@@ -254,7 +299,7 @@ fn deliver_terminal_send(world: &mut World, time: u32, send: &crate::state::Term
         term.store.remove(send.resource, send.amount);
         term.store.remove(ResourceType::Energy, send.energy_cost);
         if let StructureData::Terminal { ref mut cooldown_time } = term.data {
-            *cooldown_time = time + TERMINAL_COOLDOWN;
+            *cooldown_time = time + send.cooldown;
         }
         true
     });
@@ -320,6 +365,18 @@ pub fn process_room_with_network(
     terminal_network: Option<&TerminalNetwork>,
     respawn_terminal_node: bool,
 ) -> (Vec<ErrorCode>, Outbox) {
+    let empty = std::collections::BTreeSet::new();
+    process_room_with_context(room, time, intents, terminal_network, respawn_terminal_node, &empty)
+}
+
+fn process_room_with_context(
+    room: &mut RoomState,
+    time: u32,
+    intents: &[(UserId, Intent)],
+    terminal_network: Option<&TerminalNetwork>,
+    respawn_terminal_node: bool,
+    safe_mode_users: &std::collections::BTreeSet<UserId>,
+) -> (Vec<ErrorCode>, Outbox) {
     room.events.clear();
     let mut exec = RoomExecCtx {
         id_gen: RoomIdGen::new(room.name, time),
@@ -346,7 +403,8 @@ pub fn process_room_with_network(
     exec.ledger.record_start_ttl(room, time);
     exec.fatigue.init(room);
 
-    let (codes, mut table) = collect_intents(room, time, intents, terminal_network);
+    let (codes, mut table) =
+        collect_intents(room, time, intents, terminal_network, safe_mode_users);
     pretick_nukes(room, time, &mut table);
     run_npc_pretick(room, &mut table);
 
@@ -433,8 +491,9 @@ fn collect_intents(
     time: u32,
     intents: &[(UserId, Intent)],
     terminal_network: Option<&TerminalNetwork>,
+    safe_mode_users: &std::collections::BTreeSet<UserId>,
 ) -> (Vec<ErrorCode>, RoomIntentTable) {
-    let mut ctx = IntentValidationCtx::default();
+    let mut ctx = IntentValidationCtx::with_safe_mode_users(safe_mode_users.clone());
     let mut table = RoomIntentTable::default();
     let mut codes = Vec::with_capacity(intents.len());
 
@@ -733,7 +792,7 @@ fn execute_structure_intents(
         exec_terminal_send(room, outbox, time, actor, resource, amount, target_room);
     }
     for &(actor, target_room) in &table.observe_rooms {
-        exec_observe_room(room, outbox, actor, target_room);
+        exec_observe_room(room, outbox, time, actor, target_room);
     }
     for &actor in &table.power_spawns {
         exec_process_power(room, outbox, time, actor);

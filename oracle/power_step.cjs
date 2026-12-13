@@ -15,6 +15,12 @@ const movement = require(path.join(engineSrc, 'processor/intents/movement'));
 const pcIntents = require(path.join(engineSrc, 'processor/intents/power-creeps/intents'));
 const pcTick = require(path.join(engineSrc, 'processor/intents/power-creeps/tick'));
 const sourceTick = require(path.join(engineSrc, 'processor/intents/sources/tick'));
+const mineralTick = require(path.join(engineSrc, 'processor/intents/minerals/tick'));
+const storageTick = require(path.join(engineSrc, 'processor/intents/storages/tick'));
+const rampartTick = require(path.join(engineSrc, 'processor/intents/ramparts/tick'));
+const spawnIntents = require(path.join(engineSrc, 'processor/intents/spawns/intents'));
+const spawnTick = require(path.join(engineSrc, 'processor/intents/spawns/tick'));
+const creepIntents = require(path.join(engineSrc, 'processor/intents/creeps/intents'));
 const towerIntents = require(path.join(engineSrc, 'processor/intents/towers/intents'));
 const creepTick = require(path.join(engineSrc, 'processor/intents/creeps/tick'));
 const powerGlobalProcessor = require(path.join(engineSrc, 'processor/global-intents/power'));
@@ -154,6 +160,12 @@ function invokeRoomIntent(Game, intent) {
       return actor.say(p.message, p.isPublic);
     case 'towerAttack':
       return actor.attack(Game.getObjectById(p.id));
+    case 'spawnCreep':
+      return actor.spawnCreep(p.body, p.name);
+    case 'upgradeController':
+      return actor.upgradeController(Game.getObjectById(p.id));
+    case 'observeRoom':
+      return actor.observeRoom(p.roomName);
     default:
       throw new Error(`Unsupported room power intent: ${intent.method}`);
   }
@@ -218,6 +230,8 @@ function stepTick(state, tickSpec) {
     gameTime,
     roomInfo: { _id: state.roomName },
     users: state.users,
+    stats: driver.getRoomStatsUpdater(state.roomName),
+    energyAvailable: 300,
     eventLog,
     roomController,
   };
@@ -229,6 +243,8 @@ function stepTick(state, tickSpec) {
       const obj = state.objects[objectId];
       if (!obj || (obj.user && obj.user !== userId)) continue;
       if (obj.type === 'powerCreep') pcIntents(obj, objectIntents, scope);
+      if (obj.type === 'creep') creepIntents(obj, objectIntents, scope);
+      if (obj.type === 'spawn') spawnIntents(obj, objectIntents, scope);
       if (obj.type === 'tower') towerIntents(obj, objectIntents, scope);
     }
   }
@@ -239,7 +255,11 @@ function stepTick(state, tickSpec) {
     if (!obj) continue;
     if (obj.type === 'powerCreep') pcTick(obj, scope);
     if (obj.type === 'source') sourceTick(obj, scope);
+    if (obj.type === 'mineral') mineralTick(obj, scope);
     if (obj.type === 'creep') creepTick(obj, scope);
+    if (obj.type === 'spawn') spawnTick(obj, scope);
+    if (obj.type === 'storage') storageTick(obj, scope);
+    if (obj.type === 'rampart') rampartTick(obj, scope);
   }
   bulk.execute();
 

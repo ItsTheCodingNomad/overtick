@@ -9,14 +9,16 @@ use std::{
 
 use overtick_engine::{RoomState, World};
 use overtick_types::{
-    BodyPartType, Creep, Direction, EventKind, GlobalIntent, Intent, ObjId, Pos, PowerClass,
+    BodyPartType, Color, ControllerAction, Creep, CreepAction, Direction, Effect, EffectId,
+    ErrorCode, EventKind, FlagAction, GlobalIntent, Intent, Mineral, ObjId, Pos, PowerClass,
     PowerCreep, PowerCreepAccount, PowerCreepAction, PowerCreepGlobalAction, PowerId, PowerState,
-    ResourceType, RoomEvent, RoomName, Source, Store, Structure, StructureData, StructureType,
-    Terrain, TowerAction, UserId,
+    ResourceType, RoomEvent, RoomName, Source, SpawnAction, Store, Structure, StructureData,
+    StructureType, Terrain, TowerAction, UserId,
     constants::{
-        EXTENSION_HITS, FACTORY_CAPACITY, FACTORY_HITS, POWER_SPAWN_ENERGY_CAPACITY,
-        POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY, SOURCE_ENERGY_CAPACITY, STORAGE_CAPACITY,
-        STORAGE_HITS, TOWER_CAPACITY, TOWER_HITS,
+        EXTENSION_HITS, FACTORY_CAPACITY, FACTORY_HITS, OBSERVER_HITS, POWER_SPAWN_ENERGY_CAPACITY,
+        POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY, SOURCE_ENERGY_CAPACITY,
+        SPAWN_ENERGY_CAPACITY, SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS, TERMINAL_CAPACITY,
+        TERMINAL_COOLDOWN, TERMINAL_HITS, TOWER_CAPACITY, TOWER_HITS, terminal_energy_cost,
     },
 };
 use serde_json::{Value, json};
@@ -82,6 +84,23 @@ fn world_to_oracle(world: &World, room_name: RoomName) -> Value {
             "energyCapacity": s.energy_capacity,
         });
         if let Some(regen) = s.next_regeneration_time {
+            obj["nextRegenerationTime"] = json!(regen);
+        }
+        objects.push(obj);
+    }
+
+    for m in &room.minerals {
+        let mut obj = json!({
+            "_id": m.id.to_string(),
+            "type": "mineral",
+            "room": rname_str,
+            "x": m.pos.x(),
+            "y": m.pos.y(),
+            "mineralType": serde_json::to_value(m.mineral_type).unwrap(),
+            "mineralAmount": m.amount,
+            "density": m.density,
+        });
+        if let Some(regen) = m.next_regeneration_time {
             obj["nextRegenerationTime"] = json!(regen);
         }
         objects.push(obj);
@@ -178,7 +197,35 @@ fn world_to_oracle(world: &World, room_name: RoomName) -> Value {
                 obj["level"] = json!(level);
                 obj["cooldownTime"] = json!(cooldown_time);
             }
+            StructureData::Spawn { name, spawning } => {
+                obj["name"] = json!(name);
+                obj["store"] = store_to_json(&st.store);
+                obj["storeCapacityResource"] = json!({ "energy": SPAWN_ENERGY_CAPACITY });
+                if let Some(sp) = spawning {
+                    obj["spawning"] = json!({
+                        "name": sp.name,
+                        "needTime": sp.need_time,
+                        "spawnTime": sp.spawn_time,
+                    });
+                }
+            }
+            StructureData::Terminal { cooldown_time } => {
+                obj["store"] = store_to_json(&st.store);
+                obj["storeCapacity"] = json!(TERMINAL_CAPACITY);
+                obj["cooldownTime"] = json!(cooldown_time);
+            }
+            StructureData::Rampart { is_public, next_decay_time } => {
+                obj["isPublic"] = json!(is_public);
+                obj["nextDecayTime"] = json!(next_decay_time);
+            }
             _ => {}
+        }
+        if let Some(effs) = room.effects.get(&st.id) {
+            obj["effects"] = json!(
+                effs.iter()
+                    .map(|e| json!({ "power": e.id.0, "level": e.level, "endTime": e.end_time }))
+                    .collect::<Vec<_>>()
+            );
         }
         objects.push(obj);
     }
@@ -265,6 +312,39 @@ fn room_intent_to_oracle(user: UserId, intent: &Intent) -> Value {
             "method": "towerAttack",
             "payload": { "id": id.to_string() },
         }),
+        Intent::Spawn { actor, action: SpawnAction::SpawnCreep { name, body, .. } } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "spawnCreep",
+            "payload": {
+                "name": name,
+                "body": body.iter().map(|b| b.screeps_name()).collect::<Vec<_>>(),
+            },
+        }),
+        Intent::Creep { actor, action: CreepAction::UpgradeController(id) } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "upgradeController",
+            "payload": { "id": id.to_string() },
+        }),
+        Intent::Creep { actor, action: CreepAction::Withdraw { target, resource, amount } } => {
+            json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "withdraw",
+                "payload": {
+                    "id": target.to_string(),
+                    "resourceType": serde_json::to_value(resource).unwrap(),
+                    "amount": amount,
+                },
+            })
+        }
+        Intent::ObserveRoom { actor, target_room } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "observeRoom",
+            "payload": { "roomName": target_room.to_string() },
+        }),
         _ => panic!("unsupported intent in power_creep_oracle_diff"),
     }
 }
@@ -306,6 +386,11 @@ fn normalize_event(ev: &RoomEvent) -> Value {
             "event": 1,
             "objectId": ev.object_id.to_string(),
             "data": { "targetId": target_id.to_string(), "damage": damage, "attackType": *attack_type as u8 },
+        }),
+        EventKind::UpgradeController { amount, energy_spent } => json!({
+            "event": 9,
+            "objectId": ev.object_id.to_string(),
+            "data": { "amount": amount, "energySpent": energy_spent },
         }),
         EventKind::Power { power, target_id } => {
             let mut data = serde_json::Map::new();
@@ -535,9 +620,37 @@ fn assert_power_parity(initial: &World, room_name: RoomName, ticks: &[TickBatch]
         let o = oracle_objs.iter().find(|v| v["_id"].as_str() == Some(&s.id.to_string())).unwrap();
         assert_eq!(u64::from(s.energy), o["energy"].as_u64().unwrap(), "source energy diverged");
     }
+    for m in &room.minerals {
+        let o = oracle_objs.iter().find(|v| v["_id"].as_str() == Some(&m.id.to_string())).unwrap();
+        assert_eq!(
+            u64::from(m.amount),
+            o["mineralAmount"].as_u64().unwrap(),
+            "mineral amount diverged"
+        );
+    }
+    for s in &room.structures {
+        if let Some(o) = oracle_objs.iter().find(|v| v["_id"].as_str() == Some(&s.id.to_string())) {
+            if s.structure_type() == StructureType::Storage {
+                assert_eq!(
+                    s.store.capacity_for(ResourceType::Energy).map(u64::from),
+                    o.get("storeCapacity").and_then(Value::as_u64),
+                    "storage capacity diverged"
+                );
+            }
+            if let StructureData::Spawn { spawning: Some(sp), .. } = &s.data {
+                let osp = o.get("spawning").and_then(Value::as_object).expect("oracle spawning");
+                assert_eq!(u64::from(sp.need_time), osp["needTime"].as_u64().unwrap());
+                assert_eq!(u64::from(sp.spawn_time), osp["spawnTime"].as_u64().unwrap());
+            }
+        }
+    }
     for c in &room.creeps {
-        let o = oracle_objs.iter().find(|v| v["_id"].as_str() == Some(&c.id.to_string())).unwrap();
+        let o = oracle_objs
+            .iter()
+            .find(|v| v["type"] == "creep" && v["name"].as_str() == Some(c.name.as_str()))
+            .unwrap();
         assert_eq!(u64::from(c.hits), o["hits"].as_u64().unwrap(), "creep hits diverged");
+        assert_eq!(c.spawning, o["spawning"].as_bool().unwrap_or(false), "creep spawning diverged");
     }
 
     // Compare tombstones count & decayTime
@@ -1076,4 +1189,516 @@ fn diff_power_creep_regen_source_and_logistics() {
     }
     let after = assert_power_parity(&world, rname, &ticks);
     assert_eq!(after.rooms.get(&rname).unwrap().source(source_id).unwrap().energy, 1100);
+}
+
+#[test]
+fn diff_remaining_eight_operator_powers_downstream_effects() {
+    let rname: RoomName = "W0N0".parse().unwrap();
+    let far_room: RoomName = "E25N0".parse().unwrap();
+    let mut world = World::new(200);
+    world.register_user(U1, "alice");
+    world.register_user(U2, "bob");
+    let (mut room, ctrl_id, _) = rcl8_room_with_power_spawn(rname);
+    room.power_enabled = true;
+
+    let spawn1_id = ObjId::from_u64(30);
+    let mut sp1_store = Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+    sp1_store.add(ResourceType::Energy, 300);
+    room.structures.push(Structure {
+        id: spawn1_id,
+        pos: Pos::new(21, 21).unwrap(),
+        owner: Some(U1),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store: sp1_store,
+        off: false,
+        data: StructureData::Spawn { name: "Sp1".into(), spawning: None },
+    });
+
+    let spawn2_id = ObjId::from_u64(31);
+    let mut sp2_store = Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+    sp2_store.add(ResourceType::Energy, 300);
+    room.structures.push(Structure {
+        id: spawn2_id,
+        pos: Pos::new(23, 21).unwrap(),
+        owner: Some(U1),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store: sp2_store,
+        off: false,
+        data: StructureData::Spawn {
+            name: "Sp2".into(),
+            spawning: Some(overtick_types::SpawningCreep {
+                name: "Paused".into(),
+                need_time: 18,
+                spawn_time: 217,
+                directions: SmallVec::new(),
+            }),
+        },
+    });
+    let mut paused_creep = Creep::new(
+        ObjId::from_u64(42),
+        "Paused",
+        U1,
+        Pos::new(23, 21).unwrap(),
+        &[BodyPartType::Move],
+    );
+    paused_creep.spawning = true;
+    room.creeps.push(paused_creep);
+
+    let storage_id = ObjId::from_u64(32);
+    room.structures.push(Structure {
+        id: storage_id,
+        pos: Pos::new(22, 22).unwrap(),
+        owner: Some(U1),
+        hits: STORAGE_HITS,
+        hits_max: STORAGE_HITS,
+        store: Store::with_general_capacity(STORAGE_CAPACITY),
+        off: false,
+        data: StructureData::Storage,
+    });
+
+    let obs_id = ObjId::from_u64(33);
+    room.structures.push(Structure {
+        id: obs_id,
+        pos: Pos::new(22, 23).unwrap(),
+        owner: Some(U1),
+        hits: OBSERVER_HITS,
+        hits_max: OBSERVER_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Observer,
+    });
+
+    let term_id = ObjId::from_u64(34);
+    let mut t_store = Store::with_general_capacity(TERMINAL_CAPACITY);
+    t_store.add(ResourceType::Energy, 5000);
+    room.structures.push(Structure {
+        id: term_id,
+        pos: Pos::new(24, 22).unwrap(),
+        owner: Some(U1),
+        hits: TERMINAL_HITS,
+        hits_max: TERMINAL_HITS,
+        store: t_store,
+        off: false,
+        data: StructureData::Terminal { cooldown_time: 0 },
+    });
+
+    let mineral_id = ObjId::from_u64(35);
+    room.minerals.push(Mineral {
+        id: mineral_id,
+        pos: Pos::new(21, 23).unwrap(),
+        mineral_type: ResourceType::Hydrogen,
+        amount: 1000,
+        density: 2,
+        next_regeneration_time: None,
+    });
+
+    let shield_id = ObjId::from_u64(36);
+    room.structures.push(Structure {
+        id: shield_id,
+        pos: Pos::new(26, 20).unwrap(),
+        owner: Some(U1),
+        hits: 5000,
+        hits_max: 5000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 200 },
+    });
+    room.effects.insert(
+        shield_id,
+        SmallVec::from_slice(&[Effect { id: EffectId::PWR_SHIELD, level: 1, end_time: 202 }]),
+    );
+
+    // Upgrader with 30 WORK + 50 Energy near RCL8 controller (normally capped at 15/tick, +10 with OperateController lvl1 = 25!)
+    let upgrader_id = ObjId::from_u64(40);
+    let mut up_body = vec![BodyPartType::Work; 25];
+    up_body.push(BodyPartType::Carry);
+    let mut upgrader = Creep::new(upgrader_id, "up", U1, Pos::new(20, 21).unwrap(), &up_body);
+    upgrader.store.add(ResourceType::Energy, 50);
+    upgrader.age_time = Some(1500);
+    room.creeps.push(upgrader);
+
+    // Hauler adjacent to Terminal to verify DisruptTerminal blocks withdraw with ERR_INVALID_TARGET (-7)
+    let hauler_id = ObjId::from_u64(41);
+    let mut hauler =
+        Creep::new(hauler_id, "haul", U1, Pos::new(25, 22).unwrap(), &[BodyPartType::Carry]);
+    hauler.age_time = Some(1500);
+    room.creeps.push(hauler);
+
+    let pc_id = ObjId::from_u64(500);
+    let mut powers = BTreeMap::new();
+    for p in [
+        PowerId::OperateSpawn,
+        PowerId::DisruptSpawn,
+        PowerId::OperateStorage,
+        PowerId::OperateObserver,
+        PowerId::OperateController,
+        PowerId::DisruptTerminal,
+        PowerId::RegenMineral,
+    ] {
+        powers.insert(p, PowerState { level: 1, cooldown_time: 0 });
+    }
+    let mut pc_store = Store::with_general_capacity(1200);
+    pc_store.add(ResourceType::Ops, 1000);
+    room.power_creeps.push(PowerCreep {
+        id: pc_id,
+        name: "FullOp".into(),
+        owner: U1,
+        class: PowerClass::Operator,
+        pos: Pos::new(22, 21).unwrap(),
+        level: 10,
+        hits: 11_000,
+        hits_max: 11_000,
+        age_time: 5000,
+        store: pc_store,
+        powers: powers.clone(),
+        say: None,
+    });
+    world.power_creeps.insert(
+        pc_id,
+        PowerCreepAccount {
+            id: pc_id,
+            name: "FullOp".into(),
+            owner: U1,
+            class: PowerClass::Operator,
+            level: 10,
+            hits_max: 11_000,
+            store_capacity: 1200,
+            powers,
+            spawn_cooldown_time: None,
+            room: Some(rname),
+        },
+    );
+    world.insert_room(room);
+
+    // Tick 200: apply OperateSpawn to Sp1 + observer beyond range fails (-9); Shield rampart does NOT decay!
+    // Tick 201: Sp1 spawns 3-part creep (9 * 0.9 = 8.1 -> ceil 9 -> wait: 5 parts = 15 * 0.9 = 13.5 -> ceil 14!),
+    //           PC applies DisruptSpawn to Sp2
+    // Tick 202: Shield rampart endTime == 202 -> removed cleanly! PC applies OperateStorage to storage
+    // Tick 203: PC applies OperateObserver to observer
+    // Tick 204: Observer observes E25N0 (dist 25 > 10 -> Ok!), PC applies OperateController to ctrl
+    // Tick 205: Upgrader upgrades RCL8 ctrl by 25 (15 + 10!), PC applies DisruptTerminal to terminal
+    // Tick 206: Hauler tries withdraw from disrupted terminal -> ERR_INVALID_TARGET (-7)!, PC applies RegenMineral to mineral
+    // Ticks 207..216: advance 10 ticks so RegenMineral period=10 triggers (+2 mineral -> 1002!)
+    let mut ticks: Vec<TickBatch> = vec![
+        (
+            vec![
+                (
+                    U1,
+                    Intent::PowerCreep {
+                        actor: pc_id,
+                        action: PowerCreepAction::UsePower {
+                            power: PowerId::OperateSpawn,
+                            target: Some(spawn1_id),
+                        },
+                    },
+                ),
+                (U1, Intent::ObserveRoom { actor: obs_id, target_room: far_room }),
+            ],
+            vec![],
+        ),
+        (
+            vec![
+                (
+                    U1,
+                    Intent::Spawn {
+                        actor: spawn1_id,
+                        action: SpawnAction::SpawnCreep {
+                            name: "Fast".into(),
+                            body: vec![
+                                BodyPartType::Move,
+                                BodyPartType::Move,
+                                BodyPartType::Move,
+                                BodyPartType::Move,
+                                BodyPartType::Move,
+                            ],
+                            directions: SmallVec::new(),
+                            energy_structures: vec![],
+                        },
+                    },
+                ),
+                (
+                    U1,
+                    Intent::PowerCreep {
+                        actor: pc_id,
+                        action: PowerCreepAction::UsePower {
+                            power: PowerId::DisruptSpawn,
+                            target: Some(spawn2_id),
+                        },
+                    },
+                ),
+            ],
+            vec![],
+        ),
+        (
+            vec![(
+                U1,
+                Intent::PowerCreep {
+                    actor: pc_id,
+                    action: PowerCreepAction::UsePower {
+                        power: PowerId::OperateStorage,
+                        target: Some(storage_id),
+                    },
+                },
+            )],
+            vec![],
+        ),
+        (
+            vec![(
+                U1,
+                Intent::PowerCreep {
+                    actor: pc_id,
+                    action: PowerCreepAction::UsePower {
+                        power: PowerId::OperateObserver,
+                        target: Some(obs_id),
+                    },
+                },
+            )],
+            vec![],
+        ),
+        (
+            vec![
+                (U1, Intent::ObserveRoom { actor: obs_id, target_room: far_room }),
+                (
+                    U1,
+                    Intent::PowerCreep {
+                        actor: pc_id,
+                        action: PowerCreepAction::UsePower {
+                            power: PowerId::OperateController,
+                            target: Some(ctrl_id),
+                        },
+                    },
+                ),
+            ],
+            vec![],
+        ),
+        (
+            vec![
+                (
+                    U1,
+                    Intent::Creep {
+                        actor: upgrader_id,
+                        action: CreepAction::UpgradeController(ctrl_id),
+                    },
+                ),
+                (
+                    U1,
+                    Intent::PowerCreep {
+                        actor: pc_id,
+                        action: PowerCreepAction::UsePower {
+                            power: PowerId::DisruptTerminal,
+                            target: Some(term_id),
+                        },
+                    },
+                ),
+            ],
+            vec![],
+        ),
+        (
+            vec![
+                (
+                    U1,
+                    Intent::Creep {
+                        actor: hauler_id,
+                        action: CreepAction::Withdraw {
+                            target: term_id,
+                            resource: ResourceType::Energy,
+                            amount: Some(50),
+                        },
+                    },
+                ),
+                (
+                    U1,
+                    Intent::PowerCreep {
+                        actor: pc_id,
+                        action: PowerCreepAction::UsePower {
+                            power: PowerId::RegenMineral,
+                            target: Some(mineral_id),
+                        },
+                    },
+                ),
+            ],
+            vec![],
+        ),
+    ];
+    for _ in 0..10 {
+        ticks.push((vec![], vec![]));
+    }
+
+    let after = assert_power_parity(&world, rname, &ticks);
+    let r = after.rooms.get(&rname).unwrap();
+
+    // 1. PWR_OPERATE_SPAWN: 5-part creep took 14 ticks (ceil(15 * 0.9)) instead of 15 -> born on tick 201+14=215
+    assert!(r.creeps.iter().any(|c| c.name == "Fast" && !c.spawning));
+    // 2. PWR_DISRUPT_SPAWN lvl 1 (duration 1 tick): Sp2 paused by 1 tick (217 -> 218)
+    match &r.structure(spawn2_id).unwrap().data {
+        StructureData::Spawn { spawning: Some(sp), .. } => assert_eq!(sp.spawn_time, 218),
+        other => panic!("expected Sp2 still spawning under DisruptSpawn, got {other:?}"),
+    }
+    // 3. PWR_SHIELD: expired on tick 202 and removed without leaving a Ruin
+    assert!(r.structure(shield_id).is_none());
+    // 4. PWR_OPERATE_STORAGE: storage capacity expanded by +500_000 (lvl 1) -> 1_500_000
+    assert_eq!(
+        r.structure(storage_id).unwrap().store.capacity_for(ResourceType::Energy),
+        Some(1_500_000)
+    );
+    // 5. PWR_OPERATE_CONTROLLER: upgrader spent 25 energy (15 + 10) on RCL8 controller!
+    assert_eq!(r.creep(upgrader_id).unwrap().store.amount(ResourceType::Energy), 25);
+    // 6. PWR_DISRUPT_TERMINAL: hauler withdrew 0 energy
+    assert_eq!(r.creep(hauler_id).unwrap().store.amount(ResourceType::Energy), 0);
+    // 7. PWR_REGEN_MINERAL: mineral regenerated +2 (lvl 1) -> 1002!
+    assert_eq!(r.minerals[0].amount, 1002);
+}
+
+#[test]
+fn operate_terminal_send_cross_room_safemode_and_flags() {
+    let r0: RoomName = "E0N0".parse().unwrap();
+    let r1: RoomName = "E10N0".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(U1, "alice");
+
+    let (mut room0, ctrl0_id, _) = rcl8_room_with_power_spawn(r0);
+    let term0_id = ObjId::from_u64(11);
+    let mut t0_store = Store::with_general_capacity(TERMINAL_CAPACITY);
+    t0_store.add(ResourceType::Energy, 50_000);
+    t0_store.add(ResourceType::Hydrogen, 1000);
+    room0.structures.push(Structure {
+        id: term0_id,
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: TERMINAL_HITS,
+        hits_max: TERMINAL_HITS,
+        store: t0_store,
+        off: false,
+        data: StructureData::Terminal { cooldown_time: 0 },
+    });
+    // Level 5 OperateTerminal -> factor 0.5 (half energy cost & half cooldown = 5!)
+    room0.effects.insert(
+        term0_id,
+        SmallVec::from_slice(&[Effect {
+            id: EffectId::PWR_OPERATE_TERMINAL,
+            level: 5,
+            end_time: 200,
+        }]),
+    );
+    world.insert_room(room0);
+
+    let (mut room1, ctrl1_id, _) = rcl8_room_with_power_spawn(r1);
+    if let StructureData::Controller { ref mut safe_mode, .. } =
+        room1.structure_mut(ctrl1_id).unwrap().data
+    {
+        *safe_mode = Some(500);
+    }
+    let term1_id = ObjId::from_u64(21);
+    room1.structures.push(Structure {
+        id: term1_id,
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: TERMINAL_HITS,
+        hits_max: TERMINAL_HITS,
+        store: Store::with_general_capacity(TERMINAL_CAPACITY),
+        off: false,
+        data: StructureData::Terminal { cooldown_time: 0 },
+    });
+    world.insert_room(room1);
+
+    let mut room_intents: BTreeMap<RoomName, Vec<(UserId, Intent)>> = BTreeMap::new();
+    room_intents.insert(
+        r0,
+        vec![
+            (
+                U1,
+                Intent::Controller { actor: ctrl0_id, action: ControllerAction::ActivateSafeMode },
+            ),
+            (
+                U1,
+                Intent::TerminalSend {
+                    actor: term0_id,
+                    resource: ResourceType::Hydrogen,
+                    amount: 1000,
+                    target_room: r1,
+                },
+            ),
+        ],
+    );
+    let globals_t0 = vec![
+        (
+            U1,
+            GlobalIntent::Flag(FlagAction::Create {
+                room: r0,
+                pos: Pos::new(12, 12).unwrap(),
+                name: "Flag1".into(),
+                color: Color::Red,
+                secondary_color: Color::White,
+            }),
+        ),
+        (
+            U1,
+            GlobalIntent::Flag(FlagAction::Create {
+                room: r0,
+                pos: Pos::new(13, 13).unwrap(),
+                name: "Flag1".into(),
+                color: Color::Blue,
+                secondary_color: Color::Blue,
+            }),
+        ),
+    ];
+
+    let rep0 = world.step_with_global(&room_intents, &globals_t0);
+    // Cross-room SafeMode exclusivity -> Busy (-4), TerminalSend -> Ok
+    assert_eq!(rep0.codes[&r0], vec![ErrorCode::Busy, ErrorCode::Ok]);
+    // Duplicate flag name -> NameExists (-3)
+    assert_eq!(rep0.global_codes, vec![ErrorCode::Ok, ErrorCode::NameExists]);
+
+    // Verify PWR_OPERATE_TERMINAL lvl 5 (0.5x) reduced both energy cost and cooldown!
+    let base_cost = terminal_energy_cost(1000, r0.distance_to(r1));
+    let expected_cost = (f64::from(base_cost) * 0.5).ceil() as u32;
+    let t0 = world.rooms[&r0].structure(term0_id).unwrap();
+    assert_eq!(t0.store.amount(ResourceType::Energy), 50_000 - expected_cost);
+    assert_eq!(
+        t0.data,
+        StructureData::Terminal {
+            cooldown_time: 100 + (f64::from(TERMINAL_COOLDOWN) * 0.5).round() as u32
+        }
+    );
+    assert_eq!(
+        world.rooms[&r1].structure(term1_id).unwrap().store.amount(ResourceType::Hydrogen),
+        1000
+    );
+
+    // Tick 101: move Flag1 to r1 and change color, then tick 102 remove it
+    let rep1 = world.step_with_global(
+        &BTreeMap::new(),
+        &[
+            (
+                U1,
+                GlobalIntent::Flag(FlagAction::SetPosition {
+                    name: "Flag1".into(),
+                    room: r1,
+                    pos: Pos::new(30, 30).unwrap(),
+                }),
+            ),
+            (
+                U1,
+                GlobalIntent::Flag(FlagAction::SetColor {
+                    name: "Flag1".into(),
+                    color: Color::Green,
+                    secondary_color: Color::Yellow,
+                }),
+            ),
+        ],
+    );
+    assert_eq!(rep1.global_codes, vec![ErrorCode::Ok, ErrorCode::Ok]);
+    let flag = &world.flags[&(U1, "Flag1".into())];
+    assert_eq!(flag.room, r1);
+    assert_eq!(flag.pos, Pos::new(30, 30).unwrap());
+    assert_eq!((flag.color, flag.secondary_color), (Color::Green, Color::Yellow));
+
+    let rep2 = world.step_with_global(
+        &BTreeMap::new(),
+        &[(U1, GlobalIntent::Flag(FlagAction::Remove { name: "Flag1".into() }))],
+    );
+    assert_eq!(rep2.global_codes, vec![ErrorCode::Ok]);
+    assert!(world.flags.is_empty());
 }

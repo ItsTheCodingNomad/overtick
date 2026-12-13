@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_types::{
-    Creep, ErrorCode, GlobalIntent, Intent, MarketOrder, MarketTransaction, ObjId, Pos, PowerCreep,
-    PowerCreepAccount, ResourceType, RoomName, TerminalNetwork, UserId,
+    Creep, ErrorCode, Flag, GlobalIntent, Intent, MarketOrder, MarketTransaction, ObjId, Pos,
+    PowerCreep, PowerCreepAccount, ResourceType, RoomName, TerminalNetwork, UserId,
 };
 pub use overtick_types::{RoomState, UserState};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,7 @@ pub struct TerminalTransfer {
     pub resource: ResourceType,
     pub amount: u32,
     pub energy_cost: u32,
+    pub cooldown: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +97,8 @@ pub struct World {
     pub transactions: Vec<MarketTransaction>,
     #[serde(default)]
     pub power_creeps: BTreeMap<ObjId, PowerCreepAccount>,
+    #[serde(default)]
+    pub flags: BTreeMap<(UserId, SmolStr), Flag>,
     /// When true, rooms automatically respawn missing `TerminalNode`s and enforce connectivity.
     #[serde(default)]
     pub terminal_nodes_enabled: bool,
@@ -118,6 +121,7 @@ impl World {
             orders: BTreeMap::new(),
             transactions: Vec::new(),
             power_creeps: BTreeMap::new(),
+            flags: BTreeMap::new(),
             terminal_nodes_enabled: false,
             terminal_network: None,
             next_global_seq: 1,
@@ -132,6 +136,11 @@ impl World {
     #[must_use]
     pub fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
         self.terminal_network.as_ref().is_none_or(|net| net.is_connected(from, to))
+    }
+
+    #[must_use]
+    pub fn users_with_active_safe_mode(&self) -> BTreeSet<UserId> {
+        self.rooms.values().filter_map(|r| r.safe_mode_owner(self.time)).collect()
     }
 
     pub(crate) fn alloc_global_id(&mut self, time: u32) -> ObjId {

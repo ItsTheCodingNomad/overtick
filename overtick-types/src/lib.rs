@@ -19,19 +19,21 @@ pub use boosts::{
     reverse_reaction_reagents, total_reaction_time, tough_damage_ratio,
 };
 pub use commodities::{COMMODITIES, CommodityRecipe, commodity_recipe};
-pub use constants::{BodyPartType, ErrorCode, ResourceType, StructureType};
+pub use constants::{BodyPartType, Color, ErrorCode, ResourceType, StructureType};
 pub use coords::{Direction, Pos, ROOM_SIZE, RoomName, TERRAIN_BYTES, Terrain, TileTerrain};
 pub use effect::{Effect, EffectId};
 pub use entities::{
-    BodyPart, ConstructionSite, ControllerSign, Creep, Deposit, DroppedResource, Mineral, Nuke,
-    Reservation, Ruin, Say, Source, SpawningCreep, Structure, StructureData, Tombstone,
+    BodyPart, ConstructionSite, ControllerSign, Creep, Deposit, DroppedResource, Flag, Mineral,
+    Nuke, Reservation, Ruin, Say, Source, SpawningCreep, Structure, StructureData, Tombstone,
 };
 pub use ids::{ObjId, UserId};
 pub use intent::{
     AttackType, ControllerAction, CreepAction, DestroyedObjectType, EventKind, HealType, Intent,
     LabAction, RoomAction, RoomEvent, SpawnAction, TowerAction,
 };
-pub use market::{GlobalIntent, MarketAction, MarketOrder, MarketTransaction, OrderType};
+pub use market::{
+    FlagAction, GlobalIntent, MarketAction, MarketOrder, MarketTransaction, OrderType,
+};
 pub use power::{
     POWER_CREEP_LIFE_TIME, POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN_TICKS, POWER_INFO,
     POWER_LEVEL_MULTIPLY, POWER_LEVEL_POW, PowerClass, PowerCreep, PowerCreepAccount,

@@ -67,6 +67,16 @@ impl<'a> WorldSnapshot<'a> {
     }
 
     #[must_use]
+    pub fn my_flags(&self) -> Vec<overtick_types::Flag> {
+        self.world
+            .flags
+            .iter()
+            .filter(|((owner, _), _)| *owner == self.user)
+            .map(|(_, f)| f.clone())
+            .collect()
+    }
+
+    #[must_use]
     pub fn to_tick_snapshot(&self) -> TickSnapshot {
         let rooms = self.visible_rooms.iter().map(|(&name, &room)| (name, room.clone())).collect();
         let power_creeps =
@@ -78,6 +88,7 @@ impl<'a> WorldSnapshot<'a> {
             rooms,
             orders: self.orders(),
             power_creeps,
+            flags: self.my_flags(),
             terminal_network: self.world.terminal_network.clone(),
         }
     }
@@ -178,9 +189,11 @@ impl std::fmt::Debug for IntentSink<'_> {
 impl<'a> IntentSink<'a> {
     pub fn new(snapshot: &'a WorldSnapshot<'a>, meter: &'a mut dyn CpuMeter) -> Self {
         Self {
+            ctx: IntentValidationCtx::with_safe_mode_users(
+                snapshot.world.users_with_active_safe_mode(),
+            ),
             snapshot,
             meter,
-            ctx: IntentValidationCtx::default(),
             global_ctx: GlobalValidationCtx::default(),
             accepted: BTreeMap::new(),
             global_accepted: Vec::new(),
