@@ -10,7 +10,7 @@ use overtick_engine::{
     ChainedMod, IntentSink, RuleMod, Season12Mod, UnlimitedMeter, World, WorldDirectorMod,
     WorldSnapshot,
 };
-use overtick_runtime_v8::{V8BotWorker, V8SandboxConfig};
+use overtick_runtime_v8::{ForeignSegment, V8BotWorker, V8SandboxConfig};
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
 use overtick_types::{
     GlobalIntent, Intent, Pos, ResourceType, RoomName, Store, Structure, StructureData,
@@ -90,6 +90,9 @@ struct BotTickBatch {
     global_intents: GlobalIntentsVec,
     logs_by_user: BTreeMap<UserId, Vec<String>>,
     updated_memories: BTreeMap<UserId, Vec<u8>>,
+    updated_segments: BTreeMap<UserId, BTreeMap<u8, String>>,
+    updated_public_segments: BTreeMap<UserId, Vec<u8>>,
+    updated_foreign_requests: BTreeMap<UserId, (String, Option<u8>)>,
 }
 
 struct ServerInner {
@@ -99,6 +102,9 @@ struct ServerInner {
     bots: Mutex<BTreeMap<UserId, SeatedBot>>,
     user_js_modules: RwLock<BTreeMap<UserId, BTreeMap<String, String>>>,
     user_memories: RwLock<BTreeMap<UserId, Vec<u8>>>,
+    user_segments: RwLock<BTreeMap<UserId, BTreeMap<u8, String>>>,
+    user_public_segments: RwLock<BTreeMap<UserId, BTreeSet<u8>>>,
+    user_foreign_requests: RwLock<BTreeMap<UserId, (String, Option<u8>)>>,
     tokens: RwLock<BTreeMap<String, UserId>>,
     hub: Mutex<SubscriptionHub>,
     diffs: Mutex<RoomDiffTracker>,
@@ -145,6 +151,9 @@ impl ServerState {
                 bots: Mutex::new(bots),
                 user_js_modules: RwLock::new(user_js_modules),
                 user_memories: RwLock::new(user_memories),
+                user_segments: RwLock::new(BTreeMap::new()),
+                user_public_segments: RwLock::new(BTreeMap::new()),
+                user_foreign_requests: RwLock::new(BTreeMap::new()),
                 tokens: RwLock::new(tokens),
                 hub: Mutex::new(SubscriptionHub::default()),
                 diffs: Mutex::new(RoomDiffTracker::default()),
@@ -500,6 +509,11 @@ impl ServerState {
     pub fn step_once(&self) -> u32 {
         let batch = self.run_all_bots();
         self.apply_updated_memories(batch.updated_memories);
+        self.apply_segment_updates(
+            batch.updated_segments,
+            batch.updated_public_segments,
+            batch.updated_foreign_requests,
+        );
         let (new_time, active_snapshot) = {
             let Ok(mut world) = self.inner.world.write() else {
                 return 0;
@@ -556,12 +570,61 @@ impl ServerState {
         }
     }
 
+    fn apply_segment_updates(
+        &self,
+        segments: BTreeMap<UserId, BTreeMap<u8, String>>,
+        public_ids: BTreeMap<UserId, Vec<u8>>,
+        foreign_reqs: BTreeMap<UserId, (String, Option<u8>)>,
+    ) {
+        if !segments.is_empty()
+            && let Ok(mut store) = self.inner.user_segments.write()
+        {
+            for (uid, map) in segments {
+                store.entry(uid).or_default().extend(map);
+            }
+        }
+        if !public_ids.is_empty()
+            && let Ok(mut pubs) = self.inner.user_public_segments.write()
+        {
+            for (uid, ids) in public_ids {
+                pubs.insert(uid, ids.into_iter().collect());
+            }
+        }
+        if !foreign_reqs.is_empty()
+            && let Ok(mut reqs) = self.inner.user_foreign_requests.write()
+        {
+            for (uid, req) in foreign_reqs {
+                if req.0.is_empty() {
+                    reqs.remove(&uid);
+                } else {
+                    reqs.insert(uid, req);
+                }
+            }
+        }
+    }
+
+    fn resolve_foreign_segment(&self, world: &World, requester: UserId) -> Option<ForeignSegment> {
+        let (username, id_opt) =
+            self.inner.user_foreign_requests.read().ok()?.get(&requester)?.clone();
+        let owner = world.users.values().find(|u| u.username == username)?.id;
+        let pub_ids = self.inner.user_public_segments.read().ok()?.get(&owner)?.clone();
+        let seg_id = id_opt.or_else(|| pub_ids.iter().next().copied())?;
+        if !pub_ids.contains(&seg_id) {
+            return None;
+        }
+        let data = self.inner.user_segments.read().ok()?.get(&owner)?.get(&seg_id)?.clone();
+        Some(ForeignSegment { username, id: seg_id, data })
+    }
+
     fn run_all_bots(&self) -> BotTickBatch {
         let mut batch = BotTickBatch {
             room_intents: BTreeMap::new(),
             global_intents: Vec::new(),
             logs_by_user: BTreeMap::new(),
             updated_memories: BTreeMap::new(),
+            updated_segments: BTreeMap::new(),
+            updated_public_segments: BTreeMap::new(),
+            updated_foreign_requests: BTreeMap::new(),
         };
 
         let Ok(world) = self.inner.world.read() else {
@@ -574,18 +637,27 @@ impl ServerState {
         for (&user, seated) in &mut *bots {
             let mem = self.raw_memory(user);
             let cmds = self.take_console_queue(user);
-            let (intents, globals, logs, new_mem) =
-                run_seated_bot(&world, user, &mem, cmds, seated);
-            if !logs.is_empty() {
-                batch.logs_by_user.insert(user, logs);
+            let foreign = self.resolve_foreign_segment(&world, user);
+            let outcome = run_seated_bot(&world, user, &mem, cmds, foreign, seated);
+            if !outcome.logs.is_empty() {
+                batch.logs_by_user.insert(user, outcome.logs);
             }
-            if let Some(bytes) = new_mem {
+            if let Some(bytes) = outcome.updated_memory {
                 batch.updated_memories.insert(user, bytes);
             }
-            for (room_name, list) in intents {
+            if !outcome.updated_segments.is_empty() {
+                batch.updated_segments.insert(user, outcome.updated_segments);
+            }
+            if let Some(pub_ids) = outcome.public_segments {
+                batch.updated_public_segments.insert(user, pub_ids);
+            }
+            if let Some(req) = outcome.foreign_request {
+                batch.updated_foreign_requests.insert(user, req);
+            }
+            for (room_name, list) in outcome.intents {
                 batch.room_intents.entry(room_name).or_default().extend(list);
             }
-            batch.global_intents.extend(globals);
+            batch.global_intents.extend(outcome.globals);
         }
         batch
     }
@@ -702,30 +774,56 @@ fn reload_persisted_bots(
     Ok(())
 }
 
+#[derive(Default)]
+struct BotRunOutcome {
+    intents: RoomIntentsMap,
+    globals: GlobalIntentsVec,
+    logs: Vec<String>,
+    updated_memory: Option<Vec<u8>>,
+    updated_segments: BTreeMap<u8, String>,
+    public_segments: Option<Vec<u8>>,
+    foreign_request: Option<(String, Option<u8>)>,
+}
+
 fn run_seated_bot(
     world: &World,
     user: UserId,
     raw_memory: &[u8],
     console_cmds: Vec<String>,
+    foreign: Option<ForeignSegment>,
     seated: &mut SeatedBot,
-) -> (RoomIntentsMap, GlobalIntentsVec, Vec<String>, Option<Vec<u8>>) {
+) -> BotRunOutcome {
     let snapshot = WorldSnapshot::for_user_with_memory(world, user, raw_memory);
     match seated {
         SeatedBot::Wasm(inst) => match inst.run_snapshot(&snapshot) {
-            Ok(res) => (res.intents, res.global_intents, res.logs, res.updated_raw_memory),
-            Err(_) => (BTreeMap::new(), Vec::new(), Vec::new(), None),
+            Ok(res) => BotRunOutcome {
+                intents: res.intents,
+                globals: res.global_intents,
+                logs: res.logs,
+                updated_memory: res.updated_raw_memory,
+                ..BotRunOutcome::default()
+            },
+            Err(_) => BotRunOutcome::default(),
         },
-        SeatedBot::V8(inst) => match inst.run_snapshot_with_console(&snapshot, console_cmds) {
-            Ok(res) => (res.intents, res.global_intents, res.logs, res.updated_raw_memory),
-            Err(_) => (BTreeMap::new(), Vec::new(), Vec::new(), None),
+        SeatedBot::V8(inst) => match inst.run_snapshot_full(&snapshot, console_cmds, foreign) {
+            Ok(res) => BotRunOutcome {
+                intents: res.intents,
+                globals: res.global_intents,
+                logs: res.logs,
+                updated_memory: res.updated_raw_memory,
+                updated_segments: res.updated_segments,
+                public_segments: res.public_segments,
+                foreign_request: res.active_foreign_segment,
+            },
+            Err(_) => BotRunOutcome::default(),
         },
         SeatedBot::Native(bot) => {
             let mut meter = UnlimitedMeter::default();
             let mut sink = IntentSink::new(&snapshot, &mut meter);
             bot.tick(&snapshot, &mut sink);
-            let mem = sink.take_raw_memory();
+            let updated_memory = sink.take_raw_memory();
             let (intents, globals) = sink.into_parts();
-            (intents, globals, Vec::new(), mem)
+            BotRunOutcome { intents, globals, updated_memory, ..BotRunOutcome::default() }
         }
     }
 }

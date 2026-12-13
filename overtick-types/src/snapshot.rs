@@ -5,10 +5,10 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, Intent, MarketOrder, Mineral,
-    Nuke, ObjId, Pos, PowerCreep, PowerCreepAccount, ResourceType, RoomEvent, RoomName, Ruin,
-    Source, Structure, StructureData, StructureType, TerminalNetwork, Terrain, Tombstone, UserId,
-    constants::controller_structures,
+    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, Intent, MarketOrder,
+    MarketTransaction, Mineral, Nuke, ObjId, Pos, PowerCreep, PowerCreepAccount, ResourceType,
+    RoomEvent, RoomName, Ruin, Source, Structure, StructureData, StructureType, TerminalNetwork,
+    Terrain, Tombstone, UserId, constants::controller_structures,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +231,36 @@ pub struct UserState {
     pub credits_milli: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoomStatusKind {
+    #[default]
+    Normal,
+    Closed,
+    Novice,
+    Respawn,
+}
+
+impl RoomStatusKind {
+    #[must_use]
+    pub const fn screeps_name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Closed => "closed",
+            Self::Novice => "novice",
+            Self::Respawn => "respawn",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoomStatusInfo {
+    pub status: RoomStatusKind,
+    /// Expiry tick for `Novice` or `Respawn` protection (`None` for `Normal`/`Closed`).
+    #[serde(default)]
+    pub end_time: Option<u32>,
+}
+
 /// Vision-isolated snapshot serialized into sandboxed runtimes each tick.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickSnapshot {
@@ -241,12 +271,20 @@ pub struct TickSnapshot {
     #[serde(default)]
     pub orders: Vec<MarketOrder>,
     #[serde(default)]
+    pub transactions: Vec<MarketTransaction>,
+    #[serde(default)]
     pub power_creeps: Vec<PowerCreepAccount>,
     #[serde(default)]
     pub flags: Vec<Flag>,
     /// Present when S12 terminal-node connectivity enforcement is enabled in the world.
     #[serde(default)]
     pub terminal_network: Option<TerminalNetwork>,
+    /// Non-normal room statuses (`closed` / `novice` / `respawn`).
+    #[serde(default)]
+    pub room_status: BTreeMap<RoomName, RoomStatusInfo>,
+    /// Season 12 score accumulated by this user (`0` in standard worlds).
+    #[serde(default)]
+    pub season12_score: u64,
 }
 
 /// Single intent envelope sent from a sandboxed guest to the host validation layer.

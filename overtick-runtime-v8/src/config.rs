@@ -1,6 +1,15 @@
 use std::{collections::BTreeMap, fmt};
 
 use overtick_types::{GlobalIntent, Intent, RoomName, UserId};
+use serde::{Deserialize, Serialize};
+
+/// Foreign memory segment payload delivered into `RawMemory.foreignSegment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignSegment {
+    pub username: String,
+    pub id: u8,
+    pub data: String,
+}
 
 /// Resource limits and CPU metering configuration for a V8 JS bot isolate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,4 +77,6 @@ pub struct V8TickResult {
     pub updated_raw_memory: Option<Vec<u8>>,
     pub updated_segments: BTreeMap<u8, String>,
     pub active_segments: Option<Vec<u8>>,
+    pub public_segments: Option<Vec<u8>>,
+    pub active_foreign_segment: Option<(String, Option<u8>)>,
 }

@@ -19,7 +19,10 @@ pub use meter::{ChainedMod, CpuMeter, IntentBudgetMeter, NoopMod, RuleMod, Unlim
 pub use processor::structures::destroy_structure_in_room;
 pub use runtime::{Bot, IntentSink, SimRunner, SimTickStats, WorldSnapshot};
 pub use screeps_json::{LoadedScreepsWorld, load_screeps_world_json, load_screeps_world_str};
-pub use season12::{Season12Config, Season12Mod, highway_keeper_boosts};
+pub use season12::{
+    SEASON12_TRADER_CATALOG, Season12Config, Season12Mod, highway_keeper_boosts,
+    season12_commodity_tier,
+};
 pub use state::{CreepExit, Outbox, RoomState, TerminalTransfer, TickReport, UserState, World};
 pub use stronghold::{
     STRONGHOLD_TEMPLATES, StrongholdTemplate, StrongholdTile, calc_reward_store, core_reward_store,

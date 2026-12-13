@@ -72,6 +72,9 @@ pub fn load_screeps_world_json(root: &Value) -> Result<LoadedScreepsWorld, Strin
     }
 
     load_market_orders(root, time, &mut world, &mut mapper);
+    for &closed in &closed_rooms {
+        world.set_room_status(closed, overtick_types::RoomStatusKind::Closed, None);
+    }
     if has_terminal_nodes {
         world.enable_terminal_nodes();
     }

@@ -10,7 +10,7 @@ use overtick_types::{RoomName, Terrain, TickSnapshot, UserId};
 
 use crate::{
     callbacks::{ActiveV8Tick, V8HostSlot, install_host_callbacks},
-    config::{V8Error, V8SandboxConfig, V8TickOutcome, V8TickResult},
+    config::{ForeignSegment, V8Error, V8SandboxConfig, V8TickOutcome, V8TickResult},
     constants_bridge::screeps_constants_json,
 };
 
@@ -119,6 +119,17 @@ impl V8BotInstance {
         raw_memory: Vec<u8>,
         console_commands: &[String],
     ) -> Result<V8TickResult, V8Error> {
+        self.run_owned_snapshot_full(tick_snapshot, terrains, raw_memory, console_commands, None)
+    }
+
+    pub fn run_owned_snapshot_full(
+        &mut self,
+        tick_snapshot: TickSnapshot,
+        terrains: BTreeMap<RoomName, Terrain>,
+        raw_memory: Vec<u8>,
+        console_commands: &[String],
+        foreign_segment: Option<ForeignSegment>,
+    ) -> Result<V8TickResult, V8Error> {
         let snapshot_json =
             serde_json::to_string(&tick_snapshot).map_err(|e| V8Error::Encode(e.to_string()))?;
         let console_json =
@@ -140,6 +151,9 @@ impl V8BotInstance {
                 segments: active_segs,
                 updated_segments: BTreeMap::new(),
                 active_segments: None,
+                foreign_segment,
+                public_segments: None,
+                active_foreign_segment: None,
                 terrains,
                 validation_ctx,
                 global_ctx: Default::default(),
@@ -176,6 +190,8 @@ impl V8BotInstance {
                 updated_raw_memory: None,
                 updated_segments: BTreeMap::new(),
                 active_segments: None,
+                public_segments: None,
+                active_foreign_segment: None,
             };
         };
         for (&id, val) in &active.updated_segments {
@@ -194,6 +210,8 @@ impl V8BotInstance {
             updated_raw_memory: active.updated_raw_memory,
             updated_segments: active.updated_segments,
             active_segments: active.active_segments,
+            public_segments: active.public_segments,
+            active_foreign_segment: active.active_foreign_segment,
         }
     }
 
@@ -355,6 +373,7 @@ type TickReq = (
     BTreeMap<RoomName, Terrain>,
     Vec<u8>,
     Vec<String>,
+    Option<ForeignSegment>,
     mpsc::SyncSender<Result<V8TickResult, V8Error>>,
 );
 
@@ -389,12 +408,14 @@ impl V8BotWorker {
                     return;
                 }
             };
-            while let Ok((snap, terrains, raw_memory, console_cmds, reply)) = req_rx.recv() {
-                let _ = reply.send(inst.run_owned_snapshot_with_console(
+            while let Ok((snap, terrains, raw_memory, console_cmds, foreign, reply)) = req_rx.recv()
+            {
+                let _ = reply.send(inst.run_owned_snapshot_full(
                     snap,
                     terrains,
                     raw_memory,
                     &console_cmds,
+                    foreign,
                 ));
             }
         });
@@ -420,6 +441,15 @@ impl V8BotWorker {
         snapshot: &WorldSnapshot<'_>,
         console_cmds: Vec<String>,
     ) -> Result<V8TickResult, V8Error> {
+        self.run_snapshot_full(snapshot, console_cmds, None)
+    }
+
+    pub fn run_snapshot_full(
+        &self,
+        snapshot: &WorldSnapshot<'_>,
+        console_cmds: Vec<String>,
+        foreign_segment: Option<ForeignSegment>,
+    ) -> Result<V8TickResult, V8Error> {
         let Some(ref tx) = self.tx else {
             return Err(V8Error::Runtime("v8 worker closed".to_owned()));
         };
@@ -429,6 +459,7 @@ impl V8BotWorker {
             snapshot.all_terrains(),
             snapshot.raw_memory().to_vec(),
             console_cmds,
+            foreign_segment,
             reply_tx,
         ))
         .map_err(|_| V8Error::Runtime("v8 worker channel closed".to_owned()))?;

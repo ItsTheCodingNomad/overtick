@@ -134,6 +134,7 @@ pub(crate) fn step_world(
     process_global_power_creeps(world, time, &accepted_global);
     process_global_market(world, time, &accepted_global);
     process_global_flags(world, &accepted_global);
+    tick_room_statuses(world, time);
     world.time = time + 1;
     rebuild_terminal_network(world);
     rule_mod.post_global_tick(world);
@@ -226,10 +227,55 @@ fn install_room_results(
     }
 
     outboxes.sort_by_key(|(name, _)| *name);
-    for (_, outbox) in outboxes {
-        drain_outbox(world, time, outbox, rule_mod);
+    for (from_room, outbox) in outboxes {
+        drain_outbox(world, from_room, time, outbox, rule_mod);
     }
     report
+}
+
+/// Clears expired `Novice`/`Respawn` room statuses and removes perimeter newbie walls
+/// (`x <= 1 || x >= 48 || y <= 1 || y >= 48`, matching official `_clear-newbie-walls.js`).
+fn tick_room_statuses(world: &mut World, time: u32) {
+    let expired: Vec<RoomName> = world
+        .room_status
+        .iter()
+        .filter(|(_, info)| {
+            matches!(
+                info.status,
+                overtick_types::RoomStatusKind::Novice | overtick_types::RoomStatusKind::Respawn
+            ) && info.end_time.is_some_and(|end| end <= time)
+        })
+        .map(|(&r, _)| r)
+        .collect();
+    for rname in expired {
+        world.room_status.remove(&rname);
+        if let Some(room) = world.rooms.get_mut(&rname) {
+            room.structures.retain(|s| {
+                let is_perimeter =
+                    s.pos.x() <= 1 || s.pos.x() >= 48 || s.pos.y() <= 1 || s.pos.y() >= 48;
+                !(is_perimeter && s.structure_type() == StructureType::ConstructedWall)
+            });
+            world.active_rooms.insert(rname);
+        }
+    }
+}
+
+fn can_enter_room(world: &World, from: RoomName, dest: RoomName) -> bool {
+    let dest_info = world.room_status_of(dest);
+    if dest_info.status == overtick_types::RoomStatusKind::Closed {
+        return false;
+    }
+    let from_info = world.room_status_of(from);
+    if matches!(
+        dest_info.status,
+        overtick_types::RoomStatusKind::Novice | overtick_types::RoomStatusKind::Respawn
+    ) || matches!(
+        from_info.status,
+        overtick_types::RoomStatusKind::Novice | overtick_types::RoomStatusKind::Respawn
+    ) {
+        return from_info == dest_info;
+    }
+    true
 }
 
 fn room_should_stay_active(room: &RoomState, terminal_nodes_enabled: bool) -> bool {
@@ -284,12 +330,18 @@ fn structure_needs_tick(s: &Structure) -> bool {
     }
 }
 
-fn drain_outbox(world: &mut World, time: u32, outbox: Outbox, rule_mod: &dyn RuleMod) {
+fn drain_outbox(
+    world: &mut World,
+    from_room: RoomName,
+    time: u32,
+    outbox: Outbox,
+    rule_mod: &dyn RuleMod,
+) {
     for exit in outbox.exits {
-        deliver_exit(world, exit);
+        deliver_exit(world, from_room, exit);
     }
     for pc_exit in outbox.power_creep_exits {
-        deliver_power_creep_exit(world, pc_exit);
+        deliver_power_creep_exit(world, from_room, pc_exit);
     }
     for send in outbox.terminal_sends {
         if rule_mod.allow_terminal_send(world, &send) {
@@ -335,20 +387,22 @@ fn deliver_terminal_send(world: &mut World, time: u32, send: &crate::state::Term
     if !world.has_terminal_connection(send.sender_room, send.target_room) {
         return;
     }
-    let dest_has_room = world.rooms.get(&send.target_room).is_some_and(|r| {
-        r.structures.iter().any(|s| {
-            s.structure_type() == StructureType::Terminal
-                && r.is_structure_active(s)
-                && s.store.free_for(send.resource) >= send.amount
-        })
+    let dest_owner = world.rooms.get(&send.target_room).and_then(|r| {
+        r.structures
+            .iter()
+            .find(|s| {
+                s.structure_type() == StructureType::Terminal
+                    && s.owner.is_some()
+                    && r.is_structure_active(s)
+                    && s.store.free_for(send.resource) >= send.amount
+            })
+            .and_then(|s| s.owner)
     });
-    if !dest_has_room {
+    let Some(recipient) = dest_owner else {
         return;
-    }
-    let deducted = world.rooms.get_mut(&send.sender_room).is_some_and(|src_room| {
-        let Some(term) = src_room.structure_mut(send.sender_id) else {
-            return false;
-        };
+    };
+    let sender_owner = world.rooms.get_mut(&send.sender_room).and_then(|src_room| {
+        let term = src_room.structure_mut(send.sender_id)?;
         let needed_energy = if send.resource == ResourceType::Energy {
             send.amount + send.energy_cost
         } else {
@@ -357,45 +411,76 @@ fn deliver_terminal_send(world: &mut World, time: u32, send: &crate::state::Term
         if term.store.amount(send.resource) < send.amount
             || term.store.amount(ResourceType::Energy) < needed_energy
         {
-            return false;
+            return None;
         }
+        let owner = term.owner;
         term.store.remove(send.resource, send.amount);
         term.store.remove(ResourceType::Energy, send.energy_cost);
         if let StructureData::Terminal { ref mut cooldown_time } = term.data {
             *cooldown_time = time + send.cooldown;
         }
-        true
+        Some(owner)
     });
-    if !deducted {
+    let Some(sender) = sender_owner else {
         return;
-    }
+    };
     if let Some(dest_room) = world.rooms.get_mut(&send.target_room)
-        && let Some(dest_term) =
-            dest_room.structures.iter_mut().find(|s| s.structure_type() == StructureType::Terminal)
+        && let Some(dest_term) = dest_room
+            .structures
+            .iter_mut()
+            .find(|s| s.structure_type() == StructureType::Terminal && s.owner.is_some())
     {
         dest_term.store.add(send.resource, send.amount);
         world.active_rooms.insert(send.target_room);
+        world.transactions.push(overtick_types::MarketTransaction {
+            time,
+            sender,
+            recipient: Some(recipient),
+            resource_type: send.resource,
+            amount: send.amount,
+            from: send.sender_room,
+            to: send.target_room,
+            order_id: None,
+        });
     }
 }
 
-fn deliver_exit(world: &mut World, exit: CreepExit) {
-    if let Some(dest_room) = world.rooms.get_mut(&exit.dest_room) {
+fn deliver_exit(world: &mut World, from_room: RoomName, exit: CreepExit) {
+    let target = if can_enter_room(world, from_room, exit.dest_room)
+        && world.rooms.contains_key(&exit.dest_room)
+    {
+        exit.dest_room
+    } else {
+        from_room
+    };
+    if let Some(dest_room) = world.rooms.get_mut(&target) {
         let mut creep = exit.creep;
-        creep.pos = exit.dest_pos;
+        if target == exit.dest_room {
+            creep.pos = exit.dest_pos;
+        }
         dest_room.creeps.push(creep);
-        world.active_rooms.insert(exit.dest_room);
+        world.active_rooms.insert(target);
     }
 }
 
-fn deliver_power_creep_exit(world: &mut World, exit: PowerCreepExit) {
-    if let Some(dest_room) = world.rooms.get_mut(&exit.dest_room) {
+fn deliver_power_creep_exit(world: &mut World, from_room: RoomName, exit: PowerCreepExit) {
+    let target = if can_enter_room(world, from_room, exit.dest_room)
+        && world.rooms.contains_key(&exit.dest_room)
+    {
+        exit.dest_room
+    } else {
+        from_room
+    };
+    if let Some(dest_room) = world.rooms.get_mut(&target) {
         let mut pc = exit.power_creep;
         let id = pc.id;
-        pc.pos = exit.dest_pos;
+        if target == exit.dest_room {
+            pc.pos = exit.dest_pos;
+        }
         dest_room.power_creeps.push(pc);
-        world.active_rooms.insert(exit.dest_room);
+        world.active_rooms.insert(target);
         if let Some(acc) = world.power_creeps.get_mut(&id) {
-            acc.room = Some(exit.dest_room);
+            acc.room = Some(target);
         }
     }
 }

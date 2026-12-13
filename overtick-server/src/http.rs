@@ -40,6 +40,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/user/memory", get(api_get_memory).post(api_set_memory))
         .route("/api/user/code", get(api_get_user_code).post(api_user_code))
         .route("/api/user/console", get(api_user_console).post(api_post_console))
+        .route("/api/season12/scoreboard", get(api_season12_scoreboard))
         .route("/socket/info", get(sockjs_info))
         .route("/socket/websocket", get(ws_raw))
         .route("/socket/{server_id}/{session_id}/websocket", get(ws_sockjs))
@@ -261,11 +262,40 @@ async fn api_room_status(
     let Ok(name) = q.room.parse::<RoomName>() else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid room" })));
     };
-    let exists = state.world_clone().rooms.contains_key(&name);
-    if !exists {
+    let world = state.world_clone();
+    if !world.rooms.contains_key(&name) {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "room not found" })));
     }
-    (StatusCode::OK, Json(json!({ "ok": 1, "room": { "_id": q.room, "status": "normal" } })))
+    let info = world.room_status_of(name);
+    let mut room_obj = json!({
+        "_id": q.room,
+        "status": info.status.screeps_name(),
+    });
+    if let Some(end) = info.end_time {
+        room_obj["timestamp"] = json!(end);
+    }
+    (StatusCode::OK, Json(json!({ "ok": 1, "room": room_obj })))
+}
+
+async fn api_season12_scoreboard(State(state): State<ServerState>) -> Json<Value> {
+    let world = state.world_clone();
+    let mut rows: Vec<(u64, String, String)> = world
+        .season12_scores
+        .iter()
+        .map(|(&uid, &score)| {
+            let username =
+                world.users.get(&uid).map_or_else(|| uid.0.to_string(), |u| u.username.to_string());
+            (score, uid.0.to_string(), username)
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let list: Vec<Value> = rows
+        .into_iter()
+        .map(
+            |(score, user, username)| json!({ "user": user, "username": username, "score": score }),
+        )
+        .collect();
+    Json(json!({ "ok": 1, "scoreboard": list }))
 }
 
 async fn api_room_overview(

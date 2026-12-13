@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
 use overtick_types::{
-    Direction, Effect, EffectId, EventKind, GlobalIntent, ObjId, POWER_CREEP_LIFE_TIME,
-    POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN_TICKS, Pos, PowerCreep, PowerCreepAccount,
-    PowerCreepAction, PowerCreepGlobalAction, PowerId, PowerState, ResourceType, RoomEvent,
-    RoomName, Say, Store, Structure, StructureData, StructureType, TOMBSTONE_DECAY_POWER_CREEP,
-    TileTerrain, Tombstone, UserId, power_level,
+    Direction, Effect, EffectId, EventKind, GlobalIntent, ObjId, POWER_CREEP_DELETE_COOLDOWN_TICKS,
+    POWER_CREEP_LIFE_TIME, POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN_TICKS, Pos,
+    PowerCreep, PowerCreepAccount, PowerCreepAction, PowerCreepGlobalAction, PowerId, PowerState,
+    ResourceType, RoomEvent, RoomName, Say, Store, Structure, StructureData, StructureType,
+    TOMBSTONE_DECAY_POWER_CREEP, TileTerrain, Tombstone, UserId, power_level,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -53,7 +53,7 @@ const fn global_power_stage(action: &PowerCreepGlobalAction) -> u8 {
     match action {
         PowerCreepGlobalAction::Spawn { .. } => 0,
         PowerCreepGlobalAction::Suicide(_) => 1,
-        PowerCreepGlobalAction::Delete { .. } => 2,
+        PowerCreepGlobalAction::Delete { .. } | PowerCreepGlobalAction::CancelDelete { .. } => 2,
         PowerCreepGlobalAction::Upgrade { .. } => 3,
         PowerCreepGlobalAction::Create { .. } => 4,
         PowerCreepGlobalAction::Rename { .. } => 5,
@@ -83,8 +83,20 @@ fn dispatch_global_power_action(
             }
         }
         PowerCreepGlobalAction::Delete { id } => {
-            if world.power_creeps.get(id).is_some_and(|pc| pc.owner == user && pc.room.is_none()) {
-                world.power_creeps.remove(id);
+            if let Some(pc) = world.power_creeps.get_mut(id)
+                && pc.owner == user
+                && pc.room.is_none()
+                && pc.delete_time.is_none()
+            {
+                pc.delete_time = Some(time + POWER_CREEP_DELETE_COOLDOWN_TICKS);
+            }
+        }
+        PowerCreepGlobalAction::CancelDelete { id } => {
+            if let Some(pc) = world.power_creeps.get_mut(id)
+                && pc.owner == user
+                && pc.room.is_none()
+            {
+                pc.delete_time = None;
             }
         }
         PowerCreepGlobalAction::Rename { id, name } => {
@@ -123,6 +135,7 @@ fn exec_create_power_creep(
             store_capacity: 100,
             powers: Default::default(),
             spawn_cooldown_time: Some(0),
+            delete_time: None,
             room: None,
         },
     );
@@ -204,6 +217,7 @@ fn exec_spawn_power_creep(
         return;
     };
     acc.spawn_cooldown_time = None;
+    acc.delete_time = None;
     acc.room = Some(room_name);
     let live = PowerCreep {
         id: acc.id,
@@ -253,6 +267,9 @@ fn sweep_dying_power_creeps(world: &mut World, time: u32) {
     for id in dying {
         die_power_creep(world, time, id);
     }
+    world
+        .power_creeps
+        .retain(|_, pc| !(pc.room.is_none() && pc.delete_time.is_some_and(|dt| dt <= time)));
 }
 
 fn die_power_creep(world: &mut World, time: u32, id: ObjId) {

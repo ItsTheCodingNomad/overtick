@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_types::{
     Creep, ErrorCode, Flag, GlobalIntent, Intent, MarketOrder, MarketTransaction, ObjId, Pos,
-    PowerCreep, PowerCreepAccount, ResourceType, RoomName, TerminalNetwork, UserId,
+    PowerCreep, PowerCreepAccount, ResourceType, RoomName, RoomStatusInfo, RoomStatusKind,
+    TerminalNetwork, UserId,
 };
 pub use overtick_types::{RoomState, UserState};
 use serde::{Deserialize, Serialize};
@@ -105,6 +106,12 @@ pub struct World {
     /// Cached 4-connected active `TerminalNode` grid (`None` = classic unrestricted connectivity).
     #[serde(default)]
     pub terminal_network: Option<TerminalNetwork>,
+    /// Non-normal room statuses (`closed`, `novice`, `respawn`).
+    #[serde(default)]
+    pub room_status: BTreeMap<RoomName, RoomStatusInfo>,
+    /// Season 12 commodity trader scores per user (`Season12Mod`).
+    #[serde(default)]
+    pub season12_scores: BTreeMap<UserId, u64>,
     #[serde(default)]
     next_global_seq: u32,
 }
@@ -124,7 +131,30 @@ impl World {
             flags: BTreeMap::new(),
             terminal_nodes_enabled: false,
             terminal_network: None,
+            room_status: BTreeMap::new(),
+            season12_scores: BTreeMap::new(),
             next_global_seq: 1,
+        }
+    }
+
+    #[must_use]
+    pub fn room_status_of(&self, room: RoomName) -> RoomStatusInfo {
+        self.room_status
+            .get(&room)
+            .copied()
+            .unwrap_or(RoomStatusInfo { status: RoomStatusKind::Normal, end_time: None })
+    }
+
+    pub fn set_room_status(
+        &mut self,
+        room: RoomName,
+        status: RoomStatusKind,
+        end_time: Option<u32>,
+    ) {
+        if status == RoomStatusKind::Normal {
+            self.room_status.remove(&room);
+        } else {
+            self.room_status.insert(room, RoomStatusInfo { status, end_time });
         }
     }
 

@@ -559,4 +559,35 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ws3["status"], "empty");
+
+    // Verify Season 12 scoreboard route + two V8 bots sharing Foreign Segments
+    let (st, sb) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/season12/scoreboard").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(sb["scoreboard"].is_array());
+
+    let (ally_id, _) = state.register_or_signin("ally").unwrap();
+    let mut pub_mods = std::collections::BTreeMap::new();
+    pub_mods.insert(
+        "main".to_owned(),
+        "module.exports.loop = function() { RawMemory.setActiveSegments([2]); RawMemory.setPublicSegments([2]); RawMemory.segments[2] = 'ally-secret-42'; };".to_owned(),
+    );
+    state.upload_user_js(ally_id, &pub_mods).unwrap();
+    let mut reader_mods = std::collections::BTreeMap::new();
+    reader_mods.insert(
+        "main".to_owned(),
+        "module.exports.loop = function() { RawMemory.setActiveForeignSegment('ally', 2); if (RawMemory.foreignSegment) console.log('foreign:' + RawMemory.foreignSegment.data); console.log('s12:' + Game.season12.score + ':' + Game.map.getRoomStatus('E0N0').status); };".to_owned(),
+    );
+    state.upload_user_js(uid, &reader_mods).unwrap();
+    state.step_once();
+    state.step_once();
+    assert!(
+        state.recent_logs(uid).iter().any(|l| l == "foreign:ally-secret-42"),
+        "foreign segment shared between bots: {:?}",
+        state.recent_logs(uid)
+    );
+    assert!(state.recent_logs(uid).iter().any(|l| l == "s12:0:normal"));
 }

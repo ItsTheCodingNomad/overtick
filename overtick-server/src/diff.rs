@@ -192,7 +192,69 @@ pub fn serialize_room_objects(room: &RoomState) -> ObjectMap {
     }
 
     serialize_ephemeral_objects(room, &room_str, &mut out);
+    attach_action_logs(room, &mut out);
     out
+}
+
+fn event_action_log_entry(
+    kind: &overtick_types::EventKind,
+    ctrl_pos: Option<overtick_types::Pos>,
+    out: &ObjectMap,
+) -> Option<(&'static str, (u8, u8))> {
+    use overtick_types::{AttackType, EventKind, HealType};
+    let pos_of = |id: overtick_types::ObjId| -> Option<(u8, u8)> {
+        let obj = out.get(&id.to_string())?;
+        Some((obj.get("x")?.as_u64()? as u8, obj.get("y")?.as_u64()? as u8))
+    };
+    match *kind {
+        EventKind::Attack { target_id, attack_type, .. } => {
+            let field = match attack_type {
+                AttackType::Ranged => "rangedAttack",
+                AttackType::RangedMass => "rangedMassAttack",
+                _ => "attack",
+            };
+            pos_of(target_id).map(|p| (field, p))
+        }
+        EventKind::Heal { target_id, heal_type, .. } => {
+            let field = match heal_type {
+                HealType::Ranged => "rangedHeal",
+                HealType::Melee => "heal",
+            };
+            pos_of(target_id).map(|p| (field, p))
+        }
+        EventKind::Repair { target_id, .. } => pos_of(target_id).map(|p| ("repair", p)),
+        EventKind::Build { pos, .. } => Some(("build", (pos.x(), pos.y()))),
+        EventKind::Harvest { target_id, .. } => pos_of(target_id).map(|p| ("harvest", p)),
+        EventKind::UpgradeController { .. } => {
+            ctrl_pos.map(|p| ("upgradeController", (p.x(), p.y())))
+        }
+        EventKind::ReserveController { .. } => {
+            ctrl_pos.map(|p| ("reserveController", (p.x(), p.y())))
+        }
+        EventKind::AttackController => ctrl_pos.map(|p| ("attackController", (p.x(), p.y()))),
+        EventKind::Power { target_id: Some(tid), .. } => pos_of(tid).map(|p| ("power", p)),
+        _ => None,
+    }
+}
+
+fn attach_action_logs(room: &RoomState, out: &mut ObjectMap) {
+    let ctrl_pos = room.controller().map(|c| c.pos);
+    let updates: Vec<(String, &'static str, (u8, u8))> = room
+        .events
+        .iter()
+        .filter_map(|ev| {
+            let (field, xy) = event_action_log_entry(&ev.kind, ctrl_pos, out)?;
+            Some((ev.object_id.to_string(), field, xy))
+        })
+        .collect();
+    for (actor_key, field, (x, y)) in updates {
+        if let Some(obj) = out.get_mut(&actor_key) {
+            if !obj.get("actionLog").is_some_and(Value::is_object) {
+                obj["actionLog"] = json!({});
+            }
+            obj["actionLog"][field] = json!({ "x": x, "y": y });
+        }
+    }
 }
 
 fn serialize_ephemeral_objects(room: &RoomState, room_str: &str, out: &mut ObjectMap) {

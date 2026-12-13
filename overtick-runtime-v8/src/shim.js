@@ -1094,6 +1094,7 @@ let __rawMemoryWrittenThisTick = false;
 globalThis.Memory = { creeps: {} };
 globalThis.RawMemory = {
   segments: {},
+  foreignSegment: undefined,
   get() {
     return __overtick_get_raw_memory();
   },
@@ -1108,6 +1109,17 @@ globalThis.RawMemory = {
   setActiveSegments(ids) {
     if (!Array.isArray(ids) || ids.length > 10) throw new Error('At most 10 active segments allowed');
     __overtick_set_active_segments(JSON.stringify(ids.map((n) => Number(n))));
+  },
+  setPublicSegments(ids) {
+    if (!Array.isArray(ids) || ids.length > 10) throw new Error('At most 10 public segments allowed');
+    __overtick_set_public_segments(JSON.stringify(ids.map((n) => Number(n))));
+  },
+  setActiveForeignSegment(username, id) {
+    if (username === null || username === undefined) {
+      __overtick_set_active_foreign_segment('', undefined);
+    } else {
+      __overtick_set_active_foreign_segment(String(username), id === undefined ? undefined : Number(id));
+    }
   },
 };
 globalThis.console = {
@@ -1340,7 +1352,10 @@ function attachPowerCreepGlobalMethods(pc) {
         })
       : ERR_INVALID_TARGET;
   pc.suicide = () => submitGlobalIntent({ PowerCreep: { Suicide: pc.id } });
-  pc.delete = () => submitGlobalIntent({ PowerCreep: { Delete: { id: pc.id } } });
+  pc.delete = (cancel) =>
+    submitGlobalIntent({
+      PowerCreep: cancel ? { CancelDelete: { id: pc.id } } : { Delete: { id: pc.id } },
+    });
   pc.rename = (name) => submitGlobalIntent({ PowerCreep: { Rename: { id: pc.id, name: String(name) } } });
 }
 
@@ -1434,9 +1449,42 @@ function hydrateMarket(snap) {
   for (const o of allOrders) {
     if (o._owner === snap.user) myOrders[o.id] = o;
   }
+  const txs = (snap.transactions || []).map((t, idx) => ({
+    transactionId: `${t.time}_${idx}`,
+    time: t.time,
+    sender: t.sender != null ? { username: String(t.sender) } : undefined,
+    recipient: t.recipient != null ? { username: String(t.recipient) } : undefined,
+    resourceType: t.resource_type,
+    amount: t.amount,
+    from: t.from,
+    to: t.to,
+    order: t.order_id ? { id: t.order_id } : undefined,
+  }));
+  const incomingTransactions = txs.filter((t) => t.recipient && t.recipient.username === String(snap.user));
+  const outgoingTransactions = txs.filter((t) => t.sender && t.sender.username === String(snap.user));
   return {
     credits: snap.user_state ? (snap.user_state.credits_milli || 0) / 1000 : 0,
     orders: myOrders,
+    incomingTransactions,
+    outgoingTransactions,
+    getHistory(resourceType) {
+      const grouped = Object.create(null);
+      for (const o of allOrders) {
+        if (!o.active || (resourceType && o.resourceType !== resourceType)) continue;
+        const entry = grouped[o.resourceType] || (grouped[o.resourceType] = { sum: 0, count: 0, vol: 0 });
+        entry.sum += o.price;
+        entry.count += 1;
+        entry.vol += o.remainingAmount;
+      }
+      return Object.entries(grouped).map(([res, g]) => ({
+        resourceType: res,
+        date: '1970-01-01',
+        transactions: g.count,
+        volume: g.vol,
+        avgPrice: g.count > 0 ? g.sum / g.count : 0,
+        stddevPrice: 0,
+      }));
+    },
     getAllOrders(filter, roomName) {
       let active = allOrders.filter((o) => o.active);
       if (filter) {
@@ -1511,6 +1559,8 @@ function hydrateMarket(snap) {
 globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) {
   __rawMemoryWrittenThisTick = false;
   globalThis.RawMemory.segments = JSON.parse(__overtick_get_segments() || '{}');
+  const rawForeign = __overtick_get_foreign_segment();
+  globalThis.RawMemory.foreignSegment = rawForeign ? JSON.parse(rawForeign) : undefined;
   if (!__memoryHydrated) {
     __memoryHydrated = true;
     const raw = __overtick_get_raw_memory();
@@ -1570,7 +1620,14 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
         const b = parseRoomXY(r2);
         return a && b ? Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])) : Infinity;
       },
+      getRoomStatus: (roomName) => {
+        const info = snap.room_status && snap.room_status[String(roomName)];
+        return info
+          ? { status: info.status, timestamp: info.end_time != null ? info.end_time : null }
+          : { status: 'normal', timestamp: null };
+      },
     },
+    season12: { score: snap.season12_score || 0 },
     market: hydrateMarket(snap),
     getObjectById: (id) => objById[id] || null,
   };
@@ -1595,6 +1652,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
         hitsMax: acc.hits_max,
         powers: hydratePowerMap(acc.powers),
         spawnCooldownTime: acc.spawn_cooldown_time,
+        deleteTime: acc.delete_time != null ? acc.delete_time : undefined,
         room: undefined,
         pos: undefined,
       });

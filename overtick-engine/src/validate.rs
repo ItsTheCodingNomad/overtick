@@ -1748,7 +1748,7 @@ fn validate_power_creep_global_action<'a>(
             }
             Ok(())
         }
-        PowerCreepGlobalAction::Delete { id } => {
+        PowerCreepGlobalAction::Delete { id } | PowerCreepGlobalAction::CancelDelete { id } => {
             let pc = pcs.iter().find(|p| p.id == *id).ok_or(ErrorCode::InvalidTarget)?;
             if pc.room.is_some() {
                 return Err(ErrorCode::Busy);

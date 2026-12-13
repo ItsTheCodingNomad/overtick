@@ -4,19 +4,51 @@ use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchOpts, TerrainProvider, WorldPos, search,
 };
 use overtick_types::{
-    BodyPartType, Creep, CreepAction, Direction, Intent, Pos, ResourceType, RoomName,
-    StructureType, Terrain, UserId,
+    BodyPartType, Creep, CreepAction, Direction, Intent, MarketOrder, OrderType, Pos, ResourceType,
+    RoomName, StructureType, Terrain, UserId,
 };
 
 use crate::{
     meter::RuleMod,
     state::{RoomState, TerminalTransfer, World},
-    worldgen::{is_highway_corridor, mix64},
+    worldgen::{is_highway_corridor, is_highway_crossroads, mix64},
 };
+
+/// Official Season 12 live trader catalog: `(resource, price_milli, amount, commodity_tier)`.
+pub const SEASON12_TRADER_CATALOG: &[(ResourceType, u64, u32, u8)] = &[
+    (ResourceType::Wire, 419_000, 1500, 0),
+    (ResourceType::Cell, 419_000, 1500, 0),
+    (ResourceType::Alloy, 419_000, 1500, 0),
+    (ResourceType::Condensate, 419_000, 1500, 0),
+    (ResourceType::Composite, 284_000, 1500, 0),
+    (ResourceType::Crystal, 776_000, 1000, 0),
+    (ResourceType::Liquid, 869_000, 1000, 0),
+    (ResourceType::Switch, 6_295_000, 68, 1),
+    (ResourceType::Phlegm, 7_322_000, 68, 1),
+    (ResourceType::Tube, 10_776_000, 68, 1),
+    (ResourceType::Concentrate, 6_905_000, 68, 1),
+    (ResourceType::Transistor, 46_395_000, 11, 2),
+    (ResourceType::Tissue, 52_970_000, 11, 2),
+    (ResourceType::Fixtures, 41_913_000, 11, 2),
+    (ResourceType::Extract, 53_537_000, 11, 2),
+    (ResourceType::Microchip, 230_485_000, 3, 3),
+    (ResourceType::Muscle, 266_427_000, 3, 3),
+    (ResourceType::Frame, 213_554_000, 3, 3),
+    (ResourceType::Spirit, 225_878_000, 3, 3),
+    (ResourceType::Circuit, 817_392_000, 1, 4),
+    (ResourceType::Organoid, 1_021_779_000, 1, 4),
+    (ResourceType::Hydraulics, 806_460_000, 1, 4),
+    (ResourceType::Emanation, 978_871_000, 1, 4),
+    (ResourceType::Device, 3_324_272_000, 5, 5),
+    (ResourceType::Organism, 3_200_285_000, 5, 5),
+    (ResourceType::Machine, 2_977_861_000, 5, 5),
+    (ResourceType::Essence, 3_619_587_000, 5, 5),
+];
 
 /// Optional Season 12 rule toggles (isolated from standard classic Screeps rules).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Season12Config {
+    pub seed: u64,
     /// Remove any `StructureType::Portal` when its room ticks.
     pub no_portals: bool,
     /// Strip player-owned market orders (`order.user.is_some()`), leaving NPC orders only.
@@ -26,15 +58,26 @@ pub struct Season12Config {
     /// Boost Highway Source Keepers (27 deterministic boost mixes) and have them attack the
     /// room's `TerminalNode` when no player creep is in range.
     pub highway_keepers: bool,
+    /// Rotate 1 commodity NPC buy order per crossroads room (`trader_lifetime_min..trader_lifetime_max`).
+    pub rotating_traders: bool,
+    pub trader_lifetime_min: u32,
+    pub trader_lifetime_max: u32,
+    /// Season 12 score points awarded per commodity unit sold to NPC traders by tier `0..=5`.
+    pub score_per_level: [u64; 6],
 }
 
 impl Default for Season12Config {
     fn default() -> Self {
         Self {
+            seed: 0x0000_5120_0000_0001,
             no_portals: true,
             npc_market_only: true,
             own_terminals_only: true,
             highway_keepers: true,
+            rotating_traders: true,
+            trader_lifetime_min: 4_000,
+            trader_lifetime_max: 6_000,
+            score_per_level: [1, 3, 9, 27, 81, 243],
         }
     }
 }
@@ -107,6 +150,102 @@ impl RuleMod for Season12Mod {
         if self.config.npc_market_only {
             world.orders.retain(|_, order| order.user.is_none());
         }
+        if self.config.rotating_traders {
+            score_season12_sales(world, self.config.score_per_level);
+            rotate_season12_traders(world, self.config);
+        }
+    }
+}
+
+/// Returns the Season 12 commodity tier (`0..=5`) for any commodity in `SEASON12_TRADER_CATALOG`.
+#[must_use]
+pub fn season12_commodity_tier(resource: ResourceType) -> Option<u8> {
+    SEASON12_TRADER_CATALOG.iter().find(|&&(r, ..)| r == resource).map(|&(_, _, _, tier)| tier)
+}
+
+fn score_season12_sales(world: &mut World, per_level: [u64; 6]) {
+    let last_tick = world.time.saturating_sub(1);
+    for tx in world.transactions.iter().rev() {
+        if tx.time < last_tick {
+            break;
+        }
+        if tx.time != last_tick || tx.recipient.is_some() {
+            continue;
+        }
+        if let Some(seller) = tx.sender
+            && let Some(tier) = season12_commodity_tier(tx.resource_type)
+        {
+            let pts = per_level[usize::from(tier.min(5))].saturating_mul(u64::from(tx.amount));
+            *world.season12_scores.entry(seller).or_default() += pts;
+        }
+    }
+}
+
+fn trader_order_lifetime(order_id: overtick_types::ObjId, cfg: Season12Config) -> u32 {
+    let lo = cfg.trader_lifetime_min.max(1);
+    let hi = cfg.trader_lifetime_max.max(lo);
+    if hi == lo {
+        return lo;
+    }
+    let span = u64::from(hi - lo);
+    lo + (mix64(order_id.raw() as u64 ^ cfg.seed) % span) as u32
+}
+
+fn rotate_season12_traders(world: &mut World, cfg: Season12Config) {
+    let time = world.time;
+    world.orders.retain(|&id, o| {
+        if o.user.is_some() {
+            return true;
+        }
+        o.remaining_amount > 0 && time < o.created.saturating_add(trader_order_lifetime(id, cfg))
+    });
+
+    let crossroads: Vec<RoomName> = world
+        .rooms
+        .iter()
+        .filter(|(rname, room)| {
+            is_highway_crossroads(**rname)
+                && room
+                    .structures
+                    .iter()
+                    .any(|s| s.structure_type() == StructureType::Terminal && s.owner.is_none())
+        })
+        .map(|(&rname, _)| rname)
+        .collect();
+
+    for rname in crossroads {
+        let has_buy = world
+            .orders
+            .values()
+            .any(|o| o.user.is_none() && o.room_name == rname && o.order_type == OrderType::Buy);
+        if has_buy {
+            continue;
+        }
+        let h = mix64(
+            cfg.seed
+                ^ u64::from(time)
+                ^ ((u64::from(rname.wx.cast_unsigned()) << 32)
+                    | u64::from(rname.wy.cast_unsigned())),
+        );
+        let (resource_type, price_milli, amount, _) =
+            SEASON12_TRADER_CATALOG[(h as usize) % SEASON12_TRADER_CATALOG.len()];
+        let id = world.alloc_global_id(time);
+        world.orders.insert(
+            id,
+            MarketOrder {
+                id,
+                user: None,
+                order_type: OrderType::Buy,
+                resource_type,
+                room_name: rname,
+                price_milli,
+                total_amount: amount,
+                remaining_amount: amount,
+                amount,
+                active: true,
+                created: time,
+            },
+        );
     }
 }
 
@@ -383,5 +522,89 @@ mod tests {
                 .amount(ResourceType::Energy),
             50_000
         );
+    }
+
+    #[test]
+    fn season12_rotating_traders_score_sales_and_room_status_newbie_walls_clear() {
+        use overtick_types::{
+            GlobalIntent, MarketAction, RoomStatusKind,
+            constants::{TERMINAL_CAPACITY, TERMINAL_HITS, WALL_HITS},
+        };
+
+        let mut world =
+            crate::worldgen::generate_sector_world(crate::worldgen::SectorConfig::default());
+        let u1 = UserId(10);
+        world.register_user(u1, "seller");
+
+        let normal_room = *world
+            .rooms
+            .keys()
+            .find(|&&r| crate::worldgen::classify_room(r) == crate::worldgen::RoomKind::Normal)
+            .expect("normal room");
+        // Mark normal room Novice expiring at tick 2 with a perimeter newbie wall at (0, 25)
+        world.set_room_status(normal_room, RoomStatusKind::Novice, Some(2));
+        {
+            let room = world.rooms.get_mut(&normal_room).unwrap();
+            room.structures.push(Structure {
+                id: ObjId::from_u64(900),
+                pos: Pos::new(0, 25).unwrap(),
+                owner: None,
+                hits: WALL_HITS,
+                hits_max: WALL_HITS,
+                store: Store::default(),
+                off: false,
+                data: StructureData::ConstructedWall,
+            });
+            if let Some(ctrl) =
+                room.structures.iter_mut().find(|s| s.structure_type() == StructureType::Controller)
+            {
+                ctrl.owner = Some(u1);
+                if let StructureData::Controller { level, .. } = &mut ctrl.data {
+                    *level = 6;
+                }
+            }
+            let mut store = Store::with_general_capacity(TERMINAL_CAPACITY);
+            store.add(ResourceType::Energy, 100_000);
+            for &(res, ..) in SEASON12_TRADER_CATALOG {
+                store.add(res, 200);
+            }
+            room.structures.push(Structure {
+                id: ObjId::from_u64(901),
+                pos: Pos::new(25, 25).unwrap(),
+                owner: Some(u1),
+                hits: TERMINAL_HITS,
+                hits_max: TERMINAL_HITS,
+                store,
+                off: false,
+                data: StructureData::Terminal { cooldown_time: 0 },
+            });
+        }
+
+        let s12 = Season12Mod::new(Season12Config {
+            trader_lifetime_min: 3,
+            trader_lifetime_max: 4,
+            ..Season12Config::default()
+        });
+        // Step 1: seeds 1 rotating commodity buy order on crossroads terminal
+        world.step_with_global_and_mod(&BTreeMap::new(), &[], &s12);
+        let buy_order = world
+            .orders
+            .values()
+            .find(|o| o.user.is_none() && o.order_type == OrderType::Buy)
+            .cloned()
+            .expect("S12 rotating trader buy order");
+        let tier = season12_commodity_tier(buy_order.resource_type).expect("catalog tier");
+
+        // Step 2 (at time == 2): newbie wall expires AND player sells 1 unit to S12 trader for points!
+        let deal = GlobalIntent::Market(MarketAction::Deal {
+            order_id: buy_order.id,
+            amount: 1,
+            target_room: normal_room,
+        });
+        world.step_with_global_and_mod(&BTreeMap::new(), &[(u1, deal)], &s12);
+        assert_eq!(world.room_status_of(normal_room).status, RoomStatusKind::Normal);
+        assert!(!world.rooms[&normal_room].structures.iter().any(|s| s.id == ObjId::from_u64(900)));
+        let expected_pts = s12.config.score_per_level[usize::from(tier)];
+        assert_eq!(world.season12_scores.get(&u1).copied(), Some(expected_pts));
     }
 }

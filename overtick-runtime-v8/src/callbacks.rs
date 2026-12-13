@@ -12,7 +12,7 @@ use overtick_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::V8SandboxConfig;
+use crate::config::{ForeignSegment, V8SandboxConfig};
 
 pub(crate) struct ActiveV8Tick {
     pub snapshot: TickSnapshot,
@@ -21,6 +21,9 @@ pub(crate) struct ActiveV8Tick {
     pub segments: BTreeMap<u8, String>,
     pub updated_segments: BTreeMap<u8, String>,
     pub active_segments: Option<Vec<u8>>,
+    pub foreign_segment: Option<ForeignSegment>,
+    pub public_segments: Option<Vec<u8>>,
+    pub active_foreign_segment: Option<(String, Option<u8>)>,
     pub terrains: BTreeMap<RoomName, Terrain>,
     pub validation_ctx: IntentValidationCtx,
     pub global_ctx: GlobalValidationCtx,
@@ -58,6 +61,9 @@ pub(crate) fn install_host_callbacks(
     bind_fn(scope, global, "__overtick_get_segments", cb_get_segments);
     bind_fn(scope, global, "__overtick_set_active_segments", cb_set_active_segments);
     bind_fn(scope, global, "__overtick_save_segments", cb_save_segments);
+    bind_fn(scope, global, "__overtick_get_foreign_segment", cb_get_foreign_segment);
+    bind_fn(scope, global, "__overtick_set_public_segments", cb_set_public_segments);
+    bind_fn(scope, global, "__overtick_set_active_foreign_segment", cb_set_active_foreign_segment);
     bind_fn(scope, global, "__overtick_cpu_used", cb_cpu_used);
     bind_fn(scope, global, "__overtick_log", cb_log);
 }
@@ -503,6 +509,49 @@ fn cb_save_segments(
                 active.updated_segments.insert(id, val);
             }
         }
+    }
+}
+
+fn cb_get_foreign_segment(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let json = scope
+        .get_slot_mut::<V8HostSlot>()
+        .and_then(|s| s.active.as_ref())
+        .and_then(|a| a.foreign_segment.as_ref())
+        .and_then(|f| serde_json::to_string(f).ok())
+        .unwrap_or_default();
+    if let Some(s) = v8::String::new(scope, &json) {
+        rv.set(s.into());
+    }
+}
+
+fn cb_set_public_segments(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    let raw = args.get(0).to_rust_string_lossy(scope);
+    if let Ok(ids) = serde_json::from_str::<Vec<u8>>(&raw)
+        && ids.len() <= 10
+        && ids.iter().all(|&id| id < 100)
+        && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
+    {
+        active.public_segments = Some(ids);
+    }
+}
+
+fn cb_set_active_foreign_segment(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    let username = args.get(0).to_rust_string_lossy(scope);
+    let id_opt = args.get(1).uint32_value(scope).and_then(|n| (n < 100).then_some(n as u8));
+    if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
+        active.active_foreign_segment = Some((username, id_opt));
     }
 }
 

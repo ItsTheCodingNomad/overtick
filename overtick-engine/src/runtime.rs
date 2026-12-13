@@ -81,15 +81,27 @@ impl<'a> WorldSnapshot<'a> {
         let rooms = self.visible_rooms.iter().map(|(&name, &room)| (name, room.clone())).collect();
         let power_creeps =
             self.world.power_creeps.values().filter(|pc| pc.owner == self.user).cloned().collect();
+        let transactions = self
+            .world
+            .transactions
+            .iter()
+            .filter(|t| t.sender == Some(self.user) || t.recipient == Some(self.user))
+            .rev()
+            .take(100)
+            .cloned()
+            .collect();
         TickSnapshot {
             time: self.world.time,
             user: self.user,
             user_state: self.user().cloned(),
             rooms,
             orders: self.orders(),
+            transactions,
             power_creeps,
             flags: self.my_flags(),
             terminal_network: self.world.terminal_network.clone(),
+            room_status: self.world.room_status.clone(),
+            season12_score: self.world.season12_scores.get(&self.user).copied().unwrap_or(0),
         }
     }
 

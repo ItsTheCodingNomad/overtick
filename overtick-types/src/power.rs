@@ -11,6 +11,8 @@ pub const POWER_CREEP_MAX_LEVEL: u8 = 25;
 pub const POWER_CREEP_LIFE_TIME: u32 = 5000;
 /// Deterministic tick equivalent of official 8h spawn cooldown (at ~3s/tick).
 pub const POWER_CREEP_SPAWN_COOLDOWN_TICKS: u32 = 9600;
+/// Deterministic tick equivalent of official 24h delete cooldown (at ~3s/tick).
+pub const POWER_CREEP_DELETE_COOLDOWN_TICKS: u32 = 28_800;
 pub const TOMBSTONE_DECAY_POWER_CREEP: u32 = 500;
 
 #[must_use]
@@ -395,6 +397,9 @@ pub struct PowerCreepAccount {
     pub powers: BTreeMap<PowerId, PowerState>,
     /// `None` when spawned on the map; `Some(tick)` when unspawned (spawnable when `tick <= time`).
     pub spawn_cooldown_time: Option<u32>,
+    /// Scheduled deletion tick when `deletePowerCreep` was requested (`None` if not pending).
+    #[serde(default)]
+    pub delete_time: Option<u32>,
     /// Room where currently spawned, if any.
     pub room: Option<RoomName>,
 }
@@ -421,5 +426,6 @@ pub enum PowerCreepGlobalAction {
     Spawn { name: SmolStr, power_spawn_id: ObjId, room: RoomName },
     Suicide(ObjId),
     Delete { id: ObjId },
+    CancelDelete { id: ObjId },
     Rename { id: ObjId, name: SmolStr },
 }

@@ -317,6 +317,10 @@ impl<'a> GameCtx<'a> {
         self.submit_global(GlobalIntent::PowerCreep(PowerCreepGlobalAction::Delete { id }))
     }
 
+    pub fn power_creep_cancel_delete(&mut self, id: ObjId) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::PowerCreep(PowerCreepGlobalAction::CancelDelete { id }))
+    }
+
     pub fn power_creep_rename(
         &mut self,
         id: ObjId,

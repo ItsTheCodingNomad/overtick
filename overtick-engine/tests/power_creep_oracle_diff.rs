@@ -369,6 +369,9 @@ fn global_intent_to_oracle(user: UserId, intent: &GlobalIntent) -> Value {
         PowerCreepGlobalAction::Delete { id } => {
             ("deletePowerCreep", json!({ "id": id.to_string() }))
         }
+        PowerCreepGlobalAction::CancelDelete { id } => {
+            ("deletePowerCreep", json!({ "id": id.to_string(), "cancel": true }))
+        }
         PowerCreepGlobalAction::Rename { id, name } => {
             ("renamePowerCreep", json!({ "id": id.to_string(), "name": name }))
         }
@@ -728,6 +731,7 @@ fn diff_power_creep_global_lifecycle_create_upgrade_rename_spawn_suicide() {
             store_capacity: 100,
             powers: BTreeMap::new(),
             spawn_cooldown_time: Some(0),
+            delete_time: None,
             room: None,
         },
     );
@@ -928,6 +932,7 @@ fn diff_power_creep_enable_room_renew_and_operator_powers() {
             store_capacity: 1100,
             powers,
             spawn_cooldown_time: None,
+            delete_time: None,
             room: Some(rname),
         },
     );
@@ -1136,6 +1141,7 @@ fn diff_power_creep_regen_source_and_logistics() {
             store_capacity: 1200,
             powers,
             spawn_cooldown_time: None,
+            delete_time: None,
             room: Some(rname),
         },
     );
@@ -1369,6 +1375,7 @@ fn diff_remaining_eight_operator_powers_downstream_effects() {
             store_capacity: 1200,
             powers,
             spawn_cooldown_time: None,
+            delete_time: None,
             room: Some(rname),
         },
     );
