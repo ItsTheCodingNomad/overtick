@@ -94,6 +94,7 @@ pub(crate) fn step_world(
     let respawn_nodes = world.terminal_nodes_enabled;
     let safe_mode_users = world.users_with_active_safe_mode();
     let gcl_capped_users = world.users_at_gcl_cap();
+    let mut running_site_counts = world.user_construction_site_counts();
     let (global_codes, accepted_global) = collect_global_intents(world, global_intents);
 
     for &room_name in intents.keys() {
@@ -122,13 +123,15 @@ pub(crate) fn step_world(
     for name in active_names {
         if let Some(room) = world.rooms.remove(&name) {
             let room_intents = intents.get(&name).cloned().unwrap_or_default();
-            work.push((name, room, room_intents));
+            let room_site_counts = running_site_counts.clone();
+            advance_global_site_counts(&room, time, &room_intents, &mut running_site_counts);
+            work.push((name, room, room_intents, room_site_counts));
         }
     }
 
     let results: Vec<(RoomName, RoomState, Vec<ErrorCode>, Outbox)> = work
         .into_par_iter()
-        .map(|(name, mut room, room_intents)| {
+        .map(|(name, mut room, room_intents, room_site_counts)| {
             rule_mod.pre_room_tick(&mut room, time);
             let mut extra = Vec::new();
             rule_mod.extra_room_intents(&room, time, &mut extra);
@@ -141,6 +144,7 @@ pub(crate) fn step_world(
                 respawn_nodes,
                 &safe_mode_users,
                 &gcl_capped_users,
+                &room_site_counts,
             );
             rule_mod.post_room_tick(&mut room, time);
             (name, room, codes, outbox)
@@ -663,6 +667,7 @@ pub fn process_room_with_network(
     respawn_terminal_node: bool,
 ) -> (Vec<ErrorCode>, Outbox) {
     let empty = std::collections::BTreeSet::new();
+    let empty_sites = BTreeMap::new();
     process_room_with_context(
         room,
         time,
@@ -672,6 +677,7 @@ pub fn process_room_with_network(
         respawn_terminal_node,
         &empty,
         &empty,
+        &empty_sites,
     )
 }
 
@@ -685,6 +691,7 @@ fn process_room_with_context(
     respawn_terminal_node: bool,
     safe_mode_users: &std::collections::BTreeSet<UserId>,
     gcl_capped_users: &std::collections::BTreeSet<UserId>,
+    site_counts: &BTreeMap<UserId, usize>,
 ) -> (Vec<ErrorCode>, Outbox) {
     room.events.clear();
     for c in &mut room.creeps {
@@ -719,8 +726,15 @@ fn process_room_with_context(
     exec.ledger.record_start_ttl(room, time);
     exec.fatigue.init(room);
 
-    let (codes, mut table) =
-        collect_intents(room, time, intents, terminal_network, safe_mode_users, gcl_capped_users);
+    let (codes, mut table) = collect_intents(
+        room,
+        time,
+        intents,
+        terminal_network,
+        safe_mode_users,
+        gcl_capped_users,
+        site_counts,
+    );
     pretick_nukes(room, time, &mut table);
     run_npc_pretick(room, &mut table);
     let mut extra_ctx = IntentValidationCtx::default();
@@ -815,6 +829,33 @@ fn room_spawn_energy_snapshot(room: &RoomState) -> u32 {
         .sum()
 }
 
+fn advance_global_site_counts(
+    room: &RoomState,
+    time: u32,
+    room_intents: &[(UserId, Intent)],
+    running_site_counts: &mut BTreeMap<UserId, usize>,
+) {
+    let has_create = room_intents
+        .iter()
+        .any(|(_, i)| matches!(i, Intent::Room(RoomAction::CreateConstructionSite { .. })));
+    if !has_create {
+        return;
+    }
+    let mut ctx = IntentValidationCtx::with_world_limits(
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+        running_site_counts.clone(),
+    );
+    for (user, intent) in room_intents {
+        if matches!(intent, Intent::Room(RoomAction::CreateConstructionSite { .. }))
+            && validate_intent_with_network(room, time, *user, intent, &ctx, None).is_ok()
+        {
+            ctx.record_accepted_intent(room, *user, intent);
+            *running_site_counts.entry(*user).or_default() += 1;
+        }
+    }
+}
+
 fn collect_intents(
     room: &RoomState,
     time: u32,
@@ -822,9 +863,13 @@ fn collect_intents(
     terminal_network: Option<&TerminalNetwork>,
     safe_mode_users: &std::collections::BTreeSet<UserId>,
     gcl_capped_users: &std::collections::BTreeSet<UserId>,
+    site_counts: &BTreeMap<UserId, usize>,
 ) -> (Vec<ErrorCode>, RoomIntentTable) {
-    let mut ctx =
-        IntentValidationCtx::with_world_limits(safe_mode_users.clone(), gcl_capped_users.clone());
+    let mut ctx = IntentValidationCtx::with_world_limits(
+        safe_mode_users.clone(),
+        gcl_capped_users.clone(),
+        site_counts.clone(),
+    );
     let mut table = RoomIntentTable::default();
     let mut codes = Vec::with_capacity(intents.len());
 
@@ -848,6 +893,7 @@ fn record_valid_intent(
     ctx: &mut IntentValidationCtx,
     table: &mut RoomIntentTable,
 ) {
+    ctx.record_accepted_intent(room, user, intent);
     match intent {
         Intent::Creep { actor, action } => {
             let redirect = matches!(
@@ -857,12 +903,7 @@ fn record_valid_intent(
             );
             table.record_creep(*actor, action, redirect);
         }
-        Intent::Spawn { actor, action } => {
-            if let overtick_types::SpawnAction::SpawnCreep { name, .. } = action {
-                ctx.record_spawn_name(user, name);
-            }
-            table.record_spawn(*actor, action);
-        }
+        Intent::Spawn { actor, action } => table.record_spawn(*actor, action),
         Intent::Tower { actor, action } => table.record_tower(*actor, action),
         Intent::Lab { actor, action } => table.record_lab(*actor, action),
         Intent::Controller { actor, action } => table.record_controller(*actor, action),

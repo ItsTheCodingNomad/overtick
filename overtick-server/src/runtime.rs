@@ -20,7 +20,7 @@ use overtick_types::{
         SPAWN_HITS,
     },
 };
-use simd_json::{OwnedValue as Value, owned::Object as Map};
+use simd_json::{OwnedValue as Value, ValueBuilder, owned::Object as Map};
 use thiserror::Error;
 
 use crate::{
@@ -139,7 +139,8 @@ struct BotTickBatch {
     global_intents: GlobalIntentsVec,
     logs_by_user: BTreeMap<UserId, (Vec<String>, Vec<String>)>,
     cpu_by_user: BTreeMap<UserId, (f64, usize)>,
-    visuals: BTreeMap<String, String>,
+    visuals: BTreeMap<UserId, BTreeMap<String, String>>,
+    map_visuals: BTreeMap<UserId, String>,
     updated_memories: BTreeMap<UserId, Vec<u8>>,
     updated_segments: BTreeMap<UserId, BTreeMap<u8, String>>,
     updated_public_segments: BTreeMap<UserId, Vec<u8>>,
@@ -156,7 +157,10 @@ struct ServerInner {
     user_segments: RwLock<BTreeMap<UserId, BTreeMap<u8, String>>>,
     user_public_segments: RwLock<BTreeMap<UserId, BTreeSet<u8>>>,
     user_foreign_requests: RwLock<BTreeMap<UserId, (String, Option<u8>)>>,
-    room_visuals: RwLock<BTreeMap<String, String>>,
+    room_visuals: RwLock<BTreeMap<UserId, BTreeMap<String, String>>>,
+    map_visuals: RwLock<BTreeMap<UserId, String>>,
+    last_user_room_visuals: Mutex<BTreeMap<(UserId, RoomName), String>>,
+    last_user_map_visuals: Mutex<BTreeMap<UserId, String>>,
     tokens: RwLock<BTreeMap<String, UserId>>,
     hub: Mutex<SubscriptionHub>,
     diffs: Mutex<RoomDiffTracker>,
@@ -216,6 +220,9 @@ impl ServerState {
                 user_public_segments: RwLock::new(user_public_segments),
                 user_foreign_requests: RwLock::new(user_foreign_requests),
                 room_visuals: RwLock::new(BTreeMap::new()),
+                map_visuals: RwLock::new(BTreeMap::new()),
+                last_user_room_visuals: Mutex::new(BTreeMap::new()),
+                last_user_map_visuals: Mutex::new(BTreeMap::new()),
                 tokens: RwLock::new(tokens),
                 hub: Mutex::new(SubscriptionHub::default()),
                 diffs: Mutex::new(RoomDiffTracker::default()),
@@ -278,6 +285,9 @@ impl ServerState {
         {
             db.save_user_wasm(user, wasm_bytes)?;
         }
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.publish_code(user, self.time());
+        }
         Ok(())
     }
 
@@ -336,6 +346,9 @@ impl ServerState {
             if is_active {
                 db.save_user_js(user, modules)?;
             }
+        }
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.publish_code(user, self.time());
         }
         Ok(())
     }
@@ -458,6 +471,9 @@ impl ServerState {
         {
             db.save_user_branches(user, &snapshot)?;
             db.save_user_js(user, &modules)?;
+        }
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.publish_active_branch(user, branch);
         }
         Ok(())
     }
@@ -642,16 +658,38 @@ impl ServerState {
         channel: String,
         tx: ClientTx,
     ) -> Option<Value> {
-        let world = self.inner.world.read().ok()?;
-        let vis = self.merged_visual_for(room);
-        let frame = {
-            let mut diffs = self.inner.diffs.lock().ok()?;
-            diffs.snapshot_for_world_with_visual(&world, room, &vis)?
-        };
-        if let Ok(mut hub) = self.inner.hub.lock() {
-            hub.subscribe_room(client_id, room, channel, tx);
+        self.subscribe_room_for_user(client_id, None, room, channel, tx).ok()
+    }
+
+    pub fn subscribe_room_for_user(
+        &self,
+        client_id: u64,
+        authed_user: Option<UserId>,
+        room: RoomName,
+        channel: String,
+        tx: ClientTx,
+    ) -> Result<Value, &'static str> {
+        let world = self.inner.world.read().map_err(|_| "server unavailable")?;
+        if !world.rooms.contains_key(&room) {
+            return Err("room not found");
         }
-        Some(frame)
+        let subscribed = self
+            .inner
+            .hub
+            .lock()
+            .is_ok_and(|mut h| h.subscribe_room(client_id, authed_user, room, channel, tx));
+        if !subscribed {
+            return Err("subscribe limit reached");
+        }
+        let vis = authed_user.map_or_default(|u| self.merged_visual_for(u, room));
+        if let Some(u) = authed_user
+            && !vis.is_empty()
+            && let Ok(mut last) = self.inner.last_user_room_visuals.lock()
+        {
+            last.insert((u, room), vis.clone());
+        }
+        let mut diffs = self.inner.diffs.lock().map_err(|_| "server unavailable")?;
+        diffs.snapshot_for_world_with_visual(&world, room, &vis).ok_or("room not found")
     }
 
     pub fn unsubscribe_room(&self, client_id: u64, room: RoomName) {
@@ -738,6 +776,96 @@ impl ServerState {
         }
     }
 
+    pub fn subscribe_code(&self, client_id: u64, user: UserId, tx: ClientTx) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_code(client_id, user, tx);
+        }
+    }
+
+    pub fn unsubscribe_code(&self, client_id: u64, user: UserId) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_code(client_id, user);
+        }
+    }
+
+    pub fn subscribe_branch(&self, client_id: u64, user: UserId, tx: ClientTx) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_branch(client_id, user, tx);
+        }
+    }
+
+    pub fn unsubscribe_branch(&self, client_id: u64, user: UserId) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_branch(client_id, user);
+        }
+    }
+
+    pub fn subscribe_new_message(&self, client_id: u64, user: UserId, tx: ClientTx) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_new_message(client_id, user, tx);
+        }
+    }
+
+    pub fn unsubscribe_new_message(&self, client_id: u64, user: UserId) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_new_message(client_id, user);
+        }
+    }
+
+    pub fn subscribe_map_visual(
+        &self,
+        client_id: u64,
+        user: UserId,
+        channel: String,
+        tx: ClientTx,
+    ) -> Option<String> {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_map_visual(client_id, user, channel, tx);
+        }
+        let cur = self.inner.map_visuals.read().ok().and_then(|m| m.get(&user).cloned())?;
+        if cur.is_empty() {
+            return None;
+        }
+        if let Ok(mut last) = self.inner.last_user_map_visuals.lock() {
+            last.insert(user, cur.clone());
+        }
+        Some(cur)
+    }
+
+    pub fn unsubscribe_map_visual(&self, client_id: u64, user: UserId) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_map_visual(client_id, user);
+        }
+    }
+
+    pub fn subscribe_memory(
+        &self,
+        client_id: u64,
+        user: UserId,
+        path: String,
+        channel: String,
+        tx: ClientTx,
+    ) -> Value {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_memory(client_id, user, path.clone(), channel, tx);
+        }
+        let mut buf = self.raw_memory(user);
+        let root = simd_json::to_owned_value(&mut buf).unwrap_or_else(|_| Value::object());
+        if path.is_empty() {
+            root
+        } else {
+            crate::hub::resolve_json_path(&root, &path)
+                .cloned()
+                .unwrap_or(Value::Static(simd_json::StaticNode::Null))
+        }
+    }
+
+    pub fn unsubscribe_memory(&self, client_id: u64, user: UserId, channel: &str) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_memory(client_id, user, channel);
+        }
+    }
+
     pub fn disconnect_client(&self, client_id: u64) {
         let emptied = self.inner.hub.lock().map_or_default(|mut h| h.remove_client(client_id));
         if !emptied.is_empty()
@@ -814,9 +942,13 @@ impl ServerState {
         if let Ok(mut vis) = self.inner.room_visuals.write() {
             *vis = batch.visuals;
         }
+        if let Ok(mut mvis) = self.inner.map_visuals.write() {
+            *mvis = batch.map_visuals;
+        }
         self.publish_logs(batch.logs_by_user);
         self.publish_cpu_stats(batch.cpu_by_user);
         self.publish_observed_room_diffs(new_time);
+        self.publish_observed_map_visuals();
 
         let interval = self.inner.config.snapshot_interval;
         if interval > 0 && new_time.is_multiple_of(interval) {
@@ -839,6 +971,11 @@ impl ServerState {
         {
             for (uid, bytes) in &updates {
                 let _ = db.save_user_memory(*uid, bytes);
+            }
+        }
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            for (uid, bytes) in &updates {
+                hub.publish_memory(*uid, bytes);
             }
         }
     }
@@ -938,6 +1075,7 @@ impl ServerState {
             logs_by_user: BTreeMap::new(),
             cpu_by_user: BTreeMap::new(),
             visuals: BTreeMap::new(),
+            map_visuals: BTreeMap::new(),
             updated_memories: BTreeMap::new(),
             updated_segments: BTreeMap::new(),
             updated_public_segments: BTreeMap::new(),
@@ -971,8 +1109,11 @@ impl ServerState {
         }
     }
 
-    fn merged_visual_for(&self, room: RoomName) -> String {
-        let Ok(vis) = self.inner.room_visuals.read() else {
+    fn merged_visual_for(&self, user: UserId, room: RoomName) -> String {
+        let Ok(by_user) = self.inner.room_visuals.read() else {
+            return String::new();
+        };
+        let Some(vis) = by_user.get(&user) else {
             return String::new();
         };
         let mut parts = Vec::new();
@@ -987,6 +1128,53 @@ impl ServerState {
             parts.push(r.as_str());
         }
         parts.join("\n")
+    }
+
+    fn take_user_room_visual_update(&self, user: UserId, room: RoomName) -> Option<String> {
+        let cur = self.merged_visual_for(user, room);
+        let Ok(mut last) = self.inner.last_user_room_visuals.lock() else {
+            return (!cur.is_empty()).then_some(cur);
+        };
+        let prev_non_empty = last.get(&(user, room)).is_some_and(|s| !s.is_empty());
+        if cur.is_empty() && !prev_non_empty {
+            return None;
+        }
+        if cur.is_empty() {
+            last.remove(&(user, room));
+        } else {
+            last.insert((user, room), cur.clone());
+        }
+        Some(cur)
+    }
+
+    fn publish_observed_map_visuals(&self) {
+        let users =
+            self.inner.hub.lock().map_or_else(|_| Vec::new(), |h| h.observed_map_visual_users());
+        if users.is_empty() {
+            return;
+        }
+        let Ok(mvis) = self.inner.map_visuals.read() else {
+            return;
+        };
+        for uid in users {
+            let cur = mvis.get(&uid).map_or("", String::as_str);
+            let should_emit =
+                self.inner.last_user_map_visuals.lock().map_or(!cur.is_empty(), |mut last| {
+                    let prev_non_empty = last.get(&uid).is_some_and(|s| !s.is_empty());
+                    if cur.is_empty() && !prev_non_empty {
+                        return false;
+                    }
+                    if cur.is_empty() {
+                        last.remove(&uid);
+                    } else {
+                        last.insert(uid, cur.to_owned());
+                    }
+                    true
+                });
+            if should_emit && let Ok(mut hub) = self.inner.hub.lock() {
+                hub.publish_map_visual(uid, cur);
+            }
+        }
     }
 
     fn publish_logs(&self, logs_by_user: BTreeMap<UserId, (Vec<String>, Vec<String>)>) {
@@ -1019,18 +1207,21 @@ impl ServerState {
         };
         let mut emptied = Vec::new();
         for room_name in observed {
-            let vis = self.merged_visual_for(room_name);
-            let delta =
-                self.inner.diffs.lock().ok().and_then(|mut d| {
-                    d.diff_and_advance_world_with_visual(&world, room_name, &vis)
-                });
-            if let Some(frame) = delta
-                && self.inner.hub.lock().is_ok_and(|mut h| h.publish_room(room_name, &frame))
-            {
+            let delta = self
+                .inner
+                .diffs
+                .lock()
+                .ok()
+                .and_then(|mut d| d.diff_and_advance_world(&world, room_name));
+            let room_emptied = self.inner.hub.lock().is_ok_and(|mut h| {
+                h.publish_room_with_visuals(room_name, delta.as_ref(), time, |uid| {
+                    self.take_user_room_visual_update(uid, room_name)
+                })
+            });
+            if room_emptied {
                 emptied.push(room_name);
             }
         }
-        let _ = time;
         for room_name in observed_map2 {
             if let Some(room) = world.rooms.get(&room_name)
                 && let Ok(mut hub) = self.inner.hub.lock()
@@ -1038,11 +1229,14 @@ impl ServerState {
                 hub.publish_map2(room_name, &serialize_room_map2(room));
             }
         }
-        if !emptied.is_empty()
-            && let Ok(mut diffs) = self.inner.diffs.lock()
-        {
-            for room in emptied {
-                diffs.evict(room);
+        if !emptied.is_empty() {
+            if let Ok(mut diffs) = self.inner.diffs.lock() {
+                for &room in &emptied {
+                    diffs.evict(room);
+                }
+            }
+            if let Ok(mut last) = self.inner.last_user_room_visuals.lock() {
+                last.retain(|&(_, r), _| !emptied.contains(&r));
             }
         }
     }
@@ -1200,6 +1394,7 @@ struct BotRunOutcome {
     console_results: Vec<String>,
     cpu_used: f64,
     visuals: BTreeMap<String, String>,
+    map_visual: Option<String>,
     updated_memory: Option<Vec<u8>>,
     updated_segments: BTreeMap<u8, String>,
     public_segments: Option<Vec<u8>>,
@@ -1221,7 +1416,14 @@ fn merge_visuals(dest: &mut BTreeMap<String, String>, incoming: BTreeMap<String,
 }
 
 fn record_bot_outcome(batch: &mut BotTickBatch, user: UserId, outcome: BotRunOutcome) {
-    merge_visuals(&mut batch.visuals, outcome.visuals);
+    if !outcome.visuals.is_empty() {
+        merge_visuals(batch.visuals.entry(user).or_default(), outcome.visuals);
+    }
+    if let Some(mv) = outcome.map_visual
+        && !mv.is_empty()
+    {
+        batch.map_visuals.insert(user, mv);
+    }
     if !outcome.logs.is_empty() || !outcome.console_results.is_empty() {
         batch.logs_by_user.insert(user, (outcome.logs, outcome.console_results));
     }
@@ -1305,6 +1507,7 @@ fn run_seated_bot(
                     console_results: res.console_results,
                     cpu_used: res.cpu_used,
                     visuals: res.visuals,
+                    map_visual: res.map_visual,
                     updated_memory: res.updated_raw_memory,
                     updated_segments: res.updated_segments,
                     public_segments: res.public_segments,

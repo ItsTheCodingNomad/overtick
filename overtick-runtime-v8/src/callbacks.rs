@@ -6,8 +6,8 @@ use overtick_engine::{
 };
 use overtick_pathfinder::{CostMatrix, Goal, RoomDecision, SearchOpts, WorldPos, search};
 use overtick_types::{
-    ErrorCode, GlobalIntent, Intent, Pos, ROOM_SIZE, RoomName, SpawnAction, Terrain, TickSnapshot,
-    TileTerrain, UserId,
+    ErrorCode, GlobalIntent, Intent, Pos, ROOM_SIZE, RoomName, Terrain, TickSnapshot, TileTerrain,
+    UserId,
     constants::{INTENT_CPU_COST, RAW_MEMORY_MAX_BYTES},
 };
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,7 @@ pub(crate) struct ActiveV8Tick {
     pub logs: Vec<String>,
     pub console_results: Vec<String>,
     pub visuals: BTreeMap<String, String>,
+    pub map_visual: Option<String>,
     pub start: Instant,
 }
 
@@ -72,6 +73,7 @@ pub(crate) fn install_host_callbacks(
     bind_fn(scope, global, "__overtick_log", cb_log);
     bind_fn(scope, global, "__overtick_console_result", cb_console_result);
     bind_fn(scope, global, "__overtick_save_visuals", cb_save_visuals);
+    bind_fn(scope, global, "__overtick_save_map_visual", cb_save_map_visual);
 }
 
 fn bind_fn(
@@ -125,15 +127,7 @@ fn submit_validated_intent(
         &active.validation_ctx,
         active.snapshot.terminal_network.as_ref(),
     )?;
-    if let Intent::Spawn { action: SpawnAction::SpawnCreep { ref name, .. }, .. } = intent {
-        active.validation_ctx.record_spawn_name(user, name);
-    }
-    if matches!(
-        intent,
-        Intent::Controller { action: overtick_types::ControllerAction::ActivateSafeMode, .. }
-    ) {
-        active.validation_ctx.mark_safe_mode_active(user);
-    }
+    active.validation_ctx.record_accepted_intent(room, user, &intent);
     active.accepted_count += 1;
     active.accepted.entry(room_name).or_default().push((user, intent));
     Ok(())
@@ -671,5 +665,18 @@ fn cb_save_visuals(
                 active.visuals.insert(room, payload);
             }
         }
+    }
+}
+
+fn cb_save_map_visual(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    let payload = args.get(0).to_rust_string_lossy(scope);
+    if payload.len() <= 1000 * 1024
+        && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
+    {
+        active.map_visual = Some(payload);
     }
 }

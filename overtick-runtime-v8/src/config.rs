@@ -76,6 +76,7 @@ pub struct V8TickResult {
     pub logs: Vec<String>,
     pub console_results: Vec<String>,
     pub visuals: BTreeMap<String, String>,
+    pub map_visual: Option<String>,
     pub updated_raw_memory: Option<Vec<u8>>,
     pub updated_segments: BTreeMap<u8, String>,
     pub active_segments: Option<Vec<u8>>,

@@ -779,7 +779,9 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     // 5. Shard-prefixed room subscription echoes exact channel name, streams RoomVisuals, and publishes user/cpu
     let cid = state.alloc_client_id();
     let (tx, mut rx) = mpsc::unbounded();
-    let _ = state.subscribe_room_channel(cid, r_open, "room:shard0/E5N5".to_owned(), tx).unwrap();
+    let _ = state
+        .subscribe_room_for_user(cid, Some(uid), r_open, "room:shard0/E5N5".to_owned(), tx)
+        .unwrap();
     let (cpu_tx, mut cpu_rx) = mpsc::unbounded();
     state.subscribe_cpu(cid, uid, cpu_tx);
     state.place_spawn(uid, r_open, Pos::new(25, 25).unwrap(), "Home").unwrap();
@@ -991,4 +993,207 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     assert!(recovered.recent_logs(reader).iter().any(|l| l == "got:persisted-seg"));
 
     let _ = std::fs::remove_file(&tmp_db);
+}
+
+#[compio::test]
+async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
+    use overtick_types::StructureType;
+
+    let mut world = World::new(1);
+    let r1: RoomName = "W0N0".parse().unwrap();
+    let r2: RoomName = "W1N0".parse().unwrap();
+    let r3: RoomName = "W2N0".parse().unwrap();
+    for rn in [r1, r2, r3] {
+        let mut room = RoomState::empty(rn, Terrain::plain());
+        room.structures.push(overtick_types::Structure {
+            id: overtick_types::ObjId::from_u64(100 + u64::from((rn.wx + 10) as u32)),
+            pos: Pos::new(5, 5).unwrap(),
+            owner: None,
+            hits: 0,
+            hits_max: 0,
+            store: overtick_types::Store::default(),
+            off: false,
+            data: overtick_types::StructureData::Controller {
+                level: 0,
+                progress: 0,
+                downgrade_time: None,
+                safe_mode: None,
+                safe_mode_available: 0,
+                safe_mode_cooldown: None,
+                reservation: None,
+                upgrade_blocked: None,
+                sign: None,
+            },
+        });
+        world.insert_room(room);
+    }
+
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let app = build_router(state.clone());
+    let (alice, alice_tok) = state.register_or_signin("alice").unwrap();
+    let (bob, _bob_tok) = state.register_or_signin("bob").unwrap();
+
+    // 1. /api/user/world-status: empty -> normal -> lost -> empty (after respawn)
+    let status_of = |tok: String| {
+        let app = app.clone();
+        async move {
+            let (st, body) = http_call(
+                app,
+                Request::builder()
+                    .uri("/api/user/world-status")
+                    .header("x-token", tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            body["status"].as_str().unwrap().to_owned()
+        }
+    };
+    assert_eq!(status_of(alice_tok.clone()).await, "empty");
+
+    state.place_spawn(alice, r1, Pos::new(25, 25).unwrap(), "A1").unwrap();
+    state.place_spawn(bob, r2, Pos::new(25, 25).unwrap(), "B1").unwrap();
+    assert_eq!(status_of(alice_tok.clone()).await, "normal");
+
+    // Remove Alice's spawn while keeping her owned controller -> "lost"
+    let mut w_lost = state.world_clone();
+    w_lost
+        .rooms
+        .get_mut(&r1)
+        .unwrap()
+        .structures
+        .retain(|s| !(s.owner == Some(alice) && s.structure_type() == StructureType::Spawn));
+    state.sync_world_snapshot(w_lost);
+    assert_eq!(status_of(alice_tok.clone()).await, "lost");
+
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/respawn")
+            .header("x-token", &alice_tok)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status_of(alice_tok.clone()).await, "empty");
+
+    // Re-place Alice spawn for visual & WS tests
+    state.place_spawn(alice, r1, Pos::new(25, 25).unwrap(), "A1").unwrap();
+
+    // 2. Per-user RoomVisual isolation + Game.map.visual streaming
+    let cid_alice = state.alloc_client_id();
+    let cid_bob = state.alloc_client_id();
+    let cid_anon = state.alloc_client_id();
+    let (tx_a, mut rx_a) = mpsc::unbounded();
+    let (tx_b, mut rx_b) = mpsc::unbounded();
+    let (tx_anon, mut rx_anon) = mpsc::unbounded();
+    let _ = state
+        .subscribe_room_for_user(cid_alice, Some(alice), r1, "room:W0N0".to_owned(), tx_a)
+        .unwrap();
+    let _ = state
+        .subscribe_room_for_user(cid_bob, Some(bob), r1, "room:W0N0".to_owned(), tx_b)
+        .unwrap();
+    let _ =
+        state.subscribe_room_for_user(cid_anon, None, r1, "room:W0N0".to_owned(), tx_anon).unwrap();
+
+    let (mv_tx, mut mv_rx) = mpsc::unbounded();
+    let mv_ch = format!("mapVisual:{:024x}", alice.0);
+    let _ = state.subscribe_map_visual(cid_alice, alice, mv_ch.clone(), mv_tx);
+
+    // 3. 2-room per-connection limit on cid_alice (already subscribed to r1)
+    let (tx_r2, _rx_r2) = mpsc::unbounded();
+    let (tx_r3, _rx_r3) = mpsc::unbounded();
+    assert!(
+        state
+            .subscribe_room_for_user(cid_alice, Some(alice), r2, "room:W1N0".to_owned(), tx_r2)
+            .is_ok()
+    );
+    assert_eq!(
+        state.subscribe_room_for_user(
+            cid_alice,
+            Some(alice),
+            r3,
+            "room:W2N0".to_owned(),
+            tx_r3.clone()
+        ),
+        Err("subscribe limit reached")
+    );
+    state.unsubscribe_room(cid_alice, r2);
+    assert!(
+        state
+            .subscribe_room_for_user(cid_alice, Some(alice), r3, "room:W2N0".to_owned(), tx_r3)
+            .is_ok()
+    );
+
+    // 4. user:<id>/code, user:<id>/set-active-branch, user:<id>/memory/<path>
+    let (code_tx, mut code_rx) = mpsc::unbounded();
+    let (br_tx, mut br_rx) = mpsc::unbounded();
+    let (mem_tx, mut mem_rx) = mpsc::unbounded();
+    state.subscribe_code(cid_alice, alice, code_tx);
+    state.subscribe_branch(cid_alice, alice, br_tx);
+    let mem_ch = format!("user:{:024x}/memory/stats.ticks", alice.0);
+    let init_val =
+        state.subscribe_memory(cid_alice, alice, "stats.ticks".to_owned(), mem_ch.clone(), mem_tx);
+    assert!(init_val.is_null());
+
+    // Upload Alice & Bob bots drawing distinct visuals + Alice mutating Memory.stats.ticks
+    let mut a_mods = std::collections::BTreeMap::new();
+    a_mods.insert(
+        "main".to_owned(),
+        "module.exports.loop = function() { new RoomVisual('W0N0').text('ALICE_ONLY', 10, 10); Game.map.visual.text('MAP_ALICE', new RoomPosition(25, 25, 'W0N0')); Memory.stats = { ticks: Game.time }; };".to_owned(),
+    );
+    state.upload_user_js(alice, &a_mods).unwrap();
+    let code_msg = code_rx.try_recv().unwrap();
+    assert!(code_msg.contains("/code") && code_msg.contains("timestamp"), "code_msg={code_msg}");
+
+    state.clone_user_branch(alice, Some("default"), "prod", None).unwrap();
+    state.set_active_branch(alice, "prod").unwrap();
+    let br_msg = br_rx.try_recv().unwrap();
+    assert!(br_msg.contains("/set-active-branch") && br_msg.contains("prod"), "br_msg={br_msg}");
+
+    let mut b_mods = std::collections::BTreeMap::new();
+    b_mods.insert(
+        "main".to_owned(),
+        "module.exports.loop = function() { new RoomVisual('W0N0').text('BOB_ONLY', 20, 20); };"
+            .to_owned(),
+    );
+    state.upload_user_js(bob, &b_mods).unwrap();
+
+    state.step_once();
+
+    let a_frame = rx_a.try_recv().unwrap();
+    let b_frame = rx_b.try_recv().unwrap();
+    assert!(a_frame.contains("ALICE_ONLY") && !a_frame.contains("BOB_ONLY"), "a_frame={a_frame}");
+    assert!(b_frame.contains("BOB_ONLY") && !b_frame.contains("ALICE_ONLY"), "b_frame={b_frame}");
+    if let Ok(anon_frame) = rx_anon.try_recv() {
+        assert!(!anon_frame.contains("ALICE_ONLY") && !anon_frame.contains("BOB_ONLY"));
+    }
+
+    let mv_msg = mv_rx.try_recv().unwrap();
+    assert!(mv_msg.contains(&mv_ch) && mv_msg.contains("MAP_ALICE"), "mv_msg={mv_msg}");
+
+    let mem_msg = mem_rx.try_recv().unwrap();
+    assert!(mem_msg.contains(&mem_ch) && mem_msg.contains(",1]"), "mem_msg={mem_msg}");
+
+    // HTTP POST /api/user/memory also pushes to subscribed memory path
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/memory")
+            .header("x-token", &alice_tok)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "path": "stats.ticks", "value": 99 }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mem_http_msg = mem_rx.try_recv().unwrap();
+    assert!(
+        mem_http_msg.contains(&mem_ch) && mem_http_msg.contains(",99]"),
+        "mem_http_msg={mem_http_msg}"
+    );
 }

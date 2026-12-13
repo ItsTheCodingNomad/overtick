@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_types::{
     BodyPartType, ControllerAction, Creep, CreepAction, EffectId, ErrorCode, Flag, FlagAction,
@@ -30,13 +30,13 @@ use crate::{
     state::{RoomState, World},
 };
 
-/// Per-tick validation context tracking names already claimed by earlier
-/// `spawnCreep` intents and users with an active SafeMode across the world.
+/// Per-tick validation context tracking cross-room limits and intra-tick mutations.
 #[derive(Debug, Default)]
 pub struct IntentValidationCtx {
     created_names: Vec<(UserId, String)>,
     safe_mode_active_users: BTreeSet<UserId>,
     gcl_capped_users: BTreeSet<UserId>,
+    site_counts: BTreeMap<UserId, usize>,
 }
 
 impl IntentValidationCtx {
@@ -46,6 +46,7 @@ impl IntentValidationCtx {
             created_names: Vec::new(),
             safe_mode_active_users: users,
             gcl_capped_users: BTreeSet::new(),
+            site_counts: BTreeMap::new(),
         }
     }
 
@@ -53,11 +54,13 @@ impl IntentValidationCtx {
     pub fn with_world_limits(
         safe_mode_users: BTreeSet<UserId>,
         gcl_capped_users: BTreeSet<UserId>,
+        site_counts: BTreeMap<UserId, usize>,
     ) -> Self {
         Self {
             created_names: Vec::new(),
             safe_mode_active_users: safe_mode_users,
             gcl_capped_users,
+            site_counts,
         }
     }
 
@@ -65,6 +68,7 @@ impl IntentValidationCtx {
     pub fn from_snapshot(snapshot: &overtick_types::TickSnapshot) -> Self {
         let mut safe_mode_users = BTreeSet::new();
         let mut claimed = 0u32;
+        let mut visible_sites = 0usize;
         for room in snapshot.rooms.values() {
             if let Some(owner) = room.safe_mode_owner(snapshot.time) {
                 safe_mode_users.insert(owner);
@@ -72,13 +76,16 @@ impl IntentValidationCtx {
             if room.controller().and_then(|c| c.owner) == Some(snapshot.user) {
                 claimed += 1;
             }
+            visible_sites += room.sites.iter().filter(|s| s.owner == snapshot.user).count();
         }
         let mut gcl_capped_users = BTreeSet::new();
         let gcl = snapshot.user_state.as_ref().map_or(0, |u| u.gcl);
         if gcl < overtick_types::constants::needed_gcl(claimed + 1) {
             gcl_capped_users.insert(snapshot.user);
         }
-        Self::with_world_limits(safe_mode_users, gcl_capped_users)
+        let mut site_counts = BTreeMap::new();
+        site_counts.insert(snapshot.user, snapshot.user_site_count.max(visible_sites));
+        Self::with_world_limits(safe_mode_users, gcl_capped_users, site_counts)
     }
 
     pub fn record_spawn_name(&mut self, user: UserId, name: &str) {
@@ -87,6 +94,37 @@ impl IntentValidationCtx {
 
     pub fn mark_safe_mode_active(&mut self, user: UserId) {
         self.safe_mode_active_users.insert(user);
+    }
+
+    pub fn record_construction_site(&mut self, room: &RoomState, user: UserId) {
+        let count = self
+            .site_counts
+            .entry(user)
+            .or_insert_with(|| room.sites.iter().filter(|s| s.owner == user).count());
+        *count += 1;
+    }
+
+    pub fn record_accepted_intent(&mut self, room: &RoomState, user: UserId, intent: &Intent) {
+        match intent {
+            Intent::Spawn { action: SpawnAction::SpawnCreep { name, .. }, .. } => {
+                self.record_spawn_name(user, name);
+            }
+            Intent::Controller { action: ControllerAction::ActivateSafeMode, .. } => {
+                self.mark_safe_mode_active(user);
+            }
+            Intent::Room(RoomAction::CreateConstructionSite { .. }) => {
+                self.record_construction_site(room, user);
+            }
+            _ => {}
+        }
+    }
+
+    #[must_use]
+    pub fn user_site_count(&self, room: &RoomState, user: UserId) -> usize {
+        self.site_counts
+            .get(&user)
+            .copied()
+            .unwrap_or_else(|| room.sites.iter().filter(|s| s.owner == user).count())
     }
 
     #[must_use]
@@ -170,7 +208,7 @@ pub fn validate_intent_with_network(
             let pc = room.power_creep(*actor).ok_or(ErrorCode::NotFound)?;
             validate_power_creep_action(room, time, user, pc, action)
         }
-        Intent::Room(action) => validate_room_action(room, user, action),
+        Intent::Room(action) => validate_room_action(room, user, action, ctx),
     }
 }
 
@@ -201,6 +239,8 @@ fn validate_terminal_send(
     if matches!(term.data, StructureData::Terminal { cooldown_time } if cooldown_time > time) {
         return Err(ErrorCode::Tired);
     }
+    // Official `@screeps/engine` `Terminal.prototype.send` validates against undiscounted cost;
+    // `PWR_OPERATE_TERMINAL` discount applies only during execution.
     let cost = terminal_energy_cost(amount, room.name.distance_to(target_room));
     let needed_energy = if resource == ResourceType::Energy { amount + cost } else { cost };
     if term.store.amount(ResourceType::Energy) < needed_energy {
@@ -633,10 +673,11 @@ fn validate_room_action(
     room: &RoomState,
     user: UserId,
     action: &RoomAction,
+    ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
     match action {
         RoomAction::CreateConstructionSite { pos, structure_type, name } => {
-            validate_create_site(room, user, *pos, *structure_type, name.as_deref())
+            validate_create_site(room, user, *pos, *structure_type, name.as_deref(), ctx)
         }
         RoomAction::RemoveConstructionSite(site_id) => {
             let site = room.site(*site_id).ok_or(ErrorCode::NotFound)?;
@@ -670,10 +711,9 @@ fn validate_create_site(
     pos: Pos,
     structure_type: StructureType,
     name: Option<&str>,
+    ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
-    if room.sites.iter().filter(|s| s.owner == user).count()
-        >= overtick_types::constants::MAX_CONSTRUCTION_SITES
-    {
+    if ctx.user_site_count(room, user) >= overtick_types::constants::MAX_CONSTRUCTION_SITES {
         return Err(ErrorCode::Full);
     }
     if structure_type == StructureType::Spawn
@@ -2190,6 +2230,8 @@ fn validate_market_deal<'a>(
     let Some(term) = terminal_in(target_room).filter(|t| t.owner == Some(user)) else {
         return Err(ErrorCode::NotOwner);
     };
+    // Official `@screeps/engine` `Game.market.deal` validates against undiscounted cost;
+    // `PWR_OPERATE_TERMINAL` discount applies only during execution.
     let transfer_cost = terminal_energy_cost(amount, target_room.distance_to(order.room_name));
     if term.store.amount(ResourceType::Energy) < transfer_cost {
         return Err(ErrorCode::NotEnough);

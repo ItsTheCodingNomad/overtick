@@ -1268,3 +1268,112 @@ fn js_runtime_global_constants_memhack_segments_and_lodash_parity() {
     assert_eq!(r2.outcome, V8TickOutcome::Ok, "tick2 logs: {:?}", r2.logs);
     assert_eq!(r2.logs, vec!["seg0=\"\""]);
 }
+
+#[test]
+fn js_room_object_find_closest_by_path_global_site_cap_and_map_visual() {
+    use overtick_types::{ConstructionSite, StructureType, TileTerrain};
+
+    let user = UserId(7);
+    let mut world = World::new(10);
+    world.register_user(user, "tester");
+
+    let r_vis: RoomName = "W0N0".parse().unwrap();
+    let r_hidden: RoomName = "W1N0".parse().unwrap();
+
+    // Build W0N0 with a full vertical wall at x=20 sealing off target at (30, 25)
+    let mut terrain = Terrain::plain();
+    for y in 0..50u8 {
+        terrain.set(Pos::new(20, y).unwrap(), TileTerrain::Wall);
+    }
+    let mut room_vis = RoomState::empty(r_vis, terrain);
+    room_vis.creeps.push(Creep::new(
+        ObjId::from_u64(1),
+        "scout",
+        user,
+        Pos::new(10, 25).unwrap(),
+        &[BodyPartType::Move],
+    ));
+    world.insert_room(room_vis);
+
+    // Put 99 existing construction sites in a NON-VISIBLE room W1N0
+    let mut room_hidden = RoomState::empty(r_hidden, Terrain::plain());
+    for i in 0..99u32 {
+        room_hidden.sites.push(ConstructionSite {
+            id: ObjId::from_u64(500 + u64::from(i)),
+            pos: Pos::new(2 + (i % 40) as u8, 2 + (i / 40) as u8).unwrap(),
+            owner: user,
+            structure_type: StructureType::Road,
+            progress: 0,
+            progress_total: 300,
+            name: None,
+        });
+    }
+    world.insert_room(room_hidden);
+
+    let script = r#"
+    module.exports.loop = function() {
+      const r = Game.rooms['W0N0'];
+      const c = Game.creeps['scout'];
+
+      // 1. new RoomObject(x, y, roomName, effects)
+      const ro = new RoomObject(10, 25, 'W0N0', [
+        { power: PWR_OPERATE_SPAWN, effect: PWR_OPERATE_SPAWN, level: 2, endTime: 50 },
+        { power: PWR_OPERATE_TOWER, effect: PWR_OPERATE_TOWER, level: 1, endTime: 5 }
+      ]);
+
+      // 2. findClosestByPath: unreachable -> null, on-square -> immediate, reachable -> closest
+      const walledTarget = new RoomPosition(30, 25, 'W0N0');
+      const unreachableRes = c.pos.findClosestByPath([walledTarget]);
+      const sameTileTarget = new RoomPosition(10, 25, 'W0N0');
+      const onSquareRes = c.pos.findClosestByPath([sameTileTarget, walledTarget]);
+      const nearTarget = new RoomPosition(14, 25, 'W0N0');
+      const farTarget = new RoomPosition(18, 25, 'W0N0');
+      const reachableRes = c.pos.findClosestByPath([farTarget, nearTarget, walledTarget]);
+
+      // 3. Global MAX_CONSTRUCTION_SITES (99 hidden + 1 visible = 100 OK, next = ERR_FULL)
+      const site1 = r.createConstructionSite(12, 25, STRUCTURE_ROAD);
+      const site2 = r.createConstructionSite(13, 25, STRUCTURE_ROAD);
+
+      // 4. Game.map.visual flushed to host V8TickResult.map_visual
+      Game.map.visual.circle(new RoomPosition(25, 25, 'W0N0'), { fill: '#00ff00' });
+
+      console.log(JSON.stringify({
+        roX: ro.pos.x,
+        roY: ro.pos.y,
+        roRoom: ro.room && ro.room.name,
+        roEffectsLen: ro.effects.length,
+        roTicksRem: ro.effects[0].ticksRemaining,
+        unreachableIsNull: unreachableRes === null,
+        onSquareOk: onSquareRes && onSquareRes.x === 10 && onSquareRes.y === 25,
+        reachableX: reachableRes && reachableRes.x,
+        site1,
+        site2,
+      }));
+    };
+    "#;
+
+    let modules = BTreeMap::from([("main".to_owned(), script.to_owned())]);
+    let mut bot = V8BotInstance::new(&modules, V8SandboxConfig::default()).unwrap();
+    let res = bot.run_tick(&world, user).unwrap();
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.logs);
+    assert_eq!(res.logs.len(), 1);
+    let mut raw = res.logs[0].as_bytes().to_vec();
+    let val = simd_json::to_owned_value(&mut raw).unwrap();
+    assert_eq!(
+        val,
+        simd_json::json!({
+            "roX": 10u64,
+            "roY": 25u64,
+            "roRoom": "W0N0",
+            "roEffectsLen": 1u64,
+            "roTicksRem": 40u64,
+            "unreachableIsNull": true,
+            "onSquareOk": true,
+            "reachableX": 14u64,
+            "site1": 0i64,
+            "site2": -8i64,
+        })
+    );
+    let mv = res.map_visual.as_deref().unwrap_or("");
+    assert!(mv.contains(r#""t":"c""#) && mv.contains("#00ff00"), "map_visual={mv}");
+}

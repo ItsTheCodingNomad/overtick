@@ -671,3 +671,178 @@ fn diff_market_buy_energy_credit_clamp_and_order_deactivation() {
         ]],
     );
 }
+
+#[test]
+fn diff_operate_terminal_discounted_validation_for_deal_and_send() {
+    use overtick_engine::IntentValidationCtx;
+    use overtick_types::{ErrorCode, Intent, constants::terminal_energy_cost};
+
+    let mut world = World::new(400);
+    world.register_user(U1, "seller");
+    world.register_user(U2, "buyer");
+    world.users.get_mut(&U2).unwrap().credits_milli = 1_000_000;
+
+    // Distance 5: base cost for 1000 U is ~862, level 5 PWR_OPERATE_TERMINAL (0.5x) is ~431.
+    // Give U2 exactly discounted_cost + 5 (strictly below undiscounted base_cost!).
+    let base_cost = terminal_energy_cost(1000, 5);
+    let discounted_cost = (f64::from(base_cost) * 0.5).ceil() as u32;
+    assert!(discounted_cost + 5 < base_cost);
+
+    let (r_sell, _) = add_terminal_room(
+        &mut world,
+        "W0N0",
+        1,
+        Some(U1),
+        &[(ResourceType::Utrium, 2000), (ResourceType::Energy, 5000)],
+    );
+    let (r_buy, t_buy_id) = add_terminal_room(
+        &mut world,
+        "W5N0",
+        2,
+        Some(U2),
+        &[(ResourceType::Energy, discounted_cost + 5), (ResourceType::Hydrogen, 1000)],
+    );
+    world.rooms.get_mut(&r_buy).unwrap().structures.push(Structure {
+        id: ObjId::from_u64(99),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U2),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 6,
+            progress: 0,
+            downgrade_time: Some(50_000),
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            reservation: None,
+            upgrade_blocked: None,
+            sign: None,
+        },
+    });
+    world.rooms.get_mut(&r_buy).unwrap().effects.insert(
+        t_buy_id,
+        SmallVec::from_slice(&[Effect {
+            id: EffectId::PWR_OPERATE_TERMINAL,
+            level: 5,
+            end_time: 600,
+        }]),
+    );
+
+    // 1. Official `@screeps/engine` validates against undiscounted cost -> NotEnough when below base_cost
+    let send_intent = Intent::TerminalSend {
+        actor: t_buy_id,
+        resource: ResourceType::Hydrogen,
+        amount: 1000,
+        target_room: r_sell,
+    };
+    let send_res = overtick_engine::validate_intent(
+        world.rooms.get(&r_buy).unwrap(),
+        world.time,
+        U2,
+        &send_intent,
+        &IntentValidationCtx::default(),
+    );
+    assert_eq!(send_res, Err(ErrorCode::NotEnough));
+
+    // 2. Market Deal below undiscounted cost returns NotEnough in BOTH overtick and official oracle!
+    let ord_id = ObjId::from_u64(400);
+    world.orders.insert(
+        ord_id,
+        MarketOrder {
+            id: ord_id,
+            user: Some(U1),
+            order_type: OrderType::Sell,
+            resource_type: ResourceType::Utrium,
+            room_name: r_sell,
+            price_milli: 1_000,
+            total_amount: 1000,
+            remaining_amount: 1000,
+            amount: 1000,
+            active: true,
+            created: 350,
+        },
+    );
+    assert_market_parity(
+        &world,
+        &[vec![(
+            U2,
+            GlobalIntent::Market(MarketAction::Deal {
+                order_id: ord_id,
+                amount: 1000,
+                target_room: r_buy,
+            }),
+        )]],
+    );
+}
+
+#[test]
+fn global_construction_site_limit_spans_multiple_rooms() {
+    use overtick_types::{ConstructionSite, ErrorCode, Intent, RoomAction, StructureType};
+
+    let mut world = World::new(10);
+    world.register_user(U1, "builder");
+    let r1: RoomName = "E0N0".parse().unwrap();
+    let r2: RoomName = "E1N0".parse().unwrap();
+    let mut room1 = RoomState::empty(r1, Terrain::plain());
+    let mut room2 = RoomState::empty(r2, Terrain::plain());
+
+    // 60 existing sites in W0N0 + 39 in W1N0 = 99 global sites for U1
+    for i in 0..60u32 {
+        room1.sites.push(ConstructionSite {
+            id: ObjId::from_u64(1000 + u64::from(i)),
+            pos: Pos::new(2 + (i % 40) as u8, 2 + (i / 40) as u8).unwrap(),
+            owner: U1,
+            structure_type: StructureType::Road,
+            progress: 0,
+            progress_total: 300,
+            name: None,
+        });
+    }
+    for i in 0..39u32 {
+        room2.sites.push(ConstructionSite {
+            id: ObjId::from_u64(2000 + u64::from(i)),
+            pos: Pos::new(2 + (i % 40) as u8, 2 + (i / 40) as u8).unwrap(),
+            owner: U1,
+            structure_type: StructureType::Road,
+            progress: 0,
+            progress_total: 300,
+            name: None,
+        });
+    }
+    world.insert_room(room1);
+    world.insert_room(room2);
+
+    // Same-tick cross-room burst: 1 valid site in W0N0 (hits 100) + 1 in W1N0 (must return Full!)
+    let mut intents = BTreeMap::new();
+    intents.insert(
+        r1,
+        vec![(
+            U1,
+            Intent::Room(RoomAction::CreateConstructionSite {
+                pos: Pos::new(30, 30).unwrap(),
+                structure_type: StructureType::Road,
+                name: None,
+            }),
+        )],
+    );
+    intents.insert(
+        r2,
+        vec![(
+            U1,
+            Intent::Room(RoomAction::CreateConstructionSite {
+                pos: Pos::new(30, 30).unwrap(),
+                structure_type: StructureType::Road,
+                name: None,
+            }),
+        )],
+    );
+
+    let rep = world.step(&intents);
+    assert_eq!(rep.codes.get(&r1), Some(&vec![ErrorCode::Ok]));
+    assert_eq!(rep.codes.get(&r2), Some(&vec![ErrorCode::Full]));
+    let total_sites: usize = world.rooms.values().map(|r| r.sites.len()).sum();
+    assert_eq!(total_sites, 100);
+}

@@ -554,12 +554,25 @@ async fn api_world_status(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
     let world = state.world_clone();
-    let has_spawn = world.rooms.values().any(|r| {
-        r.structures
-            .iter()
-            .any(|s| s.owner == Some(uid) && s.structure_type() == StructureType::Spawn)
+    let has_any_object = world.rooms.values().any(|r| {
+        r.creeps.iter().any(|c| c.owner == uid)
+            || r.power_creeps.iter().any(|p| p.owner == uid)
+            || r.sites.iter().any(|s| s.owner == uid)
+            || r.structures.iter().any(|s| s.owner == Some(uid))
     });
-    let status = if has_spawn { "normal" } else { "empty" };
+    let has_active_spawn = world.rooms.values().any(|r| {
+        r.controller().is_some_and(|c| c.owner == Some(uid))
+            && r.structures
+                .iter()
+                .any(|s| s.owner == Some(uid) && s.structure_type() == StructureType::Spawn)
+    });
+    let status = if !has_any_object {
+        "empty"
+    } else if has_active_spawn {
+        "normal"
+    } else {
+        "lost"
+    };
     (StatusCode::OK, Json(json!({ "ok": 1, "status": status })))
 }
 
@@ -601,7 +614,7 @@ async fn api_get_memory(
         let mut buf = raw;
         simd_json::to_owned_value(&mut buf)
             .ok()
-            .and_then(|v| get_json_path(&v, path).cloned())
+            .and_then(|v| crate::hub::resolve_json_path(&v, path).cloned())
             .map_or_default(|v| v.encode().into_bytes())
     } else {
         raw
@@ -655,14 +668,6 @@ async fn api_set_memory(
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
     }
-}
-
-fn get_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
-    let mut cur = root;
-    for seg in path.split('.').filter(|s| !s.is_empty()) {
-        cur = cur.get(seg)?;
-    }
-    Some(cur)
 }
 
 fn set_json_path(root: &mut Value, path: &str, val: Value) {
@@ -977,23 +982,49 @@ fn handle_ws_command(
     }
 }
 
+fn parse_authed_user_channel(ch: &str, authed_user: Option<UserId>) -> Option<(UserId, &str)> {
+    let uid = authed_user?;
+    let rest = ch.strip_prefix("user:")?;
+    let (id_part, topic) = rest.split_once('/')?;
+    (id_part == crate::diff::format_user_id(uid)).then_some((uid, topic))
+}
+
+fn parse_authed_map_visual(ch: &str, authed_user: Option<UserId>) -> Option<UserId> {
+    let uid = authed_user?;
+    let id_part = ch.strip_prefix("mapVisual:")?;
+    (id_part == crate::diff::format_user_id(uid)).then_some(uid)
+}
+
 fn handle_unsubscribe(state: &ServerState, client_id: u64, authed_user: Option<UserId>, ch: &str) {
     if let Some(room_str) = ch.strip_prefix("room:")
         && let Some(room) = parse_channel_room(room_str)
     {
         state.unsubscribe_room(client_id, room);
-    } else if let Some(room_str) = ch.strip_prefix("roomMap2:")
+        return;
+    }
+    if let Some(room_str) = ch.strip_prefix("roomMap2:")
         && let Some(room) = parse_channel_room(room_str)
     {
         state.unsubscribe_map2(client_id, room);
-    } else if ch.ends_with("/console")
-        && let Some(uid) = authed_user
-    {
-        state.unsubscribe_console(client_id, uid);
-    } else if ch.ends_with("/cpu")
-        && let Some(uid) = authed_user
-    {
-        state.unsubscribe_cpu(client_id, uid);
+        return;
+    }
+    if let Some(uid) = parse_authed_map_visual(ch, authed_user) {
+        state.unsubscribe_map_visual(client_id, uid);
+        return;
+    }
+    let Some((uid, topic)) = parse_authed_user_channel(ch, authed_user) else {
+        return;
+    };
+    match topic {
+        "console" => state.unsubscribe_console(client_id, uid),
+        "cpu" => state.unsubscribe_cpu(client_id, uid),
+        "code" => state.unsubscribe_code(client_id, uid),
+        "set-active-branch" => state.unsubscribe_branch(client_id, uid),
+        "newMessage" => state.unsubscribe_new_message(client_id, uid),
+        t if t == "memory" || t.starts_with("memory/") => {
+            state.unsubscribe_memory(client_id, uid, ch);
+        }
+        _ => {}
     }
 }
 
@@ -1006,10 +1037,23 @@ fn handle_subscribe(
 ) {
     if let Some(room_str) = channel.strip_prefix("room:")
         && let Some(room) = parse_channel_room(room_str)
-        && let Some(snapshot) =
-            state.subscribe_room_channel(client_id, room, channel.to_owned(), tx.clone())
     {
-        let _ = tx.unbounded_send(json!([channel, snapshot]).encode());
+        match state.subscribe_room_for_user(
+            client_id,
+            authed_user,
+            room,
+            channel.to_owned(),
+            tx.clone(),
+        ) {
+            Ok(snapshot) => {
+                let _ = tx.unbounded_send(json!([channel, snapshot]).encode());
+            }
+            Err("subscribe limit reached") => {
+                let err_ch = format!("err@{channel}");
+                let _ = tx.unbounded_send(json!([err_ch, "subscribe limit reached"]).encode());
+            }
+            Err(_) => {}
+        }
         return;
     }
     if let Some(room_str) = channel.strip_prefix("roomMap2:")
@@ -1020,13 +1064,38 @@ fn handle_subscribe(
         let _ = tx.unbounded_send(json!([channel, map2]).encode());
         return;
     }
-    if channel.ends_with("/console")
-        && let Some(uid) = authed_user
-    {
-        state.subscribe_console(client_id, uid, tx.clone());
-    } else if channel.ends_with("/cpu")
-        && let Some(uid) = authed_user
-    {
-        state.subscribe_cpu(client_id, uid, tx.clone());
+    if let Some(uid) = parse_authed_map_visual(channel, authed_user) {
+        if let Some(vis) =
+            state.subscribe_map_visual(client_id, uid, channel.to_owned(), tx.clone())
+        {
+            let _ = tx.unbounded_send(json!([channel, vis]).encode());
+        }
+        return;
+    }
+    let Some((uid, topic)) = parse_authed_user_channel(channel, authed_user) else {
+        return;
+    };
+    match topic {
+        "console" => state.subscribe_console(client_id, uid, tx.clone()),
+        "cpu" => state.subscribe_cpu(client_id, uid, tx.clone()),
+        "code" => state.subscribe_code(client_id, uid, tx.clone()),
+        "set-active-branch" => state.subscribe_branch(client_id, uid, tx.clone()),
+        "newMessage" => state.subscribe_new_message(client_id, uid, tx.clone()),
+        "memory" => {
+            let val = state.subscribe_memory(
+                client_id,
+                uid,
+                String::new(),
+                channel.to_owned(),
+                tx.clone(),
+            );
+            let _ = tx.unbounded_send(json!([channel, val]).encode());
+        }
+        t if t.starts_with("memory/") => {
+            let path = t.strip_prefix("memory/").unwrap_or("").to_owned();
+            let val = state.subscribe_memory(client_id, uid, path, channel.to_owned(), tx.clone());
+            let _ = tx.unbounded_send(json!([channel, val]).encode());
+        }
+        _ => {}
     }
 }

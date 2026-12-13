@@ -324,6 +324,9 @@ pub struct TickSnapshot {
     /// Usernames keyed by `UserId` (including NPCs `Invader` and `Source Keeper`).
     #[serde(default)]
     pub usernames: BTreeMap<UserId, SmolStr>,
+    /// Total construction sites owned by `user` across all rooms (including non-visible rooms).
+    #[serde(default)]
+    pub user_site_count: usize,
 }
 
 /// Single intent envelope sent from a sandboxed guest to the host validation layer.

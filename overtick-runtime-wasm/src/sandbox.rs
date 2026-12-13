@@ -10,7 +10,7 @@ use overtick_sdk::wasm_abi::{
     FN_WRITE_RAW_MEMORY, TICK_OK,
 };
 use overtick_types::{
-    ErrorCode, GlobalIntent, Intent, IntentEnvelope, RoomName, SpawnAction, TERRAIN_BYTES, Terrain,
+    ErrorCode, GlobalIntent, Intent, IntentEnvelope, RoomName, TERRAIN_BYTES, Terrain,
     TickSnapshot, UserId, constants::RAW_MEMORY_MAX_BYTES,
 };
 use wasmtime::{
@@ -387,10 +387,7 @@ fn validate_and_record_intent(
         &active.validation_ctx,
         active.snapshot.terminal_network.as_ref(),
     )?;
-    if let Intent::Spawn { action: SpawnAction::SpawnCreep { ref name, .. }, .. } = envelope.intent
-    {
-        active.validation_ctx.record_spawn_name(user, name);
-    }
+    active.validation_ctx.record_accepted_intent(room, user, &envelope.intent);
     active.accepted_count += 1;
     active.accepted.entry(envelope.room).or_default().push((user, envelope.intent));
     Ok(())

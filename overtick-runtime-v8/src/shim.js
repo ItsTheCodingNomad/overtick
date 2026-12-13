@@ -211,7 +211,25 @@ globalThis.__overtick_init_constants = function (jsonStr) {
 
 // Official Screeps prototype class hierarchy (enables `instanceof` & `Creep.prototype.xxx` extensions)
 class Room {}
-class RoomObject {}
+class RoomObject {
+  constructor(x, y, roomName, effects) {
+    if (x !== undefined) {
+      this.room = globalThis.Game && globalThis.Game.rooms ? globalThis.Game.rooms[roomName] : undefined;
+      this.pos = new RoomPosition(x, y, roomName);
+      if (effects) {
+        const now = globalThis.Game ? globalThis.Game.time : 0;
+        this.effects = effects
+          .map((i) => ({
+            power: i.power,
+            effect: i.effect,
+            level: i.level,
+            ticksRemaining: i.endTime - now,
+          }))
+          .filter((i) => i.ticksRemaining > 0);
+      }
+    }
+  }
+}
 class Creep extends RoomObject {}
 class PowerCreep extends RoomObject {}
 class Flag extends RoomObject {}
@@ -497,12 +515,15 @@ class RoomPosition {
     return best;
   }
   findClosestByPath(objects, opts) {
+    if (objects === undefined || objects === null) return null;
     const list = Array.isArray(objects)
       ? (opts && opts.filter ? globalThis._.filter(objects, opts.filter) : objects)
       : globalThis.Game && globalThis.Game.rooms[this.roomName]
         ? globalThis.Game.rooms[this.roomName].find(objects, opts)
         : [];
     if (!list.length) return null;
+    const onSquare = list.find((o) => this.isEqualTo(o));
+    if (onSquare) return onSquare;
     const range = opts && opts.range !== undefined ? opts.range : 1;
     const goals = list.map((o) => ({ pos: o.pos || o, range }));
     const searchOpts = Object.assign(
@@ -522,8 +543,13 @@ class RoomPosition {
       opts,
     );
     const res = globalThis.PathFinder.search(this, goals, searchOpts);
+    if (res.incomplete) return null;
     const endPos = res.path.length ? res.path[res.path.length - 1] : this;
-    return endPos.findClosestByRange(list);
+    let result = null;
+    for (const obj of list) {
+      if (endPos.inRangeTo(obj, range)) result = obj;
+    }
+    return result;
   }
   findInRange(objects, range, opts) {
     let list = Array.isArray(objects)
@@ -2418,6 +2444,9 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
   }
   if (Object.keys(visOut).length > 0) {
     __overtick_save_visuals(JSON.stringify(visOut));
+  }
+  if (__mapVisualStore.length > 0) {
+    __overtick_save_map_visual(__mapVisualStore.map((v) => JSON.stringify(v)).join('\n'));
   }
 
   const segsOut = {};

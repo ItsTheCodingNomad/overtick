@@ -4,8 +4,8 @@ use overtick_pathfinder::{
     Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
 };
 use overtick_types::{
-    Creep, ErrorCode, GlobalIntent, Intent, MarketOrder, RoomName, SpawnAction, Structure,
-    StructureType, Terrain, TickSnapshot, UserId,
+    Creep, ErrorCode, GlobalIntent, Intent, MarketOrder, RoomName, Structure, StructureType,
+    Terrain, TickSnapshot, UserId,
     constants::{RAW_MEMORY_MAX_BYTES, gcl_level},
 };
 
@@ -96,6 +96,13 @@ impl<'a> WorldSnapshot<'a> {
         for (&uid, u) in &self.world.users {
             usernames.insert(uid, u.username.clone());
         }
+        let user_site_count = self
+            .world
+            .rooms
+            .values()
+            .flat_map(|r| r.sites.iter())
+            .filter(|s| s.owner == self.user)
+            .count();
         TickSnapshot {
             time: self.world.time,
             user: self.user,
@@ -109,6 +116,7 @@ impl<'a> WorldSnapshot<'a> {
             room_status: self.world.room_status.clone(),
             season12_score: self.world.season12_scores.get(&self.user).copied().unwrap_or(0),
             usernames,
+            user_site_count,
         }
     }
 
@@ -208,8 +216,10 @@ impl std::fmt::Debug for IntentSink<'_> {
 impl<'a> IntentSink<'a> {
     pub fn new(snapshot: &'a WorldSnapshot<'a>, meter: &'a mut dyn CpuMeter) -> Self {
         Self {
-            ctx: IntentValidationCtx::with_safe_mode_users(
+            ctx: IntentValidationCtx::with_world_limits(
                 snapshot.world.users_with_active_safe_mode(),
+                snapshot.world.users_at_gcl_cap(),
+                snapshot.world.user_construction_site_counts(),
             ),
             snapshot,
             meter,
@@ -246,9 +256,7 @@ impl<'a> IntentSink<'a> {
             &self.ctx,
             self.snapshot.world.terminal_network.as_ref(),
         )?;
-        if let Intent::Spawn { action: SpawnAction::SpawnCreep { ref name, .. }, .. } = intent {
-            self.ctx.record_spawn_name(user, name);
-        }
+        self.ctx.record_accepted_intent(room, user, &intent);
         self.meter.charge_intent();
         self.accepted.entry(room_name).or_default().push((user, intent));
         Ok(())

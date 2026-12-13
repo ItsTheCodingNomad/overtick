@@ -196,6 +196,17 @@ impl World {
         capped
     }
 
+    #[must_use]
+    pub fn user_construction_site_counts(&self) -> BTreeMap<UserId, usize> {
+        let mut counts: BTreeMap<UserId, usize> = BTreeMap::new();
+        for room in self.rooms.values() {
+            for site in &room.sites {
+                *counts.entry(site.owner).or_default() += 1;
+            }
+        }
+        counts
+    }
+
     pub fn alloc_global_id(&mut self, time: u32) -> ObjId {
         let seq = self.next_global_seq.max(1);
         self.next_global_seq = seq.wrapping_add(1);

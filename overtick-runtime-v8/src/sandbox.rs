@@ -191,6 +191,7 @@ impl V8BotInstance {
                 logs: Vec::new(),
                 console_results: Vec::new(),
                 visuals: BTreeMap::new(),
+                map_visual: None,
                 start: Instant::now(),
             });
         }
@@ -219,6 +220,7 @@ impl V8BotInstance {
                 logs: Vec::new(),
                 console_results: Vec::new(),
                 visuals: BTreeMap::new(),
+                map_visual: None,
                 updated_raw_memory: None,
                 updated_segments: BTreeMap::new(),
                 active_segments: None,
@@ -241,6 +243,7 @@ impl V8BotInstance {
             logs: active.logs,
             console_results: active.console_results,
             visuals: active.visuals,
+            map_visual: active.map_visual,
             updated_raw_memory: active.updated_raw_memory,
             updated_segments: active.updated_segments,
             active_segments: active.active_segments,
