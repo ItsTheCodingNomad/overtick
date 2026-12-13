@@ -493,5 +493,68 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
     .await;
     assert_eq!(st, StatusCode::OK);
     state.step_once();
-    assert!(state.world_clone().flags.contains_key(&(uid, "Base".into())));
+    let w_after = state.world_clone();
+    assert!(w_after.flags.contains_key(&(uid, "Base".into())));
+    // Idle unclaimed sector rooms automatically sleep after ticking!
+    assert!(w_after.active_rooms.len() < w_after.rooms.len());
+
+    // 6. GET /api/user/code, GET /api/user/branches, POST /api/user/console, roomMap2, and respawn
+    let (st, code_resp) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/code")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(code_resp["modules"]["main"].as_str().unwrap().contains("createFlag"));
+
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/console")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "expression": "'eval-ok:' + Game.time" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let rname: RoomName = room_str.parse().unwrap();
+    let cid = state.alloc_client_id();
+    let (m_tx, mut m_rx) = mpsc::unbounded_channel();
+    let map2_init = state.subscribe_map2(cid, rname, m_tx).unwrap();
+    assert!(map2_init["c"].is_array());
+
+    state.step_once();
+    assert!(state.recent_logs(uid).iter().any(|l| l.starts_with("eval-ok:")));
+    assert!(m_rx.try_recv().is_ok());
+
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/respawn")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, ws3) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/world-status")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ws3["status"], "empty");
 }

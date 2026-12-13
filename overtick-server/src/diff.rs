@@ -149,6 +149,44 @@ pub fn serialize_room_objects(room: &RoomState) -> ObjectMap {
         out.insert(creep.id.to_string(), serialize_creep(creep, &room_str));
     }
 
+    for pc in &room.power_creeps {
+        out.insert(
+            pc.id.to_string(),
+            json!({
+                "_id": pc.id.to_string(),
+                "type": "powerCreep",
+                "room": room_str,
+                "x": pc.pos.x(),
+                "y": pc.pos.y(),
+                "user": format_user_id(pc.owner),
+                "name": pc.name,
+                "className": pc.class.screeps_name(),
+                "level": pc.level,
+                "hits": pc.hits,
+                "hitsMax": pc.hits_max,
+                "ageTime": pc.age_time,
+                "store": serialize_store(&pc.store),
+            }),
+        );
+    }
+
+    for dep in &room.deposits {
+        out.insert(
+            dep.id.to_string(),
+            json!({
+                "_id": dep.id.to_string(),
+                "type": "deposit",
+                "room": room_str,
+                "x": dep.pos.x(),
+                "y": dep.pos.y(),
+                "depositType": serde_json::to_value(dep.deposit_type).unwrap_or(Value::Null),
+                "harvested": dep.harvested,
+                "cooldownTime": dep.cooldown_time,
+                "decayTime": dep.decay_time,
+            }),
+        );
+    }
+
     for st in &room.structures {
         out.insert(st.id.to_string(), serialize_structure(st, &room_str));
     }
@@ -361,6 +399,59 @@ fn serialize_store(store: &Store) -> Value {
         if let Ok(Value::String(key)) = serde_json::to_value(res) {
             map.insert(key, json!(amt));
         }
+    }
+    Value::Object(map)
+}
+
+/// Builds official Screeps `roomMap2` minimap overlay coordinates for a room.
+#[must_use]
+pub fn serialize_room_map2(room: &RoomState) -> Value {
+    let mut map = Map::new();
+    let mut walls = Vec::new();
+    let mut roads = Vec::new();
+    let mut pbs = Vec::new();
+    let mut portals = Vec::new();
+    let mut ctrls = Vec::new();
+    let mut lairs = Vec::new();
+    let mut by_user: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+
+    for st in &room.structures {
+        let pt = json!([st.pos.x(), st.pos.y()]);
+        match st.structure_type() {
+            overtick_types::StructureType::ConstructedWall => walls.push(pt),
+            overtick_types::StructureType::Road => roads.push(pt),
+            overtick_types::StructureType::PowerBank => pbs.push(pt),
+            overtick_types::StructureType::Portal => portals.push(pt),
+            overtick_types::StructureType::Controller => ctrls.push(pt),
+            overtick_types::StructureType::KeeperLair => lairs.push(pt),
+            _ => {
+                if let Some(uid) = st.owner {
+                    by_user.entry(format_user_id(uid)).or_default().push(pt);
+                }
+            }
+        }
+    }
+    for c in &room.creeps {
+        by_user.entry(format_user_id(c.owner)).or_default().push(json!([c.pos.x(), c.pos.y()]));
+    }
+    let sources: Vec<Value> = room.sources.iter().map(|s| json!([s.pos.x(), s.pos.y()])).collect();
+    let minerals: Vec<Value> = room
+        .minerals
+        .iter()
+        .map(|m| json!([m.pos.x(), m.pos.y()]))
+        .chain(room.deposits.iter().map(|d| json!([d.pos.x(), d.pos.y()])))
+        .collect();
+
+    map.insert("w".to_owned(), Value::Array(walls));
+    map.insert("r".to_owned(), Value::Array(roads));
+    map.insert("pb".to_owned(), Value::Array(pbs));
+    map.insert("p".to_owned(), Value::Array(portals));
+    map.insert("s".to_owned(), Value::Array(sources));
+    map.insert("c".to_owned(), Value::Array(ctrls));
+    map.insert("m".to_owned(), Value::Array(minerals));
+    map.insert("k".to_owned(), Value::Array(lairs));
+    for (uid, pts) in by_user {
+        map.insert(uid, Value::Array(pts));
     }
     Value::Object(map)
 }

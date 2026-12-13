@@ -14,6 +14,7 @@ pub type ClientRx = mpsc::UnboundedReceiver<String>;
 pub struct SubscriptionHub {
     next_id: u64,
     room_subs: BTreeMap<RoomName, Vec<(u64, ClientTx)>>,
+    map2_subs: BTreeMap<RoomName, Vec<(u64, ClientTx)>>,
     console_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
 }
 
@@ -49,6 +50,22 @@ impl SubscriptionHub {
         }
     }
 
+    pub fn subscribe_map2(&mut self, client_id: u64, room: RoomName, tx: ClientTx) {
+        let list = self.map2_subs.entry(room).or_default();
+        if !list.iter().any(|(id, _)| *id == client_id) {
+            list.push((client_id, tx));
+        }
+    }
+
+    pub fn unsubscribe_map2(&mut self, client_id: u64, room: RoomName) {
+        if let Some(list) = self.map2_subs.get_mut(&room) {
+            list.retain(|(id, _)| *id != client_id);
+            if list.is_empty() {
+                self.map2_subs.remove(&room);
+            }
+        }
+    }
+
     /// Removes a disconnected client from all channels and returns rooms that became unobserved.
     pub fn remove_client(&mut self, client_id: u64) -> Vec<RoomName> {
         let mut emptied = Vec::new();
@@ -61,6 +78,10 @@ impl SubscriptionHub {
         for &room in &emptied {
             self.room_subs.remove(&room);
         }
+        self.map2_subs.retain(|_, list| {
+            list.retain(|(id, _)| *id != client_id);
+            !list.is_empty()
+        });
         self.console_subs.retain(|_, list| {
             list.retain(|(id, _)| *id != client_id);
             !list.is_empty()
@@ -71,6 +92,22 @@ impl SubscriptionHub {
     #[must_use]
     pub fn observed_rooms(&self) -> Vec<RoomName> {
         self.room_subs.keys().copied().collect()
+    }
+
+    #[must_use]
+    pub fn observed_map2_rooms(&self) -> Vec<RoomName> {
+        self.map2_subs.keys().copied().collect()
+    }
+
+    pub fn publish_map2(&mut self, room: RoomName, frame: &Value) {
+        let channel = format!("roomMap2:{room}");
+        let msg = json!([channel, frame]).to_string();
+        if let Some(list) = self.map2_subs.get_mut(&room) {
+            list.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
+            if list.is_empty() {
+                self.map2_subs.remove(&room);
+            }
+        }
     }
 
     /// Publishes a room diff frame and returns `true` if all observers disconnected.

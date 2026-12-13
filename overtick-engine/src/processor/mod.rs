@@ -206,10 +206,15 @@ fn install_room_results(
     results: Vec<(RoomName, RoomState, Vec<ErrorCode>, Outbox)>,
 ) -> TickReport {
     world.observed_rooms.clear();
+    let nodes_enabled = world.terminal_nodes_enabled;
     let mut report = TickReport::default();
     let mut outboxes: Vec<(RoomName, Outbox)> = Vec::with_capacity(results.len());
     for (name, room, codes, outbox) in results {
+        let stay_active = room_should_stay_active(&room, nodes_enabled);
         world.rooms.insert(name, room);
+        if !stay_active {
+            world.active_rooms.remove(&name);
+        }
         if !codes.is_empty() {
             report.codes.insert(name, codes);
         }
@@ -221,6 +226,58 @@ fn install_room_results(
         drain_outbox(world, time, outbox);
     }
     report
+}
+
+fn room_should_stay_active(room: &RoomState, terminal_nodes_enabled: bool) -> bool {
+    if room_has_dynamic_entities(room) {
+        return true;
+    }
+    let natural_ticking = room
+        .sources
+        .iter()
+        .any(|s| s.next_regeneration_time.is_some() || s.energy < s.energy_capacity)
+        || room.minerals.iter().any(|m| m.next_regeneration_time.is_some());
+    if natural_ticking || room.structures.iter().any(structure_needs_tick) {
+        return true;
+    }
+    terminal_nodes_enabled
+        && !room.structures.iter().any(|s| s.structure_type() == StructureType::TerminalNode)
+}
+
+fn room_has_dynamic_entities(room: &RoomState) -> bool {
+    let counts = [
+        room.creeps.len(),
+        room.power_creeps.len(),
+        room.sites.len(),
+        room.resources.len(),
+        room.tombstones.len(),
+        room.ruins.len(),
+        room.nukes.len(),
+        room.deposits.len(),
+        room.effects.len(),
+    ];
+    counts.into_iter().any(|n| n > 0)
+}
+
+fn structure_needs_tick(s: &Structure) -> bool {
+    if s.owner.is_some() {
+        return true;
+    }
+    match &s.data {
+        StructureData::Road { .. }
+        | StructureData::Container { .. }
+        | StructureData::Portal { .. }
+        | StructureData::PowerBank { .. }
+        | StructureData::InvaderCore { .. }
+        | StructureData::KeeperLair { .. } => true,
+        StructureData::Controller { reservation, upgrade_blocked, safe_mode_cooldown, .. } => {
+            reservation.is_some() || upgrade_blocked.is_some() || safe_mode_cooldown.is_some()
+        }
+        StructureData::TerminalNode { active } => {
+            !*active || s.hits < overtick_types::constants::TERMINAL_NODE_HITS
+        }
+        _ => false,
+    }
 }
 
 fn drain_outbox(world: &mut World, time: u32, outbox: Outbox) {

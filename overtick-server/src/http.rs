@@ -35,8 +35,10 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/auth/me", get(api_auth_me))
         .route("/api/user/world-status", get(api_world_status))
         .route("/api/user/world-start-room", get(api_world_start_room))
+        .route("/api/user/respawn", post(api_user_respawn))
+        .route("/api/user/branches", get(api_user_branches))
         .route("/api/user/memory", get(api_get_memory).post(api_set_memory))
-        .route("/api/user/code", post(api_user_code))
+        .route("/api/user/code", get(api_get_user_code).post(api_user_code))
         .route("/api/user/console", get(api_user_console).post(api_post_console))
         .route("/socket/info", get(sockjs_info))
         .route("/socket/websocket", get(ws_raw))
@@ -163,6 +165,45 @@ async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> im
 #[derive(Deserialize)]
 struct JsCodeUpload {
     modules: std::collections::BTreeMap<String, String>,
+}
+
+async fn api_get_user_code(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": 1, "branch": "default", "modules": state.user_js_modules(uid) })),
+    )
+}
+
+async fn api_user_branches(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if extract_auth_user(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": 1, "list": [{ "branch": "default", "activeWorld": true }] })),
+    )
+}
+
+async fn api_user_respawn(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    match state.respawn_user(uid) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
 }
 
 async fn api_user_code(
@@ -519,11 +560,17 @@ fn handle_ws_command(
         handle_subscribe(state, client_id, *authed_user, tx, channel.trim());
         return;
     }
-    if let Some(channel) = trimmed.strip_prefix("unsubscribe ")
-        && let Some(room_str) = channel.trim().strip_prefix("room:")
-        && let Ok(room) = room_str.parse::<RoomName>()
-    {
-        state.unsubscribe_room(client_id, room);
+    if let Some(channel) = trimmed.strip_prefix("unsubscribe ") {
+        let ch = channel.trim();
+        if let Some(room_str) = ch.strip_prefix("room:")
+            && let Ok(room) = room_str.parse::<RoomName>()
+        {
+            state.unsubscribe_room(client_id, room);
+        } else if let Some(room_str) = ch.strip_prefix("roomMap2:")
+            && let Ok(room) = room_str.parse::<RoomName>()
+        {
+            state.unsubscribe_map2(client_id, room);
+        }
     }
 }
 
@@ -539,6 +586,13 @@ fn handle_subscribe(
         && let Some(snapshot) = state.subscribe_room(client_id, room, tx.clone())
     {
         let _ = tx.send(json!([channel, snapshot]).to_string());
+        return;
+    }
+    if let Some(room_str) = channel.strip_prefix("roomMap2:")
+        && let Ok(room) = room_str.parse::<RoomName>()
+        && let Some(map2) = state.subscribe_map2(client_id, room, tx.clone())
+    {
+        let _ = tx.send(json!([channel, map2]).to_string());
         return;
     }
     if channel.ends_with("/console")

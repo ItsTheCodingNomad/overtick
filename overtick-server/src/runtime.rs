@@ -20,7 +20,7 @@ use overtick_types::{
 use serde_json::Value;
 
 use crate::{
-    diff::{RoomDiffTracker, serialize_room_objects},
+    diff::{RoomDiffTracker, serialize_room_map2, serialize_room_objects},
     hub::{ClientTx, SubscriptionHub},
     persistence::{StorageError, WorldStore},
 };
@@ -88,6 +88,7 @@ struct ServerInner {
     wasm_engine: WasmEngine,
     world: RwLock<World>,
     bots: Mutex<BTreeMap<UserId, SeatedBot>>,
+    user_js_modules: RwLock<BTreeMap<UserId, BTreeMap<String, String>>>,
     user_memories: RwLock<BTreeMap<UserId, Vec<u8>>>,
     tokens: RwLock<BTreeMap<String, UserId>>,
     hub: Mutex<SubscriptionHub>,
@@ -109,6 +110,7 @@ impl ServerState {
         let mut world = initial_world;
         let mut tokens = BTreeMap::new();
         let mut bots = BTreeMap::new();
+        let mut user_js_modules = BTreeMap::new();
         let mut user_memories = BTreeMap::new();
 
         let mut loaded_from_db = false;
@@ -123,7 +125,7 @@ impl ServerState {
             for (uid, mem) in db.list_user_memories().map_err(|e| e.to_string())? {
                 user_memories.insert(uid, mem);
             }
-            reload_persisted_bots(db, &wasm_engine, &config, &mut bots)?;
+            reload_persisted_bots(db, &wasm_engine, &config, &mut bots, &mut user_js_modules)?;
         }
 
         Ok(Self {
@@ -132,6 +134,7 @@ impl ServerState {
                 wasm_engine,
                 world: RwLock::new(world),
                 bots: Mutex::new(bots),
+                user_js_modules: RwLock::new(user_js_modules),
                 user_memories: RwLock::new(user_memories),
                 tokens: RwLock::new(tokens),
                 hub: Mutex::new(SubscriptionHub::default()),
@@ -200,6 +203,9 @@ impl ServerState {
             .map_err(|e| e.to_string())?;
         if let Ok(mut bots) = self.inner.bots.lock() {
             bots.insert(user, SeatedBot::V8(inst));
+        }
+        if let Ok(mut mods) = self.inner.user_js_modules.write() {
+            mods.insert(user, modules.clone());
         }
         if let Some(ref db_lock) = self.inner.store
             && let Ok(db) = db_lock.lock()
@@ -381,6 +387,54 @@ impl ServerState {
         }
     }
 
+    #[must_use]
+    pub fn user_js_modules(&self, user: UserId) -> BTreeMap<String, String> {
+        self.inner
+            .user_js_modules
+            .read()
+            .ok()
+            .and_then(|m| m.get(&user).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn respawn_user(&self, user: UserId) -> Result<(), String> {
+        let mut world = self.inner.world.write().map_err(|_| "world lock poisoned".to_owned())?;
+        let mut touched = Vec::new();
+        for (&rname, room) in &mut world.rooms {
+            if clear_user_from_room(room, user) {
+                touched.push(rname);
+            }
+        }
+        world.flags.retain(|(u, _), _| *u != user);
+        for pc in world.power_creeps.values_mut() {
+            if pc.owner == user {
+                pc.room = None;
+            }
+        }
+        for rname in &touched {
+            world.active_rooms.insert(*rname);
+        }
+        if let Ok(mut dirty) = self.inner.dirty_rooms.lock() {
+            dirty.extend(touched);
+        }
+        Ok(())
+    }
+
+    pub fn subscribe_map2(&self, client_id: u64, room: RoomName, tx: ClientTx) -> Option<Value> {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_map2(client_id, room, tx);
+        }
+        let world = self.inner.world.read().ok()?;
+        let state = world.rooms.get(&room)?;
+        Some(serialize_room_map2(state))
+    }
+
+    pub fn unsubscribe_map2(&self, client_id: u64, room: RoomName) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_map2(client_id, room);
+        }
+    }
+
     pub fn subscribe_console(&self, client_id: u64, user: UserId, tx: ClientTx) {
         if let Ok(mut hub) = self.inner.hub.lock() {
             hub.subscribe_console(client_id, user, tx);
@@ -517,8 +571,11 @@ impl ServerState {
     }
 
     fn publish_observed_room_diffs(&self, time: u32) {
-        let observed = self.inner.hub.lock().map_or_default(|h| h.observed_rooms());
-        if observed.is_empty() {
+        let (observed, observed_map2) = self.inner.hub.lock().map_or_else(
+            |_| (Vec::new(), Vec::new()),
+            |h| (h.observed_rooms(), h.observed_map2_rooms()),
+        );
+        if observed.is_empty() && observed_map2.is_empty() {
             return;
         }
         let Ok(world) = self.inner.world.read() else {
@@ -537,6 +594,13 @@ impl ServerState {
                 emptied.push(room_name);
             }
         }
+        for room_name in observed_map2 {
+            if let Some(room) = world.rooms.get(&room_name)
+                && let Ok(mut hub) = self.inner.hub.lock()
+            {
+                hub.publish_map2(room_name, &serialize_room_map2(room));
+            }
+        }
         if !emptied.is_empty()
             && let Ok(mut diffs) = self.inner.diffs.lock()
         {
@@ -547,11 +611,44 @@ impl ServerState {
     }
 }
 
+fn clear_user_from_room(room: &mut overtick_types::RoomState, user: UserId) -> bool {
+    let before =
+        room.creeps.len() + room.power_creeps.len() + room.sites.len() + room.structures.len();
+    room.creeps.retain(|c| c.owner != user);
+    room.power_creeps.retain(|p| p.owner != user);
+    room.sites.retain(|s| s.owner != user);
+    room.structures
+        .retain(|s| s.owner != Some(user) || s.structure_type() == StructureType::Controller);
+    let mut changed =
+        room.creeps.len() + room.power_creeps.len() + room.sites.len() + room.structures.len()
+            != before;
+    for s in &mut room.structures {
+        if s.structure_type() == StructureType::Controller && s.owner == Some(user) {
+            s.owner = None;
+            s.data = StructureData::Controller {
+                level: 0,
+                progress: 0,
+                downgrade_time: None,
+                safe_mode: None,
+                safe_mode_available: 0,
+                safe_mode_cooldown: None,
+                reservation: None,
+                upgrade_blocked: None,
+                sign: None,
+            };
+            room.power_enabled = false;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn reload_persisted_bots(
     db: &WorldStore,
     wasm_engine: &WasmEngine,
     config: &ServerConfig,
     bots: &mut BTreeMap<UserId, SeatedBot>,
+    js_modules: &mut BTreeMap<UserId, BTreeMap<String, String>>,
 ) -> Result<(), String> {
     for (uid, wasm) in db.list_user_wasms().map_err(|e| e.to_string())? {
         if let Ok(module) = wasm_engine.compile(&wasm)
@@ -561,6 +658,7 @@ fn reload_persisted_bots(
         }
     }
     for (uid, modules) in db.list_user_js().map_err(|e| e.to_string())? {
+        js_modules.insert(uid, modules.clone());
         if let Ok(inst) = V8BotWorker::spawn(modules, config.v8_sandbox) {
             bots.insert(uid, SeatedBot::V8(inst));
         }
