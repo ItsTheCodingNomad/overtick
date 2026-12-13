@@ -1,19 +1,22 @@
 use overtick_types::{
-    BodyPartType, EventKind, ObjId, Reservation, ResourceType, RoomEvent, StructureData,
-    StructureType,
+    BodyPartType, BoostAction, ControllerSign, EventKind, ObjId, Reservation, ResourceType,
+    RoomEvent, StructureData, StructureType,
     constants::{
         CONTROLLER_ATTACK_BLOCKED_UPGRADE, CONTROLLER_CLAIM_DOWNGRADE, CONTROLLER_DOWNGRADE,
-        CONTROLLER_DOWNGRADE_RESTORE, CONTROLLER_LEVELS, CONTROLLER_MAX_UPGRADE_PER_TICK,
-        CONTROLLER_RESERVE, CONTROLLER_RESERVE_MAX, SAFE_MODE_COOLDOWN, UPGRADE_CONTROLLER_POWER,
+        CONTROLLER_DOWNGRADE_RESTORE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD, CONTROLLER_LEVELS,
+        CONTROLLER_MAX_UPGRADE_PER_TICK, CONTROLLER_RESERVE, CONTROLLER_RESERVE_MAX,
+        SAFE_MODE_COOLDOWN, SAFE_MODE_DURATION, UPGRADE_CONTROLLER_POWER,
     },
 };
+use smol_str::SmolStr;
 
-use crate::state::RoomState;
+use crate::{processor::work::boosted_work_bonus, state::RoomState};
 
 #[derive(Debug, Default)]
 pub(crate) struct ControllerTickState {
     pub upgraded: u32,
     pub pending_upgrade_blocked: Option<u32>,
+    pub safe_mode_activated: bool,
 }
 
 pub(crate) fn exec_upgrade_controller(
@@ -40,7 +43,13 @@ pub(crate) fn exec_upgrade_controller(
     }
 
     let power = room.creeps[c_idx].active_parts(BodyPartType::Work) * UPGRADE_CONTROLLER_POWER;
-    let mut amount = power.min(energy);
+    let mut base_effect = power.min(energy);
+    let bonus = boosted_work_bonus(
+        &room.creeps[c_idx],
+        BoostAction::UpgradeController,
+        UPGRADE_CONTROLLER_POWER,
+        base_effect,
+    );
     let StructureData::Controller {
         ref mut level,
         ref mut progress,
@@ -59,18 +68,19 @@ pub(crate) fn exec_upgrade_controller(
         if ctrl_state.upgraded >= CONTROLLER_MAX_UPGRADE_PER_TICK {
             return;
         }
-        amount = amount.min(CONTROLLER_MAX_UPGRADE_PER_TICK - ctrl_state.upgraded);
+        base_effect = base_effect.min(CONTROLLER_MAX_UPGRADE_PER_TICK - ctrl_state.upgraded);
     }
-    if amount == 0 {
+    if base_effect == 0 {
         return;
     }
+    let boosted = (f64::from(base_effect) + bonus).floor() as u32;
 
-    apply_upgrade_progress(level, progress, downgrade_time, safe_mode_available, amount, time);
-    ctrl_state.upgraded += amount;
-    room.creeps[c_idx].store.remove(ResourceType::Energy, amount);
+    apply_upgrade_progress(level, progress, downgrade_time, safe_mode_available, boosted, time);
+    ctrl_state.upgraded += base_effect;
+    room.creeps[c_idx].store.remove(ResourceType::Energy, base_effect);
     room.events.push(RoomEvent {
         object_id: creep_id,
-        kind: EventKind::UpgradeController { amount, energy_spent: amount },
+        kind: EventKind::UpgradeController { amount: boosted, energy_spent: base_effect },
     });
 }
 
@@ -194,6 +204,106 @@ pub(crate) fn exec_attack_controller(
     room.events.push(RoomEvent { object_id: creep_id, kind: EventKind::AttackController });
 }
 
+pub(crate) fn exec_sign_controller(
+    room: &mut RoomState,
+    time: u32,
+    creep_id: ObjId,
+    target_id: ObjId,
+    text: &SmolStr,
+) {
+    let Some(c_idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
+        return;
+    };
+    if room.creeps[c_idx].spawning {
+        return;
+    }
+    let creep_pos = room.creeps[c_idx].pos;
+    let creep_owner = room.creeps[c_idx].owner;
+    let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) else {
+        return;
+    };
+    if !creep_pos.is_near_to(room.structures[s_idx].pos) {
+        return;
+    }
+    if let StructureData::Controller { ref mut sign, .. } = room.structures[s_idx].data {
+        *sign = if text.is_empty() {
+            None
+        } else {
+            Some(ControllerSign { user: creep_owner, text: text.clone(), time })
+        };
+    }
+}
+
+pub(crate) fn exec_controller_unclaim(room: &mut RoomState, time: u32, target_id: ObjId) {
+    let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) else {
+        return;
+    };
+    if room.structures[s_idx].owner.is_none() {
+        return;
+    }
+    let StructureData::Controller {
+        ref mut level,
+        ref mut progress,
+        ref mut downgrade_time,
+        ref mut safe_mode,
+        ref mut safe_mode_available,
+        ref mut safe_mode_cooldown,
+        ..
+    } = room.structures[s_idx].data
+    else {
+        return;
+    };
+    if *level == 0 {
+        return;
+    }
+    *level = 0;
+    *progress = 0;
+    *downgrade_time = None;
+    *safe_mode = None;
+    *safe_mode_available = 0;
+    *safe_mode_cooldown = Some(time + SAFE_MODE_COOLDOWN);
+    room.structures[s_idx].owner = None;
+}
+
+pub(crate) fn exec_controller_activate_safe_mode(
+    room: &RoomState,
+    ctrl_state: &mut ControllerTickState,
+    time: u32,
+    target_id: ObjId,
+) {
+    let Some(ctrl) = room.structure(target_id) else {
+        return;
+    };
+    if ctrl.owner.is_none() {
+        return;
+    }
+    let StructureData::Controller {
+        level,
+        downgrade_time,
+        safe_mode_available,
+        safe_mode_cooldown,
+        upgrade_blocked,
+        ..
+    } = ctrl.data
+    else {
+        return;
+    };
+    if level == 0
+        || safe_mode_available == 0
+        || safe_mode_cooldown.is_some_and(|cd| cd >= time)
+        || upgrade_blocked.is_some_and(|ub| ub > time)
+    {
+        return;
+    }
+    let min_dt = time
+        + (CONTROLLER_DOWNGRADE[usize::from(level.min(8))] / 2)
+            .saturating_sub(CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD);
+    if downgrade_time.is_some_and(|dt| dt < min_dt) {
+        return;
+    }
+    ctrl_state.safe_mode_activated = true;
+}
+
 pub(crate) fn tick_controller(room: &mut RoomState, ctrl_state: &ControllerTickState, time: u32) {
     let Some(idx) =
         room.structures.iter().position(|s| s.structure_type() == StructureType::Controller)
@@ -210,6 +320,7 @@ pub(crate) fn tick_controller(room: &mut RoomState, ctrl_state: &ControllerTickS
         ref mut safe_mode_cooldown,
         ref mut upgrade_blocked,
         ref mut reservation,
+        ..
     } = room.structures[idx].data
     else {
         return;
@@ -224,6 +335,11 @@ pub(crate) fn tick_controller(room: &mut RoomState, ctrl_state: &ControllerTickS
     if let Some(ub) = ctrl_state.pending_upgrade_blocked {
         *upgrade_blocked = Some(ub);
     }
+    if ctrl_state.safe_mode_activated && !upgrade_blocked.is_some_and(|ub| ub > time) {
+        *safe_mode_available = safe_mode_available.saturating_sub(1);
+        *safe_mode = Some(time + SAFE_MODE_DURATION);
+        *safe_mode_cooldown = Some(time + SAFE_MODE_COOLDOWN);
+    }
 
     let max_dt = CONTROLLER_DOWNGRADE[usize::from((*level).min(8))];
     let Some(dt) = *downgrade_time else {
@@ -235,6 +351,32 @@ pub(crate) fn tick_controller(room: &mut RoomState, ctrl_state: &ControllerTickS
         return;
     }
 
+    let lost_ownership = process_controller_downgrade(
+        level,
+        progress,
+        downgrade_time,
+        safe_mode,
+        safe_mode_available,
+        safe_mode_cooldown,
+        upgrade_blocked,
+        time,
+    );
+    if lost_ownership {
+        room.structures[idx].owner = None;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_controller_downgrade(
+    level: &mut u8,
+    progress: &mut u32,
+    downgrade_time: &mut Option<u32>,
+    safe_mode: &mut Option<u32>,
+    safe_mode_available: &mut u16,
+    safe_mode_cooldown: &mut Option<u32>,
+    upgrade_blocked: &mut Option<u32>,
+    time: u32,
+) -> bool {
     let mut lost_ownership = false;
     while *level > 0 && downgrade_time.is_some_and(|t| time >= t.saturating_sub(1)) {
         *level -= 1;
@@ -253,7 +395,5 @@ pub(crate) fn tick_controller(room: &mut RoomState, ctrl_state: &ControllerTickS
             *progress += (f64::from(CONTROLLER_LEVELS[usize::from(*level)]) * 0.9).round() as u32;
         }
     }
-    if lost_ownership {
-        room.structures[idx].owner = None;
-    }
+    lost_ownership
 }

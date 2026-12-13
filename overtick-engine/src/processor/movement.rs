@@ -1,6 +1,7 @@
 use overtick_types::{
-    BodyPartType, Creep, Direction, ObjId, Pos, ResourceType, StructureData, StructureType,
-    TileTerrain, UserId,
+    BodyPartType, BoostAction, Creep, Direction, ObjId, Pos, ResourceType, StructureData,
+    StructureType, TileTerrain, UserId,
+    boosts::boost_multiplier,
     constants::{CARRY_CAPACITY, ROAD_FATIGUE_MULTIPLIER},
 };
 use rustc_hash::FxHashMap;
@@ -154,8 +155,9 @@ impl MovementPlanner {
                 if is_swap { 100 } else { self.affected_cnt.get(&c.pos).copied().unwrap_or(0) };
             let r2 = u8::from(self.pulled_by.contains_key(&cid));
             let r3 = u8::from(self.pull.contains_key(&cid));
-            let r4 = f64::from(c.active_parts(BodyPartType::Move))
-                / f64::from(calc_movement_weight(c).max(1));
+            let r4 =
+                f64::from(c.part_effectiveness(BodyPartType::Move, BoostAction::Fatigue, 1, false))
+                    / f64::from(calc_movement_weight(c).max(1));
             let key = (r1, r2, r3, r4);
             if idx == 0 || key > best_key {
                 best_id = cid;
@@ -244,7 +246,10 @@ pub(crate) fn calc_movement_weight(creep: &Creep) -> u32 {
         if part.kind != BodyPartType::Carry || part.hits == 0 {
             continue;
         }
-        remaining = remaining.saturating_sub(CARRY_CAPACITY);
+        let cap = (f64::from(CARRY_CAPACITY)
+            * boost_multiplier(BodyPartType::Carry, part.boost, BoostAction::Capacity))
+            as u32;
+        remaining = remaining.saturating_sub(cap);
         carry_weight += 1;
     }
     body_weight + carry_weight

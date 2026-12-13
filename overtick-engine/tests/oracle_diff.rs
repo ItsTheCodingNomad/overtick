@@ -9,13 +9,14 @@ use std::{
 
 use overtick_engine::{RoomState, World, processor::process_room};
 use overtick_types::{
-    BodyPartType, ConstructionSite, Creep, CreepAction, DestroyedObjectType, Direction,
-    DroppedResource, ErrorCode, EventKind, Intent, ObjId, Pos, Reservation, ResourceType,
-    RoomEvent, RoomName, Ruin, Source, SpawnAction, Store, Structure, StructureData, StructureType,
-    Terrain, TileTerrain, Tombstone, TowerAction, UserId,
+    BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, DestroyedObjectType,
+    Direction, DroppedResource, ErrorCode, EventKind, Intent, LabAction, Mineral, ObjId, Pos,
+    Reservation, ResourceType, RoomAction, RoomEvent, RoomName, Ruin, Source, SpawnAction, Store,
+    Structure, StructureData, StructureType, Terrain, TileTerrain, Tombstone, TowerAction, UserId,
     constants::{
-        CONTAINER_CAPACITY, CONTAINER_HITS, LINK_CAPACITY, LINK_HITS, SPAWN_ENERGY_CAPACITY,
-        SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS, TOWER_CAPACITY, TOWER_HITS,
+        CONTAINER_CAPACITY, CONTAINER_HITS, EXTRACTOR_HITS, LAB_ENERGY_CAPACITY, LAB_HITS,
+        LAB_MINERAL_CAPACITY, LINK_CAPACITY, LINK_HITS, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
+        STORAGE_CAPACITY, STORAGE_HITS, TOWER_CAPACITY, TOWER_HITS,
     },
 };
 use serde_json::{Value, json};
@@ -64,11 +65,31 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
         objs.push(obj);
     }
 
+    for m in &room.minerals {
+        let mut obj = json!({
+            "_id": m.id.to_string(),
+            "type": "mineral",
+            "room": room_name,
+            "x": m.pos.x(),
+            "y": m.pos.y(),
+            "mineralType": serde_json::to_value(m.mineral_type).unwrap(),
+            "mineralAmount": m.amount,
+            "density": m.density,
+        });
+        if let Some(regen) = m.next_regeneration_time {
+            obj["nextRegenerationTime"] = json!(regen);
+        }
+        objs.push(obj);
+    }
+
     for c in &room.creeps {
         let body: Vec<Value> = c
             .body
             .iter()
-            .map(|p| json!({ "type": p.kind.screeps_name(), "hits": p.hits }))
+            .map(|p| match p.boost {
+                Some(b) => json!({ "type": p.kind.screeps_name(), "hits": p.hits, "boost": serde_json::to_value(b).unwrap() }),
+                None => json!({ "type": p.kind.screeps_name(), "hits": p.hits }),
+            })
             .collect();
         let mut obj = json!({
             "_id": c.id.to_string(),
@@ -153,6 +174,23 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 obj["storeCapacityResource"] = json!({ "energy": LINK_CAPACITY });
                 obj["cooldown"] = json!(cooldown);
             }
+            StructureData::Extractor { cooldown } => {
+                obj["cooldown"] = json!(cooldown);
+            }
+            StructureData::Lab { cooldown_time } => {
+                obj["store"] = store_to_json(&st.store);
+                let mut cap_res = serde_json::Map::new();
+                cap_res.insert("energy".to_owned(), json!(LAB_ENERGY_CAPACITY));
+                let mineral = st.store.iter().find(|&(r, a)| r != ResourceType::Energy && a > 0);
+                if let Some((m, _)) = mineral {
+                    let key = serde_json::to_value(m).unwrap().as_str().unwrap().to_owned();
+                    cap_res.insert(key, json!(LAB_MINERAL_CAPACITY));
+                } else {
+                    obj["storeCapacity"] = json!(LAB_ENERGY_CAPACITY + LAB_MINERAL_CAPACITY);
+                }
+                obj["storeCapacityResource"] = Value::Object(cap_res);
+                obj["cooldownTime"] = json!(cooldown_time);
+            }
             StructureData::Rampart { is_public, next_decay_time } => {
                 obj["isPublic"] = json!(is_public);
                 obj["nextDecayTime"] = json!(next_decay_time);
@@ -166,6 +204,7 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 safe_mode_cooldown,
                 upgrade_blocked,
                 reservation,
+                sign,
             } => {
                 obj["level"] = json!(level);
                 obj["progress"] = json!(progress);
@@ -185,6 +224,10 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 if let Some(res) = reservation {
                     obj["reservation"] =
                         json!({ "user": uid_str(res.user), "endTime": res.end_time });
+                }
+                if let Some(sg) = sign {
+                    obj["sign"] =
+                        json!({ "user": uid_str(sg.user), "text": sg.text, "time": sg.time });
                 }
             }
             _ => {}
@@ -315,6 +358,9 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 CreepAction::AttackController(id) => {
                     ("attackController", json!({ "id": id.to_string() }))
                 }
+                CreepAction::SignController { target, text } => {
+                    ("signController", json!({ "id": target.to_string(), "text": text }))
+                }
                 CreepAction::Suicide => ("suicide", json!({})),
                 CreepAction::Say { message, is_public } => {
                     ("say", json!({ "message": message, "isPublic": is_public }))
@@ -383,6 +429,63 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
             "method": "setPublic",
             "payload": { "isPublic": is_public },
         }),
+        Intent::Lab { actor, action } => match *action {
+            LabAction::RunReaction { lab1, lab2 } => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "runReaction",
+                "payload": { "lab1": lab1.to_string(), "lab2": lab2.to_string() },
+            }),
+            LabAction::BoostCreep { target, body_parts_count } => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "boostCreep",
+                "payload": { "id": target.to_string(), "bodyPartsCount": body_parts_count },
+            }),
+            LabAction::UnboostCreep(target) => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "unboostCreep",
+                "payload": { "id": target.to_string() },
+            }),
+        },
+        Intent::Controller { actor, action } => {
+            let method = match action {
+                ControllerAction::Unclaim => "unclaim",
+                ControllerAction::ActivateSafeMode => "activateSafeMode",
+            };
+            json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": method,
+                "payload": {},
+            })
+        }
+        Intent::Room(action) => match action {
+            RoomAction::CreateConstructionSite { pos, structure_type, name } => json!({
+                "user": uid_str(user),
+                "actor": "room",
+                "method": "createConstructionSite",
+                "payload": {
+                    "x": pos.x(),
+                    "y": pos.y(),
+                    "structureType": structure_type.screeps_name(),
+                    "name": name,
+                },
+            }),
+            RoomAction::RemoveConstructionSite(id) => json!({
+                "user": uid_str(user),
+                "actor": "room",
+                "method": "removeConstructionSite",
+                "payload": { "id": id.to_string() },
+            }),
+            RoomAction::DestroyStructure(id) => json!({
+                "user": uid_str(user),
+                "actor": "room",
+                "method": "destroyStructure",
+                "payload": { "id": id.to_string() },
+            }),
+        },
     }
 }
 
@@ -544,7 +647,10 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                 "spawning": c.spawning,
                 "ageTime": c.age_time,
                 "energy": c.store.amount(ResourceType::Energy),
-                "body": c.body.iter().map(|p| json!({"type": p.kind.screeps_name(), "hits": p.hits})).collect::<Vec<_>>(),
+                "body": c.body.iter().map(|p| match p.boost {
+                    Some(b) => json!({"type": p.kind.screeps_name(), "hits": p.hits, "boost": serde_json::to_value(b).unwrap()}),
+                    None => json!({"type": p.kind.screeps_name(), "hits": p.hits}),
+                }).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -632,25 +738,43 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                     v["nextDecayTime"] = json!(next_decay_time);
                     v["isPublic"] = json!(is_public);
                 }
-                StructureData::Link { cooldown } => {
+                StructureData::Link { cooldown } | StructureData::Extractor { cooldown } => {
                     v["cooldown"] = json!(cooldown);
+                }
+                StructureData::Lab { cooldown_time } => {
+                    v["cooldownTime"] = json!(cooldown_time);
+                    let mut min_map = serde_json::Map::new();
+                    for (r, a) in s.store.iter() {
+                        if r != ResourceType::Energy && a > 0 {
+                            let k = serde_json::to_value(r).unwrap().as_str().unwrap().to_owned();
+                            min_map.insert(k, json!(a));
+                        }
+                    }
+                    v["minerals"] = Value::Object(min_map);
                 }
                 StructureData::Controller {
                     level,
                     progress,
                     downgrade_time,
+                    safe_mode,
                     safe_mode_available,
                     upgrade_blocked,
                     reservation,
+                    sign,
                     ..
                 } => {
                     v["level"] = json!(level);
                     v["progress"] = json!(progress);
                     v["downgradeTime"] = json!(downgrade_time);
+                    v["safeMode"] = json!(safe_mode);
                     v["safeModeAvailable"] = json!(safe_mode_available);
                     v["upgradeBlocked"] = json!(upgrade_blocked);
                     v["reservation"] = match reservation {
                         Some(r) => json!({ "user": uid_str(r.user), "endTime": r.end_time }),
+                        None => Value::Null,
+                    };
+                    v["signText"] = match sign {
+                        Some(sg) => json!(sg.text),
                         None => Value::Null,
                     };
                 }
@@ -674,6 +798,8 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                     | "storage"
                     | "tower"
                     | "link"
+                    | "lab"
+                    | "extractor"
             )
         })
         .map(|o| {
@@ -704,17 +830,33 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                     v["isPublic"] =
                         json!(o.get("isPublic").and_then(Value::as_bool).unwrap_or(false));
                 }
-                "link" => {
+                "link" | "extractor" => {
                     v["cooldown"] = json!(o.get("cooldown").and_then(Value::as_u64).unwrap_or(0));
+                }
+                "lab" => {
+                    v["cooldownTime"] =
+                        json!(o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0));
+                    let mut min_map = serde_json::Map::new();
+                    if let Some(st) = o.get("store").and_then(Value::as_object) {
+                        for (k, val) in st {
+                            if k != "energy" && val.as_u64().unwrap_or(0) > 0 {
+                                min_map.insert(k.clone(), val.clone());
+                            }
+                        }
+                    }
+                    v["minerals"] = Value::Object(min_map);
                 }
                 "controller" => {
                     v["level"] = o["level"].clone();
                     v["progress"] = o["progress"].clone();
                     v["downgradeTime"] = o.get("downgradeTime").cloned().unwrap_or(Value::Null);
+                    v["safeMode"] = o.get("safeMode").cloned().unwrap_or(Value::Null);
                     v["safeModeAvailable"] =
                         json!(o.get("safeModeAvailable").and_then(Value::as_u64).unwrap_or(0));
                     v["upgradeBlocked"] = o.get("upgradeBlocked").cloned().unwrap_or(Value::Null);
                     v["reservation"] = o.get("reservation").cloned().unwrap_or(Value::Null);
+                    v["signText"] =
+                        o.get("sign").and_then(|sg| sg.get("text")).cloned().unwrap_or(Value::Null);
                 }
                 _ => {}
             }
@@ -725,13 +867,12 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
     oracle_structs.sort_by_key(ToString::to_string);
     assert_eq!(rust_structs, oracle_structs, "structures state diverged");
 
-    // 3b. Compare construction sites
+    // 3b. Compare construction sites (keyed by (structureType, x, y) so newly created sites match)
     let mut rust_sites: Vec<Value> = room
         .sites
         .iter()
         .map(|s| {
             json!({
-                "_id": s.id.to_string(),
                 "structureType": s.structure_type.screeps_name(),
                 "x": s.pos.x(),
                 "y": s.pos.y(),
@@ -745,7 +886,6 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .filter(|o| o["type"] == "constructionSite")
         .map(|o| {
             json!({
-                "_id": o["_id"],
                 "structureType": o["structureType"],
                 "x": o["x"],
                 "y": o["y"],
@@ -757,6 +897,33 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
     rust_sites.sort_by_key(ToString::to_string);
     oracle_sites.sort_by_key(ToString::to_string);
     assert_eq!(rust_sites, oracle_sites, "construction sites diverged");
+
+    // 3b2. Compare minerals
+    let mut rust_minerals: Vec<Value> = room
+        .minerals
+        .iter()
+        .map(|m| {
+            json!({
+                "_id": m.id.to_string(),
+                "mineralAmount": m.amount,
+                "nextRegenerationTime": m.next_regeneration_time,
+            })
+        })
+        .collect();
+    let mut oracle_minerals: Vec<Value> = oracle_objs
+        .iter()
+        .filter(|o| o["type"] == "mineral")
+        .map(|o| {
+            json!({
+                "_id": o["_id"],
+                "mineralAmount": o["mineralAmount"],
+                "nextRegenerationTime": o.get("nextRegenerationTime").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    rust_minerals.sort_by_key(ToString::to_string);
+    oracle_minerals.sort_by_key(ToString::to_string);
+    assert_eq!(rust_minerals, oracle_minerals, "minerals state diverged");
 
     // 3c. Compare ruins
     let mut rust_ruins: Vec<Value> = room
@@ -885,6 +1052,7 @@ fn make_controller(
             safe_mode_cooldown: None,
             upgrade_blocked: None,
             reservation: None,
+            sign: None,
         },
     }
 }
@@ -1841,6 +2009,7 @@ fn diff_controller_upgrade_levelup_reserve_attack_and_downgrade() {
             safe_mode_cooldown: None,
             upgrade_blocked: None,
             reservation: None,
+            sign: None,
         },
     });
 
@@ -1926,6 +2095,7 @@ fn diff_controller_upgrade_levelup_reserve_attack_and_downgrade() {
             safe_mode_cooldown: None,
             upgrade_blocked: None,
             reservation: Some(Reservation { user: U1, end_time: 150 }),
+            sign: None,
         },
     });
     let mut reserver = Creep::new(
@@ -2258,4 +2428,324 @@ fn diff_spawn_renew_recycle_and_creep_pull_chain() {
     ];
 
     assert_parity(&room, 100, &[tick1]);
+}
+
+fn make_lab(
+    id: u64,
+    pos: Pos,
+    owner: UserId,
+    energy: u32,
+    mineral: Option<(ResourceType, u32)>,
+) -> Structure {
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, LAB_ENERGY_CAPACITY);
+    store.add(ResourceType::Energy, energy);
+    if let Some((res, amt)) = mineral {
+        store.set_resource_capacity(res, LAB_MINERAL_CAPACITY);
+        store.add(res, amt);
+    }
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner: Some(owner),
+        hits: LAB_HITS,
+        hits_max: LAB_HITS,
+        store,
+        off: false,
+        data: StructureData::Lab { cooldown_time: 0 },
+    }
+}
+
+#[test]
+fn diff_lab_reactions_boost_unboost_and_boosted_combat() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 6, None));
+    // 3 labs within range 2: lab 2 (U), lab 3 (H), lab 4 (empty output -> UH!)
+    room.structures.push(make_lab(
+        2,
+        Pos::new(10, 10).unwrap(),
+        U1,
+        2000,
+        Some((ResourceType::Utrium, 100)),
+    ));
+    room.structures.push(make_lab(
+        3,
+        Pos::new(12, 10).unwrap(),
+        U1,
+        2000,
+        Some((ResourceType::Hydrogen, 100)),
+    ));
+    room.structures.push(make_lab(4, Pos::new(11, 11).unwrap(), U1, 2000, None));
+    // Boost labs (need RCL 7 for 6 labs)
+    if let Some(ctrl) = room.structure_mut(ObjId::from_u64(1))
+        && let StructureData::Controller { ref mut level, .. } = ctrl.data
+    {
+        *level = 7;
+    }
+    room.structures.push(make_lab(
+        5,
+        Pos::new(15, 10).unwrap(),
+        U1,
+        2000,
+        Some((ResourceType::CatalyzedUtriumAcid, 90)),
+    ));
+    room.structures.push(make_lab(
+        6,
+        Pos::new(18, 10).unwrap(),
+        U1,
+        2000,
+        Some((ResourceType::CatalyzedGhodiumAlkalide, 90)),
+    ));
+
+    // U1 fighter adjacent to lab 5 (XUH2O boosts ATTACK 4x!)
+    let mut fighter = Creep::new(
+        ObjId::from_u64(10),
+        "f",
+        U1,
+        Pos::new(16, 10).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Attack, BodyPartType::Move],
+    );
+    fighter.age_time = Some(1000);
+
+    // U2 tank adjacent to fighter (17, 10), pre-boosted with XGHO2 on 2 TOUGH parts (0.3x damage!)
+    let mut tank = Creep::new(
+        ObjId::from_u64(11),
+        "tank",
+        U2,
+        Pos::new(17, 10).unwrap(),
+        &[BodyPartType::Tough, BodyPartType::Tough, BodyPartType::Move, BodyPartType::Move],
+    );
+    tank.body[0].boost = Some(ResourceType::CatalyzedGhodiumAlkalide);
+    tank.body[1].boost = Some(ResourceType::CatalyzedGhodiumAlkalide);
+    tank.age_time = Some(1000);
+
+    // U1 creep adjacent to lab 6 to boost 1 TOUGH part, then unboost next tick!
+    let mut tester = Creep::new(
+        ObjId::from_u64(12),
+        "tst",
+        U1,
+        Pos::new(19, 10).unwrap(),
+        &[BodyPartType::Tough, BodyPartType::Tough, BodyPartType::Move],
+    );
+    tester.age_time = Some(1000);
+
+    room.creeps.extend([fighter, tank, tester]);
+
+    // Tick 1: lab 4 runs U + H -> UH; lab 5 boosts fighter's 2 ATTACK parts; lab 6 boosts 1 TOUGH on tester
+    let tick1 = vec![
+        (
+            U1,
+            Intent::Lab {
+                actor: ObjId::from_u64(4),
+                action: LabAction::RunReaction {
+                    lab1: ObjId::from_u64(2),
+                    lab2: ObjId::from_u64(3),
+                },
+            },
+        ),
+        (
+            U1,
+            Intent::Lab {
+                actor: ObjId::from_u64(5),
+                action: LabAction::BoostCreep {
+                    target: ObjId::from_u64(10),
+                    body_parts_count: None,
+                },
+            },
+        ),
+        (
+            U1,
+            Intent::Lab {
+                actor: ObjId::from_u64(6),
+                action: LabAction::BoostCreep {
+                    target: ObjId::from_u64(12),
+                    body_parts_count: Some(1),
+                },
+            },
+        ),
+    ];
+
+    // Tick 2: boosted fighter attacks XGHO2 tank (240 raw -> reduced by 0.3x tough!); lab 6 unboosts tester!
+    let tick2 = vec![
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::Attack(ObjId::from_u64(11)),
+            },
+        ),
+        (
+            U1,
+            Intent::Lab {
+                actor: ObjId::from_u64(6),
+                action: LabAction::UnboostCreep(ObjId::from_u64(12)),
+            },
+        ),
+    ];
+
+    assert_parity(&room, 100, &[tick1, tick2]);
+}
+
+#[test]
+fn diff_mineral_extractor_harvest_and_boosted_work() {
+    let mut terrain = Terrain::plain();
+    terrain.set(Pos::new(21, 20).unwrap(), TileTerrain::Swamp);
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), terrain);
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 6, None));
+    room.minerals.push(Mineral {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(15, 15).unwrap(),
+        mineral_type: ResourceType::Hydrogen,
+        amount: 5000,
+        density: 2,
+        next_regeneration_time: None,
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(15, 15).unwrap(),
+        owner: Some(U1),
+        hits: EXTRACTOR_HITS,
+        hits_max: EXTRACTOR_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Extractor { cooldown: 0 },
+    });
+
+    // Mineral miner with UO-boosted WORK (3x) and ZO-boosted MOVE (2x fatigue cooldown)
+    let mut miner = Creep::new(
+        ObjId::from_u64(10),
+        "min",
+        U1,
+        Pos::new(15, 16).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
+    );
+    miner.body[0].boost = Some(ResourceType::UtriumOxide);
+    miner.body[2].boost = Some(ResourceType::ZynthiumOxide);
+    miner.age_time = Some(1000);
+
+    // Boosted swamp runner (1 WORK + 1 ZO-boosted MOVE -> 10 fatigue - 4 cooldown = 6 fatigue!)
+    let mut runner = Creep::new(
+        ObjId::from_u64(11),
+        "run",
+        U1,
+        Pos::new(20, 20).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Move],
+    );
+    runner.body[1].boost = Some(ResourceType::ZynthiumOxide);
+    runner.age_time = Some(1000);
+
+    room.creeps.extend([miner, runner]);
+
+    let tick1 = vec![
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::Harvest(ObjId::from_u64(2)),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(11),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+    ];
+    // Tick 2: extractor is on cooldown (5) -> harvest returns ERR_TIRED!
+    let tick2 = vec![(
+        U1,
+        Intent::Creep {
+            actor: ObjId::from_u64(10),
+            action: CreepAction::Harvest(ObjId::from_u64(2)),
+        },
+    )];
+
+    assert_parity(&room, 100, &[tick1, tick2]);
+}
+
+#[test]
+fn diff_room_intents_sites_destroy_and_controller_safemode_unclaim_sign() {
+    let mut terrain = Terrain::plain();
+    terrain.set(Pos::new(15, 15).unwrap(), TileTerrain::Swamp);
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), terrain);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 3,
+            progress: 0,
+            downgrade_time: Some(20_100),
+            safe_mode: None,
+            safe_mode_available: 2,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+    room.structures.push(make_extension(2, Pos::new(20, 20).unwrap(), U1, 50));
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(22, 22).unwrap(),
+        owner: U1,
+        structure_type: StructureType::Road,
+        progress: 40,
+        progress_total: 300,
+        name: None,
+    });
+
+    let mut signer = Creep::new(
+        ObjId::from_u64(10),
+        "sig",
+        U1,
+        Pos::new(10, 11).unwrap(),
+        &[BodyPartType::Move],
+    );
+    signer.age_time = Some(1000);
+    room.creeps.push(signer);
+
+    // Tick 1: create road site on swamp (1500), remove site 3 (drops 20 -> decays to 19),
+    // destroy extension 2 (spawns Ruin with 50 energy), sign controller, activateSafeMode!
+    let tick1 = vec![
+        (
+            U1,
+            Intent::Room(RoomAction::CreateConstructionSite {
+                pos: Pos::new(15, 15).unwrap(),
+                structure_type: StructureType::Road,
+                name: None,
+            }),
+        ),
+        (U1, Intent::Room(RoomAction::RemoveConstructionSite(ObjId::from_u64(3)))),
+        (U1, Intent::Room(RoomAction::DestroyStructure(ObjId::from_u64(2)))),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::SignController {
+                    target: ObjId::from_u64(1),
+                    text: "overtick".into(),
+                },
+            },
+        ),
+        (
+            U1,
+            Intent::Controller {
+                actor: ObjId::from_u64(1),
+                action: ControllerAction::ActivateSafeMode,
+            },
+        ),
+    ];
+
+    // Tick 2: unclaim controller -> resets level/owner/progress/safeMode
+    let tick2 = vec![(
+        U1,
+        Intent::Controller { actor: ObjId::from_u64(1), action: ControllerAction::Unclaim },
+    )];
+
+    assert_parity(&room, 100, &[tick1, tick2]);
 }

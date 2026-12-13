@@ -1,9 +1,10 @@
 use overtick_types::{
-    AttackType, BodyPartType, Creep, DestroyedObjectType, EventKind, HealType, ObjId, Pos,
-    ResourceType, RoomEvent, Store, StructureType, Tombstone, UserId,
+    AttackType, BodyPartType, BoostAction, Creep, DestroyedObjectType, EventKind, HealType, ObjId,
+    Pos, ResourceType, RoomEvent, Store, StructureType, Tombstone, UserId,
+    boosts::tough_damage_ratio,
     constants::{
-        ATTACK_POWER, BODYPART_HITS, CARRY_CAPACITY, HEAL_POWER, RANGED_ATTACK_POWER,
-        RANGED_HEAL_POWER, creep_life_time, ranged_mass_attack_power, tombstone_decay_time,
+        ATTACK_POWER, BODYPART_HITS, HEAL_POWER, LAB_BOOST_ENERGY, LAB_BOOST_MINERAL,
+        RANGED_ATTACK_POWER, RANGED_HEAL_POWER, creep_life_time, tombstone_decay_time,
     },
 };
 use rustc_hash::FxHashMap;
@@ -111,7 +112,12 @@ fn exec_targeted_attack(
     }
     let attacker_pos = attacker.pos;
     let attacker_owner = attacker.owner;
-    let power = attacker.active_parts(part) * power_per_part;
+    let boost_act = if attack_type == AttackType::Melee {
+        BoostAction::Attack
+    } else {
+        BoostAction::RangedAttack
+    };
+    let power = attacker.part_effectiveness(part, boost_act, power_per_part, false);
     if let Some((resolved_id, target_pos, is_creep, target_attack_back)) =
         resolve_attack_target(room, attacker_pos, range, target_id)
     {
@@ -149,12 +155,17 @@ pub(crate) fn exec_ranged_mass_attack(
     }
     let attacker_pos = attacker.pos;
     let attacker_owner = attacker.owner;
-    let active_ranged = attacker.active_parts(BodyPartType::RangedAttack);
-    if active_ranged == 0 {
+    let base_power = attacker.part_effectiveness(
+        BodyPartType::RangedAttack,
+        BoostAction::RangedMassAttack,
+        RANGED_ATTACK_POWER,
+        false,
+    );
+    if base_power == 0 {
         return;
     }
 
-    let targets = collect_mass_attack_targets(room, attacker_pos, attacker_owner, active_ranged);
+    let targets = collect_mass_attack_targets(room, attacker_pos, attacker_owner, base_power);
     for (tid, tpos, is_creep, dmg) in targets {
         apply_hit(
             room,
@@ -178,22 +189,32 @@ fn collect_mass_attack_targets(
     room: &RoomState,
     origin: Pos,
     owner: UserId,
-    active_ranged: u32,
+    base_power: u32,
 ) -> Vec<(ObjId, Pos, bool, u32)> {
     let mut targets = Vec::new();
     for c in &room.creeps {
         if is_mass_attack_creep(room, origin, owner, c) {
-            let dmg = active_ranged * ranged_mass_attack_power(origin.range_to(c.pos));
+            let dmg = mass_attack_damage(base_power, origin.range_to(c.pos));
             targets.push((c.id, c.pos, true, dmg));
         }
     }
     for s in &room.structures {
         if is_mass_attack_structure(room, origin, owner, s) {
-            let dmg = active_ranged * ranged_mass_attack_power(origin.range_to(s.pos));
+            let dmg = mass_attack_damage(base_power, origin.range_to(s.pos));
             targets.push((s.id, s.pos, false, dmg));
         }
     }
     targets
+}
+
+fn mass_attack_damage(base_power: u32, dist: u8) -> u32 {
+    let rate = match dist {
+        0 | 1 => 1.0,
+        2 => 0.4,
+        3 => 0.1,
+        _ => 0.0,
+    };
+    (f64::from(base_power) * rate).round() as u32
 }
 
 fn is_mass_attack_creep(room: &RoomState, origin: Pos, owner: UserId, c: &Creep) -> bool {
@@ -237,8 +258,12 @@ pub(crate) fn exec_heal(
     if target.spawning || !healer.pos.in_range_to(target.pos, max_range) {
         return;
     }
-    let unit = if ranged { RANGED_HEAL_POWER } else { HEAL_POWER };
-    let amount = healer.active_parts(BodyPartType::Heal) * unit;
+    let (unit, boost_act) = if ranged {
+        (RANGED_HEAL_POWER, BoostAction::RangedHeal)
+    } else {
+        (HEAL_POWER, BoostAction::Heal)
+    };
+    let amount = healer.part_effectiveness(BodyPartType::Heal, boost_act, unit, false);
     ledger.add_heal(target_id, amount);
     room.events.push(RoomEvent {
         object_id: healer_id,
@@ -260,7 +285,11 @@ fn resolve_attack_target(
         if c.spawning || c.hits == 0 {
             return None;
         }
-        (c.pos, true, c.active_parts(BodyPartType::Attack) * ATTACK_POWER)
+        (
+            c.pos,
+            true,
+            c.part_effectiveness(BodyPartType::Attack, BoostAction::Attack, ATTACK_POWER, false),
+        )
     } else {
         let s = room.structure(target_id)?;
         if s.hits == 0 {
@@ -303,7 +332,7 @@ fn apply_hit(
         }
         room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
         if room.structures[idx].hits == 0 {
-            destroy_structure(room, id_gen, target_id, time);
+            destroy_structure(room, id_gen, target_id, time, true);
         }
     }
 
@@ -337,15 +366,15 @@ fn apply_hit(
     });
 }
 
-/// Applies accumulated damage and healing to a single creep at end-of-tick.
-/// Returns `true` if the creep died and should be converted into a tombstone.
+/// Applies accumulated damage (with boosted TOUGH reduction) and healing to a creep at end-of-tick.
 pub(crate) fn settle_creep_vitals(
     creep: &mut Creep,
     damage: u32,
     heal: u32,
 ) -> (bool, Vec<(ResourceType, u32)>) {
     let old_hits = creep.hits;
-    let signed_hits = i64::from(creep.hits) - i64::from(damage) + i64::from(heal);
+    let effective_dmg = apply_tough_boost_reduction(creep, damage);
+    let signed_hits = i64::from(creep.hits) - i64::from(effective_dmg) + i64::from(heal);
     if signed_hits <= 0 {
         creep.hits = 0;
         return (true, Vec::new());
@@ -355,20 +384,40 @@ pub(crate) fn settle_creep_vitals(
     if clamped == old_hits {
         return (false, Vec::new());
     }
-    recalc_body(creep);
+    recalc_creep_body(creep);
     let dropped = if clamped < old_hits { drop_overflow_resources(creep) } else { Vec::new() };
     (false, dropped)
 }
 
-fn recalc_body(creep: &mut Creep) {
+/// Official `creeps/tick.js` `_applyDamage`: walks body front-to-back reducing
+/// damage by boosted `TOUGH` parts' damage ratio.
+fn apply_tough_boost_reduction(creep: &Creep, damage: u32) -> u32 {
+    if damage == 0 || !creep.body.iter().any(|p| p.boost.is_some()) {
+        return damage;
+    }
+    let mut damage_reduce = 0.0_f64;
+    let mut damage_effective = f64::from(damage);
+    for part in &creep.body {
+        if damage_effective <= 0.0 {
+            break;
+        }
+        let ratio = tough_damage_ratio(part.kind, part.boost);
+        let part_effective = f64::from(part.hits) / ratio;
+        let absorbed = part_effective.min(damage_effective);
+        damage_reduce += absorbed * (1.0 - ratio);
+        damage_effective -= absorbed;
+    }
+    damage.saturating_sub(damage_reduce.round() as u32)
+}
+
+pub(crate) fn recalc_creep_body(creep: &mut Creep) {
     let mut rem = creep.hits;
     for part in creep.body.iter_mut().rev() {
         let h = rem.min(u32::from(BODYPART_HITS)) as u8;
         part.hits = h;
         rem = rem.saturating_sub(u32::from(BODYPART_HITS));
     }
-    let cap = creep.active_parts(BodyPartType::Carry) * CARRY_CAPACITY;
-    creep.store.set_general_capacity(cap);
+    creep.store.set_general_capacity(creep.carry_capacity());
 }
 
 fn drop_overflow_resources(creep: &mut Creep) -> Vec<(ResourceType, u32)> {
@@ -411,7 +460,7 @@ pub(crate) fn apply_ranged_structure_hit(
         }
         room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
         if room.structures[idx].hits == 0 {
-            destroy_structure(room, id_gen, target_id, time);
+            destroy_structure(room, id_gen, target_id, time, true);
         }
     }
     room.events.push(RoomEvent {
@@ -439,37 +488,9 @@ pub(crate) fn kill_creep_with_rate(
     drop_rate: f64,
 ) {
     let body_types: Vec<BodyPartType> = creep.body.iter().map(|p| p.kind).collect();
-    let life_time = creep_life_time(&body_types);
-    let life_rate = drop_rate * f64::from(start_ttl) / f64::from(life_time);
-
-    let mut corpse_energy = 0.0_f64;
-    for part in &creep.body {
-        corpse_energy += (f64::from(part.kind.cost()) * life_rate).min(CREEP_PART_MAX_ENERGY);
-    }
-    let corpse_energy = corpse_energy.floor() as u32;
-
-    let mut tomb_store = Store::default();
-    let mut to_store = Vec::new();
-    if corpse_energy > 0 {
-        to_store.push((ResourceType::Energy, corpse_energy));
-    }
-    for (res, amt) in creep.store.iter() {
-        if amt > 0 {
-            to_store.push((res, amt));
-        }
-    }
-
-    for (res, mut amt) in to_store {
-        if let Some(container) = room.structures.iter_mut().find(|s| {
-            s.pos == creep.pos && s.structure_type() == StructureType::Container && s.hits > 0
-        }) {
-            let added = container.store.add(res, amt);
-            amt -= added;
-        }
-        if amt > 0 {
-            tomb_store.add_unchecked(res, amt);
-        }
-    }
+    let life_rate = drop_rate * f64::from(start_ttl) / f64::from(creep_life_time(&body_types));
+    let to_store = collect_corpse_resources(&creep, life_rate);
+    let tomb_store = distribute_corpse_store(room, creep.pos, to_store);
 
     let decay = tombstone_decay_time(creep.body.len());
     let ttl_now = creep.age_time.map_or(0, |a| a.saturating_sub(time));
@@ -490,4 +511,66 @@ pub(crate) fn kill_creep_with_rate(
         object_id: creep.id,
         kind: EventKind::ObjectDestroyed { object_type: DestroyedObjectType::Creep },
     });
+}
+
+fn collect_corpse_resources(creep: &Creep, life_rate: f64) -> Vec<(ResourceType, u32)> {
+    let mut corpse_energy = 0.0_f64;
+    let mut corpse_minerals: Vec<(ResourceType, f64)> = Vec::new();
+    for part in &creep.body {
+        if let Some(boost) = part.boost {
+            add_mineral_float(
+                &mut corpse_minerals,
+                boost,
+                f64::from(LAB_BOOST_MINERAL) * life_rate,
+            );
+            corpse_energy += f64::from(LAB_BOOST_ENERGY) * life_rate;
+        }
+        corpse_energy += (f64::from(part.kind.cost()) * life_rate).min(CREEP_PART_MAX_ENERGY);
+    }
+    let mut out = Vec::new();
+    let energy_qty = corpse_energy.floor() as u32;
+    if energy_qty > 0 {
+        out.push((ResourceType::Energy, energy_qty));
+    }
+    for (res, amt) in corpse_minerals {
+        let qty = amt.floor() as u32;
+        if qty > 0 {
+            out.push((res, qty));
+        }
+    }
+    for (res, amt) in creep.store.iter() {
+        if amt > 0 {
+            out.push((res, amt));
+        }
+    }
+    out
+}
+
+fn add_mineral_float(list: &mut Vec<(ResourceType, f64)>, res: ResourceType, delta: f64) {
+    if let Some(entry) = list.iter_mut().find(|(r, _)| *r == res) {
+        entry.1 += delta;
+    } else {
+        list.push((res, delta));
+    }
+}
+
+fn distribute_corpse_store(
+    room: &mut RoomState,
+    pos: Pos,
+    items: Vec<(ResourceType, u32)>,
+) -> Store {
+    let mut tomb_store = Store::default();
+    for (res, mut amt) in items {
+        if let Some(container) = room
+            .structures
+            .iter_mut()
+            .find(|s| s.pos == pos && s.structure_type() == StructureType::Container && s.hits > 0)
+        {
+            amt -= container.store.add(res, amt);
+        }
+        if amt > 0 {
+            tomb_store.add_unchecked(res, amt);
+        }
+    }
+    tomb_store
 }

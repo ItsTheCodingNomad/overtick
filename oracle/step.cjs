@@ -15,12 +15,18 @@ const creepIntents = require(path.join(engineSrc, 'processor/intents/creeps/inte
 const spawnIntents = require(path.join(engineSrc, 'processor/intents/spawns/intents'));
 const towerIntents = require(path.join(engineSrc, 'processor/intents/towers/intents'));
 const linkIntents = require(path.join(engineSrc, 'processor/intents/links/intents'));
+const labIntents = require(path.join(engineSrc, 'processor/intents/labs/intents'));
+const roomIntents = require(path.join(engineSrc, 'processor/intents/room/intents'));
+const ctrlUnclaim = require(path.join(engineSrc, 'processor/intents/controllers/unclaim'));
+const ctrlSafeMode = require(path.join(engineSrc, 'processor/intents/controllers/activateSafeMode'));
 const rampartSetPublic = require(path.join(engineSrc, 'processor/intents/ramparts/set-public'));
 const calcSpawns = require(path.join(engineSrc, 'processor/intents/_calc_spawns'));
 
 const tickHandlers = {
   energy: require(path.join(engineSrc, 'processor/intents/energy/tick')),
   source: require(path.join(engineSrc, 'processor/intents/sources/tick')),
+  mineral: require(path.join(engineSrc, 'processor/intents/minerals/tick')),
+  extractor: require(path.join(engineSrc, 'processor/intents/extractors/tick')),
   creep: require(path.join(engineSrc, 'processor/intents/creeps/tick')),
   spawn: require(path.join(engineSrc, 'processor/intents/spawns/tick')),
   link: require(path.join(engineSrc, 'processor/intents/links/tick')),
@@ -109,12 +115,24 @@ function buildRuntimeForUser(userId, roomName, roomObjects, roomTerrain, users, 
   return { Game: cache.globals.Game, recorded, globals: cache.globals };
 }
 
-function invokeIntent(Game, intent) {
+function invokeIntent(Game, roomName, intent) {
+  const p = intent.payload || {};
+  if (intent.method === 'createConstructionSite') {
+    const room = Game.rooms[roomName];
+    return room ? room.createConstructionSite(p.x, p.y, p.structureType, p.name) : C.ERR_NOT_FOUND;
+  }
+  if (intent.method === 'removeConstructionSite') {
+    const site = Game.getObjectById(p.id);
+    return site ? site.remove() : C.ERR_NOT_FOUND;
+  }
+  if (intent.method === 'destroyStructure') {
+    const st = Game.getObjectById(p.id);
+    return st ? st.destroy() : C.ERR_NOT_FOUND;
+  }
   const actor = Game.getObjectById(intent.actor);
   if (!actor) {
     return C.ERR_NOT_FOUND;
   }
-  const p = intent.payload || {};
   switch (intent.method) {
     case 'move':
       return actor.move(p.direction);
@@ -154,6 +172,18 @@ function invokeIntent(Game, intent) {
       return actor.reserveController(Game.getObjectById(p.id));
     case 'attackController':
       return actor.attackController(Game.getObjectById(p.id));
+    case 'signController':
+      return actor.signController(Game.getObjectById(p.id), p.text);
+    case 'runReaction':
+      return actor.runReaction(Game.getObjectById(p.lab1), Game.getObjectById(p.lab2));
+    case 'boostCreep':
+      return actor.boostCreep(Game.getObjectById(p.id), p.bodyPartsCount);
+    case 'unboostCreep':
+      return actor.unboostCreep(Game.getObjectById(p.id));
+    case 'unclaim':
+      return actor.unclaim();
+    case 'activateSafeMode':
+      return actor.activateSafeMode();
     case 'suicide':
       return actor.suicide();
     case 'say':
@@ -212,7 +242,7 @@ function stepTick(state, tickIntents) {
     const rt = buildRuntimeForUser(user, roomName, roomObjects, roomTerrain, users, gameTime);
     byUser.set(user, rt);
     for (const { idx, intent } of list) {
-      codes[idx] = invokeIntent(rt.Game, intent);
+      codes[idx] = invokeIntent(rt.Game, roomName, intent);
     }
   }
 
@@ -255,6 +285,10 @@ function stepTick(state, tickIntents) {
       obj._actionLog = obj.actionLog;
       obj.actionLog = { transferEnergy: null };
     }
+    if (obj.type === 'lab') {
+      obj._actionLog = obj.actionLog;
+      obj.actionLog = { runReaction: null, reverseReaction: null };
+    }
   }
 
   const scope = {
@@ -281,6 +315,10 @@ function stepTick(state, tickIntents) {
 
   for (const [userId, { recorded }] of byUser.entries()) {
     for (const [objectId, objectIntents] of Object.entries(recorded)) {
+      if (objectId === 'room') {
+        roomIntents(userId, objectIntents, scope);
+        continue;
+      }
       const object = roomObjects[objectId];
       if (!object || object._skip || (object.user && object.user !== userId)) {
         continue;
@@ -293,6 +331,11 @@ function stepTick(state, tickIntents) {
         towerIntents(object, objectIntents, scope);
       } else if (object.type === 'link') {
         linkIntents(object, objectIntents, scope);
+      } else if (object.type === 'lab') {
+        labIntents(object, objectIntents, scope);
+      } else if (object.type === 'controller') {
+        if (objectIntents.unclaim) ctrlUnclaim(object, objectIntents.unclaim, scope);
+        if (objectIntents.activateSafeMode) ctrlSafeMode(object, objectIntents.activateSafeMode, scope);
       } else if (object.type === 'rampart' && objectIntents.setPublic) {
         rampartSetPublic(object, objectIntents.setPublic, scope);
       }
@@ -319,7 +362,7 @@ function stepTick(state, tickIntents) {
   bulk.execute();
   // Remove temporary build.js keys and strip transient `_`-prefixed fields (DB reloads clean each tick)
   for (const key of Object.keys(roomObjects)) {
-    if (key.startsWith('createdStructure')) {
+    if (key.startsWith('createdStructure') || key.startsWith('_createdConstructionSite')) {
       delete roomObjects[key];
       continue;
     }

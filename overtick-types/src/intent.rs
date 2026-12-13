@@ -25,6 +25,7 @@ pub enum CreepAction {
     UpgradeController(ObjId),
     ReserveController(ObjId),
     AttackController(ObjId),
+    SignController { target: ObjId, text: SmolStr },
     Drop { resource: ResourceType, amount: Option<u32> },
     Pickup(ObjId),
     Transfer { target: ObjId, resource: ResourceType, amount: Option<u32> },
@@ -54,12 +55,35 @@ pub enum TowerAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LabAction {
+    RunReaction { lab1: ObjId, lab2: ObjId },
+    BoostCreep { target: ObjId, body_parts_count: Option<u8> },
+    UnboostCreep(ObjId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControllerAction {
+    Unclaim,
+    ActivateSafeMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoomAction {
+    CreateConstructionSite { pos: Pos, structure_type: StructureType, name: Option<SmolStr> },
+    RemoveConstructionSite(ObjId),
+    DestroyStructure(ObjId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Intent {
     Creep { actor: ObjId, action: CreepAction },
     Spawn { actor: ObjId, action: SpawnAction },
     Tower { actor: ObjId, action: TowerAction },
+    Lab { actor: ObjId, action: LabAction },
+    Controller { actor: ObjId, action: ControllerAction },
     LinkTransfer { actor: ObjId, target: ObjId, amount: Option<u32> },
     SetPublic { actor: ObjId, is_public: bool },
+    Room(RoomAction),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

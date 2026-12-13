@@ -1,13 +1,19 @@
 use overtick_types::{
-    BodyPartType, Creep, CreepAction, ErrorCode, Intent, ObjId, Pos, ResourceType, SpawnAction,
-    Store, Structure, StructureData, StructureType, TowerAction, UserId,
+    BodyPartType, ControllerAction, Creep, CreepAction, ErrorCode, Intent, LabAction, ObjId, Pos,
+    ResourceType, RoomAction, SpawnAction, Store, Structure, StructureData, StructureType,
+    TowerAction, UserId,
+    boosts::{can_boost_part, reaction_product},
     constants::{
-        CREEP_LIFE_TIME, MAX_CREEP_SIZE, TOWER_ENERGY_COST, body_cost, renew_creep_cost,
-        renew_creep_effect,
+        CONTROLLER_DOWNGRADE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD, CREEP_LIFE_TIME,
+        LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, LAB_MINERAL_CAPACITY, LAB_REACTION_AMOUNT,
+        MAX_CREEP_SIZE, TOWER_ENERGY_COST, body_cost, renew_creep_cost, renew_creep_effect,
     },
 };
 
-use crate::state::RoomState;
+use crate::{
+    processor::{labs::lab_mineral, room_intents::can_place_construction_site},
+    state::RoomState,
+};
 
 /// Per-tick validation context tracking names already claimed by earlier
 /// `spawnCreep` intents in the same tick.
@@ -49,8 +55,229 @@ pub fn validate_intent(
             validate_owned_structure(room, user, *actor, StructureType::Rampart)
         }
         Intent::Tower { actor, action } => validate_tower_action(room, user, *actor, action),
+        Intent::Lab { actor, action } => validate_lab_action(room, time, user, *actor, action),
+        Intent::Controller { actor, action } => {
+            validate_controller_action(room, time, user, *actor, action)
+        }
         Intent::LinkTransfer { actor, target, amount } => {
             validate_link_transfer(room, user, *actor, *target, *amount)
+        }
+        Intent::Room(action) => validate_room_action(room, user, action),
+    }
+}
+
+fn validate_lab_action(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    actor: ObjId,
+    action: &LabAction,
+) -> Result<(), ErrorCode> {
+    let lab = room.structure(actor).ok_or(ErrorCode::NotFound)?;
+    if lab.structure_type() != StructureType::Lab {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    match *action {
+        LabAction::RunReaction { lab1, lab2 } => {
+            validate_lab_reaction(room, time, user, lab, lab1, lab2)
+        }
+        LabAction::BoostCreep { target, body_parts_count } => {
+            validate_lab_boost(room, user, lab, target, body_parts_count)
+        }
+        LabAction::UnboostCreep(target) => validate_lab_unboost(room, time, user, lab, target),
+    }
+}
+
+fn validate_lab_reaction(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    lab: &Structure,
+    lab1_id: ObjId,
+    lab2_id: ObjId,
+) -> Result<(), ErrorCode> {
+    if lab.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if matches!(lab.data, StructureData::Lab { cooldown_time } if cooldown_time > time) {
+        return Err(ErrorCode::Tired);
+    }
+    if !room.is_structure_active(lab) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    let lab1 = room.structure(lab1_id).ok_or(ErrorCode::InvalidTarget)?;
+    let lab2 = room.structure(lab2_id).ok_or(ErrorCode::InvalidTarget)?;
+    if lab1.structure_type() != StructureType::Lab
+        || lab2.structure_type() != StructureType::Lab
+        || lab1.id == lab.id
+        || lab2.id == lab.id
+    {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if !lab.pos.in_range_to(lab1.pos, 2) || !lab.pos.in_range_to(lab2.pos, 2) {
+        return Err(ErrorCode::NotInRange);
+    }
+    check_lab_reaction_stores(lab, lab1, lab2)
+}
+
+fn check_lab_reaction_stores(
+    lab: &Structure,
+    lab1: &Structure,
+    lab2: &Structure,
+) -> Result<(), ErrorCode> {
+    let cur = lab_mineral(&lab.store);
+    if cur.is_some_and(|(_, amt)| amt > LAB_MINERAL_CAPACITY - LAB_REACTION_AMOUNT) {
+        return Err(ErrorCode::Full);
+    }
+    let (m1, a1) = lab_mineral(&lab1.store).ok_or(ErrorCode::NotEnough)?;
+    let (m2, a2) = lab_mineral(&lab2.store).ok_or(ErrorCode::NotEnough)?;
+    if a1 < LAB_REACTION_AMOUNT || a2 < LAB_REACTION_AMOUNT {
+        return Err(ErrorCode::NotEnough);
+    }
+    let product = reaction_product(m1, m2).ok_or(ErrorCode::InvalidArgs)?;
+    if cur.is_some_and(|(cm, _)| cm != product) {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    Ok(())
+}
+
+fn validate_lab_boost(
+    room: &RoomState,
+    user: UserId,
+    lab: &Structure,
+    target_id: ObjId,
+    body_parts_count: Option<u8>,
+) -> Result<(), ErrorCode> {
+    if lab.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if !room.is_structure_active(lab) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if target.spawning {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if !lab.pos.is_near_to(target.pos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    if lab.store.amount(ResourceType::Energy) < LAB_BOOST_ENERGY {
+        return Err(ErrorCode::NotEnough);
+    }
+    let (mineral, m_amt) = lab_mineral(&lab.store).ok_or(ErrorCode::NotEnough)?;
+    if m_amt < LAB_BOOST_MINERAL {
+        return Err(ErrorCode::NotEnough);
+    }
+    let count =
+        target.body.iter().filter(|p| p.boost.is_none() && can_boost_part(p.kind, mineral)).count();
+    if count == 0 || body_parts_count.is_some_and(|req| req > 0 && usize::from(req) > count) {
+        return Err(ErrorCode::NotFound);
+    }
+    Ok(())
+}
+
+fn validate_lab_unboost(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    lab: &Structure,
+    target_id: ObjId,
+) -> Result<(), ErrorCode> {
+    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if lab.owner != Some(user) || target.owner != user {
+        return Err(ErrorCode::NotOwner);
+    }
+    if !room.is_structure_active(lab) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    if matches!(lab.data, StructureData::Lab { cooldown_time } if cooldown_time > time) {
+        return Err(ErrorCode::Tired);
+    }
+    if !target.body.iter().any(|p| p.boost.is_some()) {
+        return Err(ErrorCode::NotFound);
+    }
+    if !lab.pos.is_near_to(target.pos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    Ok(())
+}
+
+fn validate_controller_action(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    actor: ObjId,
+    action: &ControllerAction,
+) -> Result<(), ErrorCode> {
+    let ctrl = room.structure(actor).ok_or(ErrorCode::NotFound)?;
+    if ctrl.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    let StructureData::Controller {
+        level,
+        downgrade_time,
+        safe_mode_available,
+        safe_mode_cooldown,
+        upgrade_blocked,
+        ..
+    } = ctrl.data
+    else {
+        return Err(ErrorCode::InvalidTarget);
+    };
+    match action {
+        ControllerAction::Unclaim => Ok(()),
+        ControllerAction::ActivateSafeMode => {
+            if safe_mode_available == 0 {
+                return Err(ErrorCode::NotEnough);
+            }
+            if safe_mode_cooldown.is_some_and(|cd| cd >= time)
+                || upgrade_blocked.is_some_and(|ub| ub > time)
+            {
+                return Err(ErrorCode::Tired);
+            }
+            let min_dt = time
+                + (CONTROLLER_DOWNGRADE[usize::from(level.min(8))] / 2)
+                    .saturating_sub(CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD);
+            if downgrade_time.is_some_and(|dt| dt < min_dt) {
+                return Err(ErrorCode::Tired);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_room_action(
+    room: &RoomState,
+    user: UserId,
+    action: &RoomAction,
+) -> Result<(), ErrorCode> {
+    match action {
+        RoomAction::CreateConstructionSite { pos, structure_type, .. } => {
+            if !can_place_construction_site(room, user, *pos, *structure_type) {
+                return Err(ErrorCode::InvalidTarget);
+            }
+            Ok(())
+        }
+        RoomAction::RemoveConstructionSite(site_id) => {
+            let site = room.site(*site_id).ok_or(ErrorCode::NotFound)?;
+            let room_owner = room.controller().and_then(|c| c.owner);
+            if site.owner != user && room_owner != Some(user) {
+                return Err(ErrorCode::NotOwner);
+            }
+            Ok(())
+        }
+        RoomAction::DestroyStructure(struct_id) => {
+            let s = room.structure(*struct_id).ok_or(ErrorCode::NotFound)?;
+            if !s.structure_type().is_constructible() {
+                return Err(ErrorCode::InvalidTarget);
+            }
+            if room.controller().and_then(|c| c.owner) != Some(user) {
+                return Err(ErrorCode::NotOwner);
+            }
+            if room.creeps.iter().any(|c| c.owner != user) {
+                return Err(ErrorCode::Busy);
+            }
+            Ok(())
         }
     }
 }
@@ -220,6 +447,9 @@ fn validate_creep_combat_or_work(
         CreepAction::AttackController(id) => {
             validate_attack_controller(room, time, user, creep, *id)
         }
+        CreepAction::SignController { target, .. } => {
+            validate_sign_controller(room, creep, *target)
+        }
         _ => Ok(()),
     }
 }
@@ -284,7 +514,21 @@ fn validate_harvest(
     if creep.active_parts(BodyPartType::Work) == 0 {
         return Err(ErrorCode::NoBodypart);
     }
-    let source = room.source(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if let Some(source) = room.source(target_id) {
+        return validate_harvest_source(room, user, creep, source);
+    }
+    if let Some(mineral) = room.minerals.iter().find(|m| m.id == target_id) {
+        return validate_harvest_mineral(room, user, creep, mineral);
+    }
+    Err(ErrorCode::InvalidTarget)
+}
+
+fn validate_harvest_source(
+    room: &RoomState,
+    user: UserId,
+    creep: &Creep,
+    source: &overtick_types::Source,
+) -> Result<(), ErrorCode> {
     if source.energy == 0 {
         return Err(ErrorCode::NotEnough);
     }
@@ -300,6 +544,50 @@ fn validate_harvest(
         if hostile_owner || hostile_res {
             return Err(ErrorCode::NotOwner);
         }
+    }
+    Ok(())
+}
+
+fn validate_harvest_mineral(
+    room: &RoomState,
+    user: UserId,
+    creep: &Creep,
+    mineral: &overtick_types::Mineral,
+) -> Result<(), ErrorCode> {
+    if mineral.amount == 0 {
+        return Err(ErrorCode::NotEnough);
+    }
+    if !creep.pos.is_near_to(mineral.pos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    let ext = room
+        .structures
+        .iter()
+        .find(|s| s.pos == mineral.pos && s.structure_type() == StructureType::Extractor)
+        .ok_or(ErrorCode::NotFound)?;
+    if ext.owner.is_some_and(|o| o != user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if !room.is_structure_active(ext) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    if matches!(ext.data, StructureData::Extractor { cooldown } if cooldown > 0) {
+        return Err(ErrorCode::Tired);
+    }
+    Ok(())
+}
+
+fn validate_sign_controller(
+    room: &RoomState,
+    creep: &Creep,
+    target_id: ObjId,
+) -> Result<(), ErrorCode> {
+    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if target.structure_type() != StructureType::Controller {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if !creep.pos.is_near_to(target.pos) {
+        return Err(ErrorCode::NotInRange);
     }
     Ok(())
 }

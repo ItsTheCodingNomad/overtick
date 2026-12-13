@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod boosts;
 pub mod constants;
 pub mod coords;
 pub mod effect;
@@ -8,16 +9,20 @@ pub mod ids;
 pub mod intent;
 pub mod store;
 
+pub use boosts::{
+    BoostAction, boost_multiplier, can_boost_part, reaction_product, reaction_time,
+    total_reaction_time, tough_damage_ratio,
+};
 pub use constants::{BodyPartType, ErrorCode, ResourceType, StructureType};
 pub use coords::{Direction, Pos, ROOM_SIZE, RoomName, Terrain, TileTerrain};
 pub use effect::{Effect, EffectId};
 pub use entities::{
-    BodyPart, ConstructionSite, Creep, Deposit, DroppedResource, Mineral, Nuke, Reservation, Ruin,
-    Say, Source, SpawningCreep, Structure, StructureData, Tombstone,
+    BodyPart, ConstructionSite, ControllerSign, Creep, Deposit, DroppedResource, Mineral, Nuke,
+    Reservation, Ruin, Say, Source, SpawningCreep, Structure, StructureData, Tombstone,
 };
 pub use ids::{ObjId, UserId};
 pub use intent::{
-    AttackType, CreepAction, DestroyedObjectType, EventKind, HealType, Intent, RoomEvent,
-    SpawnAction, TowerAction,
+    AttackType, ControllerAction, CreepAction, DestroyedObjectType, EventKind, HealType, Intent,
+    LabAction, RoomAction, RoomEvent, SpawnAction, TowerAction,
 };
 pub use store::{Store, StoreCapacity};

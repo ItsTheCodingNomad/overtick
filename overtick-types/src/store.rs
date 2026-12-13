@@ -63,6 +63,22 @@ impl Store {
         self.capacity = StoreCapacity::General(capacity);
     }
 
+    pub fn set_resource_capacity(&mut self, resource: ResourceType, capacity: u32) {
+        if let StoreCapacity::PerResource(ref mut caps) = self.capacity {
+            if let Some(entry) = caps.iter_mut().find(|(r, _)| *r == resource) {
+                entry.1 = capacity;
+            } else {
+                caps.push((resource, capacity));
+            }
+        }
+    }
+
+    pub fn remove_resource_capacity(&mut self, resource: ResourceType) {
+        if let StoreCapacity::PerResource(ref mut caps) = self.capacity {
+            caps.retain(|(r, _)| *r != resource);
+        }
+    }
+
     #[must_use]
     pub fn capacity_for(&self, resource: ResourceType) -> Option<u32> {
         match &self.capacity {

@@ -1,9 +1,10 @@
 use overtick_types::{
-    BodyPartType, DroppedResource, EventKind, ObjId, Pos, ResourceType, RoomEvent, StructureData,
-    StructureType,
+    BodyPartType, BoostAction, DroppedResource, EventKind, ObjId, Pos, ResourceType, RoomEvent,
+    StructureData, StructureType,
     constants::{
-        ENERGY_DECAY, ENERGY_REGEN_TIME, HARVEST_POWER, SOURCE_ENERGY_CAPACITY,
-        SOURCE_ENERGY_KEEPER_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY,
+        ENERGY_DECAY, ENERGY_REGEN_TIME, EXTRACTOR_COOLDOWN, HARVEST_MINERAL_POWER, HARVEST_POWER,
+        MINERAL_DENSITY, MINERAL_REGEN_TIME, SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_KEEPER_CAPACITY,
+        SOURCE_ENERGY_NEUTRAL_CAPACITY,
     },
 };
 
@@ -70,6 +71,7 @@ pub(crate) fn exec_drop(
 pub(crate) fn exec_harvest(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
+    extractor_cooldowns: &mut Vec<ObjId>,
     creep_id: ObjId,
     target_id: ObjId,
 ) {
@@ -79,11 +81,18 @@ pub(crate) fn exec_harvest(
     if room.creeps[c_idx].spawning {
         return;
     }
-    let Some(s_idx) = room.sources.iter().position(|s| s.id == target_id) else {
-        return;
-    };
+    if let Some(s_idx) = room.sources.iter().position(|s| s.id == target_id) {
+        exec_harvest_source(room, id_gen, c_idx, s_idx);
+    } else if let Some(m_idx) = room.minerals.iter().position(|m| m.id == target_id) {
+        exec_harvest_mineral(room, id_gen, extractor_cooldowns, c_idx, m_idx);
+    }
+}
+
+fn exec_harvest_source(room: &mut RoomState, id_gen: &mut RoomIdGen, c_idx: usize, s_idx: usize) {
+    let creep_id = room.creeps[c_idx].id;
     let creep_pos = room.creeps[c_idx].pos;
     let creep_owner = room.creeps[c_idx].owner;
+    let target_id = room.sources[s_idx].id;
     if !creep_pos.is_near_to(room.sources[s_idx].pos) || room.sources[s_idx].energy == 0 {
         return;
     }
@@ -97,24 +106,122 @@ pub(crate) fn exec_harvest(
             return;
         }
     }
-    let power = room.creeps[c_idx].active_parts(BodyPartType::Work) * HARVEST_POWER;
+    let power = room.creeps[c_idx].part_effectiveness(
+        BodyPartType::Work,
+        BoostAction::Harvest,
+        HARVEST_POWER,
+        false,
+    );
     if power == 0 {
         return;
     }
     let amount = room.sources[s_idx].energy.min(power);
     room.sources[s_idx].energy -= amount;
-    room.creeps[c_idx].store.add_unchecked(ResourceType::Energy, amount);
+    deposit_harvested(room, id_gen, c_idx, ResourceType::Energy, amount);
+    room.events
+        .push(RoomEvent { object_id: creep_id, kind: EventKind::Harvest { target_id, amount } });
+}
 
+fn exec_harvest_mineral(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    extractor_cooldowns: &mut Vec<ObjId>,
+    c_idx: usize,
+    m_idx: usize,
+) {
+    let creep_id = room.creeps[c_idx].id;
+    let creep_pos = room.creeps[c_idx].pos;
+    let creep_owner = room.creeps[c_idx].owner;
+    let mineral_pos = room.minerals[m_idx].pos;
+    let mineral_type = room.minerals[m_idx].mineral_type;
+    let target_id = room.minerals[m_idx].id;
+    if !creep_pos.is_near_to(mineral_pos) || room.minerals[m_idx].amount == 0 {
+        return;
+    }
+    let Some(ext_id) = active_ready_extractor(room, mineral_pos, creep_owner) else {
+        return;
+    };
+    let power = room.creeps[c_idx].part_effectiveness(
+        BodyPartType::Work,
+        BoostAction::Harvest,
+        HARVEST_MINERAL_POWER,
+        false,
+    );
+    if power == 0 {
+        return;
+    }
+    let amount = room.minerals[m_idx].amount.min(power);
+    room.minerals[m_idx].amount -= amount;
+    deposit_harvested(room, id_gen, c_idx, mineral_type, amount);
+    extractor_cooldowns.push(ext_id);
+    // Official `harvest.js` logs `harvestAmount` (power) for mineral harvest events.
+    room.events.push(RoomEvent {
+        object_id: creep_id,
+        kind: EventKind::Harvest { target_id, amount: power },
+    });
+}
+
+fn active_ready_extractor(
+    room: &RoomState,
+    pos: Pos,
+    user: overtick_types::UserId,
+) -> Option<ObjId> {
+    let ext = room
+        .structures
+        .iter()
+        .find(|s| s.pos == pos && s.structure_type() == StructureType::Extractor)?;
+    if ext.owner.is_some_and(|o| o != user) || !room.is_structure_active(ext) {
+        return None;
+    }
+    match ext.data {
+        StructureData::Extractor { cooldown: 0 } => Some(ext.id),
+        _ => None,
+    }
+}
+
+fn deposit_harvested(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    c_idx: usize,
+    resource: ResourceType,
+    amount: u32,
+) {
+    let creep_pos = room.creeps[c_idx].pos;
+    room.creeps[c_idx].store.add_unchecked(resource, amount);
     let used = room.creeps[c_idx].store.used();
     let cap = room.creeps[c_idx].store.capacity_for(ResourceType::Energy).unwrap_or(0);
     if used > cap {
-        let overflow = room.creeps[c_idx].store.amount(ResourceType::Energy).min(used - cap);
-        room.creeps[c_idx].store.remove(ResourceType::Energy, overflow);
-        create_dropped_resource(room, id_gen, creep_pos, ResourceType::Energy, overflow);
+        let overflow = room.creeps[c_idx].store.amount(resource).min(used - cap);
+        room.creeps[c_idx].store.remove(resource, overflow);
+        create_dropped_resource(room, id_gen, creep_pos, resource, overflow);
     }
+}
 
-    room.events
-        .push(RoomEvent { object_id: creep_id, kind: EventKind::Harvest { target_id, amount } });
+pub(crate) fn tick_minerals_and_extractors(
+    room: &mut RoomState,
+    extractor_cooldowns: &[ObjId],
+    time: u32,
+) {
+    for mineral in &mut room.minerals {
+        if mineral.amount == 0 {
+            let regen = *mineral.next_regeneration_time.get_or_insert(time + MINERAL_REGEN_TIME);
+            if time >= regen.saturating_sub(1) {
+                mineral.next_regeneration_time = None;
+                let idx = usize::from(mineral.density.min(4));
+                mineral.amount = MINERAL_DENSITY[idx];
+            }
+        }
+    }
+    for s in &mut room.structures {
+        if let StructureData::Extractor { ref mut cooldown } = s.data {
+            if *cooldown > 0 {
+                *cooldown -= 1;
+            }
+            if extractor_cooldowns.contains(&s.id) {
+                *cooldown = EXTRACTOR_COOLDOWN;
+            }
+        }
+    }
 }
 
 pub(crate) fn tick_sources(room: &mut RoomState, time: u32) {

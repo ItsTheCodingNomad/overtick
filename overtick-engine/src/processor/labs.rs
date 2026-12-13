@@ -1,0 +1,235 @@
+use overtick_types::{
+    BodyPartType, ObjId, ResourceType, Store, StructureData, StructureType,
+    boosts::{can_boost_part, reaction_product, reaction_time, total_reaction_time},
+    constants::{
+        LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, LAB_MINERAL_CAPACITY, LAB_REACTION_AMOUNT,
+        LAB_UNBOOST_ENERGY, LAB_UNBOOST_MINERAL,
+    },
+};
+
+use crate::{
+    processor::{combat::recalc_creep_body, harvest::create_dropped_resource},
+    state::{RoomIdGen, RoomState},
+};
+
+pub(crate) fn lab_mineral(store: &Store) -> Option<(ResourceType, u32)> {
+    store.iter().find(|&(r, amt)| r != ResourceType::Energy && amt > 0)
+}
+
+pub(crate) fn exec_lab_run_reaction(
+    room: &mut RoomState,
+    time: u32,
+    lab_id: ObjId,
+    lab1_id: ObjId,
+    lab2_id: ObjId,
+) {
+    let Some((product, m1, m2)) = validate_reaction_exec(room, time, lab_id, lab1_id, lab2_id)
+    else {
+        return;
+    };
+    let Some(r_time) = reaction_time(product) else {
+        return;
+    };
+    if let Some(lab) = room.structure_mut(lab_id) {
+        lab.store.set_resource_capacity(product, LAB_MINERAL_CAPACITY);
+        lab.store.add(product, LAB_REACTION_AMOUNT);
+        if let StructureData::Lab { ref mut cooldown_time } = lab.data {
+            *cooldown_time = time + r_time;
+        }
+    }
+    consume_lab_mineral(room, lab1_id, m1, LAB_REACTION_AMOUNT);
+    consume_lab_mineral(room, lab2_id, m2, LAB_REACTION_AMOUNT);
+}
+
+fn validate_reaction_exec(
+    room: &RoomState,
+    time: u32,
+    lab_id: ObjId,
+    lab1_id: ObjId,
+    lab2_id: ObjId,
+) -> Option<(ResourceType, ResourceType, ResourceType)> {
+    let lab = room.structure(lab_id)?;
+    let StructureData::Lab { cooldown_time } = lab.data else {
+        return None;
+    };
+    if cooldown_time > time || !room.is_structure_active(lab) {
+        return None;
+    }
+    let lab1 = room.structure(lab1_id)?;
+    let lab2 = room.structure(lab2_id)?;
+    if lab1.structure_type() != StructureType::Lab
+        || lab2.structure_type() != StructureType::Lab
+        || !lab.pos.in_range_to(lab1.pos, 2)
+        || !lab.pos.in_range_to(lab2.pos, 2)
+    {
+        return None;
+    }
+    let (m1, a1) = lab_mineral(&lab1.store)?;
+    let (m2, a2) = lab_mineral(&lab2.store)?;
+    if a1 < LAB_REACTION_AMOUNT || a2 < LAB_REACTION_AMOUNT {
+        return None;
+    }
+    let product = reaction_product(m1, m2)?;
+    if let Some((cur_m, cur_a)) = lab_mineral(&lab.store)
+        && (cur_m != product || cur_a + LAB_REACTION_AMOUNT > LAB_MINERAL_CAPACITY)
+    {
+        return None;
+    }
+    Some((product, m1, m2))
+}
+
+fn consume_lab_mineral(room: &mut RoomState, lab_id: ObjId, mineral: ResourceType, amount: u32) {
+    if let Some(lab) = room.structure_mut(lab_id) {
+        lab.store.remove(mineral, amount);
+        if lab.store.amount(mineral) == 0 {
+            lab.store.remove_resource_capacity(mineral);
+        }
+    }
+}
+
+pub(crate) fn exec_lab_boost_creep(
+    room: &mut RoomState,
+    lab_id: ObjId,
+    target_id: ObjId,
+    body_parts_count: Option<u8>,
+) {
+    let Some((mineral, lab_pos, avail_mineral, avail_energy)) = lab_boost_resources(room, lab_id)
+    else {
+        return;
+    };
+    let Some(c_idx) = room.creeps.iter().position(|c| c.id == target_id) else {
+        return;
+    };
+    if room.creeps[c_idx].spawning || !lab_pos.is_near_to(room.creeps[c_idx].pos) {
+        return;
+    }
+
+    let matching = select_boostable_parts(&room.creeps[c_idx], mineral, body_parts_count);
+    if matching.is_empty() {
+        return;
+    }
+
+    let max_by_stock = (avail_mineral / LAB_BOOST_MINERAL).min(avail_energy / LAB_BOOST_ENERGY);
+    let boosted = matching.len().min(max_by_stock as usize) as u32;
+    if boosted == 0 {
+        return;
+    }
+    for part_idx in matching.into_iter().take(boosted as usize) {
+        room.creeps[c_idx].body[part_idx].boost = Some(mineral);
+    }
+
+    recalc_creep_body(&mut room.creeps[c_idx]);
+    if let Some(lab) = room.structure_mut(lab_id) {
+        lab.store.remove(mineral, boosted * LAB_BOOST_MINERAL);
+        lab.store.remove(ResourceType::Energy, boosted * LAB_BOOST_ENERGY);
+        if lab.store.amount(mineral) == 0 {
+            lab.store.remove_resource_capacity(mineral);
+        }
+    }
+}
+
+fn select_boostable_parts(
+    creep: &overtick_types::Creep,
+    mineral: ResourceType,
+    body_parts_count: Option<u8>,
+) -> Vec<usize> {
+    let mut matching: Vec<usize> = creep
+        .body
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.boost.is_none() && can_boost_part(p.kind, mineral))
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(&first) = matching.first()
+        && creep.body[first].kind != BodyPartType::Tough
+    {
+        matching.reverse();
+    }
+    if let Some(limit) = body_parts_count
+        && limit > 0
+    {
+        matching.truncate(usize::from(limit));
+    }
+    matching
+}
+
+fn lab_boost_resources(
+    room: &RoomState,
+    lab_id: ObjId,
+) -> Option<(ResourceType, overtick_types::Pos, u32, u32)> {
+    let lab = room.structure(lab_id)?;
+    let (mineral, m_amt) = lab_mineral(&lab.store)?;
+    let energy = lab.store.amount(ResourceType::Energy);
+    if m_amt < LAB_BOOST_MINERAL || energy < LAB_BOOST_ENERGY {
+        return None;
+    }
+    Some((mineral, lab.pos, m_amt, energy))
+}
+
+pub(crate) fn exec_lab_unboost_creep(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    time: u32,
+    lab_id: ObjId,
+    target_id: ObjId,
+) {
+    let Some(lab) = room.structure(lab_id) else {
+        return;
+    };
+    let StructureData::Lab { cooldown_time } = lab.data else {
+        return;
+    };
+    let lab_owner = lab.owner;
+    let lab_pos = lab.pos;
+    if cooldown_time > time || !room.is_structure_active(lab) {
+        return;
+    }
+    let Some(c_idx) = room.creeps.iter().position(|c| c.id == target_id) else {
+        return;
+    };
+    if Some(room.creeps[c_idx].owner) != lab_owner || !lab_pos.is_near_to(room.creeps[c_idx].pos) {
+        return;
+    }
+
+    let counts = strip_creep_boosts(&mut room.creeps[c_idx]);
+    if counts.is_empty() {
+        return;
+    }
+
+    let creep_pos = room.creeps[c_idx].pos;
+    recalc_creep_body(&mut room.creeps[c_idx]);
+
+    let mut cooldown = 0u32;
+    for (res, count) in counts {
+        create_dropped_resource(
+            room,
+            id_gen,
+            creep_pos,
+            ResourceType::Energy,
+            count * LAB_UNBOOST_ENERGY,
+        );
+        create_dropped_resource(room, id_gen, creep_pos, res, count * LAB_UNBOOST_MINERAL);
+        cooldown += count * total_reaction_time(res) * LAB_UNBOOST_MINERAL / LAB_REACTION_AMOUNT;
+    }
+
+    if cooldown > 0
+        && let Some(lab_mut) = room.structure_mut(lab_id)
+        && let StructureData::Lab { ref mut cooldown_time } = lab_mut.data
+    {
+        *cooldown_time = time + cooldown;
+    }
+}
+
+fn strip_creep_boosts(creep: &mut overtick_types::Creep) -> Vec<(ResourceType, u32)> {
+    let mut counts: Vec<(ResourceType, u32)> = Vec::new();
+    for part in &mut creep.body {
+        if let Some(boost) = part.boost.take() {
+            if let Some(entry) = counts.iter_mut().find(|(r, _)| *r == boost) {
+                entry.1 += 1;
+            } else {
+                counts.push((boost, 1));
+            }
+        }
+    }
+    counts
+}

@@ -3,8 +3,10 @@ pub(crate) mod combat;
 pub(crate) mod controller;
 pub(crate) mod harvest;
 pub(crate) mod intents;
+pub(crate) mod labs;
 pub(crate) mod logistics;
 pub(crate) mod movement;
+pub(crate) mod room_intents;
 pub(crate) mod spawn;
 pub(crate) mod structures;
 pub(crate) mod work;
@@ -12,8 +14,9 @@ pub(crate) mod work;
 use std::collections::BTreeMap;
 
 use overtick_types::{
-    BodyPartType, CreepAction, ErrorCode, EventKind, Intent, ObjId, Pos, ROOM_SIZE, ResourceType,
-    RoomEvent, RoomName, Structure, StructureType, UserId, constants::creep_life_time,
+    BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, Intent,
+    LabAction, ObjId, Pos, ROOM_SIZE, ResourceType, RoomAction, RoomEvent, RoomName, Structure,
+    StructureType, UserId, constants::creep_life_time,
 };
 use rayon::prelude::*;
 
@@ -28,15 +31,21 @@ use crate::{
             kill_creep, settle_creep_vitals,
         },
         controller::{
-            ControllerTickState, exec_attack_controller, exec_reserve_controller,
+            ControllerTickState, exec_attack_controller, exec_controller_activate_safe_mode,
+            exec_controller_unclaim, exec_reserve_controller, exec_sign_controller,
             exec_upgrade_controller, tick_controller,
         },
         harvest::{
-            create_dropped_resource, exec_drop, exec_harvest, tick_dropped_resources, tick_sources,
+            create_dropped_resource, exec_drop, exec_harvest, tick_dropped_resources,
+            tick_minerals_and_extractors, tick_sources,
         },
         intents::{CreepIntentSet, MoveTarget, RoomIntentTable},
+        labs::{exec_lab_boost_creep, exec_lab_run_reaction, exec_lab_unboost_creep},
         logistics::{exec_pickup, exec_transfer, exec_withdraw},
         movement::{FatigueLedger, MovementPlanner, execute_creep_move},
+        room_intents::{
+            exec_create_construction_site, exec_destroy_structure, exec_remove_construction_site,
+        },
         spawn::{
             exec_spawn_cancel, exec_spawn_create, exec_spawn_recycle, exec_spawn_renew,
             sync_spawn_and_extension_active, tick_spawns,
@@ -125,6 +134,7 @@ struct RoomExecCtx {
     planner: MovementPlanner,
     fatigue: FatigueLedger,
     ctrl_state: ControllerTickState,
+    extractor_cooldowns: Vec<ObjId>,
     pending_creeps: Vec<overtick_types::Creep>,
     pending_structures: Vec<Structure>,
 }
@@ -141,6 +151,7 @@ pub fn process_room(
         planner: MovementPlanner::default(),
         fatigue: FatigueLedger::default(),
         ctrl_state: ControllerTickState::default(),
+        extractor_cooldowns: Vec::new(),
         pending_creeps: Vec::new(),
         pending_structures: Vec::new(),
     };
@@ -153,6 +164,7 @@ pub fn process_room(
     execute_creep_intents(room, &mut exec, time, &table);
     execute_spawn_intents(room, &mut exec, time, &table);
     execute_structure_intents(room, &mut exec, time, &table);
+    execute_room_intents(room, &mut exec, time, &table);
 
     let safe_mode_owner = room.safe_mode_owner(time);
     exec.planner.resolve(room, safe_mode_owner);
@@ -161,6 +173,7 @@ pub fn process_room(
 
     tick_dropped_resources(room);
     tick_sources(room, time);
+    tick_minerals_and_extractors(room, &exec.extractor_cooldowns, time);
     let outbox = tick_creeps(room, &mut exec, time);
     exec.fatigue.commit(room);
     tick_spawns(
@@ -237,12 +250,17 @@ fn record_valid_intent(
             table.record_spawn(*actor, action);
         }
         Intent::Tower { actor, action } => table.record_tower(*actor, action),
+        Intent::Lab { actor, action } => table.lab_actions.push((*actor, action.clone())),
+        Intent::Controller { actor, action } => {
+            table.controller_actions.push((*actor, action.clone()));
+        }
         Intent::LinkTransfer { actor, target, amount } => {
             table.link_transfers.push((*actor, *target, *amount));
         }
         Intent::SetPublic { actor, is_public } => {
             table.rampart_public.push((*actor, *is_public));
         }
+        Intent::Room(action) => table.room_actions.push((user, action.clone())),
     }
 }
 
@@ -331,7 +349,7 @@ fn exec_creep_melee_and_harvest(
     if set.allow_harvest()
         && let Some(target) = set.harvest
     {
-        exec_harvest(room, &mut exec.id_gen, creep_id, target);
+        exec_harvest(room, &mut exec.id_gen, &mut exec.extractor_cooldowns, creep_id, target);
     }
 }
 
@@ -401,6 +419,9 @@ fn exec_creep_controller(
     {
         exec_attack_controller(room, &mut exec.ctrl_state, time, creep_id, target);
     }
+    if let Some((target, ref text)) = set.sign_controller {
+        exec_sign_controller(room, time, creep_id, target, text);
+    }
 }
 
 fn execute_spawn_intents(
@@ -453,6 +474,55 @@ fn execute_structure_intents(
     for &(actor, is_public) in &table.rampart_public {
         exec_rampart_set_public(room, actor, is_public);
     }
+    for &(actor, ref action) in &table.lab_actions {
+        match *action {
+            LabAction::RunReaction { lab1, lab2 } => {
+                exec_lab_run_reaction(room, time, actor, lab1, lab2);
+            }
+            LabAction::BoostCreep { target, body_parts_count } => {
+                exec_lab_boost_creep(room, actor, target, body_parts_count);
+            }
+            LabAction::UnboostCreep(target) => {
+                exec_lab_unboost_creep(room, &mut exec.id_gen, time, actor, target);
+            }
+        }
+    }
+    for &(actor, ref action) in &table.controller_actions {
+        match action {
+            ControllerAction::Unclaim => exec_controller_unclaim(room, time, actor),
+            ControllerAction::ActivateSafeMode => {
+                exec_controller_activate_safe_mode(room, &mut exec.ctrl_state, time, actor);
+            }
+        }
+    }
+}
+
+fn execute_room_intents(
+    room: &mut RoomState,
+    exec: &mut RoomExecCtx,
+    time: u32,
+    table: &RoomIntentTable,
+) {
+    for &(user, ref action) in &table.room_actions {
+        match action {
+            RoomAction::CreateConstructionSite { pos, structure_type, name } => {
+                exec_create_construction_site(
+                    room,
+                    &mut exec.id_gen,
+                    user,
+                    *pos,
+                    *structure_type,
+                    name.clone(),
+                );
+            }
+            RoomAction::RemoveConstructionSite(site_id) => {
+                exec_remove_construction_site(room, &mut exec.id_gen, user, *site_id);
+            }
+            RoomAction::DestroyStructure(struct_id) => {
+                exec_destroy_structure(room, &mut exec.id_gen, time, user, *struct_id);
+            }
+        }
+    }
 }
 
 fn tick_creeps(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32) -> Outbox {
@@ -478,7 +548,8 @@ fn tick_single_creep(
         return;
     }
 
-    let moves = room.creeps[idx].active_parts(BodyPartType::Move);
+    let moves =
+        room.creeps[idx].part_effectiveness(BodyPartType::Move, BoostAction::Fatigue, 1, false);
     if moves > 0 {
         exec.fatigue.add_fatigue(&exec.planner, creep_id, -(2 * moves as i32));
     }

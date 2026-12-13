@@ -1,4 +1,7 @@
-use overtick_types::{CreepAction, Direction, ObjId, ResourceType, SpawnAction, TowerAction};
+use overtick_types::{
+    ControllerAction, CreepAction, Direction, LabAction, ObjId, ResourceType, RoomAction,
+    SpawnAction, TowerAction, UserId,
+};
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
@@ -30,6 +33,7 @@ pub(crate) struct CreepIntentSet {
     pub upgrade_controller: Option<ObjId>,
     pub reserve_controller: Option<ObjId>,
     pub attack_controller: Option<ObjId>,
+    pub sign_controller: Option<(ObjId, SmolStr)>,
 }
 
 impl CreepIntentSet {
@@ -78,6 +82,9 @@ impl CreepIntentSet {
             CreepAction::UpgradeController(id) => self.upgrade_controller = Some(*id),
             CreepAction::ReserveController(id) => self.reserve_controller = Some(*id),
             CreepAction::AttackController(id) => self.attack_controller = Some(*id),
+            CreepAction::SignController { target, text } => {
+                self.sign_controller = Some((*target, text.clone()));
+            }
             _ => {}
         }
     }
@@ -207,6 +214,9 @@ pub(crate) struct RoomIntentTable {
     pub spawns: FxHashMap<ObjId, SpawnIntentSet>,
     pub tower_order: Vec<ObjId>,
     pub towers: FxHashMap<ObjId, TowerIntentSet>,
+    pub lab_actions: Vec<(ObjId, LabAction)>,
+    pub controller_actions: Vec<(ObjId, ControllerAction)>,
+    pub room_actions: Vec<(UserId, RoomAction)>,
     pub link_transfers: Vec<(ObjId, ObjId, Option<u32>)>,
     pub rampart_public: Vec<(ObjId, bool)>,
 }

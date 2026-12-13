@@ -1,6 +1,7 @@
 use overtick_types::{
-    AttackType, BodyPartType, EventKind, ObjId, Pos, ResourceType, RoomEvent, Store, Structure,
-    StructureData, StructureType, TileTerrain, UserId,
+    AttackType, BodyPartType, BoostAction, EventKind, ObjId, Pos, ResourceType, RoomEvent, Store,
+    Structure, StructureData, StructureType, TileTerrain, UserId,
+    boosts::boost_multiplier,
     constants::{
         BUILD_POWER, CONSTRUCTION_COST_ROAD_SWAMP_RATIO, CONSTRUCTION_COST_ROAD_WALL_RATIO,
         CONTAINER_CAPACITY, CONTAINER_DECAY_TIME, CONTAINER_HITS, DISMANTLE_POWER,
@@ -49,12 +50,15 @@ pub(crate) fn exec_build(
 
     let power = room.creeps[c_idx].active_parts(BodyPartType::Work) * BUILD_POWER;
     let remaining = room.sites[s_idx].progress_total.saturating_sub(room.sites[s_idx].progress);
-    let effect = power.min(remaining).min(energy);
+    let base_effect = power.min(remaining).min(energy);
+    let bonus =
+        boosted_work_bonus(&room.creeps[c_idx], BoostAction::Build, BUILD_POWER, base_effect);
+    let effect = ((f64::from(base_effect) + bonus).floor() as u32).min(remaining);
     if effect == 0 {
         return;
     }
 
-    room.creeps[c_idx].store.remove(ResourceType::Energy, effect);
+    room.creeps[c_idx].store.remove(ResourceType::Energy, base_effect);
     room.sites[s_idx].progress += effect;
     let incomplete = room.sites[s_idx].progress < room.sites[s_idx].progress_total;
 
@@ -316,11 +320,14 @@ pub(crate) fn exec_repair(room: &mut RoomState, creep_id: ObjId, target_id: ObjI
     let power = room.creeps[c_idx].active_parts(BodyPartType::Work) * REPAIR_POWER;
     let energy_hits = energy.saturating_mul(REPAIR_POWER);
     let missing = target.hits_max - target.hits;
-    let effect = power.min(energy_hits).min(missing);
+    let base_effect = power.min(energy_hits).min(missing);
+    let bonus =
+        boosted_work_bonus(&room.creeps[c_idx], BoostAction::Repair, REPAIR_POWER, base_effect);
+    let effect = ((f64::from(base_effect) + bonus).floor() as u32).min(missing);
     if effect == 0 {
         return;
     }
-    let cost = energy.min(effect.div_ceil(REPAIR_POWER));
+    let cost = energy.min(base_effect.div_ceil(REPAIR_POWER));
 
     room.structures[s_idx].hits += effect;
     room.creeps[c_idx].store.remove(ResourceType::Energy, cost);
@@ -328,6 +335,25 @@ pub(crate) fn exec_repair(room: &mut RoomState, creep_id: ObjId, target_id: ObjI
         object_id: creep_id,
         kind: EventKind::Repair { target_id, amount: effect, energy_spent: cost },
     });
+}
+
+pub(crate) fn boosted_work_bonus(
+    creep: &overtick_types::Creep,
+    action: BoostAction,
+    unit_power: u32,
+    take_count: u32,
+) -> f64 {
+    let mut bonuses: Vec<f64> = creep
+        .body
+        .iter()
+        .filter(|p| p.kind == BodyPartType::Work)
+        .map(|p| {
+            let mult = boost_multiplier(BodyPartType::Work, p.boost, action);
+            if mult > 1.0 { (mult - 1.0) * f64::from(unit_power) } else { 0.0 }
+        })
+        .collect();
+    bonuses.sort_by(|a, b| b.total_cmp(a));
+    bonuses.into_iter().take(take_count as usize).sum()
 }
 
 pub(crate) fn exec_dismantle(
@@ -353,7 +379,12 @@ pub(crate) fn exec_dismantle(
         return;
     };
 
-    let power = room.creeps[c_idx].active_parts(BodyPartType::Work) * DISMANTLE_POWER;
+    let power = room.creeps[c_idx].part_effectiveness(
+        BodyPartType::Work,
+        BoostAction::Dismantle,
+        DISMANTLE_POWER,
+        false,
+    );
     let amount = power.min(room.structures[s_idx].hits);
     if amount == 0 {
         return;
@@ -373,7 +404,7 @@ pub(crate) fn exec_dismantle(
 
     room.structures[s_idx].hits -= amount;
     if room.structures[s_idx].hits == 0 {
-        destroy_structure(room, id_gen, resolved_id, time);
+        destroy_structure(room, id_gen, resolved_id, time, true);
     }
     room.events.push(RoomEvent {
         object_id: creep_id,

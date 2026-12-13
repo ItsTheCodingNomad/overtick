@@ -79,9 +79,35 @@ impl Creep {
         self.body.iter().filter(|p| p.kind == kind && p.hits > 0).count() as u32
     }
 
+    /// Official `utils.calcBodyEffectiveness`: sums active parts multiplied by
+    /// their boost multiplier for `action`, returning `floor(total * base_power)`.
+    #[must_use]
+    pub fn part_effectiveness(
+        &self,
+        kind: BodyPartType,
+        action: crate::boosts::BoostAction,
+        base_power: u32,
+        without_old_hits: bool,
+    ) -> u32 {
+        let mut total = 0.0_f64;
+        for part in &self.body {
+            if part.kind != kind || part.hits == 0 {
+                continue;
+            }
+            let _ = without_old_hits;
+            total += crate::boosts::boost_multiplier(kind, part.boost, action);
+        }
+        (total * f64::from(base_power)).floor() as u32
+    }
+
     #[must_use]
     pub fn carry_capacity(&self) -> u32 {
-        self.active_parts(BodyPartType::Carry) * CARRY_CAPACITY
+        self.part_effectiveness(
+            BodyPartType::Carry,
+            crate::boosts::BoostAction::Capacity,
+            CARRY_CAPACITY,
+            true,
+        )
     }
 
     /// Official Screeps weight: non-MOVE, non-CARRY parts + `ceil(used_store / 50)`.
@@ -113,6 +139,13 @@ pub struct Reservation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerSign {
+    pub user: UserId,
+    pub text: SmolStr,
+    pub time: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StructureData {
     Spawn {
         name: SmolStr,
@@ -136,6 +169,7 @@ pub enum StructureData {
         safe_mode_cooldown: Option<u32>,
         upgrade_blocked: Option<u32>,
         reservation: Option<Reservation>,
+        sign: Option<ControllerSign>,
     },
     Tower,
     Link {

@@ -13,12 +13,13 @@ use crate::{
 };
 
 /// Official `structures/_destroy.js`: removes structure, clears spawning creep if spawn,
-/// spawns a `Ruin` holding the structure's store, and emits `ObjectDestroyed`.
+/// and spawns a `Ruin` holding the structure's store. Only damage-driven destruction emits `ObjectDestroyed`.
 pub(crate) fn destroy_structure(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
     target_id: ObjId,
     time: u32,
+    emit_event: bool,
 ) {
     let Some(idx) = room.structures.iter().position(|s| s.id == target_id) else {
         return;
@@ -44,10 +45,12 @@ pub(crate) fn destroy_structure(
         store: structure.store,
     });
 
-    room.events.push(RoomEvent {
-        object_id: target_id,
-        kind: EventKind::ObjectDestroyed { object_type: DestroyedObjectType::Structure(stype) },
-    });
+    if emit_event {
+        room.events.push(RoomEvent {
+            object_id: target_id,
+            kind: EventKind::ObjectDestroyed { object_type: DestroyedObjectType::Structure(stype) },
+        });
+    }
 }
 
 pub(crate) fn tick_structures_decay(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
