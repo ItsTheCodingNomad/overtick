@@ -24,7 +24,7 @@ mod guest {
     use std::{borrow::Cow, cell::RefCell, collections::BTreeMap};
 
     use overtick_types::{
-        ErrorCode, GlobalIntent, Intent, IntentEnvelope, MarketOrder, RoomName, RoomState,
+        ErrorCode, Flag, GlobalIntent, Intent, IntentEnvelope, MarketOrder, RoomName, RoomState,
         TERRAIN_BYTES, Terrain, TickSnapshot, UserId, UserState,
     };
 
@@ -112,6 +112,10 @@ mod guest {
 
         fn market_orders(&self) -> Vec<MarketOrder> {
             self.snapshot.orders.clone()
+        }
+
+        fn flags(&self) -> Vec<Flag> {
+            self.snapshot.flags.clone()
         }
 
         fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {

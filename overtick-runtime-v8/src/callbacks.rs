@@ -6,7 +6,8 @@ use overtick_engine::{
 };
 use overtick_pathfinder::{Goal, RoomDecision, SearchOpts, WorldPos, search};
 use overtick_types::{
-    ErrorCode, GlobalIntent, Intent, Pos, RoomName, SpawnAction, Terrain, TickSnapshot, UserId,
+    ErrorCode, GlobalIntent, Intent, Pos, ROOM_SIZE, RoomName, SpawnAction, Terrain, TickSnapshot,
+    TileTerrain, UserId,
     constants::{INTENT_CPU_COST, RAW_MEMORY_MAX_BYTES},
 };
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,8 @@ pub(crate) fn install_host_callbacks(
     bind_fn(scope, global, "__overtick_submit_intent", cb_submit_intent);
     bind_fn(scope, global, "__overtick_submit_global_intent", cb_submit_global_intent);
     bind_fn(scope, global, "__overtick_has_terminal_connection", cb_has_terminal_connection);
+    bind_fn(scope, global, "__overtick_get_room_terrain", cb_get_room_terrain);
+    bind_fn(scope, global, "__overtick_describe_exits", cb_describe_exits);
     bind_fn(scope, global, "__overtick_pathfind", cb_pathfind);
     bind_fn(scope, global, "__overtick_get_raw_memory", cb_get_raw_memory);
     bind_fn(scope, global, "__overtick_set_raw_memory", cb_set_raw_memory);
@@ -330,6 +333,69 @@ fn cb_set_raw_memory(
             i32::from(ErrorCode::Busy.as_i8())
         };
     rv.set_int32(code);
+}
+
+fn cb_get_room_terrain(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let room_str = args.get(0).to_rust_string_lossy(scope);
+    let encoded = room_str.parse::<RoomName>().ok().and_then(|rname| {
+        let slot = scope.get_slot_mut::<V8HostSlot>()?;
+        let active = slot.active.as_ref()?;
+        let terrain = active.terrains.get(&rname)?;
+        Some(terrain.to_screeps_str())
+    });
+    match encoded.and_then(|s| v8::String::new(scope, &s)) {
+        Some(val) => rv.set(val.into()),
+        None => rv.set_null(),
+    }
+}
+
+fn cb_describe_exits(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let room_str = args.get(0).to_rust_string_lossy(scope);
+    let exits_json = room_str.parse::<RoomName>().ok().and_then(|rname| {
+        let slot = scope.get_slot_mut::<V8HostSlot>()?;
+        let active = slot.active.as_ref()?;
+        let terrain = active.terrains.get(&rname)?;
+        let exits = compute_room_exits(rname, terrain, &active.terrains);
+        serde_json::to_string(&exits).ok()
+    });
+    match exits_json.and_then(|s| v8::String::new(scope, &s)) {
+        Some(val) => rv.set(val.into()),
+        None => rv.set_null(),
+    }
+}
+
+fn compute_room_exits(
+    room: RoomName,
+    terrain: &Terrain,
+    all: &BTreeMap<RoomName, Terrain>,
+) -> BTreeMap<&'static str, String> {
+    let mut out = BTreeMap::new();
+    let has_open_edge = |fixed: u8, horizontal: bool| {
+        (0..ROOM_SIZE).any(|i| {
+            let pos = if horizontal { Pos::new(i, fixed) } else { Pos::new(fixed, i) };
+            pos.is_some_and(|p| terrain.get(p) != TileTerrain::Wall)
+        })
+    };
+    let candidates = [
+        ("1", RoomName::from_coords(room.wx, room.wy - 1), 0, true),
+        ("3", RoomName::from_coords(room.wx + 1, room.wy), ROOM_SIZE - 1, false),
+        ("5", RoomName::from_coords(room.wx, room.wy + 1), ROOM_SIZE - 1, true),
+        ("7", RoomName::from_coords(room.wx - 1, room.wy), 0, false),
+    ];
+    for (dir_key, neighbor, fixed, horiz) in candidates {
+        if all.contains_key(&neighbor) && has_open_edge(fixed, horiz) {
+            out.insert(dir_key, neighbor.to_string());
+        }
+    }
+    out
 }
 
 fn cb_log(

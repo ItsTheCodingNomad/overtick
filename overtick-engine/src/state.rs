@@ -150,10 +150,13 @@ impl World {
     }
 
     pub fn register_user(&mut self, id: UserId, username: impl Into<SmolStr>) {
-        self.users.insert(
+        self.users.entry(id).or_insert_with(|| UserState {
             id,
-            UserState { id, username: username.into(), gcl: 0, power: 0, credits_milli: 0 },
-        );
+            username: username.into(),
+            gcl: 0,
+            power: 0,
+            credits_milli: 0,
+        });
     }
 
     pub fn insert_room(&mut self, room: RoomState) {

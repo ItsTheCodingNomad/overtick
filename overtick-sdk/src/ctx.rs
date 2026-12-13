@@ -4,10 +4,11 @@ use overtick_pathfinder::{
     Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
 };
 use overtick_types::{
-    BodyPartType, Creep, CreepAction, Direction, ErrorCode, GlobalIntent, Intent, MarketAction,
-    MarketOrder, ObjId, OrderType, Pos, PowerClass, PowerCreepAction, PowerCreepGlobalAction,
-    PowerId, ResourceType, RoomAction, RoomName, RoomState, Source, SpawnAction, Structure,
-    StructureType, Terrain, TowerAction, UserId, UserState, constants::gcl_level,
+    BodyPartType, Color, Creep, CreepAction, Direction, ErrorCode, Flag, FlagAction, GlobalIntent,
+    Intent, MarketAction, MarketOrder, ObjId, OrderType, Pos, PowerClass, PowerCreepAction,
+    PowerCreepGlobalAction, PowerId, ResourceType, RoomAction, RoomName, RoomState, Source,
+    SpawnAction, Structure, StructureType, Terrain, TowerAction, UserId, UserState,
+    constants::gcl_level,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -24,6 +25,9 @@ pub trait HostBackend {
         true
     }
     fn market_orders(&self) -> Vec<MarketOrder> {
+        Vec::new()
+    }
+    fn flags(&self) -> Vec<Flag> {
         Vec::new()
     }
     fn submit_intent(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode>;
@@ -303,6 +307,86 @@ impl<'a> GameCtx<'a> {
             room,
             Intent::PowerCreep { actor, action: PowerCreepAction::UsePower { power, target } },
         )
+    }
+
+    pub fn power_creep_suicide(&mut self, id: ObjId) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::PowerCreep(PowerCreepGlobalAction::Suicide(id)))
+    }
+
+    pub fn power_creep_delete(&mut self, id: ObjId) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::PowerCreep(PowerCreepGlobalAction::Delete { id }))
+    }
+
+    pub fn power_creep_rename(
+        &mut self,
+        id: ObjId,
+        name: impl Into<SmolStr>,
+    ) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::PowerCreep(PowerCreepGlobalAction::Rename {
+            id,
+            name: name.into(),
+        }))
+    }
+
+    pub fn power_creep_move(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        dir: Direction,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::PowerCreep { actor, action: PowerCreepAction::Move(dir) })
+    }
+
+    #[must_use]
+    pub fn my_flags(&self) -> Vec<Flag> {
+        self.backend.flags()
+    }
+
+    pub fn create_flag(
+        &mut self,
+        room: RoomName,
+        pos: Pos,
+        name: impl Into<SmolStr>,
+        color: Color,
+        secondary_color: Color,
+    ) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::Flag(FlagAction::Create {
+            room,
+            pos,
+            name: name.into(),
+            color,
+            secondary_color,
+        }))
+    }
+
+    pub fn remove_flag(&mut self, name: impl Into<SmolStr>) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::Flag(FlagAction::Remove { name: name.into() }))
+    }
+
+    pub fn set_flag_position(
+        &mut self,
+        name: impl Into<SmolStr>,
+        room: RoomName,
+        pos: Pos,
+    ) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::Flag(FlagAction::SetPosition {
+            name: name.into(),
+            room,
+            pos,
+        }))
+    }
+
+    pub fn set_flag_color(
+        &mut self,
+        name: impl Into<SmolStr>,
+        color: Color,
+        secondary_color: Color,
+    ) -> Result<(), ErrorCode> {
+        self.submit_global(GlobalIntent::Flag(FlagAction::SetColor {
+            name: name.into(),
+            color,
+            secondary_color,
+        }))
     }
 
     pub fn creep_move(

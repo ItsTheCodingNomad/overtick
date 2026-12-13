@@ -474,3 +474,81 @@ fn js_terminal_node_api_and_connectivity_filter() {
     assert_eq!(res.outcome, V8TickOutcome::Ok);
     assert_eq!(res.logs, vec!["2000000|400|false|true|false|E2N0|-2"]);
 }
+
+#[test]
+fn js_power_creep_flag_visual_look_and_map_apis_end_to_end() {
+    let user = UserId(1);
+    let r0 = RoomName::from_coords(1, -2); // E1N1 (Normal room with Controller)
+    let r2 = RoomName::from_coords(3, -2); // E3N1
+    let mut world = overtick_engine::generate_sector_world(overtick_engine::SectorConfig {
+        seed: 42,
+        origin_wx: 1,
+        origin_wy: -2,
+        width: 3,
+        height: 1,
+        enable_terminal_nodes: false,
+    });
+    world.register_user(user, "p1");
+    world.users.get_mut(&user).unwrap().power = 4_000; // GPL 2
+    let rm0 = world.rooms.get_mut(&r0).unwrap();
+    if let Some(ctrl) = rm0
+        .structures
+        .iter_mut()
+        .find(|s| s.structure_type() == overtick_types::StructureType::Controller)
+    {
+        ctrl.owner = Some(user);
+        if let StructureData::Controller { ref mut level, .. } = ctrl.data {
+            *level = 8;
+        }
+    }
+    rm0.structures.push(Structure {
+        id: ObjId::from_u64(900),
+        pos: Pos::new(25, 25).unwrap(),
+        owner: Some(user),
+        hits: overtick_types::constants::POWER_SPAWN_HITS,
+        hits_max: overtick_types::constants::POWER_SPAWN_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::PowerSpawn,
+    });
+
+    let src = r#"
+    module.exports.loop = function() {
+      const r0 = Game.rooms['E1N1'];
+      if (Game.time === 1) {
+        const fRes = r0.createFlag(12, 12, 'Rally', COLOR_RED, COLOR_YELLOW);
+        const pcRes = PowerCreep.create('Op1', POWER_CLASS.OPERATOR);
+        r0.visual.circle(25, 25, { fill: '#fff' }).text('hi', 25, 24);
+        const looked = r0.lookForAt(LOOK_STRUCTURES, 25, 25).length;
+        const tVal = Game.map.getRoomTerrain('E1N1').get(25, 25);
+        const exits = Object.keys(Game.map.describeExits('E1N1') || {}).join(',');
+        const route = Game.map.findRoute('E1N1', 'E3N1');
+        const dist = Game.map.getRoomLinearDistance('E1N1', 'E3N1');
+        Memory.tick1Done = true;
+        console.log([fRes, pcRes, r0.visual.getSize() > 0, looked, tVal, exits, route.length, dist, Game.gpl.level].join('|'));
+      } else {
+        const flag = Game.flags['Rally'];
+        const pc = Game.powerCreeps['Op1'];
+        const ps = r0.find(FIND_MY_STRUCTURES).find(s => s.structureType === 'powerSpawn');
+        const spCode = pc ? pc.spawn(ps) : -99;
+        console.log([!!flag, flag ? flag.color : 0, !!pc, spCode, !!Memory.tick1Done].join('|'));
+      }
+    };
+    "#;
+
+    let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
+    let r_t1 = bot.run_tick(&world, user).unwrap();
+    assert_eq!(r_t1.outcome, V8TickOutcome::Ok, "tick 1 logs: {:?}", r_t1.logs);
+    assert_eq!(r_t1.logs, vec!["Rally|0|true|1|0|3|2|2|2"]);
+    world.step_with_global(&r_t1.intents, &r_t1.global_intents);
+
+    let r_t2 = bot.run_tick(&world, user).unwrap();
+    assert_eq!(r_t2.outcome, V8TickOutcome::Ok, "tick 2 logs: {:?}", r_t2.logs);
+    assert_eq!(r_t2.logs, vec!["true|1|true|0|true"]);
+    world.step_with_global(&r_t2.intents, &r_t2.global_intents);
+
+    assert!(world.flags.contains_key(&(user, "Rally".into())));
+    assert_eq!(world.power_creeps.len(), 1);
+    assert_eq!(world.rooms[&r0].power_creeps.len(), 1);
+    assert_eq!(world.rooms[&r2].name, r2);
+}
