@@ -31,6 +31,8 @@ pub(crate) struct ActiveV8Tick {
     pub global_accepted: Vec<(UserId, GlobalIntent)>,
     pub accepted_count: u32,
     pub logs: Vec<String>,
+    pub console_results: Vec<String>,
+    pub visuals: BTreeMap<String, String>,
     pub start: Instant,
 }
 
@@ -66,6 +68,8 @@ pub(crate) fn install_host_callbacks(
     bind_fn(scope, global, "__overtick_set_active_foreign_segment", cb_set_active_foreign_segment);
     bind_fn(scope, global, "__overtick_cpu_used", cb_cpu_used);
     bind_fn(scope, global, "__overtick_log", cb_log);
+    bind_fn(scope, global, "__overtick_console_result", cb_console_result);
+    bind_fn(scope, global, "__overtick_save_visuals", cb_save_visuals);
 }
 
 fn bind_fn(
@@ -579,7 +583,18 @@ fn cb_log(
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_>,
 ) {
-    let msg = args.get(0).to_rust_string_lossy(scope);
+    push_capped_message(scope, args.get(0).to_rust_string_lossy(scope), false);
+}
+
+fn cb_console_result(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    push_capped_message(scope, args.get(0).to_rust_string_lossy(scope), true);
+}
+
+fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, msg: String, is_result: bool) {
     let Some(slot) = scope.get_slot_mut::<V8HostSlot>() else {
         return;
     };
@@ -588,9 +603,27 @@ fn cb_log(
     let Some(active) = slot.active.as_mut() else {
         return;
     };
-    if active.logs.len() >= max_logs {
+    let dest = if is_result { &mut active.console_results } else { &mut active.logs };
+    if dest.len() >= max_logs {
         return;
     }
     let truncated = if msg.len() > max_bytes { msg.chars().take(max_bytes).collect() } else { msg };
-    active.logs.push(truncated);
+    dest.push(truncated);
+}
+
+fn cb_save_visuals(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    let mut raw = args.get(0).to_rust_string_lossy(scope).into_bytes();
+    if let Ok(map) = simd_json::from_slice::<BTreeMap<String, String>>(&mut raw)
+        && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
+    {
+        for (room, payload) in map {
+            if payload.len() <= 500 * 1024 {
+                active.visuals.insert(room, payload);
+            }
+        }
+    }
 }

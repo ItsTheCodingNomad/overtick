@@ -15,7 +15,7 @@ pub mod store;
 pub mod terminal_network;
 
 pub use boosts::{
-    BoostAction, boost_multiplier, can_boost_part, reaction_product, reaction_time,
+    BoostAction, REACTIONS, boost_multiplier, can_boost_part, reaction_product, reaction_time,
     reverse_reaction_reagents, total_reaction_time, tough_damage_ratio,
 };
 pub use commodities::{COMMODITIES, CommodityRecipe, commodity_recipe};

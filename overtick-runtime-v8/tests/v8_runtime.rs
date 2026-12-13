@@ -633,7 +633,8 @@ fn js_prototypes_cost_matrix_lodash_constants_segments_and_console() {
         )
         .unwrap();
     assert_eq!(r1.outcome, V8TickOutcome::Ok);
-    assert_eq!(r1.logs, vec!["true|true|true|true", "console:101"]);
+    assert_eq!(r1.logs, vec!["true|true|true|true"]);
+    assert_eq!(r1.console_results, vec!["console:101"]);
 
     world.time = 101;
     let r2 = bot.run_tick(&world, user).unwrap();
@@ -766,14 +767,15 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
           && r.find(FIND_HOSTILE_STRUCTURES).length === 1
           && r.find(FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } }).length === 1;
 
-        // 5. moveTo(x, y) around obstacle + serializePath/deserializePath
-        const moveCode = c.moveTo(12, 10, { range: 0 });
+        // 5. moveTo(x, y) around obstacle + visualizePathStyle + reusePath + serializePath/deserializePath
+        const moveCode = c.moveTo(12, 10, { range: 0, visualizePathStyle: { stroke: '#fff' }, reusePath: 5 });
         const path = r.findPath(new RoomPosition(10, 10, 'W0N0'), new RoomPosition(12, 10, 'W0N0'));
-        const avoidsWall = path.length > 0 && !path.some(s => s.x === 11 && s.y === 10);
+        const avoidsWall = path.length > 0 && !path.some(s => s.x === 11 && s.y === 10)
+          && !!c.memory._move && typeof c.memory._move.path === 'string';
         const rtPath = Room.deserializePath(Room.serializePath(path));
         const serOk = rtPath.length === path.length && rtPath[0].direction === path[0].direction;
 
-        // 6. 8-sector getDirectionTo + PathFinder clamping + constants + Deposit + Market + GCL/CPU
+        // 6. 8-sector getDirectionTo + PathFinder clamping + REACTIONS/BOOSTS/EVENT_* + Spawn placeholder + Deposit + Market + GCL/CPU
         const p0 = new RoomPosition(10, 10, 'W0N0');
         const dirOk = p0.getDirectionTo(12, 11) === BOTTOM_RIGHT && p0.getDirectionTo(13, 11) === RIGHT;
         PathFinder.use(true);
@@ -783,10 +785,17 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
         const pfClamped = PathFinder.search(p0, { pos: new RoomPosition(12, 10, 'W0N0'), range: 0 }, {
           maxOps: 0
         });
+        const spCode = sp.spawnCreep([MOVE], 'instant1', { memory: { tag: 'new' } });
+        const placeholderOk = spCode === OK && !!Game.creeps['instant1'] && Game.creeps['instant1'].spawning === true && Game.creeps['instant1'].memory.tag === 'new';
+        const evLog = r.getEventLog();
         const miscOk = !pf.incomplete
           && pfClamped.incomplete && pfClamped.ops <= 1
           && OBSTACLE_OBJECT_TYPES.includes('creep')
           && OBSTACLE_OBJECT_TYPES.includes('source')
+          && REACTIONS.H.O === 'OH' && REACTIONS.O.H === 'OH' && REACTION_TIME.OH === 20
+          && BOOSTS.work.UO.harvest === 3 && BOOSTS.tough.XGHO2.damage === 0.3
+          && EVENT_HARVEST === 5 && Array.isArray(evLog)
+          && placeholderOk
           && Game.market.calcTransactionCost(1000, 'W0N0', 'W1N0') === 33
           && dep.cooldown === 3 && dep.lastCooldown === 4
           && Game.gcl.level === 1 && Game.gcl.progressTotal === 1000000
@@ -803,7 +812,12 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
     let r1 = bot.run_tick(&world, user).unwrap();
     assert_eq!(r1.outcome, V8TickOutcome::Ok, "logs: {:?}", r1.logs);
     assert_eq!(r1.logs, vec!["true|true|true|true|true|true|true|true|true|true"]);
-    assert_eq!(r1.accepted_intents, 1);
+    assert_eq!(r1.accepted_intents, 2);
+    assert!(
+        r1.visuals.get("W0N0").is_some_and(|v| v.contains(r#""t":"p""#)),
+        "expected RoomVisual poly from visualizePathStyle: {:?}",
+        r1.visuals
+    );
 
     // Simulate external POST /api/user/memory update between ticks
     world.time = 101;

@@ -1,5 +1,6 @@
 use overtick_types::{
-    BodyPartType, COMMODITIES, POWER_INFO, ResourceType, StructureType,
+    BodyPartType, BoostAction, COMMODITIES, POWER_INFO, REACTIONS, ResourceType, StructureType,
+    boost_multiplier, can_boost_part,
     constants::{
         ATTACK_POWER, BUILD_POWER, CARRY_CAPACITY, CONTAINER_CAPACITY, CONTAINER_HITS,
         CONTROLLER_DOWNGRADE, CONTROLLER_LEVELS, CONTROLLER_MAX_UPGRADE_PER_TICK,
@@ -17,6 +18,7 @@ use overtick_types::{
         TOWER_OPTIMAL_RANGE, TOWER_POWER_ATTACK, TOWER_POWER_HEAL, TOWER_POWER_REPAIR,
         UPGRADE_CONTROLLER_POWER, WALL_HITS_MAX, controller_structures,
     },
+    reaction_time, tough_damage_ratio,
 };
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 
@@ -92,6 +94,11 @@ fn insert_core_tables(map: &mut Map) {
     map.insert("OBSTACLE_OBJECT_TYPES".to_owned(), Value::from(obstacles));
     map.insert("POWER_INFO".to_owned(), Value::from(build_power_info()));
     map.insert("COMMODITIES".to_owned(), Value::from(build_commodities()));
+    let (reactions, reaction_times) = build_reactions();
+    map.insert("REACTIONS".to_owned(), Value::from(reactions));
+    map.insert("REACTION_TIME".to_owned(), Value::from(reaction_times));
+    map.insert("BOOSTS".to_owned(), Value::from(build_boosts()));
+    insert_event_constants(map);
 }
 
 fn insert_creep_and_combat_constants(map: &mut Map) {
@@ -234,6 +241,105 @@ fn build_commodities() -> Map {
         commodities.insert(key, entry);
     }
     commodities
+}
+
+fn build_reactions() -> (Map, Map) {
+    let mut reactions = Map::new();
+    let mut times = Map::new();
+    for &(a, b, prod) in REACTIONS {
+        let (ka, kb, kp) = (res_str(a), res_str(b), res_str(prod));
+        insert_nested_str(&mut reactions, &ka, &kb, &kp);
+        insert_nested_str(&mut reactions, &kb, &ka, &kp);
+        if let Some(t) = reaction_time(prod) {
+            times.insert(kp, json!(t));
+        }
+    }
+    (reactions, times)
+}
+
+fn insert_nested_str(root: &mut Map, k1: &str, k2: &str, val: &str) {
+    if !root.get(k1).is_some_and(Value::is_object) {
+        root.insert(k1.to_owned(), Value::object());
+    }
+    if let Some(sub) = root.get_mut(k1) {
+        let _ = sub.insert(k2, val);
+    }
+}
+
+fn build_boosts() -> Map {
+    let mut boosts = Map::new();
+    for part in ALL_BODY_PARTS {
+        let mut by_min = Map::new();
+        for &(_, _, mineral) in REACTIONS {
+            if can_boost_part(part, mineral) {
+                let effects = part_boost_effects(part, mineral);
+                if !effects.is_empty() {
+                    by_min.insert(res_str(mineral), Value::from(effects));
+                }
+            }
+        }
+        if !by_min.is_empty() {
+            boosts.insert(part.screeps_name().to_owned(), Value::from(by_min));
+        }
+    }
+    boosts
+}
+
+fn part_boost_effects(part: BodyPartType, mineral: ResourceType) -> Map {
+    const ACTIONS: &[(BoostAction, &str)] = &[
+        (BoostAction::Harvest, "harvest"),
+        (BoostAction::Build, "build"),
+        (BoostAction::Repair, "repair"),
+        (BoostAction::Dismantle, "dismantle"),
+        (BoostAction::UpgradeController, "upgradeController"),
+        (BoostAction::Attack, "attack"),
+        (BoostAction::RangedAttack, "rangedAttack"),
+        (BoostAction::RangedMassAttack, "rangedMassAttack"),
+        (BoostAction::Heal, "heal"),
+        (BoostAction::RangedHeal, "rangedHeal"),
+        (BoostAction::Capacity, "capacity"),
+        (BoostAction::Fatigue, "fatigue"),
+    ];
+    let mut effects = Map::new();
+    if part == BodyPartType::Tough {
+        effects.insert("damage".to_owned(), json!(tough_damage_ratio(part, Some(mineral))));
+        return effects;
+    }
+    for &(act, name) in ACTIONS {
+        let mult = boost_multiplier(part, Some(mineral), act);
+        if mult > 1.0 {
+            effects.insert(name.to_owned(), json!(mult));
+        }
+    }
+    effects
+}
+
+fn insert_event_constants(map: &mut Map) {
+    let entries: &[(&str, u32)] = &[
+        ("EVENT_ATTACK", 1),
+        ("EVENT_OBJECT_DESTROYED", 2),
+        ("EVENT_ATTACK_CONTROLLER", 3),
+        ("EVENT_BUILD", 4),
+        ("EVENT_HARVEST", 5),
+        ("EVENT_HEAL", 6),
+        ("EVENT_REPAIR", 7),
+        ("EVENT_RESERVE_CONTROLLER", 8),
+        ("EVENT_UPGRADE_CONTROLLER", 9),
+        ("EVENT_EXIT", 10),
+        ("EVENT_POWER", 11),
+        ("EVENT_TRANSFER", 12),
+        ("EVENT_ATTACK_TYPE_MELEE", 1),
+        ("EVENT_ATTACK_TYPE_RANGED", 2),
+        ("EVENT_ATTACK_TYPE_RANGED_MASS", 3),
+        ("EVENT_ATTACK_TYPE_DISMANTLE", 4),
+        ("EVENT_ATTACK_TYPE_HIT_BACK", 5),
+        ("EVENT_ATTACK_TYPE_NUKE", 6),
+        ("EVENT_HEAL_TYPE_MELEE", 1),
+        ("EVENT_HEAL_TYPE_RANGED", 2),
+    ];
+    for &(k, v) in entries {
+        map.insert(k.to_owned(), json!(v));
+    }
 }
 
 fn nonzero_index_map(arr: &[u32; 9]) -> Map {

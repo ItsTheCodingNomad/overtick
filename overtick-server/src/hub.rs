@@ -148,8 +148,8 @@ impl SubscriptionHub {
         false
     }
 
-    pub fn publish_console(&mut self, user: UserId, logs: &[String]) {
-        if logs.is_empty() {
+    pub fn publish_console(&mut self, user: UserId, logs: &[String], results: &[String]) {
+        if logs.is_empty() && results.is_empty() {
             return;
         }
         let mut normal_logs = Vec::new();
@@ -161,7 +161,7 @@ impl SubscriptionHub {
                 normal_logs.push(line.as_str());
             }
         }
-        let mut payload = json!({ "messages": { "log": normal_logs, "results": [] } });
+        let mut payload = json!({ "messages": { "log": normal_logs, "results": results } });
         if !errors.is_empty() {
             let _ = payload.insert("error", errors.join("\n"));
         }

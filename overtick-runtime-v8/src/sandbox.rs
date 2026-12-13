@@ -159,6 +159,8 @@ impl V8BotInstance {
                 global_accepted: Vec::new(),
                 accepted_count: 0,
                 logs: Vec::new(),
+                console_results: Vec::new(),
+                visuals: BTreeMap::new(),
                 start: Instant::now(),
             });
         }
@@ -185,6 +187,8 @@ impl V8BotInstance {
                 intents: BTreeMap::new(),
                 global_intents: Vec::new(),
                 logs: Vec::new(),
+                console_results: Vec::new(),
+                visuals: BTreeMap::new(),
                 updated_raw_memory: None,
                 updated_segments: BTreeMap::new(),
                 active_segments: None,
@@ -205,6 +209,8 @@ impl V8BotInstance {
             intents: active.accepted,
             global_intents: active.global_accepted,
             logs: active.logs,
+            console_results: active.console_results,
+            visuals: active.visuals,
             updated_raw_memory: active.updated_raw_memory,
             updated_segments: active.updated_segments,
             active_segments: active.active_segments,

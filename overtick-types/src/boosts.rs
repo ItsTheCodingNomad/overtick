@@ -160,7 +160,7 @@ const fn move_mult(r: ResourceType) -> f64 {
 /// Single source of truth for all 34 official MMO lab reactions `(a, b, product)`.
 /// Pair order matches `@screeps/common` `REACTIONS` key order so `reverse_reaction_reagents`
 /// assigns `(lab1, lab2)` identically to `utils.getReactionVariants`.
-const REACTIONS: &[(ResourceType, ResourceType, ResourceType)] = {
+pub const REACTIONS: &[(ResourceType, ResourceType, ResourceType)] = {
     use ResourceType::*;
     &[
         (Hydrogen, Oxygen, Hydroxide),

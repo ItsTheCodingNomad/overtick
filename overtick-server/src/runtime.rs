@@ -131,7 +131,7 @@ type GlobalIntentsVec = Vec<(UserId, GlobalIntent)>;
 struct BotTickBatch {
     room_intents: RoomIntentsMap,
     global_intents: GlobalIntentsVec,
-    logs_by_user: BTreeMap<UserId, Vec<String>>,
+    logs_by_user: BTreeMap<UserId, (Vec<String>, Vec<String>)>,
     updated_memories: BTreeMap<UserId, Vec<u8>>,
     updated_segments: BTreeMap<UserId, BTreeMap<u8, String>>,
     updated_public_segments: BTreeMap<UserId, Vec<u8>>,
@@ -752,8 +752,8 @@ impl ServerState {
             let cmds = self.take_console_queue(user);
             let foreign = self.resolve_foreign_segment(&world, user);
             let outcome = run_seated_bot(&world, user, &mem, cmds, foreign, seated);
-            if !outcome.logs.is_empty() {
-                batch.logs_by_user.insert(user, outcome.logs);
+            if !outcome.logs.is_empty() || !outcome.console_results.is_empty() {
+                batch.logs_by_user.insert(user, (outcome.logs, outcome.console_results));
             }
             if let Some(bytes) = outcome.updated_memory {
                 batch.updated_memories.insert(user, bytes);
@@ -775,18 +775,19 @@ impl ServerState {
         batch
     }
 
-    fn publish_logs(&self, logs_by_user: BTreeMap<UserId, Vec<String>>) {
-        for (user, logs) in logs_by_user {
+    fn publish_logs(&self, logs_by_user: BTreeMap<UserId, (Vec<String>, Vec<String>)>) {
+        for (user, (logs, results)) in logs_by_user {
             if let Ok(mut recent) = self.inner.recent_logs.lock() {
                 let entry = recent.entry(user).or_default();
                 entry.extend(logs.iter().cloned());
+                entry.extend(results.iter().cloned());
                 if entry.len() > 200 {
                     let drain = entry.len() - 200;
                     entry.drain(..drain);
                 }
             }
             if let Ok(mut hub) = self.inner.hub.lock() {
-                hub.publish_console(user, &logs);
+                hub.publish_console(user, &logs, &results);
             }
         }
     }
@@ -961,6 +962,7 @@ struct BotRunOutcome {
     intents: RoomIntentsMap,
     globals: GlobalIntentsVec,
     logs: Vec<String>,
+    console_results: Vec<String>,
     updated_memory: Option<Vec<u8>>,
     updated_segments: BTreeMap<u8, String>,
     public_segments: Option<Vec<u8>>,
@@ -1025,6 +1027,7 @@ fn run_seated_bot(
                     intents: res.intents,
                     globals: res.global_intents,
                     logs: res.logs,
+                    console_results: res.console_results,
                     updated_memory: res.updated_raw_memory,
                     updated_segments: res.updated_segments,
                     public_segments: res.public_segments,

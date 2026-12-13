@@ -932,6 +932,27 @@ function actorMoveTo(actor, firstArg, secondArg, thirdArg) {
   const dest = new RoomPosition(targetPos.x, targetPos.y, destRoom);
   const range = opts && opts.range !== undefined ? opts.range : 0;
   if (actor.pos.getRangeTo(dest) <= range) return OK;
+
+  const reuse = opts && opts.reusePath !== undefined ? opts.reusePath : 5;
+  const mem = reuse > 0 && actor.my && actor.memory && typeof actor.memory === 'object' ? actor.memory : null;
+  if (mem && mem._move) {
+    const mv = mem._move;
+    if (
+      mv.dest
+      && mv.dest.x === dest.x
+      && mv.dest.y === dest.y
+      && mv.dest.room === dest.roomName
+      && mv.room === actor.pos.roomName
+      && globalThis.Game.time - mv.time < reuse
+      && typeof mv.path === 'string'
+      && mv.path.length >= 5
+    ) {
+      const code = actorMoveByPath(actor, mv.path);
+      if (code === OK) return OK;
+    }
+  }
+  if (opts && opts.noPathFinding) return ERR_NOT_FOUND;
+
   const searchOpts = Object.assign(
     {
       plainCost: opts && opts.ignoreRoads ? 1 : 2,
@@ -955,6 +976,37 @@ function actorMoveTo(actor, firstArg, secondArg, thirdArg) {
   );
   const res = globalThis.PathFinder.search(actor.pos, { pos: dest, range }, searchOpts);
   if (!res.path.length) return ERR_NO_PATH;
+
+  if (opts && opts.visualizePathStyle && actor.room && actor.room.visual) {
+    const pts = [[actor.pos.x, actor.pos.y]];
+    for (const p of res.path) {
+      if (p.roomName !== actor.pos.roomName) break;
+      pts.push([p.x, p.y]);
+    }
+    if (pts.length > 1) actor.room.visual.poly(pts, opts.visualizePathStyle);
+  }
+  if (mem) {
+    const localSteps = [];
+    let prevX = actor.pos.x;
+    let prevY = actor.pos.y;
+    for (const p of res.path) {
+      if (p.roomName !== actor.pos.roomName) break;
+      const dx = p.x - prevX;
+      const dy = p.y - prevY;
+      const direction = new RoomPosition(prevX, prevY, actor.pos.roomName).getDirectionTo(p.x, p.y);
+      localSteps.push({ x: p.x, y: p.y, dx, dy, direction });
+      prevX = p.x;
+      prevY = p.y;
+    }
+    if (localSteps.length) {
+      mem._move = {
+        dest: { x: dest.x, y: dest.y, room: dest.roomName },
+        time: globalThis.Game.time,
+        path: Room.serializePath(localSteps),
+        room: actor.pos.roomName,
+      };
+    }
+  }
   return actor.move(actor.pos.getDirectionTo(res.path[0]));
 }
 
@@ -1140,9 +1192,37 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
           },
         },
       });
-      if (code === OK && opts && opts.memory && typeof opts.memory === 'object') {
+      if (code === OK) {
+        const cname = String(name);
         if (!globalThis.Memory.creeps) globalThis.Memory.creeps = {};
-        globalThis.Memory.creeps[String(name)] = opts.memory;
+        if (opts && opts.memory && typeof opts.memory === 'object') {
+          globalThis.Memory.creeps[cname] = opts.memory;
+        } else if (!globalThis.Memory.creeps[cname]) {
+          globalThis.Memory.creeps[cname] = {};
+        }
+        const placeholder = Object.create(Creep.prototype);
+        const cap = mapped.filter((p) => p === CARRY).length * 50;
+        const pStore = makeStore({ held: [], capacity: { General: cap } }, false);
+        Object.assign(placeholder, {
+          name: cname,
+          spawning: true,
+          my: true,
+          owner: s.owner,
+          pos: s.pos,
+          room,
+          body: mapped.map((type) => ({ type, hits: 100 })),
+          ticksToLive: globalThis.CREEP_LIFE_TIME || 1500,
+          hits: mapped.length * 100,
+          hitsMax: mapped.length * 100,
+          fatigue: 0,
+          store: pStore,
+          carry: pStore,
+          carryCapacity: cap,
+          saying: undefined,
+          effects: [],
+        });
+        bindEntityMemory(placeholder, 'creeps', cname);
+        globalThis.Game.creeps[cname] = placeholder;
       }
       return code;
     };
@@ -1305,6 +1385,117 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
   return s;
 }
 
+const ATTACK_TYPE_MAP = {
+  Melee: 1, Ranged: 2, RangedMass: 3, Dismantle: 4, HitBack: 5, Nuke: 6,
+};
+const HEAL_TYPE_MAP = { Melee: 1, Ranged: 2 };
+
+function hydrateEventLog(rawEvents) {
+  if (!Array.isArray(rawEvents) || !rawEvents.length) return [];
+  const out = [];
+  for (const ev of rawEvents) {
+    const oid = ev.object_id;
+    const k = ev.kind;
+    if (k === 'AttackController') {
+      out.push({ event: globalThis.EVENT_ATTACK_CONTROLLER || 3, objectId: oid, data: {} });
+    } else if (k && k.Attack) {
+      out.push({
+        event: globalThis.EVENT_ATTACK || 1,
+        objectId: oid,
+        data: {
+          targetId: k.Attack.target_id,
+          damage: k.Attack.damage,
+          attackType: ATTACK_TYPE_MAP[k.Attack.attack_type] || 1,
+        },
+      });
+    } else if (k && k.ObjectDestroyed) {
+      const ot = k.ObjectDestroyed.object_type;
+      const typeStr = ot === 'Creep' ? 'creep' : (ot && ot.Structure) || 'structure';
+      out.push({ event: globalThis.EVENT_OBJECT_DESTROYED || 2, objectId: oid, data: { type: typeStr } });
+    } else if (k && k.Build) {
+      const b = k.Build;
+      const xy = typeof b.pos === 'number' ? { x: b.pos & 63, y: (b.pos >> 6) & 63 } : { x: 0, y: 0 };
+      out.push({
+        event: globalThis.EVENT_BUILD || 4,
+        objectId: oid,
+        data: {
+          targetId: b.target_id,
+          amount: b.amount,
+          structureType: b.structure_type,
+          x: xy.x,
+          y: xy.y,
+          incomplete: !!b.incomplete,
+        },
+      });
+    } else if (k && k.Harvest) {
+      out.push({
+        event: globalThis.EVENT_HARVEST || 5,
+        objectId: oid,
+        data: { targetId: k.Harvest.target_id, amount: k.Harvest.amount },
+      });
+    } else if (k && k.Heal) {
+      out.push({
+        event: globalThis.EVENT_HEAL || 6,
+        objectId: oid,
+        data: {
+          targetId: k.Heal.target_id,
+          amount: k.Heal.amount,
+          healType: HEAL_TYPE_MAP[k.Heal.heal_type] || 1,
+        },
+      });
+    } else if (k && k.Repair) {
+      out.push({
+        event: globalThis.EVENT_REPAIR || 7,
+        objectId: oid,
+        data: {
+          targetId: k.Repair.target_id,
+          amount: k.Repair.amount,
+          energySpent: k.Repair.energy_spent,
+        },
+      });
+    } else if (k && k.ReserveController) {
+      out.push({
+        event: globalThis.EVENT_RESERVE_CONTROLLER || 8,
+        objectId: oid,
+        data: { amount: k.ReserveController.amount },
+      });
+    } else if (k && k.UpgradeController) {
+      out.push({
+        event: globalThis.EVENT_UPGRADE_CONTROLLER || 9,
+        objectId: oid,
+        data: {
+          amount: k.UpgradeController.amount,
+          energySpent: k.UpgradeController.energy_spent,
+        },
+      });
+    } else if (k && k.Exit) {
+      const xy = typeof k.Exit.pos === 'number' ? { x: k.Exit.pos & 63, y: (k.Exit.pos >> 6) & 63 } : { x: 0, y: 0 };
+      out.push({
+        event: globalThis.EVENT_EXIT || 10,
+        objectId: oid,
+        data: { room: k.Exit.room, x: xy.x, y: xy.y },
+      });
+    } else if (k && k.Power) {
+      out.push({
+        event: globalThis.EVENT_POWER || 11,
+        objectId: oid,
+        data: { power: ENUM_TO_POWER[k.Power.power] || k.Power.power, targetId: k.Power.target_id || undefined },
+      });
+    } else if (k && k.Transfer) {
+      out.push({
+        event: globalThis.EVENT_TRANSFER || 12,
+        objectId: oid,
+        data: {
+          targetId: k.Transfer.target_id,
+          resourceType: k.Transfer.resource_type,
+          amount: k.Transfer.amount,
+        },
+      });
+    }
+  }
+  return out;
+}
+
 function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, structsMap, sitesMap) {
   const room = Object.create(Room.prototype);
   const now = globalThis.Game.time;
@@ -1462,7 +1653,8 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
   };
 
   room.visual = new RoomVisual(roomName);
-  room.getEventLog = (asRaw) => (asRaw ? JSON.stringify(raw.events || []) : (raw.events || []));
+  const hydratedEvents = hydrateEventLog(raw.events);
+  room.getEventLog = (asRaw) => (asRaw ? JSON.stringify(hydratedEvents) : hydratedEvents);
   room.getTerrain = () => globalThis.Game.map.getRoomTerrain(roomName);
   room.getPositionAt = (x, y) =>
     x >= 0 && x <= 49 && y >= 0 && y <= 49 ? new RoomPosition(x, y, roomName) : null;
@@ -2312,10 +2504,22 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
   for (const expr of consoleCmds) {
     try {
       const val = (0, eval)(expr);
-      if (val !== undefined) console.log(typeof val === 'string' ? val : JSON.stringify(val));
+      if (val !== undefined) {
+        __overtick_console_result(typeof val === 'string' ? val : JSON.stringify(val));
+      }
     } catch (e) {
-      console.log(`ConsoleError: ${e && e.message ? e.message : e}`);
+      __overtick_console_result(`ConsoleError: ${e && e.message ? e.message : e}`);
     }
+  }
+
+  const visOut = {};
+  for (const [rn, list] of Object.entries(__visualStore)) {
+    if (Array.isArray(list) && list.length > 0) {
+      visOut[rn] = list.map((v) => JSON.stringify(v)).join('\n');
+    }
+  }
+  if (Object.keys(visOut).length > 0) {
+    __overtick_save_visuals(JSON.stringify(visOut));
   }
 
   const segsOut = {};
