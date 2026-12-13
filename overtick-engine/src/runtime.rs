@@ -1,0 +1,236 @@
+use std::collections::BTreeMap;
+
+use overtick_pathfinder::{
+    Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
+};
+use overtick_types::{
+    Creep, ErrorCode, Intent, RoomName, SpawnAction, Structure, StructureType, Terrain, UserId,
+    constants::gcl_level,
+};
+
+use crate::{
+    meter::{CpuMeter, NoopMod, RuleMod, UnlimitedMeter},
+    state::{RoomState, TickReport, UserState, World},
+    validate::{IntentValidationCtx, validate_intent},
+};
+
+/// Zero-copy read-only world snapshot scoped strictly to one user's visible rooms.
+#[derive(Debug)]
+pub struct WorldSnapshot<'a> {
+    world: &'a World,
+    user: UserId,
+    visible_rooms: BTreeMap<RoomName, &'a RoomState>,
+}
+
+impl<'a> WorldSnapshot<'a> {
+    #[must_use]
+    pub fn for_user(world: &'a World, user: UserId) -> Self {
+        let mut visible_rooms = BTreeMap::new();
+        for (&name, room) in &world.rooms {
+            if world.has_vision(user, name) {
+                visible_rooms.insert(name, room);
+            }
+        }
+        Self { world, user, visible_rooms }
+    }
+
+    #[must_use]
+    pub const fn time(&self) -> u32 {
+        self.world.time
+    }
+
+    #[must_use]
+    pub const fn user_id(&self) -> UserId {
+        self.user
+    }
+
+    #[must_use]
+    pub fn user(&self) -> Option<&'a UserState> {
+        self.world.users.get(&self.user)
+    }
+
+    #[must_use]
+    pub fn gcl_level(&self) -> u32 {
+        self.user().map_or(1, |u| gcl_level(u.gcl))
+    }
+
+    #[must_use]
+    pub fn rooms(&self) -> &BTreeMap<RoomName, &'a RoomState> {
+        &self.visible_rooms
+    }
+
+    #[must_use]
+    pub fn room(&self, name: RoomName) -> Option<&'a RoomState> {
+        self.visible_rooms.get(&name).copied()
+    }
+
+    pub fn my_creeps(&self) -> impl Iterator<Item = (RoomName, &'a Creep)> + '_ {
+        self.visible_rooms.iter().flat_map(|(&name, room)| {
+            room.creeps.iter().filter(|c| c.owner == self.user).map(move |c| (name, c))
+        })
+    }
+
+    pub fn my_spawns(&self) -> impl Iterator<Item = (RoomName, &'a Structure)> + '_ {
+        self.visible_rooms.iter().flat_map(|(&name, room)| {
+            room.structures
+                .iter()
+                .filter(|s| {
+                    s.owner == Some(self.user) && s.structure_type() == StructureType::Spawn
+                })
+                .map(move |s| (name, s))
+        })
+    }
+
+    /// Runs `overtick-pathfinder` directly against the world's static terrain data.
+    pub fn pathfind(
+        &self,
+        origin: WorldPos,
+        goals: &[Goal],
+        opts: &SearchOpts,
+        room_callback: impl FnMut(RoomName) -> RoomDecision,
+    ) -> SearchResult {
+        overtick_pathfinder::search(origin, goals, opts, self, room_callback)
+    }
+}
+
+impl TerrainProvider for WorldSnapshot<'_> {
+    fn terrain(&self, room: RoomName) -> Option<&Terrain> {
+        self.world.rooms.get(&room).map(|r| &r.terrain)
+    }
+}
+
+/// Zero-copy intent sink for Native Rust bots: synchronously validates every
+/// intent via single-source `validate_intent` and meters `0.2 CPU` per accepted intent.
+pub struct IntentSink<'a> {
+    snapshot: &'a WorldSnapshot<'a>,
+    meter: &'a mut dyn CpuMeter,
+    ctx: IntentValidationCtx,
+    accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+}
+
+impl std::fmt::Debug for IntentSink<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntentSink")
+            .field("user", &self.snapshot.user)
+            .field("cpu_used", &self.meter.used())
+            .field("queued_rooms", &self.accepted.len())
+            .finish()
+    }
+}
+
+impl<'a> IntentSink<'a> {
+    pub fn new(snapshot: &'a WorldSnapshot<'a>, meter: &'a mut dyn CpuMeter) -> Self {
+        Self { snapshot, meter, ctx: IntentValidationCtx::default(), accepted: BTreeMap::new() }
+    }
+
+    pub fn submit(&mut self, room_name: RoomName, intent: Intent) -> Result<(), ErrorCode> {
+        if self.meter.is_exhausted() {
+            return Err(ErrorCode::Busy);
+        }
+        let room = self.snapshot.room(room_name).ok_or(ErrorCode::NotFound)?;
+        let user = self.snapshot.user_id();
+        validate_intent(room, self.snapshot.time(), user, &intent, &self.ctx)?;
+        if let Intent::Spawn { action: SpawnAction::SpawnCreep { ref name, .. }, .. } = intent {
+            self.ctx.record_spawn_name(user, name);
+        }
+        self.meter.charge_intent();
+        self.accepted.entry(room_name).or_default().push((user, intent));
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn cpu_used(&self) -> f64 {
+        self.meter.used()
+    }
+
+    #[must_use]
+    pub fn into_intents(self) -> BTreeMap<RoomName, Vec<(UserId, Intent)>> {
+        self.accepted
+    }
+}
+
+/// Native Rust bot interface running zero-copy directly against `&WorldSnapshot` + `IntentSink`.
+pub trait Bot {
+    fn tick(&mut self, snapshot: &WorldSnapshot<'_>, sink: &mut IntentSink<'_>);
+}
+
+#[derive(Debug, Clone)]
+pub struct SimTickStats {
+    pub time: u32,
+    pub bot_cpu: BTreeMap<UserId, f64>,
+    pub report: TickReport,
+}
+
+/// Multi-user headless simulation runner driving seated native Rust bots at microsecond speed.
+pub struct SimRunner {
+    world: World,
+    bots: BTreeMap<UserId, Box<dyn Bot>>,
+    rule_mod: Box<dyn RuleMod>,
+}
+
+impl std::fmt::Debug for SimRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimRunner")
+            .field("time", &self.world.time)
+            .field("rooms", &self.world.rooms.len())
+            .field("bots", &self.bots.len())
+            .finish()
+    }
+}
+
+impl SimRunner {
+    #[must_use]
+    pub fn new(world: World) -> Self {
+        Self { world, bots: BTreeMap::new(), rule_mod: Box::new(NoopMod) }
+    }
+
+    pub fn with_rule_mod(mut self, rule_mod: Box<dyn RuleMod>) -> Self {
+        self.rule_mod = rule_mod;
+        self
+    }
+
+    pub fn seat_bot(
+        &mut self,
+        user: UserId,
+        username: impl Into<smol_str::SmolStr>,
+        bot: Box<dyn Bot>,
+    ) {
+        self.world.register_user(user, username);
+        self.bots.insert(user, bot);
+    }
+
+    #[must_use]
+    pub const fn world(&self) -> &World {
+        &self.world
+    }
+
+    pub fn world_mut(&mut self) -> &mut World {
+        &mut self.world
+    }
+
+    pub fn step_tick(&mut self) -> SimTickStats {
+        let time = self.world.time;
+        let mut combined: BTreeMap<RoomName, Vec<(UserId, Intent)>> = BTreeMap::new();
+        let mut bot_cpu = BTreeMap::new();
+
+        for (&user, bot) in &mut self.bots {
+            let snapshot = WorldSnapshot::for_user(&self.world, user);
+            let mut meter = UnlimitedMeter::default();
+            let mut sink = IntentSink::new(&snapshot, &mut meter);
+            bot.tick(&snapshot, &mut sink);
+            bot_cpu.insert(user, sink.cpu_used());
+            for (room_name, list) in sink.into_intents() {
+                combined.entry(room_name).or_default().extend(list);
+            }
+        }
+
+        let report = self.world.step_with_mod(&combined, self.rule_mod.as_ref());
+        SimTickStats { time, bot_cpu, report }
+    }
+
+    pub fn run_ticks(&mut self, ticks: u32) {
+        for _ in 0..ticks {
+            self.step_tick();
+        }
+    }
+}

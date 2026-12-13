@@ -8,6 +8,7 @@ use overtick_types::{
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+use smol_str::SmolStr;
 
 use crate::meter::{NoopMod, RuleMod};
 
@@ -205,9 +206,29 @@ pub struct CreepExit {
     pub dest_pos: Pos,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalTransfer {
+    pub sender_room: RoomName,
+    pub sender_id: ObjId,
+    pub target_room: RoomName,
+    pub resource: ResourceType,
+    pub amount: u32,
+    pub energy_cost: u32,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Outbox {
     pub exits: Vec<CreepExit>,
+    pub terminal_sends: Vec<TerminalTransfer>,
+    pub observed_rooms: Vec<(UserId, RoomName)>,
+    pub gcl_gains: Vec<(UserId, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserState {
+    pub id: UserId,
+    pub username: SmolStr,
+    pub gcl: u64,
 }
 
 /// Per-room deterministic ID allocator derived from `(room, time, seq)` so
@@ -243,18 +264,45 @@ pub struct World {
     pub time: u32,
     pub rooms: BTreeMap<RoomName, RoomState>,
     pub active_rooms: BTreeSet<RoomName>,
+    pub users: BTreeMap<UserId, UserState>,
+    /// Rooms granted observer vision for the current tick (reset each tick).
+    pub observed_rooms: BTreeMap<UserId, BTreeSet<RoomName>>,
 }
 
 impl World {
     #[must_use]
     pub fn new(time: u32) -> Self {
-        Self { time, rooms: BTreeMap::new(), active_rooms: BTreeSet::new() }
+        Self {
+            time,
+            rooms: BTreeMap::new(),
+            active_rooms: BTreeSet::new(),
+            users: BTreeMap::new(),
+            observed_rooms: BTreeMap::new(),
+        }
+    }
+
+    pub fn register_user(&mut self, id: UserId, username: impl Into<SmolStr>) {
+        self.users.insert(id, UserState { id, username: username.into(), gcl: 0 });
     }
 
     pub fn insert_room(&mut self, room: RoomState) {
         let name = room.name;
         self.rooms.insert(name, room);
         self.active_rooms.insert(name);
+    }
+
+    /// Official Screeps vision rule: a user sees any room containing their creep,
+    /// their owned structure, or a room observed by their Observer on the previous tick.
+    #[must_use]
+    pub fn has_vision(&self, user: UserId, room_name: RoomName) -> bool {
+        if self.observed_rooms.get(&user).is_some_and(|set| set.contains(&room_name)) {
+            return true;
+        }
+        let Some(room) = self.rooms.get(&room_name) else {
+            return false;
+        };
+        room.creeps.iter().any(|c| c.owner == user)
+            || room.structures.iter().any(|s| s.owner == Some(user))
     }
 
     pub fn step(&mut self, intents: &BTreeMap<RoomName, Vec<(UserId, Intent)>>) -> TickReport {

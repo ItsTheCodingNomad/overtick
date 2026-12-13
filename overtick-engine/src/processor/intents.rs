@@ -218,6 +218,8 @@ pub(crate) struct RoomIntentTable {
     pub controller_actions: Vec<(ObjId, ControllerAction)>,
     pub room_actions: Vec<(UserId, RoomAction)>,
     pub link_transfers: Vec<(ObjId, ObjId, Option<u32>)>,
+    pub terminal_sends: Vec<(ObjId, ResourceType, u32, overtick_types::RoomName)>,
+    pub observe_rooms: Vec<(ObjId, overtick_types::RoomName)>,
     pub rampart_public: Vec<(ObjId, bool)>,
 }
 

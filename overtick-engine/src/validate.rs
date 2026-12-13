@@ -6,7 +6,8 @@ use overtick_types::{
     constants::{
         CONTROLLER_DOWNGRADE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD, CREEP_LIFE_TIME,
         LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, LAB_MINERAL_CAPACITY, LAB_REACTION_AMOUNT,
-        MAX_CREEP_SIZE, TOWER_ENERGY_COST, body_cost, renew_creep_cost, renew_creep_effect,
+        MAX_CREEP_SIZE, OBSERVER_RANGE, TOWER_ENERGY_COST, body_cost, renew_creep_cost,
+        renew_creep_effect, terminal_energy_cost,
     },
 };
 
@@ -62,8 +63,69 @@ pub fn validate_intent(
         Intent::LinkTransfer { actor, target, amount } => {
             validate_link_transfer(room, user, *actor, *target, *amount)
         }
+        Intent::TerminalSend { actor, resource, amount, target_room } => {
+            validate_terminal_send(room, time, user, *actor, *resource, *amount, *target_room)
+        }
+        Intent::ObserveRoom { actor, target_room } => {
+            validate_observe_room(room, user, *actor, *target_room)
+        }
         Intent::Room(action) => validate_room_action(room, user, action),
     }
+}
+
+fn validate_terminal_send(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    actor: ObjId,
+    resource: ResourceType,
+    amount: u32,
+    target_room: overtick_types::RoomName,
+) -> Result<(), ErrorCode> {
+    let term = room.structure(actor).ok_or(ErrorCode::NotFound)?;
+    if term.structure_type() != StructureType::Terminal {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if term.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if !room.is_structure_active(term) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    if amount == 0 || term.store.amount(resource) < amount {
+        return Err(ErrorCode::NotEnough);
+    }
+    if matches!(term.data, StructureData::Terminal { cooldown_time } if cooldown_time > time) {
+        return Err(ErrorCode::Tired);
+    }
+    let cost = terminal_energy_cost(amount, room.name.distance_to(target_room));
+    let needed_energy = if resource == ResourceType::Energy { amount + cost } else { cost };
+    if term.store.amount(ResourceType::Energy) < needed_energy {
+        return Err(ErrorCode::NotEnough);
+    }
+    Ok(())
+}
+
+fn validate_observe_room(
+    room: &RoomState,
+    user: UserId,
+    actor: ObjId,
+    target_room: overtick_types::RoomName,
+) -> Result<(), ErrorCode> {
+    let obs = room.structure(actor).ok_or(ErrorCode::NotFound)?;
+    if obs.structure_type() != StructureType::Observer {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if obs.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if !room.is_structure_active(obs) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    if room.name.distance_to(target_room) > OBSERVER_RANGE {
+        return Err(ErrorCode::NotInRange);
+    }
+    Ok(())
 }
 
 fn validate_lab_action(

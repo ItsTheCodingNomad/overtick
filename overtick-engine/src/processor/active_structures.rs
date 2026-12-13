@@ -1,15 +1,15 @@
 use overtick_types::{
-    AttackType, EventKind, HealType, ObjId, ResourceType, RoomEvent, StructureData, StructureType,
-    TowerAction,
+    AttackType, EventKind, HealType, ObjId, ResourceType, RoomEvent, RoomName, StructureData,
+    StructureType, TowerAction,
     constants::{
-        LINK_COOLDOWN, LINK_LOSS_RATIO, TOWER_ENERGY_COST, TOWER_POWER_ATTACK, TOWER_POWER_HEAL,
-        TOWER_POWER_REPAIR, tower_effectiveness,
+        LINK_COOLDOWN, LINK_LOSS_RATIO, OBSERVER_RANGE, TOWER_ENERGY_COST, TOWER_POWER_ATTACK,
+        TOWER_POWER_HEAL, TOWER_POWER_REPAIR, terminal_energy_cost, tower_effectiveness,
     },
 };
 
 use crate::{
     processor::combat::{CombatLedger, apply_ranged_structure_hit},
-    state::{RoomIdGen, RoomState},
+    state::{Outbox, RoomIdGen, RoomState, TerminalTransfer},
 };
 
 pub(crate) fn exec_tower_action(
@@ -217,4 +217,63 @@ pub(crate) fn exec_rampart_set_public(room: &mut RoomState, actor_id: ObjId, is_
     {
         *flag = is_public;
     }
+}
+
+pub(crate) fn exec_terminal_send(
+    room: &RoomState,
+    outbox: &mut Outbox,
+    time: u32,
+    actor_id: ObjId,
+    resource: ResourceType,
+    amount: u32,
+    target_room: RoomName,
+) {
+    let Some(term) = room.structure(actor_id) else {
+        return;
+    };
+    if term.structure_type() != StructureType::Terminal
+        || !room.is_structure_active(term)
+        || amount == 0
+        || term.store.amount(resource) < amount
+    {
+        return;
+    }
+    if matches!(term.data, StructureData::Terminal { cooldown_time } if cooldown_time > time) {
+        return;
+    }
+    let energy_cost = terminal_energy_cost(amount, room.name.distance_to(target_room));
+    let needed_energy =
+        if resource == ResourceType::Energy { amount + energy_cost } else { energy_cost };
+    if term.store.amount(ResourceType::Energy) < needed_energy {
+        return;
+    }
+    outbox.terminal_sends.push(TerminalTransfer {
+        sender_room: room.name,
+        sender_id: actor_id,
+        target_room,
+        resource,
+        amount,
+        energy_cost,
+    });
+}
+
+pub(crate) fn exec_observe_room(
+    room: &RoomState,
+    outbox: &mut Outbox,
+    actor_id: ObjId,
+    target_room: RoomName,
+) {
+    let Some(obs) = room.structure(actor_id) else {
+        return;
+    };
+    let Some(owner) = obs.owner else {
+        return;
+    };
+    if obs.structure_type() != StructureType::Observer
+        || !room.is_structure_active(obs)
+        || room.name.distance_to(target_room) > OBSERVER_RANGE
+    {
+        return;
+    }
+    outbox.observed_rooms.push((owner, target_room));
 }

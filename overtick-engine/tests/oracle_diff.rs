@@ -423,6 +423,22 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
             "method": "linkTransfer",
             "payload": { "id": target.to_string(), "amount": amount },
         }),
+        Intent::TerminalSend { actor, resource, amount, target_room } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "terminalSend",
+            "payload": {
+                "resourceType": serde_json::to_value(resource).unwrap(),
+                "amount": amount,
+                "targetRoomName": target_room.to_string(),
+            },
+        }),
+        Intent::ObserveRoom { actor, target_room } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "observeRoom",
+            "payload": { "roomName": target_room.to_string() },
+        }),
         Intent::SetPublic { actor, is_public } => json!({
             "user": uid_str(user),
             "actor": actor.to_string(),

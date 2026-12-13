@@ -15,6 +15,7 @@ publish = false
 
 [workspace.dependencies]
 overtick-types = { path = "overtick-types" }
+overtick-pathfinder = { path = "overtick-pathfinder" }
 rayon = "1.10"
 rustc-hash = "2.1"
 serde = { version = "1", features = ["derive"] }

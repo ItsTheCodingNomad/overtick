@@ -78,6 +78,10 @@ pub const MINERAL_DENSITY: [u32; 5] = [0, 15_000, 35_000, 70_000, 100_000];
 pub const CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD: u32 = 5000;
 pub const TERMINAL_HITS: u32 = 3000;
 pub const TERMINAL_CAPACITY: u32 = 300_000;
+pub const TERMINAL_COOLDOWN: u32 = 10;
+pub const OBSERVER_RANGE: u32 = 10;
+pub const GCL_MULTIPLY: u32 = 1_000_000;
+pub const GCL_POW: f64 = 2.4;
 pub const POWER_SPAWN_HITS: u32 = 5000;
 pub const POWER_SPAWN_ENERGY_CAPACITY: u32 = 5000;
 pub const POWER_SPAWN_POWER_CAPACITY: u32 = 100;
@@ -449,6 +453,24 @@ pub fn renew_creep_cost(body: &[BodyPartType]) -> u32 {
         / f64::from(CREEP_SPAWN_TIME)
         / (body.len() as f64))
         .ceil() as u32
+}
+
+#[must_use]
+pub fn terminal_energy_cost(amount: u32, range: u32) -> u32 {
+    (f64::from(amount) * (1.0 - (-f64::from(range) / 30.0).exp())).ceil() as u32
+}
+
+#[must_use]
+pub fn gcl_level(gcl: u64) -> u32 {
+    ((gcl as f64) / f64::from(GCL_MULTIPLY)).powf(1.0 / GCL_POW).floor() as u32 + 1
+}
+
+#[must_use]
+pub fn needed_gcl(level: u32) -> u64 {
+    if level <= 1 {
+        return 0;
+    }
+    (f64::from(GCL_MULTIPLY) * f64::from(level - 1).powf(GCL_POW)) as u64
 }
 
 #[must_use]

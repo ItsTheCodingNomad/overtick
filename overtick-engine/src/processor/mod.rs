@@ -16,7 +16,8 @@ use std::collections::BTreeMap;
 use overtick_types::{
     BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, Intent,
     LabAction, ObjId, Pos, ROOM_SIZE, ResourceType, RoomAction, RoomEvent, RoomName, Structure,
-    StructureType, UserId, constants::creep_life_time,
+    StructureData, StructureType, UserId,
+    constants::{TERMINAL_COOLDOWN, creep_life_time},
 };
 use rayon::prelude::*;
 
@@ -24,7 +25,8 @@ use crate::{
     meter::RuleMod,
     processor::{
         active_structures::{
-            exec_link_transfer, exec_rampart_set_public, exec_tower_action, tick_links,
+            exec_link_transfer, exec_observe_room, exec_rampart_set_public, exec_terminal_send,
+            exec_tower_action, tick_links,
         },
         combat::{
             CombatLedger, exec_attack, exec_heal, exec_ranged_attack, exec_ranged_mass_attack,
@@ -88,7 +90,7 @@ pub(crate) fn step_world(
         })
         .collect();
 
-    let report = install_room_results(world, results);
+    let report = install_room_results(world, time, results);
     world.time = time + 1;
     rule_mod.post_global_tick(world);
     report
@@ -96,8 +98,10 @@ pub(crate) fn step_world(
 
 fn install_room_results(
     world: &mut World,
+    time: u32,
     results: Vec<(RoomName, RoomState, Vec<ErrorCode>, Outbox)>,
 ) -> TickReport {
+    world.observed_rooms.clear();
     let mut report = TickReport::default();
     let mut outboxes: Vec<(RoomName, Outbox)> = Vec::with_capacity(results.len());
     for (name, room, codes, outbox) in results {
@@ -105,18 +109,75 @@ fn install_room_results(
         if !codes.is_empty() {
             report.codes.insert(name, codes);
         }
-        if !outbox.exits.is_empty() {
-            outboxes.push((name, outbox));
-        }
+        outboxes.push((name, outbox));
     }
 
     outboxes.sort_by_key(|(name, _)| *name);
     for (_, outbox) in outboxes {
-        for exit in outbox.exits {
-            deliver_exit(world, exit);
-        }
+        drain_outbox(world, time, outbox);
     }
     report
+}
+
+fn drain_outbox(world: &mut World, time: u32, outbox: Outbox) {
+    for exit in outbox.exits {
+        deliver_exit(world, exit);
+    }
+    for send in outbox.terminal_sends {
+        deliver_terminal_send(world, time, &send);
+    }
+    for (user, room_name) in outbox.observed_rooms {
+        world.observed_rooms.entry(user).or_default().insert(room_name);
+    }
+    for (user, gcl_delta) in outbox.gcl_gains {
+        if let Some(u) = world.users.get_mut(&user) {
+            u.gcl = u.gcl.saturating_add(gcl_delta);
+        }
+    }
+}
+
+fn deliver_terminal_send(world: &mut World, time: u32, send: &crate::state::TerminalTransfer) {
+    let dest_has_room = world.rooms.get(&send.target_room).is_some_and(|r| {
+        r.structures.iter().any(|s| {
+            s.structure_type() == StructureType::Terminal
+                && r.is_structure_active(s)
+                && s.store.free_for(send.resource) >= send.amount
+        })
+    });
+    if !dest_has_room {
+        return;
+    }
+    let deducted = world.rooms.get_mut(&send.sender_room).is_some_and(|src_room| {
+        let Some(term) = src_room.structure_mut(send.sender_id) else {
+            return false;
+        };
+        let needed_energy = if send.resource == ResourceType::Energy {
+            send.amount + send.energy_cost
+        } else {
+            send.energy_cost
+        };
+        if term.store.amount(send.resource) < send.amount
+            || term.store.amount(ResourceType::Energy) < needed_energy
+        {
+            return false;
+        }
+        term.store.remove(send.resource, send.amount);
+        term.store.remove(ResourceType::Energy, send.energy_cost);
+        if let StructureData::Terminal { ref mut cooldown_time } = term.data {
+            *cooldown_time = time + TERMINAL_COOLDOWN;
+        }
+        true
+    });
+    if !deducted {
+        return;
+    }
+    if let Some(dest_room) = world.rooms.get_mut(&send.target_room)
+        && let Some(dest_term) =
+            dest_room.structures.iter_mut().find(|s| s.structure_type() == StructureType::Terminal)
+    {
+        dest_term.store.add(send.resource, send.amount);
+        world.active_rooms.insert(send.target_room);
+    }
 }
 
 fn deliver_exit(world: &mut World, exit: CreepExit) {
@@ -160,10 +221,11 @@ pub fn process_room(
 
     let (codes, table) = collect_intents(room, time, intents);
 
+    let mut outbox = Outbox::default();
     sync_spawn_and_extension_active(room);
     execute_creep_intents(room, &mut exec, time, &table);
     execute_spawn_intents(room, &mut exec, time, &table);
-    execute_structure_intents(room, &mut exec, time, &table);
+    execute_structure_intents(room, &mut exec, &mut outbox, time, &table);
     execute_room_intents(room, &mut exec, time, &table);
 
     let safe_mode_owner = room.safe_mode_owner(time);
@@ -174,7 +236,7 @@ pub fn process_room(
     tick_dropped_resources(room);
     tick_sources(room, time);
     tick_minerals_and_extractors(room, &exec.extractor_cooldowns, time);
-    let outbox = tick_creeps(room, &mut exec, time);
+    tick_creeps(room, &mut exec, &mut outbox, time);
     exec.fatigue.commit(room);
     tick_spawns(
         room,
@@ -189,10 +251,29 @@ pub fn process_room(
     tick_controller(room, &exec.ctrl_state, time);
     tick_tombstones(room, &mut exec.id_gen, time);
 
+    collect_gcl_gains(room, &mut outbox);
+
     room.creeps.extend(exec.pending_creeps);
     room.structures.extend(exec.pending_structures);
 
     (codes, outbox)
+}
+
+fn collect_gcl_gains(room: &RoomState, outbox: &mut Outbox) {
+    let Some(ctrl_owner) = room.controller().and_then(|c| c.owner) else {
+        return;
+    };
+    let gained: u64 = room
+        .events
+        .iter()
+        .filter_map(|e| match e.kind {
+            EventKind::UpgradeController { amount, .. } => Some(u64::from(amount)),
+            _ => None,
+        })
+        .sum();
+    if gained > 0 {
+        outbox.gcl_gains.push((ctrl_owner, gained));
+    }
 }
 
 fn room_spawn_energy_snapshot(room: &RoomState) -> u32 {
@@ -256,6 +337,12 @@ fn record_valid_intent(
         }
         Intent::LinkTransfer { actor, target, amount } => {
             table.link_transfers.push((*actor, *target, *amount));
+        }
+        Intent::TerminalSend { actor, resource, amount, target_room } => {
+            table.terminal_sends.push((*actor, *resource, *amount, *target_room));
+        }
+        Intent::ObserveRoom { actor, target_room } => {
+            table.observe_rooms.push((*actor, *target_room));
         }
         Intent::SetPublic { actor, is_public } => {
             table.rampart_public.push((*actor, *is_public));
@@ -459,6 +546,7 @@ fn execute_spawn_intents(
 fn execute_structure_intents(
     room: &mut RoomState,
     exec: &mut RoomExecCtx,
+    outbox: &mut Outbox,
     time: u32,
     table: &RoomIntentTable,
 ) {
@@ -471,9 +559,24 @@ fn execute_structure_intents(
     for &(actor, target, amount) in &table.link_transfers {
         exec_link_transfer(room, actor, target, amount);
     }
+    for &(actor, resource, amount, target_room) in &table.terminal_sends {
+        exec_terminal_send(room, outbox, time, actor, resource, amount, target_room);
+    }
+    for &(actor, target_room) in &table.observe_rooms {
+        exec_observe_room(room, outbox, actor, target_room);
+    }
     for &(actor, is_public) in &table.rampart_public {
         exec_rampart_set_public(room, actor, is_public);
     }
+    execute_lab_and_controller_intents(room, exec, time, table);
+}
+
+fn execute_lab_and_controller_intents(
+    room: &mut RoomState,
+    exec: &mut RoomExecCtx,
+    time: u32,
+    table: &RoomIntentTable,
+) {
     for &(actor, ref action) in &table.lab_actions {
         match *action {
             LabAction::RunReaction { lab1, lab2 } => {
@@ -525,13 +628,11 @@ fn execute_room_intents(
     }
 }
 
-fn tick_creeps(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32) -> Outbox {
-    let mut outbox = Outbox::default();
+fn tick_creeps(room: &mut RoomState, exec: &mut RoomExecCtx, outbox: &mut Outbox, time: u32) {
     let creep_ids: Vec<_> = room.creeps.iter().map(|c| c.id).collect();
     for creep_id in creep_ids {
-        tick_single_creep(room, exec, &mut outbox, time, creep_id);
+        tick_single_creep(room, exec, outbox, time, creep_id);
     }
-    outbox
 }
 
 fn tick_single_creep(

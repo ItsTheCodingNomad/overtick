@@ -188,6 +188,13 @@ impl RoomName {
             _ => None,
         }
     }
+
+    #[must_use]
+    pub const fn distance_to(self, other: Self) -> u32 {
+        let dx = self.wx.abs_diff(other.wx) as u32;
+        let dy = self.wy.abs_diff(other.wy) as u32;
+        if dx > dy { dx } else { dy }
+    }
 }
 
 impl fmt::Display for RoomName {

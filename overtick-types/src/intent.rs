@@ -82,6 +82,8 @@ pub enum Intent {
     Lab { actor: ObjId, action: LabAction },
     Controller { actor: ObjId, action: ControllerAction },
     LinkTransfer { actor: ObjId, target: ObjId, amount: Option<u32> },
+    TerminalSend { actor: ObjId, resource: ResourceType, amount: u32, target_room: RoomName },
+    ObserveRoom { actor: ObjId, target_room: RoomName },
     SetPublic { actor: ObjId, is_public: bool },
     Room(RoomAction),
 }
