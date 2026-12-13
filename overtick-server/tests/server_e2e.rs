@@ -1,0 +1,265 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::OnceLock,
+};
+
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use overtick_engine::{RoomState, World};
+use overtick_server::{ServerConfig, ServerState, WorldStore, build_router};
+use overtick_types::{
+    ObjId, Pos, ResourceType, RoomName, Source, Store, Structure, StructureData, Terrain, UserId,
+    constants::{CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS},
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+fn colony_wasm_bytes() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let manifest = workspace_root.join("overtick-runtime-wasm/fixtures/colony-bot/Cargo.toml");
+        let target_dir = workspace_root.join("target/wasm-fixtures");
+
+        let status = Command::new("cargo")
+            .args([
+                "build",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--target-dir",
+                target_dir.to_str().unwrap(),
+            ])
+            .status()
+            .expect("spawn cargo build for colony-bot");
+        assert!(status.success(), "building colony-bot.wasm failed");
+        std::fs::read(target_dir.join("wasm32-unknown-unknown/release/colony_bot.wasm")).unwrap()
+    })
+}
+
+fn make_server_world(user: UserId) -> (World, RoomName, RoomName) {
+    let r1: RoomName = "W0N0".parse().unwrap();
+    let r2: RoomName = "E0N0".parse().unwrap();
+
+    let mut room = RoomState::empty(r1, Terrain::plain());
+    room.sources.push(Source {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(20, 20).unwrap(),
+        energy: SOURCE_ENERGY_CAPACITY,
+        energy_capacity: SOURCE_ENERGY_CAPACITY,
+        next_regeneration_time: None,
+    });
+    let mut spawn_store =
+        Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+    spawn_store.add_unchecked(ResourceType::Energy, 300);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(25, 20).unwrap(),
+        owner: Some(user),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store: spawn_store,
+        off: false,
+        data: StructureData::Spawn { name: "Spawn1".into(), spawning: None },
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(28, 20).unwrap(),
+        owner: Some(user),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 1,
+            progress: 0,
+            downgrade_time: Some(10 + CONTROLLER_DOWNGRADE[1]),
+            safe_mode: None,
+            safe_mode_available: 1,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+
+    let mut world = World::new(10);
+    world.register_user(user, "alice");
+    world.insert_room(room);
+    world.insert_room(RoomState::empty(r2, Terrain::plain()));
+    (world, r1, r2)
+}
+
+async fn http_call(app: axum::Router, req: Request<Body>) -> (StatusCode, Value) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (parts, body) = req.into_parts();
+    let body_bytes = to_bytes(body, 4 * 1024 * 1024).await.unwrap();
+    let mut raw_req = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        parts.method,
+        parts.uri,
+        addr,
+        body_bytes.len()
+    );
+    for (k, v) in &parts.headers {
+        raw_req.push_str(&format!("{}: {}\r\n", k, v.to_str().unwrap()));
+    }
+    raw_req.push_str("\r\n");
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut stream, raw_req.as_bytes()).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut stream, &body_bytes).await.unwrap();
+
+    let mut resp = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp).await.unwrap();
+    server.abort();
+    let _ = server.await;
+
+    let sep = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&resp[..sep]).unwrap();
+    let status_code: u16 =
+        head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    let json_body: Value = serde_json::from_slice(&resp[sep + 4..]).unwrap();
+    (StatusCode::from_u16(status_code).unwrap(), json_body)
+}
+
+#[tokio::test]
+async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
+    let tmp_db: PathBuf =
+        std::env::temp_dir().join(format!("overtick-server-test-{}.redb", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_db);
+
+    let alice = UserId(10);
+    let (world, r1, r2) = make_server_world(alice);
+    let store = WorldStore::open(&tmp_db).unwrap();
+    let state = ServerState::new(
+        world,
+        Some(store),
+        ServerConfig { snapshot_interval: 5, ..ServerConfig::default() },
+    )
+    .unwrap();
+    let app = build_router(state.clone());
+
+    // 1. Official client version & SockJS discovery endpoints
+    let (st, ver) =
+        http_call(app.clone(), Request::builder().uri("/api/version").body(Body::empty()).unwrap())
+            .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ver["ok"], 1);
+    assert_eq!(ver["protocol"], 14);
+
+    let (st, info) =
+        http_call(app.clone(), Request::builder().uri("/socket/info").body(Body::empty()).unwrap())
+            .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(info["websocket"], true);
+
+    // 2. Sign in as alice -> receive token -> query /api/auth/me
+    let (st, auth) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/signin")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "username": "alice" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = auth["token"].as_str().unwrap().to_owned();
+
+    let (st, me) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/auth/me")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me["username"], "alice");
+
+    // 3. Upload compiled colony-bot.wasm via POST /api/user/code
+    let (st, upload) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/code")
+            .header("x-token", &token)
+            .header("content-type", "application/wasm")
+            .body(Body::from(colony_wasm_bytes().to_vec()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(upload["ok"], 1);
+
+    // 4. On-demand diff invariant: stepping with ZERO room subscribers tracks 0 rooms!
+    state.step_once();
+    assert_eq!(state.tracked_diff_rooms(), 0);
+    assert_eq!(state.recent_logs(alice), vec!["colony online"]);
+
+    // 5. Subscribe to W0N0 only -> W0N0 tracked, E0N0 untouched!
+    let client_id = state.alloc_client_id();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let snap = state.subscribe_room(client_id, r1, tx).unwrap();
+    assert!(snap["objects"].is_object());
+    assert_eq!(state.tracked_diff_rooms(), 1);
+
+    // Step 15 ticks (enough for w1 to finish spawning and start moving/harvesting) -> incremental diffs pushed!
+    for _ in 0..15 {
+        state.step_once();
+    }
+    let mut frames = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        frames.push(msg);
+    }
+    assert!(!frames.is_empty(), "expected incremental room diff frames for subscribed W0N0");
+    assert!(frames[0].contains(&format!("room:{r1}")));
+    assert!(!frames.iter().any(|f| f.contains(&format!("room:{r2}"))));
+
+    // Unsubscribe -> baseline immediately evicted!
+    state.unsubscribe_room(client_id, r1);
+    assert_eq!(state.tracked_diff_rooms(), 0);
+
+    // 6. Query room terrain & objects via HTTP
+    let (st, terr) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/game/room-terrain?room=W0N0").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(terr["terrain"][0]["terrain"].as_str().unwrap().len(), 2500);
+
+    // 7. Flush ACID snapshot to redb, drop ServerState, reopen and verify bit-exact recovery + auto-reloaded Wasm bot!
+    state.flush_snapshot().unwrap();
+    let saved_world = state.world_clone();
+    drop(app);
+    drop(state);
+
+    let reopened = WorldStore::open(&tmp_db).unwrap();
+    let recovered =
+        ServerState::new(World::new(0), Some(reopened), ServerConfig::default()).unwrap();
+    assert_eq!(recovered.world_clone(), saved_world);
+    assert_eq!(recovered.authenticate(&token), Some(alice));
+
+    // Confirm auto-reloaded Wasm bot keeps advancing simulation seamlessly after restart!
+    let t_before = recovered.time();
+    recovered.step_once();
+    assert_eq!(recovered.time(), t_before + 1);
+
+    let _ = std::fs::remove_file(&tmp_db);
+}

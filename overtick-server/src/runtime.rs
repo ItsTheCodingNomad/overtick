@@ -1,0 +1,377 @@
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, RwLock},
+};
+
+use overtick_engine::{IntentSink, UnlimitedMeter, World, WorldSnapshot};
+use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
+use overtick_types::{Intent, RoomName, UserId};
+use serde_json::Value;
+
+use crate::{
+    diff::{RoomDiffTracker, serialize_room_objects},
+    hub::{ClientTx, SubscriptionHub},
+    persistence::{StorageError, WorldStore},
+};
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub sandbox: SandboxConfig,
+    /// Save an atomic `redb` world snapshot every `snapshot_interval` ticks (`0` disables periodic saves).
+    pub snapshot_interval: u32,
+    pub welcome_text: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            sandbox: SandboxConfig::default(),
+            snapshot_interval: 20,
+            welcome_text: "Welcome to overtick Screeps server".to_owned(),
+        }
+    }
+}
+
+pub enum SeatedBot {
+    Wasm(Box<WasmBotInstance>),
+    Native(Box<dyn overtick_engine::Bot + Send>),
+}
+
+impl std::fmt::Debug for SeatedBot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Wasm(_) => f.write_str("SeatedBot::Wasm"),
+            Self::Native(_) => f.write_str("SeatedBot::Native"),
+        }
+    }
+}
+
+/// Thread-safe shared server kernel bridging the deterministic engine, Wasmtime sandboxes,
+/// on-demand JSON room diffs, HTTP/WebSocket handlers, and `redb` persistence.
+#[derive(Clone)]
+pub struct ServerState {
+    inner: Arc<ServerInner>,
+}
+
+impl std::fmt::Debug for ServerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerState").field("time", &self.time()).finish()
+    }
+}
+
+type RoomIntentsMap = BTreeMap<RoomName, Vec<(UserId, Intent)>>;
+type BotTickBatch = (RoomIntentsMap, BTreeMap<UserId, Vec<String>>);
+
+struct ServerInner {
+    config: ServerConfig,
+    wasm_engine: WasmEngine,
+    world: RwLock<World>,
+    bots: Mutex<BTreeMap<UserId, SeatedBot>>,
+    tokens: RwLock<BTreeMap<String, UserId>>,
+    hub: Mutex<SubscriptionHub>,
+    diffs: Mutex<RoomDiffTracker>,
+    recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
+    store: Option<Mutex<WorldStore>>,
+}
+
+impl ServerState {
+    pub fn new(
+        initial_world: World,
+        store: Option<WorldStore>,
+        config: ServerConfig,
+    ) -> Result<Self, String> {
+        let wasm_engine = WasmEngine::new().map_err(|e| e.to_string())?;
+        let mut world = initial_world;
+        let mut tokens = BTreeMap::new();
+        let mut bots = BTreeMap::new();
+
+        if let Some(ref db) = store {
+            if let Some(saved) = db.load_world().map_err(|e| e.to_string())? {
+                world = saved;
+            }
+            for (tok, uid) in db.load_tokens().map_err(|e| e.to_string())? {
+                tokens.insert(tok, uid);
+            }
+            for (uid, wasm) in db.list_user_wasms().map_err(|e| e.to_string())? {
+                if let Ok(module) = wasm_engine.compile(&wasm)
+                    && let Ok(inst) = module.instantiate(config.sandbox)
+                {
+                    bots.insert(uid, SeatedBot::Wasm(Box::new(inst)));
+                }
+            }
+        }
+
+        Ok(Self {
+            inner: Arc::new(ServerInner {
+                config,
+                wasm_engine,
+                world: RwLock::new(world),
+                bots: Mutex::new(bots),
+                tokens: RwLock::new(tokens),
+                hub: Mutex::new(SubscriptionHub::default()),
+                diffs: Mutex::new(RoomDiffTracker::default()),
+                recent_logs: Mutex::new(BTreeMap::new()),
+                store: store.map(Mutex::new),
+            }),
+        })
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &ServerConfig {
+        &self.inner.config
+    }
+
+    #[must_use]
+    pub fn time(&self) -> u32 {
+        self.inner.world.read().map_or(0, |w| w.time)
+    }
+
+    #[must_use]
+    pub fn world_clone(&self) -> World {
+        self.inner.world.read().map_or_default(|w| w.clone())
+    }
+
+    pub fn seat_native_bot(
+        &self,
+        user: UserId,
+        username: &str,
+        bot: Box<dyn overtick_engine::Bot + Send>,
+    ) {
+        if let Ok(mut world) = self.inner.world.write() {
+            world.register_user(user, username);
+        }
+        if let Ok(mut bots) = self.inner.bots.lock() {
+            bots.insert(user, SeatedBot::Native(bot));
+        }
+    }
+
+    pub fn upload_user_wasm(&self, user: UserId, wasm_bytes: &[u8]) -> Result<(), String> {
+        let module = self.inner.wasm_engine.compile(wasm_bytes).map_err(|e| e.to_string())?;
+        let inst = module.instantiate(self.inner.config.sandbox).map_err(|e| e.to_string())?;
+        if let Ok(mut bots) = self.inner.bots.lock() {
+            bots.insert(user, SeatedBot::Wasm(Box::new(inst)));
+        }
+        if let Some(ref db_lock) = self.inner.store
+            && let Ok(db) = db_lock.lock()
+        {
+            db.save_user_wasm(user, wasm_bytes).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Registers a new user (or signs in an existing username) and returns `(UserId, token)`.
+    pub fn register_or_signin(&self, username: &str) -> Result<(UserId, String), String> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() || trimmed.len() > 32 {
+            return Err("username must be 1..=32 characters".to_owned());
+        }
+        let user_id = {
+            let mut world =
+                self.inner.world.write().map_err(|_| "world lock poisoned".to_owned())?;
+            if let Some(existing) = world.users.values().find(|u| u.username == trimmed) {
+                existing.id
+            } else {
+                let next_id = world.users.keys().map(|u| u.0).max().unwrap_or(9).max(9) + 1;
+                let uid = UserId(next_id);
+                world.register_user(uid, trimmed);
+                uid
+            }
+        };
+        let token = format!("tok-{}-{trimmed}", user_id.0);
+        if let Ok(mut tokens) = self.inner.tokens.write() {
+            tokens.insert(token.clone(), user_id);
+        }
+        if let Some(ref db_lock) = self.inner.store
+            && let Ok(db) = db_lock.lock()
+        {
+            db.save_token(&token, user_id).map_err(|e| e.to_string())?;
+        }
+        Ok((user_id, token))
+    }
+
+    #[must_use]
+    pub fn authenticate(&self, token: &str) -> Option<UserId> {
+        self.inner.tokens.read().ok()?.get(token).copied()
+    }
+
+    #[must_use]
+    pub fn room_terrain_encoded(&self, room: RoomName) -> Option<String> {
+        let world = self.inner.world.read().ok()?;
+        world.rooms.get(&room).map(|r| r.terrain.to_screeps_str())
+    }
+
+    #[must_use]
+    pub fn room_objects_json(&self, room: RoomName) -> Option<Vec<Value>> {
+        let world = self.inner.world.read().ok()?;
+        let state = world.rooms.get(&room)?;
+        Some(serialize_room_objects(state).into_values().collect())
+    }
+
+    #[must_use]
+    pub fn recent_logs(&self, user: UserId) -> Vec<String> {
+        self.inner.recent_logs.lock().ok().and_then(|m| m.get(&user).cloned()).unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn tracked_diff_rooms(&self) -> usize {
+        self.inner.diffs.lock().map_or(0, |d| d.tracked_rooms())
+    }
+
+    pub fn alloc_client_id(&self) -> u64 {
+        self.inner.hub.lock().map_or(0, |mut h| h.alloc_client_id())
+    }
+
+    pub fn subscribe_room(&self, client_id: u64, room: RoomName, tx: ClientTx) -> Option<Value> {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_room(client_id, room, tx);
+        }
+        let world = self.inner.world.read().ok()?;
+        let state = world.rooms.get(&room)?;
+        let mut diffs = self.inner.diffs.lock().ok()?;
+        Some(diffs.snapshot_for(state, world.time))
+    }
+
+    pub fn unsubscribe_room(&self, client_id: u64, room: RoomName) {
+        let emptied = self.inner.hub.lock().is_ok_and(|mut h| h.unsubscribe_room(client_id, room));
+        if emptied && let Ok(mut diffs) = self.inner.diffs.lock() {
+            diffs.evict(room);
+        }
+    }
+
+    pub fn subscribe_console(&self, client_id: u64, user: UserId, tx: ClientTx) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_console(client_id, user, tx);
+        }
+    }
+
+    pub fn disconnect_client(&self, client_id: u64) {
+        let emptied = self.inner.hub.lock().map_or_default(|mut h| h.remove_client(client_id));
+        if !emptied.is_empty()
+            && let Ok(mut diffs) = self.inner.diffs.lock()
+        {
+            for room in emptied {
+                diffs.evict(room);
+            }
+        }
+    }
+
+    pub fn flush_snapshot(&self) -> Result<(), StorageError> {
+        let Some(ref db_lock) = self.inner.store else {
+            return Ok(());
+        };
+        let world = self.world_clone();
+        let db = db_lock.lock().map_err(|_| StorageError::Db("store lock poisoned".to_owned()))?;
+        db.save_world(&world)
+    }
+
+    /// Advances the simulation by one tick, runs all seated bots, pushes diffs ONLY for
+    /// observed rooms, and persists periodic snapshots. Returns the new `world.time`.
+    pub fn step_once(&self) -> u32 {
+        let (combined, logs_by_user) = self.run_all_bots();
+        let new_time = {
+            let Ok(mut world) = self.inner.world.write() else {
+                return 0;
+            };
+            world.step(&combined);
+            world.time
+        };
+
+        self.publish_logs(logs_by_user);
+        self.publish_observed_room_diffs(new_time);
+
+        let interval = self.inner.config.snapshot_interval;
+        if interval > 0 && new_time.is_multiple_of(interval) {
+            let _ = self.flush_snapshot();
+        }
+        new_time
+    }
+
+    fn run_all_bots(&self) -> BotTickBatch {
+        let mut combined: RoomIntentsMap = BTreeMap::new();
+        let mut logs_by_user: BTreeMap<UserId, Vec<String>> = BTreeMap::new();
+
+        let Ok(world) = self.inner.world.read() else {
+            return (combined, logs_by_user);
+        };
+        let Ok(mut bots) = self.inner.bots.lock() else {
+            return (combined, logs_by_user);
+        };
+
+        for (&user, seated) in &mut *bots {
+            let (intents, logs) = run_seated_bot(&world, user, seated);
+            if !logs.is_empty() {
+                logs_by_user.insert(user, logs);
+            }
+            for (room_name, list) in intents {
+                combined.entry(room_name).or_default().extend(list);
+            }
+        }
+        (combined, logs_by_user)
+    }
+
+    fn publish_logs(&self, logs_by_user: BTreeMap<UserId, Vec<String>>) {
+        for (user, logs) in logs_by_user {
+            if let Ok(mut recent) = self.inner.recent_logs.lock() {
+                let entry = recent.entry(user).or_default();
+                entry.extend(logs.iter().cloned());
+                if entry.len() > 200 {
+                    let drain = entry.len() - 200;
+                    entry.drain(..drain);
+                }
+            }
+            if let Ok(mut hub) = self.inner.hub.lock() {
+                hub.publish_console(user, &logs);
+            }
+        }
+    }
+
+    fn publish_observed_room_diffs(&self, time: u32) {
+        let observed = self.inner.hub.lock().map_or_default(|h| h.observed_rooms());
+        if observed.is_empty() {
+            return;
+        }
+        let Ok(world) = self.inner.world.read() else {
+            return;
+        };
+        let mut emptied = Vec::new();
+        for room_name in observed {
+            let Some(room) = world.rooms.get(&room_name) else {
+                continue;
+            };
+            let delta =
+                self.inner.diffs.lock().ok().and_then(|mut d| d.diff_and_advance(room, time));
+            if let Some(frame) = delta
+                && self.inner.hub.lock().is_ok_and(|mut h| h.publish_room(room_name, &frame))
+            {
+                emptied.push(room_name);
+            }
+        }
+        if !emptied.is_empty()
+            && let Ok(mut diffs) = self.inner.diffs.lock()
+        {
+            for room in emptied {
+                diffs.evict(room);
+            }
+        }
+    }
+}
+
+fn run_seated_bot(
+    world: &World,
+    user: UserId,
+    seated: &mut SeatedBot,
+) -> (RoomIntentsMap, Vec<String>) {
+    let snapshot = WorldSnapshot::for_user(world, user);
+    match seated {
+        SeatedBot::Wasm(inst) => match inst.run_snapshot(&snapshot) {
+            Ok(res) => (res.intents, res.logs),
+            Err(_) => (BTreeMap::new(), Vec::new()),
+        },
+        SeatedBot::Native(bot) => {
+            let mut meter = UnlimitedMeter::default();
+            let mut sink = IntentSink::new(&snapshot, &mut meter);
+            bot.tick(&snapshot, &mut sink);
+            (sink.into_intents(), Vec::new())
+        }
+    }
+}

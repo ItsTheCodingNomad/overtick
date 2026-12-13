@@ -3,11 +3,18 @@
 mod bot;
 mod scenario;
 
-use std::{env, fs, path::PathBuf, process::ExitCode, time::Instant};
+use std::{
+    env, fs,
+    net::SocketAddr,
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 
 use overtick_engine::SimRunner;
 use overtick_runtime_wasm::{SandboxConfig, WasmEngine};
 use overtick_sdk::NativeBotAdapter;
+use overtick_server::{ServerConfig, ServerState, WorldStore};
 use overtick_types::{StructureData, UserId};
 
 use crate::{bot::MultiRoomBot, scenario::build_colony_world};
@@ -23,6 +30,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("sim") => run_sim_command(&args[1..]),
         Some("bench") => run_bench_command(&args[1..]),
+        Some("serve") => run_serve_command(&args[1..]),
         Some("--help" | "-h") | None => {
             print_usage();
             ExitCode::SUCCESS
@@ -40,7 +48,8 @@ fn print_usage() {
         "overtick — deterministic Rust Screeps simulator & server\n\n\
          USAGE:\n\
          \tovertick sim   [--ticks N] [--rooms N] [--wasm PATH]\n\
-         \tovertick bench [--ticks N] [--rooms N]"
+         \tovertick bench [--ticks N] [--rooms N]\n\
+         \tovertick serve [--bind ADDR] [--db PATH] [--tick-ms MS] [--rooms N]"
     );
 }
 
@@ -122,6 +131,86 @@ fn run_bench_command(raw: &[String]) -> ExitCode {
     let elapsed = start.elapsed();
     print_summary("bench-native", cfg.ticks, cfg.rooms, elapsed, runner.world(), user);
     ExitCode::SUCCESS
+}
+
+struct ServeArgs {
+    bind: SocketAddr,
+    db_path: Option<PathBuf>,
+    tick_ms: u64,
+    rooms: usize,
+}
+
+fn parse_serve_args(raw: &[String]) -> Result<ServeArgs, String> {
+    let default_bind = SocketAddr::from(([127, 0, 0, 1], 21025));
+    let mut cfg = ServeArgs { bind: default_bind, db_path: None, tick_ms: 200, rooms: 4 };
+    let mut i = 0;
+    while i < raw.len() {
+        let flag = raw[i].as_str();
+        let val = raw.get(i + 1).ok_or_else(|| format!("missing value for `{flag}`"))?;
+        match flag {
+            "--bind" => cfg.bind = val.parse().map_err(|_| format!("invalid --bind `{val}`"))?,
+            "--db" => cfg.db_path = Some(PathBuf::from(val)),
+            "--tick-ms" => {
+                cfg.tick_ms = val.parse().map_err(|_| format!("invalid --tick-ms `{val}`"))?;
+            }
+            "--rooms" => {
+                cfg.rooms = val.parse().map_err(|_| format!("invalid --rooms `{val}`"))?;
+            }
+            _ => return Err(format!("unknown flag `{flag}`")),
+        }
+        i += 2;
+    }
+    Ok(cfg)
+}
+
+fn run_serve_command(raw: &[String]) -> ExitCode {
+    let cfg = match parse_serve_args(raw) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let store = match cfg.db_path {
+        Some(ref p) => match WorldStore::open(p) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let world = build_colony_world(cfg.rooms, UserId(1));
+    let state = match ServerState::new(world, store, ServerConfig::default()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "overtick server listening on http://{} (tick={}ms, rooms={})",
+        cfg.bind, cfg.tick_ms, cfg.rooms
+    );
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: failed to start tokio runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(overtick_server::serve(
+        state,
+        cfg.bind,
+        Duration::from_millis(cfg.tick_ms.max(1)),
+    )) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn load_wasm_bot(path: &PathBuf) -> Result<overtick_runtime_wasm::WasmBotInstance, String> {

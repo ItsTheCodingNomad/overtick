@@ -9,7 +9,9 @@ publish.workspace = true
 overtick-engine.workspace = true
 overtick-runtime-wasm.workspace = true
 overtick-sdk = { workspace = true, features = ["native"] }
+overtick-server.workspace = true
 overtick-types.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

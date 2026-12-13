@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_types::{Creep, ErrorCode, Intent, ObjId, Pos, ResourceType, RoomName, UserId};
 pub use overtick_types::{RoomState, UserState};
+use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use crate::meter::{NoopMod, RuleMod};
@@ -69,7 +70,7 @@ pub struct TickReport {
     pub codes: BTreeMap<RoomName, Vec<ErrorCode>>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct World {
     pub time: u32,
     pub rooms: BTreeMap<RoomName, RoomState>,

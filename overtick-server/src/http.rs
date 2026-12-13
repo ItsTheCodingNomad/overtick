@@ -1,0 +1,293 @@
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{
+        Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::{get, post},
+};
+use overtick_types::{RoomName, UserId};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::{diff::format_user_id, runtime::ServerState};
+
+/// Builds the official Screeps-compatible HTTP + WebSocket/SockJS `axum::Router`.
+pub fn build_router(state: ServerState) -> Router {
+    Router::new()
+        .route("/api/version", get(api_version))
+        .route("/api/game/time", get(api_game_time))
+        .route("/api/game/world-size", get(api_world_size))
+        .route("/api/game/room-terrain", get(api_room_terrain))
+        .route("/api/game/room-objects", get(api_room_objects))
+        .route("/api/register/submit", post(api_auth_submit))
+        .route("/api/auth/signin", post(api_auth_submit))
+        .route("/api/auth/me", get(api_auth_me))
+        .route("/api/user/code", post(api_user_code))
+        .route("/api/user/console", get(api_user_console))
+        .route("/socket/info", get(sockjs_info))
+        .route("/socket/websocket", get(ws_raw))
+        .route("/socket/{server_id}/{session_id}/websocket", get(ws_sockjs))
+        .with_state(state)
+}
+
+async fn api_version(State(state): State<ServerState>) -> Json<Value> {
+    Json(json!({
+        "ok": 1,
+        "protocol": 14,
+        "useNativeAuth": false,
+        "users": state.world_clone().users.len(),
+        "serverData": {
+            "welcomeText": state.config().welcome_text,
+            "customObjectTypes": {},
+            "historyChunkSize": 20,
+            "socketUpdateThrottle": 200,
+        }
+    }))
+}
+
+async fn api_game_time(State(state): State<ServerState>) -> Json<Value> {
+    Json(json!({ "ok": 1, "time": state.time() }))
+}
+
+async fn api_world_size(State(state): State<ServerState>) -> Json<Value> {
+    let world = state.world_clone();
+    let (min_x, max_x, min_y, max_y) =
+        world.rooms.keys().fold((0i32, 0i32, 0i32, 0i32), |(mnx, mxx, mny, mxy), r| {
+            (
+                mnx.min(i32::from(r.wx)),
+                mxx.max(i32::from(r.wx)),
+                mny.min(i32::from(r.wy)),
+                mxy.max(i32::from(r.wy)),
+            )
+        });
+    let width = (max_x - min_x + 1).max(1);
+    let height = (max_y - min_y + 1).max(1);
+    Json(json!({ "ok": 1, "width": width, "height": height }))
+}
+
+#[derive(Deserialize)]
+struct RoomQuery {
+    room: String,
+}
+
+async fn api_room_terrain(
+    State(state): State<ServerState>,
+    Query(q): Query<RoomQuery>,
+) -> impl IntoResponse {
+    let Ok(name) = q.room.parse::<RoomName>() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid room" })));
+    };
+    match state.room_terrain_encoded(name) {
+        Some(terrain) => (
+            StatusCode::OK,
+            Json(
+                json!({ "ok": 1, "terrain": [{ "room": q.room, "terrain": terrain, "type": "terrain" }] }),
+            ),
+        ),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "room not found" }))),
+    }
+}
+
+async fn api_room_objects(
+    State(state): State<ServerState>,
+    Query(q): Query<RoomQuery>,
+) -> impl IntoResponse {
+    let Ok(name) = q.room.parse::<RoomName>() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid room" })));
+    };
+    match state.room_objects_json(name) {
+        Some(objects) => (StatusCode::OK, Json(json!({ "ok": 1, "objects": objects }))),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "room not found" }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct AuthRequest {
+    username: Option<String>,
+    email: Option<String>,
+}
+
+async fn api_auth_submit(
+    State(state): State<ServerState>,
+    Json(req): Json<AuthRequest>,
+) -> impl IntoResponse {
+    let name = req.username.or(req.email).unwrap_or_default();
+    match state.register_or_signin(&name) {
+        Ok((uid, token)) => {
+            (StatusCode::OK, Json(json!({ "ok": 1, "_id": format_user_id(uid), "token": token })))
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+fn extract_auth_user(state: &ServerState, headers: &HeaderMap) -> Option<UserId> {
+    let token = headers.get("x-token").and_then(|v| v.to_str().ok())?;
+    state.authenticate(token)
+}
+
+async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    let world = state.world_clone();
+    let Some(user) = world.users.get(&uid) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "user not found" })));
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": 1,
+            "_id": format_user_id(uid),
+            "username": user.username,
+            "gcl": user.gcl,
+            "power": user.power,
+            "cpu": state.config().sandbox.cpu_limit,
+        })),
+    )
+}
+
+async fn api_user_code(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    match state.upload_user_wasm(uid, &body) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": state.time() }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn api_user_console(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    (StatusCode::OK, Json(json!({ "ok": 1, "log": state.recent_logs(uid) })))
+}
+
+async fn sockjs_info() -> Json<Value> {
+    Json(json!({
+        "websocket": true,
+        "origins": ["*:*"],
+        "cookie_needed": false,
+        "entropy": 1_234_567_890u64,
+    }))
+}
+
+async fn ws_raw(ws: WebSocketUpgrade, State(state): State<ServerState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, state, false))
+}
+
+async fn ws_sockjs(ws: WebSocketUpgrade, State(state): State<ServerState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, state, true))
+}
+
+fn format_outbound(msg: &str, sockjs: bool) -> String {
+    if sockjs { format!("a[{}]", json!(msg)) } else { msg.to_owned() }
+}
+
+fn parse_inbound_commands(raw: &str, sockjs: bool) -> Vec<String> {
+    if !sockjs {
+        return vec![raw.to_owned()];
+    }
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) {
+        return items.into_iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+    }
+    if let Ok(Value::String(single)) = serde_json::from_str::<Value>(raw) {
+        return vec![single];
+    }
+    vec![raw.to_owned()]
+}
+
+async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) {
+    if sockjs && socket.send(Message::Text("o".into())).await.is_err() {
+        return;
+    }
+    let client_id = state.alloc_client_id();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let mut authed_user: Option<UserId> = None;
+
+    loop {
+        tokio::select! {
+            Some(outbound) = rx.recv() => {
+                let framed = format_outbound(&outbound, sockjs);
+                if socket.send(Message::Text(framed.into())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                let Some(Ok(msg)) = incoming else {
+                    break;
+                };
+                if let Message::Text(text) = msg {
+                    for cmd in parse_inbound_commands(&text, sockjs) {
+                        handle_ws_command(&state, client_id, &mut authed_user, &tx, &cmd);
+                    }
+                } else if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        }
+    }
+    state.disconnect_client(client_id);
+}
+
+fn handle_ws_command(
+    state: &ServerState,
+    client_id: u64,
+    authed_user: &mut Option<UserId>,
+    tx: &mpsc::UnboundedSender<String>,
+    cmd: &str,
+) {
+    let trimmed = cmd.trim();
+    if let Some(token) = trimmed.strip_prefix("auth ") {
+        if let Some(uid) = state.authenticate(token.trim()) {
+            *authed_user = Some(uid);
+            let _ = tx.send(format!("auth ok {token}"));
+        } else {
+            let _ = tx.send("auth failed".to_owned());
+        }
+        return;
+    }
+    if let Some(channel) = trimmed.strip_prefix("subscribe ") {
+        handle_subscribe(state, client_id, *authed_user, tx, channel.trim());
+        return;
+    }
+    if let Some(channel) = trimmed.strip_prefix("unsubscribe ")
+        && let Some(room_str) = channel.trim().strip_prefix("room:")
+        && let Ok(room) = room_str.parse::<RoomName>()
+    {
+        state.unsubscribe_room(client_id, room);
+    }
+}
+
+fn handle_subscribe(
+    state: &ServerState,
+    client_id: u64,
+    authed_user: Option<UserId>,
+    tx: &mpsc::UnboundedSender<String>,
+    channel: &str,
+) {
+    if let Some(room_str) = channel.strip_prefix("room:")
+        && let Ok(room) = room_str.parse::<RoomName>()
+        && let Some(snapshot) = state.subscribe_room(client_id, room, tx.clone())
+    {
+        let _ = tx.send(json!([channel, snapshot]).to_string());
+        return;
+    }
+    if channel.ends_with("/console")
+        && let Some(uid) = authed_user
+    {
+        state.subscribe_console(client_id, uid, tx.clone());
+    }
+}
