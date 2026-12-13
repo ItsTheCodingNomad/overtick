@@ -202,6 +202,8 @@ pub struct UserState {
     pub id: UserId,
     pub username: SmolStr,
     pub gcl: u64,
+    #[serde(default)]
+    pub power: u64,
 }
 
 /// Vision-isolated snapshot serialized into sandboxed runtimes each tick.

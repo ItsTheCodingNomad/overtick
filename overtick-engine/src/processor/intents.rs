@@ -220,6 +220,9 @@ pub(crate) struct RoomIntentTable {
     pub link_transfers: Vec<(ObjId, ObjId, Option<u32>)>,
     pub terminal_sends: Vec<(ObjId, ResourceType, u32, overtick_types::RoomName)>,
     pub observe_rooms: Vec<(ObjId, overtick_types::RoomName)>,
+    pub power_spawns: Vec<ObjId>,
+    pub nuke_launches: Vec<(ObjId, overtick_types::RoomName, overtick_types::Pos)>,
+    pub factory_produces: Vec<(ObjId, ResourceType)>,
     pub rampart_public: Vec<(ObjId, bool)>,
 }
 

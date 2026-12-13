@@ -200,6 +200,9 @@ fn cascade_remove(
 
 fn has_static_blocker(room: &RoomState, pos: Pos, user: UserId) -> bool {
     room.structures.iter().any(|s| s.pos == pos && !s.is_walkable_for(user))
+        || room.sources.iter().any(|s| s.pos == pos)
+        || room.minerals.iter().any(|m| m.pos == pos)
+        || room.deposits.iter().any(|d| d.pos == pos)
 }
 
 fn is_blocked_at(

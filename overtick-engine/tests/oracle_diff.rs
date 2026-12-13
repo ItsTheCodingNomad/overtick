@@ -10,12 +10,14 @@ use std::{
 use overtick_engine::{RoomState, World, processor::process_room};
 use overtick_types::{
     BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, DestroyedObjectType,
-    Direction, DroppedResource, ErrorCode, EventKind, Intent, LabAction, Mineral, ObjId, Pos,
+    Direction, DroppedResource, ErrorCode, EventKind, Intent, LabAction, Mineral, Nuke, ObjId, Pos,
     Reservation, ResourceType, RoomAction, RoomEvent, RoomName, Ruin, Source, SpawnAction, Store,
     Structure, StructureData, StructureType, Terrain, TileTerrain, Tombstone, TowerAction, UserId,
     constants::{
-        CONTAINER_CAPACITY, CONTAINER_HITS, EXTRACTOR_HITS, LAB_ENERGY_CAPACITY, LAB_HITS,
-        LAB_MINERAL_CAPACITY, LINK_CAPACITY, LINK_HITS, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
+        CONTAINER_CAPACITY, CONTAINER_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
+        LAB_ENERGY_CAPACITY, LAB_HITS, LAB_MINERAL_CAPACITY, LINK_CAPACITY, LINK_HITS,
+        NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, POWER_SPAWN_ENERGY_CAPACITY,
+        POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
         STORAGE_CAPACITY, STORAGE_HITS, TOWER_CAPACITY, TOWER_HITS,
     },
 };
@@ -191,6 +193,27 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 obj["storeCapacityResource"] = Value::Object(cap_res);
                 obj["cooldownTime"] = json!(cooldown_time);
             }
+            StructureData::PowerSpawn => {
+                obj["store"] = store_to_json(&st.store);
+                obj["storeCapacityResource"] = json!({
+                    "energy": POWER_SPAWN_ENERGY_CAPACITY,
+                    "power": POWER_SPAWN_POWER_CAPACITY,
+                });
+            }
+            StructureData::Nuker { cooldown_time } => {
+                obj["store"] = store_to_json(&st.store);
+                obj["storeCapacityResource"] = json!({
+                    "energy": NUKER_ENERGY_CAPACITY,
+                    "G": NUKER_GHODIUM_CAPACITY,
+                });
+                obj["cooldownTime"] = json!(cooldown_time);
+            }
+            StructureData::Factory { level, cooldown_time } => {
+                obj["store"] = store_to_json(&st.store);
+                obj["storeCapacity"] = json!(FACTORY_CAPACITY);
+                obj["level"] = json!(level);
+                obj["cooldownTime"] = json!(cooldown_time);
+            }
             StructureData::Rampart { is_public, next_decay_time } => {
                 obj["isPublic"] = json!(is_public);
                 obj["nextDecayTime"] = json!(next_decay_time);
@@ -308,6 +331,18 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             "y": r.pos.y(),
             "resourceType": key,
             key: r.amount,
+        }));
+    }
+
+    for n in &room.nukes {
+        objs.push(json!({
+            "_id": n.id.to_string(),
+            "type": "nuke",
+            "room": room_name,
+            "x": n.pos.x(),
+            "y": n.pos.y(),
+            "launchRoomName": n.launch_room.to_string(),
+            "landTime": n.land_time,
         }));
     }
 
@@ -438,6 +473,28 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
             "actor": actor.to_string(),
             "method": "observeRoom",
             "payload": { "roomName": target_room.to_string() },
+        }),
+        Intent::ProcessPower { actor } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "processPower",
+            "payload": {},
+        }),
+        Intent::LaunchNuke { actor, target_room, target_pos } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "launchNuke",
+            "payload": {
+                "roomName": target_room.to_string(),
+                "x": target_pos.x(),
+                "y": target_pos.y(),
+            },
+        }),
+        Intent::FactoryProduce { actor, resource } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "produce",
+            "payload": { "resourceType": serde_json::to_value(resource).unwrap() },
         }),
         Intent::SetPublic { actor, is_public } => json!({
             "user": uid_str(user),
@@ -626,7 +683,17 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
     let mut room = initial.clone();
 
     for (tick_idx, batch) in tick_intents.iter().enumerate() {
-        let (codes, _outbox) = process_room(&mut room, start_time + tick_idx as u32, batch);
+        let (codes, outbox) = process_room(&mut room, start_time + tick_idx as u32, batch);
+        for (seq, launch) in outbox.nuke_launches.into_iter().enumerate() {
+            if launch.target_room == room.name {
+                room.nukes.push(Nuke {
+                    id: ObjId::from_u64(0x9000_0000 + tick_idx as u64 * 100 + seq as u64),
+                    pos: launch.target_pos,
+                    launch_room: launch.launch_room,
+                    land_time: launch.land_time,
+                });
+            }
+        }
 
         let rust_codes: Vec<i64> = codes.iter().map(|c| i64::from(c.as_i8())).collect();
         let oracle_codes: Vec<i64> = oracle["ticks"][tick_idx]["codes"]
@@ -768,6 +835,25 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                     }
                     v["minerals"] = Value::Object(min_map);
                 }
+                StructureData::PowerSpawn => {
+                    v["power"] = json!(s.store.amount(ResourceType::Power));
+                }
+                StructureData::Nuker { cooldown_time } => {
+                    v["cooldownTime"] = json!(cooldown_time);
+                    v["ghodium"] = json!(s.store.amount(ResourceType::Ghodium));
+                }
+                StructureData::Factory { level, cooldown_time } => {
+                    v["level"] = json!(level);
+                    v["cooldownTime"] = json!(cooldown_time);
+                    let mut non_energy = serde_json::Map::new();
+                    for (r, a) in s.store.iter() {
+                        if r != ResourceType::Energy && a > 0 {
+                            let k = serde_json::to_value(r).unwrap().as_str().unwrap().to_owned();
+                            non_energy.insert(k, json!(a));
+                        }
+                    }
+                    v["nonEnergy"] = Value::Object(non_energy);
+                }
                 StructureData::Controller {
                     level,
                     progress,
@@ -816,6 +902,9 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                     | "link"
                     | "lab"
                     | "extractor"
+                    | "powerSpawn"
+                    | "nuker"
+                    | "factory"
             )
         })
         .map(|o| {
@@ -861,6 +950,38 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                         }
                     }
                     v["minerals"] = Value::Object(min_map);
+                }
+                "powerSpawn" => {
+                    v["power"] = json!(
+                        o.get("store")
+                            .and_then(|s| s.get("power"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                    );
+                }
+                "nuker" => {
+                    v["cooldownTime"] =
+                        json!(o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0));
+                    v["ghodium"] = json!(
+                        o.get("store")
+                            .and_then(|s| s.get("G"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                    );
+                }
+                "factory" => {
+                    v["level"] = json!(o.get("level").and_then(Value::as_u64).unwrap_or(0));
+                    v["cooldownTime"] =
+                        json!(o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0));
+                    let mut non_energy = serde_json::Map::new();
+                    if let Some(st) = o.get("store").and_then(Value::as_object) {
+                        for (k, val) in st {
+                            if k != "energy" && val.as_u64().unwrap_or(0) > 0 {
+                                non_energy.insert(k.clone(), val.clone());
+                            }
+                        }
+                    }
+                    v["nonEnergy"] = Value::Object(non_energy);
                 }
                 "controller" => {
                     v["level"] = o["level"].clone();
@@ -913,6 +1034,35 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
     rust_sites.sort_by_key(ToString::to_string);
     oracle_sites.sort_by_key(ToString::to_string);
     assert_eq!(rust_sites, oracle_sites, "construction sites diverged");
+
+    // 3c. Compare nukes
+    let mut rust_nukes: Vec<Value> = room
+        .nukes
+        .iter()
+        .map(|n| {
+            json!({
+                "x": n.pos.x(),
+                "y": n.pos.y(),
+                "launchRoomName": n.launch_room.to_string(),
+                "landTime": n.land_time,
+            })
+        })
+        .collect();
+    let mut oracle_nukes: Vec<Value> = oracle_objs
+        .iter()
+        .filter(|o| o["type"] == "nuke")
+        .map(|o| {
+            json!({
+                "x": o["x"],
+                "y": o["y"],
+                "launchRoomName": o["launchRoomName"],
+                "landTime": o["landTime"],
+            })
+        })
+        .collect();
+    rust_nukes.sort_by_key(ToString::to_string);
+    oracle_nukes.sort_by_key(ToString::to_string);
+    assert_eq!(rust_nukes, oracle_nukes, "nukes diverged");
 
     // 3b2. Compare minerals
     let mut rust_minerals: Vec<Value> = room
@@ -2764,4 +2914,410 @@ fn diff_room_intents_sites_destroy_and_controller_safemode_unclaim_sign() {
     )];
 
     assert_parity(&room, 100, &[tick1, tick2]);
+}
+
+#[test]
+fn diff_power_spawn_and_factory_production() {
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    room.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 8,
+            progress: 0,
+            downgrade_time: Some(200_100),
+            safe_mode: None,
+            safe_mode_available: 1,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+
+    let mut ps_store =
+        Store::with_capacities(overtick_types::StoreCapacity::PerResource(smallvec::smallvec![
+            (ResourceType::Energy, POWER_SPAWN_ENERGY_CAPACITY),
+            (ResourceType::Power, POWER_SPAWN_POWER_CAPACITY),
+        ]));
+    ps_store.add_unchecked(ResourceType::Energy, 120);
+    ps_store.add_unchecked(ResourceType::Power, 3);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(12, 10).unwrap(),
+        owner: Some(U1),
+        hits: POWER_SPAWN_HITS,
+        hits_max: POWER_SPAWN_HITS,
+        store: ps_store,
+        off: false,
+        data: StructureData::PowerSpawn,
+    });
+
+    let mut fac_store = Store::with_general_capacity(FACTORY_CAPACITY);
+    fac_store.add_unchecked(ResourceType::Energy, 1000);
+    fac_store.add_unchecked(ResourceType::Utrium, 500);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(14, 10).unwrap(),
+        owner: Some(U1),
+        hits: FACTORY_HITS,
+        hits_max: FACTORY_HITS,
+        store: fac_store,
+        off: false,
+        data: StructureData::Factory { level: 0, cooldown_time: 0 },
+    });
+
+    // Tick 1: processPower (120->70 energy, 3->2 power), factory invalid Power (InvalidArgs),
+    // level-1 Composite on level-0 factory (InvalidTarget), and valid Battery (600 energy -> 50 battery, cd +10)
+    let tick1 = vec![
+        (U1, Intent::ProcessPower { actor: ObjId::from_u64(2) }),
+        (U1, Intent::FactoryProduce { actor: ObjId::from_u64(3), resource: ResourceType::Power }),
+        (
+            U1,
+            Intent::FactoryProduce { actor: ObjId::from_u64(3), resource: ResourceType::Composite },
+        ),
+        (U1, Intent::FactoryProduce { actor: ObjId::from_u64(3), resource: ResourceType::Battery }),
+    ];
+    // Tick 2: processPower again (70->20 energy, 2->1 power), factory on cooldown -> Tired
+    let tick2 = vec![
+        (U1, Intent::ProcessPower { actor: ObjId::from_u64(2) }),
+        (
+            U1,
+            Intent::FactoryProduce { actor: ObjId::from_u64(3), resource: ResourceType::UtriumBar },
+        ),
+    ];
+    // Tick 3: processPower fails NotEnough (only 20 energy left)
+    let tick3 = vec![(U1, Intent::ProcessPower { actor: ObjId::from_u64(2) })];
+
+    assert_parity(&room, 100, &[tick1, tick2, tick3]);
+}
+
+#[test]
+fn diff_nuker_launch_and_nuke_detonation_impact() {
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    room.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 8,
+            progress: 0,
+            downgrade_time: Some(200_100),
+            safe_mode: Some(5000),
+            safe_mode_available: 1,
+            safe_mode_cooldown: Some(10_000),
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+    let mut nuker_store =
+        Store::with_capacities(overtick_types::StoreCapacity::PerResource(smallvec::smallvec![
+            (ResourceType::Energy, NUKER_ENERGY_CAPACITY),
+            (ResourceType::Ghodium, NUKER_GHODIUM_CAPACITY),
+        ]));
+    nuker_store.add_unchecked(ResourceType::Energy, NUKER_ENERGY_CAPACITY);
+    nuker_store.add_unchecked(ResourceType::Ghodium, NUKER_GHODIUM_CAPACITY);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(12, 10).unwrap(),
+        owner: Some(U1),
+        hits: NUKER_HITS,
+        hits_max: NUKER_HITS,
+        store: nuker_store,
+        off: false,
+        data: StructureData::Nuker { cooldown_time: 0 },
+    });
+
+    // Spawn at (25, 25) protected by a 12M-HP Rampart (center takes 10M -> rampart survives at 2M, spawn unharmed)
+    let mut spawn_store =
+        Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+    spawn_store.add_unchecked(ResourceType::Energy, 300);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(25, 25).unwrap(),
+        owner: Some(U1),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store: spawn_store,
+        off: false,
+        data: StructureData::Spawn { name: "S1".into(), spawning: None },
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(4),
+        pos: Pos::new(25, 25).unwrap(),
+        owner: Some(U1),
+        hits: 12_000_000,
+        hits_max: 300_000_000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 200 },
+    });
+    // Storage at (26, 25) (range 1 splash = 5M) under a 4,995,000-HP Rampart -> 5000 overflow damages storage (10k -> 5k)!
+    room.structures.push(Structure {
+        id: ObjId::from_u64(5),
+        pos: Pos::new(26, 25).unwrap(),
+        owner: Some(U1),
+        hits: STORAGE_HITS,
+        hits_max: STORAGE_HITS,
+        store: Store::with_general_capacity(STORAGE_CAPACITY),
+        off: false,
+        data: StructureData::Storage,
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(6),
+        pos: Pos::new(26, 25).unwrap(),
+        owner: Some(U1),
+        hits: 4_995_000,
+        hits_max: 300_000_000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 200 },
+    });
+    // Unshielded Tower at (27, 27) (range 2 splash = 5M) -> destroyed with NO Ruin!
+    room.structures.push(Structure {
+        id: ObjId::from_u64(7),
+        pos: Pos::new(27, 27).unwrap(),
+        owner: Some(U1),
+        hits: TOWER_HITS,
+        hits_max: TOWER_HITS,
+        store: Store::with_resource_capacity(ResourceType::Energy, TOWER_CAPACITY),
+        off: false,
+        data: StructureData::Tower,
+    });
+    // Creep far away at (40, 40) -> STILL killed by room-wide nuke impact with NO Tombstone!
+    let mut victim =
+        Creep::new(ObjId::from_u64(8), "far", U1, Pos::new(40, 40).unwrap(), &[BodyPartType::Move]);
+    victim.age_time = Some(1000);
+    room.creeps.push(victim);
+
+    // Construction site + dropped resource -> wiped by nuke!
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(9),
+        pos: Pos::new(35, 35).unwrap(),
+        owner: U1,
+        structure_type: StructureType::Road,
+        progress: 0,
+        progress_total: 300,
+        name: None,
+    });
+    room.resources.push(DroppedResource {
+        id: ObjId::from_u64(10),
+        pos: Pos::new(36, 36).unwrap(),
+        resource_type: ResourceType::Energy,
+        amount: 200,
+    });
+
+    // Incoming nuke scheduled to detonate on tick 101 (land_time = 102 -> detonates at 101, removed at 102!)
+    room.nukes.push(Nuke {
+        id: ObjId::from_u64(11),
+        pos: Pos::new(25, 25).unwrap(),
+        launch_room: "W1N0".parse().unwrap(),
+        land_time: 102,
+    });
+
+    // Tick 100: out-of-range launchNuke -> NotInRange; valid launchNuke into W0N0 -> Ok (creates nuke & 100k cd)
+    let tick100 = vec![
+        (
+            U1,
+            Intent::LaunchNuke {
+                actor: ObjId::from_u64(2),
+                target_room: "W20N0".parse().unwrap(),
+                target_pos: Pos::new(10, 10).unwrap(),
+            },
+        ),
+        (
+            U1,
+            Intent::LaunchNuke {
+                actor: ObjId::from_u64(2),
+                target_room: "W0N0".parse().unwrap(),
+                target_pos: Pos::new(30, 30).unwrap(),
+            },
+        ),
+    ];
+    // Tick 101 (detonation tick!): spawnCreep accepted synchronously by Game API, then cancelled by nukes/pretick!
+    let tick101 = vec![(
+        U1,
+        Intent::Spawn {
+            actor: ObjId::from_u64(3),
+            action: SpawnAction::SpawnCreep {
+                name: "doomed".into(),
+                body: vec![BodyPartType::Move],
+                directions: SmallVec::new(),
+                energy_structures: Vec::new(),
+            },
+        },
+    )];
+    // Tick 102 (land_time): nuke object removed cleanly
+    let tick102 = vec![];
+
+    assert_parity(&room, 100, &[tick100, tick101, tick102]);
+}
+
+#[test]
+fn diff_randomized_multi_tick_fuzzing() {
+    // Deterministic SplitMix64 PRNG driving multi-user chaotic arena ticks against official @screeps/engine.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn pick(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    for seed in 0x5eed_0001u64..=0x5eed_000a {
+        let mut rng = Rng(seed);
+        let mut terrain = Terrain::plain();
+        terrain.set(Pos::new(24, 24).unwrap(), TileTerrain::Swamp);
+        terrain.set(Pos::new(26, 26).unwrap(), TileTerrain::Wall);
+        let mut room = RoomState::empty("W0N0".parse().unwrap(), terrain);
+
+        room.sources.push(Source {
+            id: ObjId::from_u64(1),
+            pos: Pos::new(23, 25).unwrap(),
+            energy: 3000,
+            energy_capacity: 3000,
+            next_regeneration_time: None,
+        });
+        room.structures.push(Structure {
+            id: ObjId::from_u64(2),
+            pos: Pos::new(25, 23).unwrap(),
+            owner: Some(U1),
+            hits: 0,
+            hits_max: 0,
+            store: Store::default(),
+            off: false,
+            data: StructureData::Controller {
+                level: 2,
+                progress: 0,
+                downgrade_time: Some(10_100),
+                safe_mode: None,
+                safe_mode_available: 1,
+                safe_mode_cooldown: None,
+                upgrade_blocked: None,
+                reservation: None,
+                sign: None,
+            },
+        });
+        let mut cont_store = Store::with_general_capacity(CONTAINER_CAPACITY);
+        cont_store.add_unchecked(ResourceType::Energy, 400);
+        room.structures.push(Structure {
+            id: ObjId::from_u64(3),
+            pos: Pos::new(25, 25).unwrap(),
+            owner: None,
+            hits: CONTAINER_HITS - 500,
+            hits_max: CONTAINER_HITS,
+            store: cont_store,
+            off: false,
+            data: StructureData::Container { next_decay_time: 150 },
+        });
+        room.sites.push(ConstructionSite {
+            id: ObjId::from_u64(4),
+            pos: Pos::new(24, 26).unwrap(),
+            owner: U1,
+            structure_type: StructureType::Road,
+            progress: 0,
+            progress_total: 300,
+            name: None,
+        });
+
+        let creep_specs = [
+            (ObjId::from_u64(10), "a1", U1, Pos::new(24, 25).unwrap()),
+            (ObjId::from_u64(11), "a2", U1, Pos::new(25, 24).unwrap()),
+            (ObjId::from_u64(12), "b1", U2, Pos::new(26, 25).unwrap()),
+            (ObjId::from_u64(13), "b2", U2, Pos::new(25, 26).unwrap()),
+        ];
+        for (id, name, owner, pos) in creep_specs {
+            let mut c = Creep::new(
+                id,
+                name,
+                owner,
+                pos,
+                &[
+                    BodyPartType::Work,
+                    BodyPartType::Carry,
+                    BodyPartType::Attack,
+                    BodyPartType::RangedAttack,
+                    BodyPartType::Heal,
+                    BodyPartType::Move,
+                    BodyPartType::Move,
+                ],
+            );
+            c.store.add_unchecked(ResourceType::Energy, 25);
+            c.age_time = Some(1000);
+            room.creeps.push(c);
+        }
+
+        let targets = [
+            ObjId::from_u64(1),
+            ObjId::from_u64(2),
+            ObjId::from_u64(3),
+            ObjId::from_u64(4),
+            ObjId::from_u64(10),
+            ObjId::from_u64(11),
+            ObjId::from_u64(12),
+            ObjId::from_u64(13),
+        ];
+
+        let mut all_ticks = Vec::new();
+        for _tick in 0..12 {
+            let mut batch = Vec::new();
+            for &(actor, _, owner, _) in &creep_specs {
+                // Issue 1 move + 2 random actions per creep to stress conflict pruning & simultaneous resolution.
+                let mv = if rng.pick(6) == 0 {
+                    CreepAction::MoveToCreep(targets[4 + rng.pick(4)])
+                } else {
+                    CreepAction::Move(Direction::ALL[rng.pick(Direction::ALL.len())])
+                };
+                batch.push((owner, Intent::Creep { actor, action: mv }));
+                for _ in 0..2 {
+                    let target = targets[rng.pick(targets.len())];
+                    let action = match rng.pick(14) {
+                        0 => CreepAction::Harvest(target),
+                        1 => CreepAction::Attack(target),
+                        2 => CreepAction::RangedAttack(target),
+                        3 => CreepAction::RangedMassAttack,
+                        4 => CreepAction::Heal(target),
+                        5 => CreepAction::RangedHeal(target),
+                        6 => CreepAction::Build(target),
+                        7 => CreepAction::Repair(target),
+                        8 => CreepAction::UpgradeController(target),
+                        9 => CreepAction::Transfer {
+                            target,
+                            resource: ResourceType::Energy,
+                            amount: Some(10),
+                        },
+                        10 => CreepAction::Withdraw {
+                            target,
+                            resource: ResourceType::Energy,
+                            amount: Some(10),
+                        },
+                        11 => CreepAction::Dismantle(target),
+                        12 => CreepAction::Drop { resource: ResourceType::Energy, amount: Some(5) },
+                        _ => CreepAction::Pull(target),
+                    };
+                    batch.push((owner, Intent::Creep { actor, action }));
+                }
+            }
+            all_ticks.push(batch);
+        }
+
+        assert_parity(&room, 100, &all_ticks);
+    }
 }

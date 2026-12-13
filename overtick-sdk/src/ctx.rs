@@ -341,6 +341,29 @@ impl<'a> GameCtx<'a> {
         self.submit(room, Intent::LinkTransfer { actor, target, amount })
     }
 
+    pub fn process_power(&mut self, room: RoomName, actor: ObjId) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::ProcessPower { actor })
+    }
+
+    pub fn launch_nuke(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target_room: RoomName,
+        target_pos: Pos,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::LaunchNuke { actor, target_room, target_pos })
+    }
+
+    pub fn factory_produce(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        resource: ResourceType,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::FactoryProduce { actor, resource })
+    }
+
     pub fn create_construction_site(
         &mut self,
         room: RoomName,

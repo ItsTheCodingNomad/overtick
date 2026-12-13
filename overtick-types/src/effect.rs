@@ -3,6 +3,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EffectId(pub u16);
 
+impl EffectId {
+    pub const INVULNERABILITY: Self = Self(1001);
+    pub const PWR_OPERATE_FACTORY: Self = Self(19);
+    pub const PWR_OPERATE_POWER: Self = Self(16);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Effect {
     pub id: EffectId,

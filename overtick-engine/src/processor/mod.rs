@@ -1,6 +1,7 @@
 pub(crate) mod active_structures;
 pub(crate) mod combat;
 pub(crate) mod controller;
+pub(crate) mod endgame;
 pub(crate) mod harvest;
 pub(crate) mod intents;
 pub(crate) mod labs;
@@ -15,8 +16,8 @@ use std::collections::BTreeMap;
 
 use overtick_types::{
     BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, Intent,
-    LabAction, ObjId, Pos, ROOM_SIZE, ResourceType, RoomAction, RoomEvent, RoomName, Structure,
-    StructureData, StructureType, UserId,
+    LabAction, Nuke, ObjId, Pos, ROOM_SIZE, ResourceType, RoomAction, RoomEvent, RoomName,
+    Structure, StructureData, StructureType, UserId,
     constants::{TERMINAL_COOLDOWN, creep_life_time},
 };
 use rayon::prelude::*;
@@ -36,6 +37,9 @@ use crate::{
             ControllerTickState, exec_attack_controller, exec_controller_activate_safe_mode,
             exec_controller_unclaim, exec_reserve_controller, exec_sign_controller,
             exec_upgrade_controller, tick_controller,
+        },
+        endgame::{
+            exec_factory_produce, exec_launch_nuke, exec_process_power, pretick_nukes, tick_nukes,
         },
         harvest::{
             create_dropped_resource, exec_drop, exec_harvest, tick_dropped_resources,
@@ -134,6 +138,27 @@ fn drain_outbox(world: &mut World, time: u32, outbox: Outbox) {
             u.gcl = u.gcl.saturating_add(gcl_delta);
         }
     }
+    for (user, power_delta) in outbox.power_gains {
+        if let Some(u) = world.users.get_mut(&user) {
+            u.power = u.power.saturating_add(power_delta);
+        }
+    }
+    for (seq, launch) in outbox.nuke_launches.into_iter().enumerate() {
+        if let Some(dest_room) = world.rooms.get_mut(&launch.target_room) {
+            let mut id_gen = RoomIdGen::new(launch.target_room, time.wrapping_add(0x8000_0000));
+            let mut id = id_gen.alloc();
+            for _ in 0..seq {
+                id = id_gen.alloc();
+            }
+            dest_room.nukes.push(Nuke {
+                id,
+                pos: launch.target_pos,
+                launch_room: launch.launch_room,
+                land_time: launch.land_time,
+            });
+            world.active_rooms.insert(launch.target_room);
+        }
+    }
 }
 
 fn deliver_terminal_send(world: &mut World, time: u32, send: &crate::state::TerminalTransfer) {
@@ -219,7 +244,8 @@ pub fn process_room(
     exec.ledger.record_start_ttl(room, time);
     exec.fatigue.init(room);
 
-    let (codes, table) = collect_intents(room, time, intents);
+    let (codes, mut table) = collect_intents(room, time, intents);
+    pretick_nukes(room, time, &mut table);
 
     let mut outbox = Outbox::default();
     sync_spawn_and_extension_active(room);
@@ -250,6 +276,7 @@ pub fn process_room(
     tick_structures_decay(room, &mut exec.id_gen, time);
     tick_controller(room, &exec.ctrl_state, time);
     tick_tombstones(room, &mut exec.id_gen, time);
+    tick_nukes(room, time);
 
     collect_gcl_gains(room, &mut outbox);
 
@@ -343,6 +370,13 @@ fn record_valid_intent(
         }
         Intent::ObserveRoom { actor, target_room } => {
             table.observe_rooms.push((*actor, *target_room));
+        }
+        Intent::ProcessPower { actor } => table.power_spawns.push(*actor),
+        Intent::LaunchNuke { actor, target_room, target_pos } => {
+            table.nuke_launches.push((*actor, *target_room, *target_pos));
+        }
+        Intent::FactoryProduce { actor, resource } => {
+            table.factory_produces.push((*actor, *resource));
         }
         Intent::SetPublic { actor, is_public } => {
             table.rampart_public.push((*actor, *is_public));
@@ -564,6 +598,15 @@ fn execute_structure_intents(
     }
     for &(actor, target_room) in &table.observe_rooms {
         exec_observe_room(room, outbox, actor, target_room);
+    }
+    for &actor in &table.power_spawns {
+        exec_process_power(room, outbox, time, actor);
+    }
+    for &(actor, target_room, target_pos) in &table.nuke_launches {
+        exec_launch_nuke(room, outbox, time, actor, target_room, target_pos);
+    }
+    for &(actor, resource) in &table.factory_produces {
+        exec_factory_produce(room, time, actor, resource);
     }
     for &(actor, is_public) in &table.rampart_public {
         exec_rampart_set_public(room, actor, is_public);

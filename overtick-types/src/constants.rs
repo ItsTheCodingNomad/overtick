@@ -85,10 +85,16 @@ pub const GCL_POW: f64 = 2.4;
 pub const POWER_SPAWN_HITS: u32 = 5000;
 pub const POWER_SPAWN_ENERGY_CAPACITY: u32 = 5000;
 pub const POWER_SPAWN_POWER_CAPACITY: u32 = 100;
+pub const POWER_SPAWN_ENERGY_RATIO: u32 = 50;
 pub const NUKER_HITS: u32 = 1000;
 pub const NUKER_ENERGY_CAPACITY: u32 = 300_000;
 pub const NUKER_GHODIUM_CAPACITY: u32 = 5000;
 pub const NUKER_COOLDOWN: u32 = 100_000;
+pub const NUKE_LAND_TIME: u32 = 50_000;
+pub const NUKE_RANGE: u32 = 10;
+pub const NUKE_DAMAGE_CENTER: u32 = 10_000_000;
+pub const NUKE_DAMAGE_SPLASH: u32 = 5_000_000;
+pub const CONTROLLER_NUKE_BLOCKED_UPGRADE: u32 = 200;
 pub const FACTORY_HITS: u32 = 1000;
 pub const FACTORY_CAPACITY: u32 = 50_000;
 
@@ -322,6 +328,78 @@ pub enum ResourceType {
     Biomass,
     #[serde(rename = "mist")]
     Mist,
+    #[serde(rename = "utrium_bar")]
+    UtriumBar,
+    #[serde(rename = "lemergium_bar")]
+    LemergiumBar,
+    #[serde(rename = "zynthium_bar")]
+    ZynthiumBar,
+    #[serde(rename = "keanium_bar")]
+    KeaniumBar,
+    #[serde(rename = "ghodium_melt")]
+    GhodiumMelt,
+    #[serde(rename = "oxidant")]
+    Oxidant,
+    #[serde(rename = "reductant")]
+    Reductant,
+    #[serde(rename = "purifier")]
+    Purifier,
+    #[serde(rename = "battery")]
+    Battery,
+    #[serde(rename = "composite")]
+    Composite,
+    #[serde(rename = "crystal")]
+    Crystal,
+    #[serde(rename = "liquid")]
+    Liquid,
+    #[serde(rename = "wire")]
+    Wire,
+    #[serde(rename = "switch")]
+    Switch,
+    #[serde(rename = "transistor")]
+    Transistor,
+    #[serde(rename = "microchip")]
+    Microchip,
+    #[serde(rename = "circuit")]
+    Circuit,
+    #[serde(rename = "device")]
+    Device,
+    #[serde(rename = "cell")]
+    Cell,
+    #[serde(rename = "phlegm")]
+    Phlegm,
+    #[serde(rename = "tissue")]
+    Tissue,
+    #[serde(rename = "muscle")]
+    Muscle,
+    #[serde(rename = "organoid")]
+    Organoid,
+    #[serde(rename = "organism")]
+    Organism,
+    #[serde(rename = "alloy")]
+    Alloy,
+    #[serde(rename = "tube")]
+    Tube,
+    #[serde(rename = "fixtures")]
+    Fixtures,
+    #[serde(rename = "frame")]
+    Frame,
+    #[serde(rename = "hydraulics")]
+    Hydraulics,
+    #[serde(rename = "machine")]
+    Machine,
+    #[serde(rename = "condensate")]
+    Condensate,
+    #[serde(rename = "concentrate")]
+    Concentrate,
+    #[serde(rename = "extract")]
+    Extract,
+    #[serde(rename = "spirit")]
+    Spirit,
+    #[serde(rename = "emanation")]
+    Emanation,
+    #[serde(rename = "essence")]
+    Essence,
     /// Escape hatch for Season / RuleMod custom resources.
     Custom(u16),
 }

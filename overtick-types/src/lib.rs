@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod boosts;
+pub mod commodities;
 pub mod constants;
 pub mod coords;
 pub mod effect;
@@ -14,6 +15,7 @@ pub use boosts::{
     BoostAction, boost_multiplier, can_boost_part, reaction_product, reaction_time,
     total_reaction_time, tough_damage_ratio,
 };
+pub use commodities::{COMMODITIES, CommodityRecipe, commodity_recipe};
 pub use constants::{BodyPartType, ErrorCode, ResourceType, StructureType};
 pub use coords::{Direction, Pos, ROOM_SIZE, RoomName, TERRAIN_BYTES, Terrain, TileTerrain};
 pub use effect::{Effect, EffectId};

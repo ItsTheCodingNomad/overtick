@@ -84,6 +84,9 @@ pub enum Intent {
     LinkTransfer { actor: ObjId, target: ObjId, amount: Option<u32> },
     TerminalSend { actor: ObjId, resource: ResourceType, amount: u32, target_room: RoomName },
     ObserveRoom { actor: ObjId, target_room: RoomName },
+    ProcessPower { actor: ObjId },
+    LaunchNuke { actor: ObjId, target_room: RoomName, target_pos: Pos },
+    FactoryProduce { actor: ObjId, resource: ResourceType },
     SetPublic { actor: ObjId, is_public: bool },
     Room(RoomAction),
 }

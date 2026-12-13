@@ -20,6 +20,10 @@ const roomIntents = require(path.join(engineSrc, 'processor/intents/room/intents
 const ctrlUnclaim = require(path.join(engineSrc, 'processor/intents/controllers/unclaim'));
 const ctrlSafeMode = require(path.join(engineSrc, 'processor/intents/controllers/activateSafeMode'));
 const rampartSetPublic = require(path.join(engineSrc, 'processor/intents/ramparts/set-public'));
+const powerSpawnIntents = require(path.join(engineSrc, 'processor/intents/power-spawns/intents'));
+const nukerLaunch = require(path.join(engineSrc, 'processor/intents/nukers/launch-nuke'));
+const factoryProduce = require(path.join(engineSrc, 'processor/intents/factories/produce'));
+const nukePretick = require(path.join(engineSrc, 'processor/intents/nukes/pretick'));
 const calcSpawns = require(path.join(engineSrc, 'processor/intents/_calc_spawns'));
 
 const tickHandlers = {
@@ -37,6 +41,8 @@ const tickHandlers = {
   container: require(path.join(engineSrc, 'processor/intents/containers/tick')),
   extension: require(path.join(engineSrc, 'processor/intents/extensions/tick')),
   controller: require(path.join(engineSrc, 'processor/intents/controllers/tick')),
+  factory: require(path.join(engineSrc, 'processor/intents/factories/tick')),
+  nuke: require(path.join(engineSrc, 'processor/intents/nukes/tick')),
 };
 
 const gameMod = require(path.join(engineSrc, 'game/game'));
@@ -60,6 +66,7 @@ function buildRuntimeForUser(userId, roomName, roomObjects, roomTerrain, users, 
     staticTerrainData: { [roomName]: terrainStringToUint8(roomTerrain) },
     flags: [],
     accessibleRooms: JSON.stringify([roomName]),
+    roomStatusData: { novice: {}, respawn: {} },
     transactions: { incoming: [], outgoing: [] },
     userPowerCreeps: {},
     userCodeTimestamp: 1,
@@ -115,7 +122,7 @@ function buildRuntimeForUser(userId, roomName, roomObjects, roomTerrain, users, 
   return { Game: cache.globals.Game, recorded, globals: cache.globals };
 }
 
-function invokeIntent(Game, roomName, intent) {
+function invokeIntent(Game, globals, roomName, intent) {
   const p = intent.payload || {};
   if (intent.method === 'createConstructionSite') {
     const room = Game.rooms[roomName];
@@ -212,6 +219,12 @@ function invokeIntent(Game, roomName, intent) {
       return actor.repair(Game.getObjectById(p.id));
     case 'linkTransfer':
       return actor.transferEnergy(Game.getObjectById(p.id), p.amount);
+    case 'processPower':
+      return actor.processPower();
+    case 'launchNuke':
+      return actor.launchNuke(new globals.RoomPosition(p.x, p.y, p.roomName));
+    case 'produce':
+      return actor.produce(p.resourceType);
     case 'setPublic':
       return actor.setPublic(p.isPublic);
     default:
@@ -242,7 +255,7 @@ function stepTick(state, tickIntents) {
     const rt = buildRuntimeForUser(user, roomName, roomObjects, roomTerrain, users, gameTime);
     byUser.set(user, rt);
     for (const { idx, intent } of list) {
-      codes[idx] = invokeIntent(rt.Game, roomName, intent);
+      codes[idx] = invokeIntent(rt.Game, rt.globals, roomName, intent);
     }
   }
 
@@ -289,6 +302,10 @@ function stepTick(state, tickIntents) {
       obj._actionLog = obj.actionLog;
       obj.actionLog = { runReaction: null, reverseReaction: null };
     }
+    if (obj.type === 'factory') {
+      obj._actionLog = obj.actionLog;
+      obj.actionLog = { produce: null };
+    }
   }
 
   const scope = {
@@ -309,6 +326,16 @@ function stepTick(state, tickIntents) {
 
   if (roomSpawns.length || roomExtensions.length) {
     calcSpawns(roomSpawns, roomExtensions, scope);
+  }
+
+  const usersIntentWrap = { users: {} };
+  for (const [userId, { recorded }] of byUser.entries()) {
+    usersIntentWrap.users[userId] = { objects: recorded };
+  }
+  for (const obj of Object.values(roomObjects)) {
+    if (obj && obj.type === 'nuke') {
+      nukePretick(obj, usersIntentWrap, scope);
+    }
   }
 
   movement.init(roomObjects, roomTerrain);
@@ -336,6 +363,12 @@ function stepTick(state, tickIntents) {
       } else if (object.type === 'controller') {
         if (objectIntents.unclaim) ctrlUnclaim(object, objectIntents.unclaim, scope);
         if (objectIntents.activateSafeMode) ctrlSafeMode(object, objectIntents.activateSafeMode, scope);
+      } else if (object.type === 'powerSpawn') {
+        powerSpawnIntents(object, objectIntents, scope);
+      } else if (object.type === 'nuker' && objectIntents.launchNuke) {
+        nukerLaunch(object, objectIntents.launchNuke, scope);
+      } else if (object.type === 'factory' && objectIntents.produce) {
+        factoryProduce(object, objectIntents.produce, scope);
       } else if (object.type === 'rampart' && objectIntents.setPublic) {
         rampartSetPublic(object, objectIntents.setPublic, scope);
       }

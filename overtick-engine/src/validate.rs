@@ -1,12 +1,14 @@
 use overtick_types::{
-    BodyPartType, ControllerAction, Creep, CreepAction, ErrorCode, Intent, LabAction, ObjId, Pos,
-    ResourceType, RoomAction, SpawnAction, Store, Structure, StructureData, StructureType,
-    TowerAction, UserId,
+    BodyPartType, ControllerAction, Creep, CreepAction, EffectId, ErrorCode, Intent, LabAction,
+    ObjId, Pos, ResourceType, RoomAction, SpawnAction, Store, Structure, StructureData,
+    StructureType, TowerAction, UserId,
     boosts::{can_boost_part, reaction_product},
+    commodities::commodity_recipe,
     constants::{
         CONTROLLER_DOWNGRADE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD, CREEP_LIFE_TIME,
         LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, LAB_MINERAL_CAPACITY, LAB_REACTION_AMOUNT,
-        MAX_CREEP_SIZE, OBSERVER_RANGE, TOWER_ENERGY_COST, body_cost, renew_creep_cost,
+        MAX_CREEP_SIZE, NUKE_RANGE, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, OBSERVER_RANGE,
+        POWER_SPAWN_ENERGY_RATIO, TOWER_ENERGY_COST, body_cost, renew_creep_cost,
         renew_creep_effect, terminal_energy_cost,
     },
 };
@@ -69,6 +71,13 @@ pub fn validate_intent(
         Intent::ObserveRoom { actor, target_room } => {
             validate_observe_room(room, user, *actor, *target_room)
         }
+        Intent::ProcessPower { actor } => validate_process_power(room, time, user, *actor),
+        Intent::LaunchNuke { actor, target_room, .. } => {
+            validate_launch_nuke(room, time, user, *actor, *target_room)
+        }
+        Intent::FactoryProduce { actor, resource } => {
+            validate_factory_produce(room, time, user, *actor, *resource)
+        }
         Intent::Room(action) => validate_room_action(room, user, action),
     }
 }
@@ -124,6 +133,134 @@ fn validate_observe_room(
     }
     if room.name.distance_to(target_room) > OBSERVER_RANGE {
         return Err(ErrorCode::NotInRange);
+    }
+    Ok(())
+}
+
+fn validate_process_power(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    actor: ObjId,
+) -> Result<(), ErrorCode> {
+    let ps = room.structure(actor).ok_or(ErrorCode::NotFound)?;
+    if ps.structure_type() != StructureType::PowerSpawn {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if ps.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if !room.is_structure_active(ps) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    let bonus = room
+        .effects
+        .get(&ps.id)
+        .and_then(|list| {
+            list.iter().find(|e| e.id == EffectId::PWR_OPERATE_POWER && e.end_time > time)
+        })
+        .map_or(0, |e| u32::from(e.level));
+    let amount = 1 + bonus;
+    if ps.store.amount(ResourceType::Power) < amount
+        || ps.store.amount(ResourceType::Energy) < amount * POWER_SPAWN_ENERGY_RATIO
+    {
+        return Err(ErrorCode::NotEnough);
+    }
+    Ok(())
+}
+
+fn validate_launch_nuke(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    actor: ObjId,
+    target_room: overtick_types::RoomName,
+) -> Result<(), ErrorCode> {
+    let nuker = room.structure(actor).ok_or(ErrorCode::NotFound)?;
+    if nuker.structure_type() != StructureType::Nuker {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if nuker.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if matches!(nuker.data, StructureData::Nuker { cooldown_time } if cooldown_time > time) {
+        return Err(ErrorCode::Tired);
+    }
+    if !room.is_structure_active(nuker) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    if room.name.distance_to(target_room) > NUKE_RANGE {
+        return Err(ErrorCode::NotInRange);
+    }
+    let energy_cap =
+        nuker.store.capacity_for(ResourceType::Energy).unwrap_or(NUKER_ENERGY_CAPACITY);
+    let ghodium_cap =
+        nuker.store.capacity_for(ResourceType::Ghodium).unwrap_or(NUKER_GHODIUM_CAPACITY);
+    if nuker.store.amount(ResourceType::Energy) < energy_cap
+        || nuker.store.amount(ResourceType::Ghodium) < ghodium_cap
+    {
+        return Err(ErrorCode::NotEnough);
+    }
+    Ok(())
+}
+
+fn validate_factory_produce(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    actor: ObjId,
+    resource: ResourceType,
+) -> Result<(), ErrorCode> {
+    let factory = room.structure(actor).ok_or(ErrorCode::NotFound)?;
+    let StructureData::Factory { level, cooldown_time } = factory.data else {
+        return Err(ErrorCode::InvalidTarget);
+    };
+    if factory.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if cooldown_time > time {
+        return Err(ErrorCode::Tired);
+    }
+    let recipe = commodity_recipe(resource).ok_or(ErrorCode::InvalidArgs)?;
+    if let Some(req_level) = recipe.level
+        && level != req_level
+    {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if !room.is_structure_active(factory) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    if let Some(req_level) = recipe.level
+        && level > 0
+        && !has_factory_operate_effect(room, factory.id, req_level, time)
+    {
+        return Err(ErrorCode::Busy);
+    }
+    check_factory_store(factory, recipe)
+}
+
+fn has_factory_operate_effect(room: &RoomState, id: ObjId, req_level: u8, time: u32) -> bool {
+    room.effects.get(&id).is_some_and(|list| {
+        list.iter().any(|e| {
+            e.id == EffectId::PWR_OPERATE_FACTORY && e.level == req_level && e.end_time >= time
+        })
+    })
+}
+
+fn check_factory_store(
+    factory: &Structure,
+    recipe: &overtick_types::CommodityRecipe,
+) -> Result<(), ErrorCode> {
+    for &(comp, needed) in recipe.components {
+        if factory.store.amount(comp) < needed {
+            return Err(ErrorCode::NotEnough);
+        }
+    }
+    let cap = factory.store.capacity_for(recipe.resource).unwrap_or(0);
+    let components_total: u32 = recipe.components.iter().map(|&(_, n)| n).sum();
+    let after = factory.store.used().saturating_sub(components_total).saturating_add(recipe.amount);
+    if cap == 0 || after > cap {
+        return Err(ErrorCode::Full);
     }
     Ok(())
 }
@@ -539,12 +676,6 @@ fn validate_move_to_creep(
 }
 
 fn validate_pull(room: &RoomState, creep: &Creep, target_id: ObjId) -> Result<(), ErrorCode> {
-    if creep.fatigue > 0 {
-        return Err(ErrorCode::Tired);
-    }
-    if creep.active_parts(BodyPartType::Move) == 0 {
-        return Err(ErrorCode::NoBodypart);
-    }
     let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if target.id == creep.id || target.spawning {
         return Err(ErrorCode::InvalidTarget);

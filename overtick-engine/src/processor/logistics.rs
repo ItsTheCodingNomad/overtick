@@ -21,8 +21,19 @@ pub(crate) fn exec_transfer(
         return;
     }
 
-    let transferred =
-        transfer_into_target(room, creep_id, creep_pos, target_id, resource, held, requested);
+    if target_id == creep_id {
+        let free = room.creeps[c_idx].store.free_for(resource);
+        let qty = requested.unwrap_or(held).min(held).min(free);
+        if qty > 0 {
+            room.events.push(RoomEvent {
+                object_id: creep_id,
+                kind: EventKind::Transfer { target_id, resource_type: resource, amount: qty },
+            });
+        }
+        return;
+    }
+
+    let transferred = transfer_into_target(room, creep_pos, target_id, resource, held, requested);
     if transferred == 0 {
         return;
     }
@@ -35,16 +46,12 @@ pub(crate) fn exec_transfer(
 
 fn transfer_into_target(
     room: &mut RoomState,
-    creep_id: ObjId,
     creep_pos: Pos,
     target_id: ObjId,
     resource: ResourceType,
     held: u32,
     requested: Option<u32>,
 ) -> u32 {
-    if target_id == creep_id {
-        return 0;
-    }
     if let Some(t_idx) = room.creeps.iter().position(|c| c.id == target_id) {
         let target = &mut room.creeps[t_idx];
         if target.spawning || !creep_pos.is_near_to(target.pos) {

@@ -23,12 +23,22 @@ pub struct TerminalTransfer {
     pub energy_cost: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NukeLaunch {
+    pub target_room: RoomName,
+    pub target_pos: Pos,
+    pub launch_room: RoomName,
+    pub land_time: u32,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Outbox {
     pub exits: Vec<CreepExit>,
     pub terminal_sends: Vec<TerminalTransfer>,
+    pub nuke_launches: Vec<NukeLaunch>,
     pub observed_rooms: Vec<(UserId, RoomName)>,
     pub gcl_gains: Vec<(UserId, u64)>,
+    pub power_gains: Vec<(UserId, u64)>,
 }
 
 /// Per-room deterministic ID allocator derived from `(room, time, seq)` so
@@ -82,7 +92,7 @@ impl World {
     }
 
     pub fn register_user(&mut self, id: UserId, username: impl Into<SmolStr>) {
-        self.users.insert(id, UserState { id, username: username.into(), gcl: 0 });
+        self.users.insert(id, UserState { id, username: username.into(), gcl: 0, power: 0 });
     }
 
     pub fn insert_room(&mut self, room: RoomState) {
