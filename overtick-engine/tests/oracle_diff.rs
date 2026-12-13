@@ -9,16 +9,18 @@ use std::{
 
 use overtick_engine::{RoomState, World, processor::process_room};
 use overtick_types::{
-    BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, DestroyedObjectType,
-    Direction, DroppedResource, ErrorCode, EventKind, Intent, LabAction, Mineral, Nuke, ObjId, Pos,
-    Reservation, ResourceType, RoomAction, RoomEvent, RoomName, Ruin, Source, SpawnAction, Store,
-    Structure, StructureData, StructureType, Terrain, TileTerrain, Tombstone, TowerAction, UserId,
+    BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, Deposit,
+    DestroyedObjectType, Direction, DroppedResource, Effect, EffectId, ErrorCode, EventKind,
+    Intent, LabAction, Mineral, Nuke, ObjId, Pos, Reservation, ResourceType, RoomAction, RoomEvent,
+    RoomName, Ruin, Source, SpawnAction, Store, Structure, StructureData, StructureType, Terrain,
+    TileTerrain, Tombstone, TowerAction, UserId,
     constants::{
         CONTAINER_CAPACITY, CONTAINER_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
         LAB_ENERGY_CAPACITY, LAB_HITS, LAB_MINERAL_CAPACITY, LINK_CAPACITY, LINK_HITS,
-        NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, POWER_SPAWN_ENERGY_CAPACITY,
-        POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
-        STORAGE_CAPACITY, STORAGE_HITS, TOWER_CAPACITY, TOWER_HITS,
+        NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, POWER_BANK_HITS,
+        POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY,
+        SPAWN_ENERGY_CAPACITY, SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS, TOWER_CAPACITY,
+        TOWER_HITS,
     },
 };
 use serde_json::{Value, json};
@@ -86,6 +88,25 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
         });
         if let Some(regen) = m.next_regeneration_time {
             obj["nextRegenerationTime"] = json!(regen);
+        }
+        objs.push(obj);
+    }
+
+    for d in &room.deposits {
+        let mut obj = json!({
+            "_id": d.id.to_string(),
+            "type": "deposit",
+            "room": room_name,
+            "x": d.pos.x(),
+            "y": d.pos.y(),
+            "depositType": serde_json::to_value(d.deposit_type).unwrap(),
+            "harvested": d.harvested,
+        });
+        if d.cooldown_time > 0 {
+            obj["cooldownTime"] = json!(d.cooldown_time);
+        }
+        if d.decay_time > 0 {
+            obj["decayTime"] = json!(d.decay_time);
         }
         objs.push(obj);
     }
@@ -223,6 +244,20 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             StructureData::KeeperLair { next_spawn_time: Some(t) } => {
                 obj["nextSpawnTime"] = json!(t);
             }
+            StructureData::PowerBank { decay_time } => {
+                obj["store"] = store_to_json(&st.store);
+                obj["decayTime"] = json!(decay_time);
+            }
+            StructureData::Portal { destination_room, destination_pos, decay_time } => {
+                obj["destination"] = json!({
+                    "room": destination_room.to_string(),
+                    "x": destination_pos.x(),
+                    "y": destination_pos.y(),
+                });
+                if let Some(dt) = decay_time {
+                    obj["decayTime"] = json!(dt);
+                }
+            }
             StructureData::Rampart { is_public, next_decay_time } => {
                 obj["isPublic"] = json!(is_public);
                 obj["nextDecayTime"] = json!(next_decay_time);
@@ -263,6 +298,20 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 }
             }
             _ => {}
+        }
+        if let Some(effects) = room.effects.get(&st.id) {
+            obj["effects"] = json!(
+                effects
+                    .iter()
+                    .map(|e| {
+                        if e.id.0 >= 1000 {
+                            json!({ "effect": e.id.0, "level": e.level, "endTime": e.end_time })
+                        } else {
+                            json!({ "power": e.id.0, "level": e.level, "endTime": e.end_time })
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            );
         }
         objs.push(obj);
     }
@@ -393,6 +442,9 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 CreepAction::Build(id) => ("build", json!({ "id": id.to_string() })),
                 CreepAction::Repair(id) => ("repair", json!({ "id": id.to_string() })),
                 CreepAction::Dismantle(id) => ("dismantle", json!({ "id": id.to_string() })),
+                CreepAction::ClaimController(id) => {
+                    ("claimController", json!({ "id": id.to_string() }))
+                }
                 CreepAction::UpgradeController(id) => {
                     ("upgradeController", json!({ "id": id.to_string() }))
                 }
@@ -401,6 +453,9 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 }
                 CreepAction::AttackController(id) => {
                     ("attackController", json!({ "id": id.to_string() }))
+                }
+                CreepAction::GenerateSafeMode(id) => {
+                    ("generateSafeMode", json!({ "id": id.to_string() }))
                 }
                 CreepAction::SignController { target, text } => {
                     ("signController", json!({ "id": target.to_string(), "text": text }))
@@ -434,6 +489,12 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 "actor": actor.to_string(),
                 "method": "cancelSpawning",
                 "payload": {},
+            }),
+            SpawnAction::SetDirections(dirs) => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "setDirections",
+                "payload": { "directions": dirs.iter().map(|d| d.as_u8()).collect::<Vec<_>>() },
             }),
             SpawnAction::RenewCreep(id) => json!({
                 "user": uid_str(user),
@@ -518,6 +579,12 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 "method": "runReaction",
                 "payload": { "lab1": lab1.to_string(), "lab2": lab2.to_string() },
             }),
+            LabAction::ReverseReaction { lab1, lab2 } => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "reverseReaction",
+                "payload": { "lab1": lab1.to_string(), "lab2": lab2.to_string() },
+            }),
             LabAction::BoostCreep { target, body_parts_count } => json!({
                 "user": uid_str(user),
                 "actor": actor.to_string(),
@@ -577,8 +644,8 @@ fn run_oracle(room: &RoomState, start_time: u32, tick_intents: &[Vec<(UserId, In
         "roomName": room.name.to_string(),
         "terrain": room.terrain.to_screeps_str(),
         "users": {
-            uid_str(U1): { "_id": uid_str(U1), "username": "alice", "gcl": 0 },
-            uid_str(U2): { "_id": uid_str(U2), "username": "bob", "gcl": 0 },
+            uid_str(U1): { "_id": uid_str(U1), "username": "alice", "gcl": 1_000_000, "rooms": [] },
+            uid_str(U2): { "_id": uid_str(U2), "username": "bob", "gcl": 1_000_000, "rooms": [] },
         },
         "objects": room_to_oracle_objects(room),
         "tickIntents": tick_intents
@@ -728,6 +795,13 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .creeps
         .iter()
         .map(|c| {
+            let mut store_map = serde_json::Map::new();
+            for (r, a) in c.store.iter() {
+                if a > 0 {
+                    let k = serde_json::to_value(r).unwrap().as_str().unwrap().to_owned();
+                    store_map.insert(k, json!(a));
+                }
+            }
             json!({
                 "name": c.name,
                 "user": uid_str(c.owner),
@@ -739,6 +813,7 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                 "spawning": c.spawning,
                 "ageTime": c.age_time,
                 "energy": c.store.amount(ResourceType::Energy),
+                "store": Value::Object(store_map),
                 "body": c.body.iter().map(|p| match p.boost {
                     Some(b) => json!({"type": p.kind.screeps_name(), "hits": p.hits, "boost": serde_json::to_value(b).unwrap()}),
                     None => json!({"type": p.kind.screeps_name(), "hits": p.hits}),
@@ -750,6 +825,14 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
         .iter()
         .filter(|o| o["type"] == "creep")
         .map(|o| {
+            let mut store_map = serde_json::Map::new();
+            if let Some(st) = o.get("store").and_then(Value::as_object) {
+                for (k, val) in st {
+                    if val.as_u64().unwrap_or(0) > 0 {
+                        store_map.insert(k.clone(), val.clone());
+                    }
+                }
+            }
             json!({
                 "name": o["name"],
                 "user": o["user"],
@@ -761,6 +844,7 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                 "spawning": o["spawning"],
                 "ageTime": o.get("ageTime").cloned().unwrap_or(Value::Null),
                 "energy": oracle_store_energy(o),
+                "store": Value::Object(store_map),
                 "body": o["body"],
             })
         })
@@ -818,6 +902,7 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                             "name": sp.name,
                             "needTime": sp.need_time,
                             "spawnTime": sp.spawn_time,
+                            "directions": sp.directions.iter().map(|d| d.as_u8()).collect::<Vec<_>>(),
                         }),
                         None => Value::Null,
                     };
@@ -865,6 +950,13 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                 }
                 StructureData::KeeperLair { next_spawn_time } => {
                     v["nextSpawnTime"] = json!(next_spawn_time);
+                }
+                StructureData::PowerBank { decay_time } => {
+                    v["power"] = json!(s.store.amount(ResourceType::Power));
+                    v["decayTime"] = json!(decay_time);
+                }
+                StructureData::Portal { decay_time, .. } => {
+                    v["decayTime"] = json!(decay_time);
                 }
                 StructureData::Controller {
                     level,
@@ -918,6 +1010,8 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                     | "nuker"
                     | "factory"
                     | "keeperLair"
+                    | "powerBank"
+                    | "portal"
             )
         })
         .map(|o| {
@@ -936,6 +1030,7 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                             "name": sp["name"],
                             "needTime": sp["needTime"],
                             "spawnTime": sp["spawnTime"],
+                            "directions": sp.get("directions").and_then(Value::as_array).cloned().unwrap_or_default(),
                         }),
                         _ => Value::Null,
                     };
@@ -999,6 +1094,18 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                 "keeperLair" => {
                     v["nextSpawnTime"] = o.get("nextSpawnTime").cloned().unwrap_or(Value::Null);
                 }
+                "powerBank" => {
+                    v["power"] = json!(
+                        o.get("store")
+                            .and_then(|s| s.get("power"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                    );
+                    v["decayTime"] = o["decayTime"].clone();
+                }
+                "portal" => {
+                    v["decayTime"] = o.get("decayTime").cloned().unwrap_or(Value::Null);
+                }
                 "controller" => {
                     v["level"] = o["level"].clone();
                     v["progress"] = o["progress"].clone();
@@ -1050,6 +1157,37 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
     rust_sites.sort_by_key(ToString::to_string);
     oracle_sites.sort_by_key(ToString::to_string);
     assert_eq!(rust_sites, oracle_sites, "construction sites diverged");
+
+    // 3b2. Compare deposits
+    let mut rust_deposits: Vec<Value> = room
+        .deposits
+        .iter()
+        .map(|d| {
+            json!({
+                "_id": d.id.to_string(),
+                "depositType": serde_json::to_value(d.deposit_type).unwrap(),
+                "harvested": d.harvested,
+                "cooldownTime": d.cooldown_time,
+                "decayTime": d.decay_time,
+            })
+        })
+        .collect();
+    let mut oracle_deposits: Vec<Value> = oracle_objs
+        .iter()
+        .filter(|o| o["type"] == "deposit")
+        .map(|o| {
+            json!({
+                "_id": o["_id"],
+                "depositType": o["depositType"],
+                "harvested": o.get("harvested").and_then(Value::as_u64).unwrap_or(0),
+                "cooldownTime": o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0),
+                "decayTime": o.get("decayTime").and_then(Value::as_u64).unwrap_or(0),
+            })
+        })
+        .collect();
+    rust_deposits.sort_by_key(|v| v["_id"].as_str().unwrap().to_owned());
+    oracle_deposits.sort_by_key(|v| v["_id"].as_str().unwrap().to_owned());
+    assert_eq!(rust_deposits, oracle_deposits, "deposits state diverged");
 
     // 3c. Compare nukes
     let mut rust_nukes: Vec<Value> = room
@@ -3476,4 +3614,502 @@ fn diff_invader_attacker_and_healer_ai() {
 
     // 2 ticks: Invader attacker hits + shoots player creep; Invader healer heals injured attacker!
     assert_parity(&room, 100, &[vec![], vec![]]);
+}
+
+#[test]
+fn diff_claim_controller_and_generate_safe_mode() {
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    let ctrl_id = ObjId::from_u64(1);
+    room.structures.push(Structure {
+        id: ctrl_id,
+        pos: Pos::new(20, 20).unwrap(),
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 0,
+            progress: 0,
+            downgrade_time: None,
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+
+    let claimer_id = ObjId::from_u64(10);
+    let mut claimer = Creep::new(
+        claimer_id,
+        "claimer",
+        U1,
+        Pos::new(21, 20).unwrap(),
+        &[BodyPartType::Claim, BodyPartType::Carry, BodyPartType::Move],
+    );
+    claimer.age_time = Some(600);
+
+    let g_carrier_id = ObjId::from_u64(11);
+    let mut g_carrier = Creep::new(
+        g_carrier_id,
+        "ghodium",
+        U1,
+        Pos::new(20, 21).unwrap(),
+        &[BodyPartType::Carry; 20],
+    );
+    g_carrier.store.add(ResourceType::Ghodium, 1000);
+    g_carrier.age_time = Some(1000);
+
+    room.creeps.push(claimer);
+    room.creeps.push(g_carrier);
+
+    // Tick 0: claimController succeeds; generateSafeMode on neutral controller fails or succeeds?
+    // Test claim on tick 0, then generateSafeMode on tick 1 (and not-enough-G on tick 2).
+    assert_parity(
+        &room,
+        100,
+        &[
+            vec![(
+                U1,
+                Intent::Creep { actor: claimer_id, action: CreepAction::ClaimController(ctrl_id) },
+            )],
+            vec![
+                (
+                    U1,
+                    Intent::Creep {
+                        actor: claimer_id,
+                        action: CreepAction::ClaimController(ctrl_id),
+                    },
+                ),
+                (
+                    U1,
+                    Intent::Creep {
+                        actor: g_carrier_id,
+                        action: CreepAction::GenerateSafeMode(ctrl_id),
+                    },
+                ),
+            ],
+            vec![(
+                U1,
+                Intent::Creep {
+                    actor: g_carrier_id,
+                    action: CreepAction::GenerateSafeMode(ctrl_id),
+                },
+            )],
+        ],
+    );
+}
+
+#[test]
+fn diff_lab_reverse_reaction_and_spawn_set_directions() {
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    room.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 8,
+            progress: 0,
+            downgrade_time: Some(200_000),
+            safe_mode: None,
+            safe_mode_available: 1,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+
+    let lab_src = ObjId::from_u64(20);
+    let lab_out1 = ObjId::from_u64(21);
+    let lab_out2 = ObjId::from_u64(22);
+
+    let mut src_store = Store::with_resource_capacity(ResourceType::Energy, LAB_ENERGY_CAPACITY);
+    src_store.set_resource_capacity(ResourceType::Hydroxide, LAB_MINERAL_CAPACITY);
+    src_store.add(ResourceType::Hydroxide, 20);
+
+    room.structures.push(Structure {
+        id: lab_src,
+        pos: Pos::new(20, 20).unwrap(),
+        owner: Some(U1),
+        hits: LAB_HITS,
+        hits_max: LAB_HITS,
+        store: src_store,
+        off: false,
+        data: StructureData::Lab { cooldown_time: 0 },
+    });
+    room.structures.push(Structure {
+        id: lab_out1,
+        pos: Pos::new(21, 20).unwrap(),
+        owner: Some(U1),
+        hits: LAB_HITS,
+        hits_max: LAB_HITS,
+        store: Store::with_resource_capacity(ResourceType::Energy, LAB_ENERGY_CAPACITY),
+        off: false,
+        data: StructureData::Lab { cooldown_time: 0 },
+    });
+    room.structures.push(Structure {
+        id: lab_out2,
+        pos: Pos::new(20, 21).unwrap(),
+        owner: Some(U1),
+        hits: LAB_HITS,
+        hits_max: LAB_HITS,
+        store: Store::with_resource_capacity(ResourceType::Energy, LAB_ENERGY_CAPACITY),
+        off: false,
+        data: StructureData::Lab { cooldown_time: 0 },
+    });
+    // Add PWR_OPERATE_LAB level 1 (+2 reaction amount -> 7 per reverseReaction)
+    room.effects.insert(
+        lab_src,
+        SmallVec::from_slice(&[Effect { id: EffectId::PWR_OPERATE_LAB, level: 1, end_time: 500 }]),
+    );
+
+    let spawn_id = ObjId::from_u64(30);
+    let mut spawn_store =
+        Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+    spawn_store.add(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+    room.structures.push(Structure {
+        id: spawn_id,
+        pos: Pos::new(30, 30).unwrap(),
+        owner: Some(U1),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store: spawn_store,
+        off: false,
+        data: StructureData::Spawn { name: "S1".into(), spawning: None },
+    });
+
+    let mut dirs = SmallVec::new();
+    dirs.push(Direction::BottomRight);
+    dirs.push(Direction::Right);
+    dirs.push(Direction::BottomRight);
+
+    // Tick 0: reverseReaction splits 7 OH -> 7 O + 7 H (or H + O) and Spawn starts 1-part creep (3 ticks).
+    // Tick 1: reverseReaction is on cooldown (Tired); Spawn calls setDirections([BottomRight, Right, BottomRight]).
+    // Tick 2-3: Creep is born onto BottomRight (31, 31)!
+    assert_parity(
+        &room,
+        100,
+        &[
+            vec![
+                (
+                    U1,
+                    Intent::Lab {
+                        actor: lab_src,
+                        action: LabAction::ReverseReaction { lab1: lab_out1, lab2: lab_out2 },
+                    },
+                ),
+                (
+                    U1,
+                    Intent::Spawn {
+                        actor: spawn_id,
+                        action: SpawnAction::SpawnCreep {
+                            name: "Scout".into(),
+                            body: vec![BodyPartType::Move],
+                            directions: SmallVec::new(),
+                            energy_structures: Vec::new(),
+                        },
+                    },
+                ),
+            ],
+            vec![
+                (
+                    U1,
+                    Intent::Lab {
+                        actor: lab_src,
+                        action: LabAction::ReverseReaction { lab1: lab_out1, lab2: lab_out2 },
+                    },
+                ),
+                (U1, Intent::Spawn { actor: spawn_id, action: SpawnAction::SetDirections(dirs) }),
+            ],
+            vec![],
+            vec![],
+        ],
+    );
+}
+
+#[test]
+fn diff_deposit_harvest_power_bank_hitback_and_portal_decay() {
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+
+    // 1. Active deposit (pre-harvested to 2000 so cooldown = ceil(0.001 * 2005^1.2) = 10 > 1)
+    let dep_id = ObjId::from_u64(1);
+    room.deposits.push(Deposit {
+        id: dep_id,
+        pos: Pos::new(10, 10).unwrap(),
+        deposit_type: ResourceType::Silicon,
+        harvested: 2000,
+        cooldown_time: 0,
+        decay_time: 50_000,
+    });
+    // 2. Expiring deposit
+    room.deposits.push(Deposit {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(12, 10).unwrap(),
+        deposit_type: ResourceType::Metal,
+        harvested: 10,
+        cooldown_time: 0,
+        decay_time: 101,
+    });
+
+    let harvester_id = ObjId::from_u64(10);
+    let mut harvester = Creep::new(
+        harvester_id,
+        "harv",
+        U1,
+        Pos::new(11, 10).unwrap(),
+        &[
+            BodyPartType::Work,
+            BodyPartType::Work,
+            BodyPartType::Work,
+            BodyPartType::Work,
+            BodyPartType::Work,
+            BodyPartType::Carry,
+            BodyPartType::Move,
+        ],
+    );
+    harvester.age_time = Some(1000);
+    room.creeps.push(harvester);
+
+    // 3. Low-HP PowerBank (will take melee hit + rangedMassAttack and break into a Ruin!)
+    let pb_id = ObjId::from_u64(3);
+    let mut pb_store = Store::default();
+    pb_store.add_unchecked(ResourceType::Power, 5000);
+    room.structures.push(Structure {
+        id: pb_id,
+        pos: Pos::new(25, 25).unwrap(),
+        owner: None,
+        hits: 80,
+        hits_max: POWER_BANK_HITS,
+        store: pb_store,
+        off: false,
+        data: StructureData::PowerBank { decay_time: 5000 },
+    });
+    // 4. Expiring PowerBank (decays cleanly without spawning a Ruin)
+    room.structures.push(Structure {
+        id: ObjId::from_u64(4),
+        pos: Pos::new(28, 25).unwrap(),
+        owner: None,
+        hits: POWER_BANK_HITS,
+        hits_max: POWER_BANK_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::PowerBank { decay_time: 101 },
+    });
+
+    let melee_id = ObjId::from_u64(11);
+    let mut melee = Creep::new(
+        melee_id,
+        "melee",
+        U1,
+        Pos::new(24, 25).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Attack, BodyPartType::Move],
+    );
+    melee.age_time = Some(1000);
+    room.creeps.push(melee);
+
+    let ranger_id = ObjId::from_u64(12);
+    let mut ranger = Creep::new(
+        ranger_id,
+        "ranger",
+        U1,
+        Pos::new(26, 25).unwrap(),
+        &[BodyPartType::RangedAttack, BodyPartType::RangedAttack, BodyPartType::Move],
+    );
+    ranger.age_time = Some(1000);
+    room.creeps.push(ranger);
+
+    // 5. Expiring Portal + adjacent ConstructedWall at (x+1, y+1)
+    room.structures.push(Structure {
+        id: ObjId::from_u64(5),
+        pos: Pos::new(35, 35).unwrap(),
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Portal {
+            destination_room: "W1N0".parse().unwrap(),
+            destination_pos: Pos::new(20, 20).unwrap(),
+            decay_time: Some(100),
+        },
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(6),
+        pos: Pos::new(36, 36).unwrap(),
+        owner: None,
+        hits: 1000,
+        hits_max: 300_000_000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::ConstructedWall,
+    });
+
+    // Tick 100: harvest deposit (sets cooldown & decay), melee + rangedMassAttack break PowerBank,
+    //           expiring deposit & powerBank vanish.
+    // Tick 101: harvest deposit returns Tired; portal (decay_time 100 < 101) vanishes + removes (36,36) wall!
+    assert_parity(
+        &room,
+        100,
+        &[
+            vec![
+                (U1, Intent::Creep { actor: harvester_id, action: CreepAction::Harvest(dep_id) }),
+                (U1, Intent::Creep { actor: melee_id, action: CreepAction::Attack(pb_id) }),
+                (U1, Intent::Creep { actor: ranger_id, action: CreepAction::RangedMassAttack }),
+            ],
+            vec![(U1, Intent::Creep { actor: harvester_id, action: CreepAction::Harvest(dep_id) })],
+        ],
+    );
+}
+
+#[test]
+fn diff_fortified_wall_immunity() {
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    let wall_id = ObjId::from_u64(1);
+    let rampart_id = ObjId::from_u64(2);
+    room.structures.push(Structure {
+        id: wall_id,
+        pos: Pos::new(20, 20).unwrap(),
+        owner: None,
+        hits: 10_000,
+        hits_max: 300_000_000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::ConstructedWall,
+    });
+    room.structures.push(Structure {
+        id: rampart_id,
+        pos: Pos::new(22, 20).unwrap(),
+        owner: Some(U2),
+        hits: 10_000,
+        hits_max: 1_000_000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 500 },
+    });
+    // Wall is fortified until tick 101 (immune on tick 100, vulnerable on tick 101).
+    room.effects.insert(
+        wall_id,
+        SmallVec::from_slice(&[Effect { id: EffectId::PWR_FORTIFY, level: 1, end_time: 101 }]),
+    );
+    // Rampart has INVULNERABILITY until tick 101.
+    room.effects.insert(
+        rampart_id,
+        SmallVec::from_slice(&[Effect { id: EffectId::INVULNERABILITY, level: 1, end_time: 101 }]),
+    );
+
+    let atk_id = ObjId::from_u64(10);
+    let mut atk = Creep::new(
+        atk_id,
+        "atk",
+        U1,
+        Pos::new(21, 20).unwrap(),
+        &[
+            BodyPartType::Attack,
+            BodyPartType::RangedAttack,
+            BodyPartType::Work,
+            BodyPartType::Carry,
+            BodyPartType::Move,
+        ],
+    );
+    atk.age_time = Some(1000);
+    room.creeps.push(atk);
+
+    let dism_id = ObjId::from_u64(11);
+    let mut dism = Creep::new(
+        dism_id,
+        "dism",
+        U1,
+        Pos::new(20, 21).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
+    );
+    dism.age_time = Some(1000);
+    room.creeps.push(dism);
+
+    // Tick 100: both wall & rampart are immune (no hits lost, no energy gained from dismantle, no attack events).
+    // Tick 101: effects expired -> attacks & dismantle damage normally!
+    assert_parity(
+        &room,
+        100,
+        &[
+            vec![
+                (U1, Intent::Creep { actor: atk_id, action: CreepAction::Attack(rampart_id) }),
+                (U1, Intent::Creep { actor: atk_id, action: CreepAction::RangedMassAttack }),
+                (U1, Intent::Creep { actor: dism_id, action: CreepAction::Dismantle(wall_id) }),
+            ],
+            vec![
+                (U1, Intent::Creep { actor: atk_id, action: CreepAction::Attack(rampart_id) }),
+                (U1, Intent::Creep { actor: dism_id, action: CreepAction::Dismantle(wall_id) }),
+            ],
+        ],
+    );
+}
+
+#[test]
+fn diff_portal_teleport_and_world_delivery() {
+    let dest_room: RoomName = "W1N0".parse().unwrap();
+    let dest_pos = Pos::new(15, 15).unwrap();
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    room.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(21, 20).unwrap(),
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Portal {
+            destination_room: dest_room,
+            destination_pos: dest_pos,
+            decay_time: None,
+        },
+    });
+    let creep_id = ObjId::from_u64(10);
+    let mut creep =
+        Creep::new(creep_id, "traveler", U1, Pos::new(20, 20).unwrap(), &[BodyPartType::Move]);
+    creep.age_time = Some(1000);
+    room.creeps.push(creep);
+
+    let tick0 =
+        vec![(U1, Intent::Creep { actor: creep_id, action: CreepAction::Move(Direction::Right) })];
+
+    // 1. Differential parity against official @screeps/engine
+    let oracle = run_oracle(&room, 100, std::slice::from_ref(&tick0));
+    let mut rust_room = room.clone();
+    let (codes, outbox) = process_room(&mut rust_room, 100, &tick0);
+    assert_eq!(codes, vec![ErrorCode::Ok]);
+    assert!(rust_room.events.is_empty(), "portal teleport must not emit EVENT_EXIT");
+    assert!(
+        oracle["ticks"][0]["eventLog"].as_array().unwrap().is_empty(),
+        "oracle portal teleport emitted unexpected event"
+    );
+    assert_eq!(outbox.exits.len(), 1);
+    assert_eq!(outbox.exits[0].dest_room, dest_room);
+    assert_eq!(outbox.exits[0].dest_pos, dest_pos);
+
+    let oracle_creep =
+        oracle["objects"].as_array().unwrap().iter().find(|o| o["type"] == "creep").unwrap();
+    assert_eq!(oracle_creep["interRoom"]["room"], "W1N0");
+    assert_eq!(oracle_creep["interRoom"]["x"], 15);
+    assert_eq!(oracle_creep["interRoom"]["y"], 15);
+
+    // 2. End-to-end multi-room World delivery
+    let mut world = World::new(100);
+    world.insert_room(room);
+    world.insert_room(RoomState::empty(dest_room, Terrain::plain()));
+    let mut intents = BTreeMap::new();
+    intents.insert("W0N0".parse().unwrap(), tick0);
+    world.step(&intents);
+
+    assert!(world.rooms.get(&"W0N0".parse().unwrap()).unwrap().creeps.is_empty());
+    let arrived = &world.rooms.get(&dest_room).unwrap().creeps;
+    assert_eq!(arrived.len(), 1);
+    assert_eq!(arrived[0].name, "traveler");
+    assert_eq!(arrived[0].pos, dest_pos);
 }

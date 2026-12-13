@@ -5,12 +5,15 @@ use overtick_types::{
         CONTROLLER_ATTACK_BLOCKED_UPGRADE, CONTROLLER_CLAIM_DOWNGRADE, CONTROLLER_DOWNGRADE,
         CONTROLLER_DOWNGRADE_RESTORE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD, CONTROLLER_LEVELS,
         CONTROLLER_MAX_UPGRADE_PER_TICK, CONTROLLER_RESERVE, CONTROLLER_RESERVE_MAX,
-        SAFE_MODE_COOLDOWN, SAFE_MODE_DURATION, UPGRADE_CONTROLLER_POWER,
+        SAFE_MODE_COOLDOWN, SAFE_MODE_COST, SAFE_MODE_DURATION, UPGRADE_CONTROLLER_POWER,
     },
 };
 use smol_str::SmolStr;
 
-use crate::{processor::work::boosted_work_bonus, state::RoomState};
+use crate::{
+    processor::{combat::is_invulnerable, work::boosted_work_bonus},
+    state::RoomState,
+};
 
 #[derive(Debug, Default)]
 pub(crate) struct ControllerTickState {
@@ -176,7 +179,9 @@ pub(crate) fn exec_attack_controller(
     let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) else {
         return;
     };
-    if !room.creeps[c_idx].pos.is_near_to(room.structures[s_idx].pos) {
+    if !room.creeps[c_idx].pos.is_near_to(room.structures[s_idx].pos)
+        || is_invulnerable(room, target_id, time)
+    {
         return;
     }
     let owned = room.structures[s_idx].owner.is_some();
@@ -202,6 +207,65 @@ pub(crate) fn exec_attack_controller(
         ctrl_state.pending_upgrade_blocked = Some(time + CONTROLLER_ATTACK_BLOCKED_UPGRADE);
     }
     room.events.push(RoomEvent { object_id: creep_id, kind: EventKind::AttackController });
+}
+
+pub(crate) fn exec_claim_controller(room: &mut RoomState, creep_id: ObjId, target_id: ObjId) {
+    let Some(c_idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
+        return;
+    };
+    if room.creeps[c_idx].spawning || room.creeps[c_idx].active_parts(BodyPartType::Claim) == 0 {
+        return;
+    }
+    let creep_owner = room.creeps[c_idx].owner;
+    let creep_pos = room.creeps[c_idx].pos;
+    let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) else {
+        return;
+    };
+    if !creep_pos.is_near_to(room.structures[s_idx].pos) {
+        return;
+    }
+    let StructureData::Controller {
+        ref mut level,
+        ref mut progress,
+        ref mut downgrade_time,
+        ref mut reservation,
+        ..
+    } = room.structures[s_idx].data
+    else {
+        return;
+    };
+    if *level > 0 || reservation.as_ref().is_some_and(|r| r.user != creep_owner) {
+        return;
+    }
+    *level = 1;
+    *progress = 0;
+    *downgrade_time = None;
+    *reservation = None;
+    room.structures[s_idx].owner = Some(creep_owner);
+}
+
+pub(crate) fn exec_generate_safe_mode(room: &mut RoomState, creep_id: ObjId, target_id: ObjId) {
+    let Some(c_idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
+        return;
+    };
+    if room.creeps[c_idx].spawning
+        || room.creeps[c_idx].store.amount(ResourceType::Ghodium) < SAFE_MODE_COST
+    {
+        return;
+    }
+    let creep_pos = room.creeps[c_idx].pos;
+    let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) else {
+        return;
+    };
+    if !creep_pos.is_near_to(room.structures[s_idx].pos) {
+        return;
+    }
+    let StructureData::Controller { ref mut safe_mode_available, .. } = room.structures[s_idx].data
+    else {
+        return;
+    };
+    *safe_mode_available = safe_mode_available.saturating_add(1);
+    room.creeps[c_idx].store.remove(ResourceType::Ghodium, SAFE_MODE_COST);
 }
 
 pub(crate) fn exec_sign_controller(

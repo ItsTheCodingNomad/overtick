@@ -13,7 +13,7 @@ pub mod store;
 
 pub use boosts::{
     BoostAction, boost_multiplier, can_boost_part, reaction_product, reaction_time,
-    total_reaction_time, tough_damage_ratio,
+    reverse_reaction_reagents, total_reaction_time, tough_damage_ratio,
 };
 pub use commodities::{COMMODITIES, CommodityRecipe, commodity_recipe};
 pub use constants::{BodyPartType, ErrorCode, ResourceType, StructureType};

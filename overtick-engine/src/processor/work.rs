@@ -1,6 +1,6 @@
 use overtick_types::{
-    AttackType, BodyPartType, BoostAction, EventKind, ObjId, Pos, ResourceType, RoomEvent, Store,
-    Structure, StructureData, StructureType, TileTerrain, UserId,
+    AttackType, BodyPartType, BoostAction, EffectId, EventKind, ObjId, Pos, ResourceType,
+    RoomEvent, Store, Structure, StructureData, StructureType, TileTerrain, UserId,
     boosts::boost_multiplier,
     constants::{
         BUILD_POWER, CONSTRUCTION_COST_ROAD_SWAMP_RATIO, CONSTRUCTION_COST_ROAD_WALL_RATIO,
@@ -18,7 +18,10 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    processor::{harvest::create_dropped_resource, structures::destroy_structure},
+    processor::{
+        combat::is_structure_fortified, harvest::create_dropped_resource,
+        structures::destroy_structure,
+    },
     state::{RoomIdGen, RoomState},
 };
 
@@ -390,7 +393,16 @@ pub(crate) fn exec_dismantle(
         return;
     }
     // DISMANTLE_COST = 0.005 -> floor(amount * 0.005) == amount / 200
-    let energy_gain = amount / 200;
+    let energy_blocked = room.effects.get(&resolved_id).is_some_and(|list| {
+        list.iter().any(|e| {
+            e.end_time >= time
+                && matches!(
+                    e.id,
+                    EffectId::PWR_SHIELD | EffectId::PWR_FORTIFY | EffectId::INVULNERABILITY
+                )
+        })
+    });
+    let energy_gain = if energy_blocked { 0 } else { amount / 200 };
     if energy_gain > 0 {
         room.creeps[c_idx].store.add_unchecked(ResourceType::Energy, energy_gain);
         let used = room.creeps[c_idx].store.used();
@@ -402,6 +414,10 @@ pub(crate) fn exec_dismantle(
         }
     }
 
+    let stype = room.structures[s_idx].structure_type();
+    if is_structure_fortified(room, resolved_id, stype, time) {
+        return;
+    }
     room.structures[s_idx].hits -= amount;
     if room.structures[s_idx].hits == 0 {
         destroy_structure(room, id_gen, resolved_id, time, true);

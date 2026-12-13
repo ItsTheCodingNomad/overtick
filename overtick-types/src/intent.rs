@@ -23,8 +23,10 @@ pub enum CreepAction {
     Repair(ObjId),
     Dismantle(ObjId),
     UpgradeController(ObjId),
+    ClaimController(ObjId),
     ReserveController(ObjId),
     AttackController(ObjId),
+    GenerateSafeMode(ObjId),
     SignController { target: ObjId, text: SmolStr },
     Drop { resource: ResourceType, amount: Option<u32> },
     Pickup(ObjId),
@@ -45,6 +47,7 @@ pub enum SpawnAction {
     RenewCreep(ObjId),
     RecycleCreep(ObjId),
     CancelSpawning,
+    SetDirections(SmallVec<[Direction; 8]>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +60,7 @@ pub enum TowerAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LabAction {
     RunReaction { lab1: ObjId, lab2: ObjId },
+    ReverseReaction { lab1: ObjId, lab2: ObjId },
     BoostCreep { target: ObjId, body_parts_count: Option<u8> },
     UnboostCreep(ObjId),
 }

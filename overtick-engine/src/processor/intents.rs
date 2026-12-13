@@ -3,6 +3,7 @@ use overtick_types::{
     SpawnAction, TowerAction, UserId,
 };
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 #[derive(Debug, Clone, Copy)]
@@ -30,9 +31,11 @@ pub(crate) struct CreepIntentSet {
     pub ranged_attack: Option<ObjId>,
     pub say: Option<(SmolStr, bool)>,
     pub suicide: bool,
+    pub claim_controller: Option<ObjId>,
     pub upgrade_controller: Option<ObjId>,
     pub reserve_controller: Option<ObjId>,
     pub attack_controller: Option<ObjId>,
+    pub generate_safe_mode: Option<ObjId>,
     pub sign_controller: Option<(ObjId, SmolStr)>,
 }
 
@@ -79,9 +82,11 @@ impl CreepIntentSet {
 
     fn record_controller(&mut self, action: &CreepAction) {
         match action {
+            CreepAction::ClaimController(id) => self.claim_controller = Some(*id),
             CreepAction::UpgradeController(id) => self.upgrade_controller = Some(*id),
             CreepAction::ReserveController(id) => self.reserve_controller = Some(*id),
             CreepAction::AttackController(id) => self.attack_controller = Some(*id),
+            CreepAction::GenerateSafeMode(id) => self.generate_safe_mode = Some(*id),
             CreepAction::SignController { target, text } => {
                 self.sign_controller = Some((*target, text.clone()));
             }
@@ -165,6 +170,7 @@ pub(crate) struct SpawnIntentSet {
     pub renew_creep: Option<ObjId>,
     pub recycle_creep: Option<ObjId>,
     pub cancel_spawning: bool,
+    pub set_directions: Option<SmallVec<[Direction; 8]>>,
 }
 
 impl SpawnIntentSet {
@@ -174,6 +180,7 @@ impl SpawnIntentSet {
             SpawnAction::RenewCreep(id) => self.renew_creep = Some(*id),
             SpawnAction::RecycleCreep(id) => self.recycle_creep = Some(*id),
             SpawnAction::CancelSpawning => self.cancel_spawning = true,
+            SpawnAction::SetDirections(dirs) => self.set_directions = Some(dirs.clone()),
         }
     }
 }

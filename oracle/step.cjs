@@ -34,6 +34,7 @@ driver.pathFinder.make({ RoomPosition: fakeRuntime.RoomPosition });
 const tickHandlers = {
   energy: require(path.join(engineSrc, 'processor/intents/energy/tick')),
   source: require(path.join(engineSrc, 'processor/intents/sources/tick')),
+  deposit: require(path.join(engineSrc, 'processor/intents/deposits/tick')),
   mineral: require(path.join(engineSrc, 'processor/intents/minerals/tick')),
   extractor: require(path.join(engineSrc, 'processor/intents/extractors/tick')),
   creep: require(path.join(engineSrc, 'processor/intents/creeps/tick')),
@@ -48,6 +49,7 @@ const tickHandlers = {
   controller: require(path.join(engineSrc, 'processor/intents/controllers/tick')),
   factory: require(path.join(engineSrc, 'processor/intents/factories/tick')),
   keeperLair: require(path.join(engineSrc, 'processor/intents/keeper-lairs/tick')),
+  portal: require(path.join(engineSrc, 'processor/intents/portals/tick')),
   nuke: require(path.join(engineSrc, 'processor/intents/nukes/tick')),
 };
 
@@ -179,16 +181,22 @@ function invokeIntent(Game, globals, roomName, intent) {
       return actor.repair(Game.getObjectById(p.id));
     case 'dismantle':
       return actor.dismantle(Game.getObjectById(p.id));
+    case 'claimController':
+      return actor.claimController(Game.getObjectById(p.id));
     case 'upgradeController':
       return actor.upgradeController(Game.getObjectById(p.id));
     case 'reserveController':
       return actor.reserveController(Game.getObjectById(p.id));
     case 'attackController':
       return actor.attackController(Game.getObjectById(p.id));
+    case 'generateSafeMode':
+      return actor.generateSafeMode(Game.getObjectById(p.id));
     case 'signController':
       return actor.signController(Game.getObjectById(p.id), p.text);
     case 'runReaction':
       return actor.runReaction(Game.getObjectById(p.lab1), Game.getObjectById(p.lab2));
+    case 'reverseReaction':
+      return actor.reverseReaction(Game.getObjectById(p.lab1), Game.getObjectById(p.lab2));
     case 'boostCreep':
       return actor.boostCreep(Game.getObjectById(p.id), p.bodyPartsCount);
     case 'unboostCreep':
@@ -213,6 +221,8 @@ function invokeIntent(Game, globals, roomName, intent) {
     }
     case 'cancelSpawning':
       return actor.spawning ? actor.spawning.cancel() : C.ERR_INVALID_TARGET;
+    case 'setDirections':
+      return actor.spawning ? actor.spawning.setDirections(p.directions) : C.ERR_INVALID_TARGET;
     case 'renewCreep':
       return actor.renewCreep(Game.getObjectById(p.id));
     case 'recycleCreep':
@@ -410,6 +420,14 @@ function stepTick(state, tickIntents) {
     const handler = tickHandlers[obj.type];
     if (handler) {
       handler(obj, scope);
+    }
+    if (
+      (obj.type === 'powerBank' || obj.type === 'deposit') &&
+      obj.decayTime &&
+      gameTime >= obj.decayTime - 1
+    ) {
+      bulk.remove(obj._id);
+      delete roomObjects[obj._id];
     }
   }
 

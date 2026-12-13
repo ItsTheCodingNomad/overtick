@@ -251,6 +251,27 @@ impl<'a> GameCtx<'a> {
         )
     }
 
+    pub fn creep_claim_controller(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        controller: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Creep { actor, action: CreepAction::ClaimController(controller) })
+    }
+
+    pub fn creep_generate_safe_mode(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        controller: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(
+            room,
+            Intent::Creep { actor, action: CreepAction::GenerateSafeMode(controller) },
+        )
+    }
+
     pub fn creep_attack(
         &mut self,
         room: RoomName,
@@ -311,6 +332,31 @@ impl<'a> GameCtx<'a> {
                     directions: SmallVec::new(),
                     energy_structures: Vec::new(),
                 },
+            },
+        )
+    }
+
+    pub fn spawn_set_directions(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        directions: SmallVec<[Direction; 8]>,
+    ) -> Result<(), ErrorCode> {
+        self.submit(room, Intent::Spawn { actor, action: SpawnAction::SetDirections(directions) })
+    }
+
+    pub fn lab_reverse_reaction(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        lab1: ObjId,
+        lab2: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.submit(
+            room,
+            Intent::Lab {
+                actor,
+                action: overtick_types::LabAction::ReverseReaction { lab1, lab2 },
             },
         )
     }

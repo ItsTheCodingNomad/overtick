@@ -35,19 +35,23 @@ use crate::{
             kill_creep, settle_creep_vitals,
         },
         controller::{
-            ControllerTickState, exec_attack_controller, exec_controller_activate_safe_mode,
-            exec_controller_unclaim, exec_reserve_controller, exec_sign_controller,
-            exec_upgrade_controller, tick_controller,
+            ControllerTickState, exec_attack_controller, exec_claim_controller,
+            exec_controller_activate_safe_mode, exec_controller_unclaim, exec_generate_safe_mode,
+            exec_reserve_controller, exec_sign_controller, exec_upgrade_controller,
+            tick_controller,
         },
         endgame::{
             exec_factory_produce, exec_launch_nuke, exec_process_power, pretick_nukes, tick_nukes,
         },
         harvest::{
-            create_dropped_resource, exec_drop, exec_harvest, tick_dropped_resources,
-            tick_minerals_and_extractors, tick_sources,
+            create_dropped_resource, exec_drop, exec_harvest, tick_deposits,
+            tick_dropped_resources, tick_minerals_and_extractors, tick_sources,
         },
         intents::{CreepIntentSet, MoveTarget, RoomIntentTable},
-        labs::{exec_lab_boost_creep, exec_lab_run_reaction, exec_lab_unboost_creep},
+        labs::{
+            exec_lab_boost_creep, exec_lab_reverse_reaction, exec_lab_run_reaction,
+            exec_lab_unboost_creep,
+        },
         logistics::{exec_pickup, exec_transfer, exec_withdraw},
         movement::{FatigueLedger, MovementPlanner, execute_creep_move},
         npc::{run_npc_pretick, tick_keeper_lairs},
@@ -56,7 +60,7 @@ use crate::{
         },
         spawn::{
             exec_spawn_cancel, exec_spawn_create, exec_spawn_recycle, exec_spawn_renew,
-            sync_spawn_and_extension_active, tick_spawns,
+            exec_spawn_set_directions, sync_spawn_and_extension_active, tick_spawns,
         },
         structures::{tick_structures_decay, tick_tombstones},
         work::{exec_build, exec_dismantle, exec_repair},
@@ -223,6 +227,7 @@ struct RoomExecCtx {
     fatigue: FatigueLedger,
     ctrl_state: ControllerTickState,
     extractor_cooldowns: Vec<ObjId>,
+    deposit_cooldowns: Vec<(ObjId, u32)>,
     pending_creeps: Vec<overtick_types::Creep>,
     pending_structures: Vec<Structure>,
 }
@@ -240,6 +245,7 @@ pub fn process_room(
         fatigue: FatigueLedger::default(),
         ctrl_state: ControllerTickState::default(),
         extractor_cooldowns: Vec::new(),
+        deposit_cooldowns: Vec::new(),
         pending_creeps: Vec::new(),
         pending_structures: Vec::new(),
     };
@@ -264,6 +270,7 @@ pub fn process_room(
 
     tick_dropped_resources(room);
     tick_sources(room, time);
+    tick_deposits(room, &exec.deposit_cooldowns, time);
     tick_minerals_and_extractors(room, &exec.extractor_cooldowns, time);
     tick_creeps(room, &mut exec, &mut outbox, time);
     exec.fatigue.commit(room);
@@ -474,7 +481,15 @@ fn exec_creep_melee_and_harvest(
     if set.allow_harvest()
         && let Some(target) = set.harvest
     {
-        exec_harvest(room, &mut exec.id_gen, &mut exec.extractor_cooldowns, creep_id, target);
+        exec_harvest(
+            room,
+            &mut exec.id_gen,
+            &mut exec.extractor_cooldowns,
+            &mut exec.deposit_cooldowns,
+            time,
+            creep_id,
+            target,
+        );
     }
 }
 
@@ -533,6 +548,9 @@ fn exec_creep_controller(
     creep_id: ObjId,
     set: &CreepIntentSet,
 ) {
+    if let Some(target) = set.claim_controller {
+        exec_claim_controller(room, creep_id, target);
+    }
     if let Some(target) = set.upgrade_controller {
         exec_upgrade_controller(room, &mut exec.ctrl_state, time, creep_id, target);
     }
@@ -543,6 +561,9 @@ fn exec_creep_controller(
         && let Some(target) = set.attack_controller
     {
         exec_attack_controller(room, &mut exec.ctrl_state, time, creep_id, target);
+    }
+    if let Some(target) = set.generate_safe_mode {
+        exec_generate_safe_mode(room, creep_id, target);
     }
     if let Some((target, ref text)) = set.sign_controller {
         exec_sign_controller(room, time, creep_id, target, text);
@@ -577,6 +598,9 @@ fn execute_spawn_intents(
         }
         if set.cancel_spawning {
             exec_spawn_cancel(room, spawn_id);
+        }
+        if let Some(ref dirs) = set.set_directions {
+            exec_spawn_set_directions(room, spawn_id, dirs);
         }
     }
 }
@@ -628,6 +652,9 @@ fn execute_lab_and_controller_intents(
         match *action {
             LabAction::RunReaction { lab1, lab2 } => {
                 exec_lab_run_reaction(room, time, actor, lab1, lab2);
+            }
+            LabAction::ReverseReaction { lab1, lab2 } => {
+                exec_lab_reverse_reaction(room, time, actor, lab1, lab2);
             }
             LabAction::BoostCreep { target, body_parts_count } => {
                 exec_lab_boost_creep(room, actor, target, body_parts_count);
@@ -738,6 +765,14 @@ fn tick_active_creep_motion(
         return false;
     }
 
+    if room.creeps[idx].age_time.is_some()
+        && let Some((dest_room, dest_pos)) = portal_exit_target(room, room.creeps[idx].pos)
+    {
+        let creep = room.creeps.remove(idx);
+        outbox.exits.push(CreepExit { creep, dest_room, dest_pos });
+        return false;
+    }
+
     if room.creeps[idx].age_time.is_none() {
         let parts: Vec<_> = room.creeps[idx].body.iter().map(|p| p.kind).collect();
         room.creeps[idx].age_time = Some(time + creep_life_time(&parts));
@@ -751,6 +786,15 @@ fn tick_active_creep_motion(
         return false;
     }
     true
+}
+
+fn portal_exit_target(room: &RoomState, pos: Pos) -> Option<(RoomName, Pos)> {
+    room.structures.iter().find_map(|s| match s.data {
+        StructureData::Portal { destination_room, destination_pos, .. } if s.pos == pos => {
+            Some((destination_room, destination_pos))
+        }
+        _ => None,
+    })
 }
 
 fn edge_exit_target(room_name: RoomName, creep: &overtick_types::Creep) -> Option<(RoomName, Pos)> {

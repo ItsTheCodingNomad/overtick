@@ -57,7 +57,45 @@ pub(crate) fn tick_structures_decay(room: &mut RoomState, id_gen: &mut RoomIdGen
     tick_roads(room, time);
     tick_ramparts(room, time);
     tick_containers(room, id_gen, time);
+    tick_portals(room, time);
+    tick_power_banks(room, time);
     tick_ruins(room, id_gen, time);
+    tick_effects(room, time);
+}
+
+fn tick_portals(room: &mut RoomState, time: u32) {
+    let mut walls_to_clear = Vec::new();
+    room.structures.retain(|s| match s.data {
+        StructureData::Portal { decay_time: Some(dt), .. } if time > dt => {
+            if let Some(wall_pos) = overtick_types::Pos::new(s.pos.x() + 1, s.pos.y() + 1) {
+                walls_to_clear.push(wall_pos);
+            }
+            false
+        }
+        _ => true,
+    });
+    for pos in walls_to_clear {
+        if let Some(idx) = room
+            .structures
+            .iter()
+            .position(|s| s.structure_type() == StructureType::ConstructedWall && s.pos == pos)
+        {
+            room.structures.remove(idx);
+        }
+    }
+}
+
+fn tick_power_banks(room: &mut RoomState, time: u32) {
+    room.structures.retain(|s| {
+        !matches!(s.data, StructureData::PowerBank { decay_time } if time >= decay_time.saturating_sub(1))
+    });
+}
+
+fn tick_effects(room: &mut RoomState, time: u32) {
+    room.effects.retain(|_, list| {
+        list.retain(|e| e.end_time > time);
+        !list.is_empty()
+    });
 }
 
 fn tick_roads(room: &mut RoomState, time: u32) {

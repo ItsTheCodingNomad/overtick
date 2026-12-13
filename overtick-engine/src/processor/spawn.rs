@@ -129,6 +129,28 @@ pub(crate) fn exec_spawn_cancel(room: &mut RoomState, spawn_id: ObjId) {
     }
 }
 
+pub(crate) fn exec_spawn_set_directions(
+    room: &mut RoomState,
+    spawn_id: ObjId,
+    directions: &[Direction],
+) {
+    if directions.is_empty() {
+        return;
+    }
+    let Some(spawn) = room.structure_mut(spawn_id) else {
+        return;
+    };
+    if let StructureData::Spawn { spawning: Some(ref mut sp), .. } = spawn.data {
+        let mut uniq: SmallVec<[Direction; 8]> = SmallVec::new();
+        for &d in directions {
+            if !uniq.contains(&d) {
+                uniq.push(d);
+            }
+        }
+        sp.directions = uniq;
+    }
+}
+
 pub(crate) fn exec_spawn_renew(room: &mut RoomState, time: u32, spawn_id: ObjId, target_id: ObjId) {
     let Some(s_idx) = room.structures.iter().position(|s| s.id == spawn_id) else {
         return;

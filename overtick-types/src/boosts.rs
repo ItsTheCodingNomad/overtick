@@ -234,6 +234,27 @@ pub const fn reaction_time(product: ResourceType) -> Option<u32> {
     }
 }
 
+/// Official `utils.getReactionVariants(compound)` matching optional existing minerals in `lab1`/`lab2`.
+#[must_use]
+pub fn reverse_reaction_reagents(
+    compound: ResourceType,
+    lab1_mineral: Option<ResourceType>,
+    lab2_mineral: Option<ResourceType>,
+) -> Option<(ResourceType, ResourceType)> {
+    for &(r1, r2, prod) in REACTIONS {
+        if prod != compound {
+            continue;
+        }
+        if lab1_mineral.is_none_or(|m| m == r1) && lab2_mineral.is_none_or(|m| m == r2) {
+            return Some((r1, r2));
+        }
+        if lab1_mineral.is_none_or(|m| m == r2) && lab2_mineral.is_none_or(|m| m == r1) {
+            return Some((r2, r1));
+        }
+    }
+    None
+}
+
 /// Official `utils.calcTotalReactionsTime(mineral)` used by `lab.unboostCreep`.
 #[must_use]
 pub fn total_reaction_time(mineral: ResourceType) -> u32 {

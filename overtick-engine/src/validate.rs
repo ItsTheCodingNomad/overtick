@@ -2,19 +2,23 @@ use overtick_types::{
     BodyPartType, ControllerAction, Creep, CreepAction, EffectId, ErrorCode, Intent, LabAction,
     ObjId, Pos, ResourceType, RoomAction, SpawnAction, Store, Structure, StructureData,
     StructureType, TowerAction, UserId,
-    boosts::{can_boost_part, reaction_product},
+    boosts::{can_boost_part, reaction_product, reverse_reaction_reagents},
     commodities::commodity_recipe,
     constants::{
         CONTROLLER_DOWNGRADE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD, CREEP_LIFE_TIME,
         LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, LAB_MINERAL_CAPACITY, LAB_REACTION_AMOUNT,
         MAX_CREEP_SIZE, NUKE_RANGE, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, OBSERVER_RANGE,
-        POWER_SPAWN_ENERGY_RATIO, TOWER_ENERGY_COST, body_cost, renew_creep_cost,
+        POWER_SPAWN_ENERGY_RATIO, SAFE_MODE_COST, TOWER_ENERGY_COST, body_cost, renew_creep_cost,
         renew_creep_effect, terminal_energy_cost,
     },
 };
 
 use crate::{
-    processor::{labs::lab_mineral, room_intents::can_place_construction_site},
+    processor::{
+        combat::{has_fortify_effect, is_invulnerable},
+        labs::lab_mineral,
+        room_intents::can_place_construction_site,
+    },
     state::RoomState,
 };
 
@@ -280,11 +284,74 @@ fn validate_lab_action(
         LabAction::RunReaction { lab1, lab2 } => {
             validate_lab_reaction(room, time, user, lab, lab1, lab2)
         }
+        LabAction::ReverseReaction { lab1, lab2 } => {
+            validate_lab_reverse_reaction(room, time, user, lab, lab1, lab2)
+        }
         LabAction::BoostCreep { target, body_parts_count } => {
             validate_lab_boost(room, user, lab, target, body_parts_count)
         }
         LabAction::UnboostCreep(target) => validate_lab_unboost(room, time, user, lab, target),
     }
+}
+
+fn validate_lab_reverse_reaction(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    lab: &Structure,
+    lab1_id: ObjId,
+    lab2_id: ObjId,
+) -> Result<(), ErrorCode> {
+    if lab.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if matches!(lab.data, StructureData::Lab { cooldown_time } if cooldown_time > time) {
+        return Err(ErrorCode::Tired);
+    }
+    if !room.is_structure_active(lab) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    let l1 = room.structure(lab1_id).ok_or(ErrorCode::InvalidTarget)?;
+    let l2 = room.structure(lab2_id).ok_or(ErrorCode::InvalidTarget)?;
+    if l1.structure_type() != StructureType::Lab
+        || l2.structure_type() != StructureType::Lab
+        || l1.id == lab.id
+        || l2.id == lab.id
+    {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if lab.pos.range_to(l1.pos) > 2 || lab.pos.range_to(l2.pos) > 2 {
+        return Err(ErrorCode::NotInRange);
+    }
+    if l1.id == l2.id {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    check_reverse_reaction_stores(lab, l1, l2)
+}
+
+fn check_reverse_reaction_stores(
+    lab: &Structure,
+    l1: &Structure,
+    l2: &Structure,
+) -> Result<(), ErrorCode> {
+    let amount = LAB_REACTION_AMOUNT;
+    let Some((compound, held)) = lab_mineral(&lab.store) else {
+        return Err(ErrorCode::NotEnough);
+    };
+    if held < amount {
+        return Err(ErrorCode::NotEnough);
+    }
+    let m1 = lab_mineral(&l1.store);
+    let m2 = lab_mineral(&l2.store);
+    if reverse_reaction_reagents(compound, m1.map(|(r, _)| r), m2.map(|(r, _)| r)).is_none() {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    let cap1 = m1.map_or(0, |(_, a)| a) + amount;
+    let cap2 = m2.map_or(0, |(_, a)| a) + amount;
+    if cap1 > LAB_MINERAL_CAPACITY || cap2 > LAB_MINERAL_CAPACITY {
+        return Err(ErrorCode::Full);
+    }
+    Ok(())
 }
 
 fn validate_lab_reaction(
@@ -628,7 +695,7 @@ fn validate_creep_combat_or_work(
     action: &CreepAction,
 ) -> Result<(), ErrorCode> {
     match action {
-        CreepAction::Harvest(id) => validate_harvest(room, user, creep, *id),
+        CreepAction::Harvest(id) => validate_harvest(room, time, user, creep, *id),
         CreepAction::Attack(id) => {
             validate_attack(room, time, user, creep, *id, BodyPartType::Attack, 1)
         }
@@ -642,10 +709,12 @@ fn validate_creep_combat_or_work(
         CreepAction::Repair(id) => validate_repair(room, creep, *id),
         CreepAction::Dismantle(id) => validate_dismantle(room, time, user, creep, *id),
         CreepAction::UpgradeController(id) => validate_upgrade(room, time, user, creep, *id),
+        CreepAction::ClaimController(id) => validate_claim(room, time, user, creep, *id),
         CreepAction::ReserveController(id) => validate_reserve(room, user, creep, *id),
         CreepAction::AttackController(id) => {
             validate_attack_controller(room, time, user, creep, *id)
         }
+        CreepAction::GenerateSafeMode(id) => validate_generate_safe_mode(room, creep, *id),
         CreepAction::SignController { target, .. } => {
             validate_sign_controller(room, creep, *target)
         }
@@ -700,6 +769,7 @@ fn validate_ranged_mass(
 
 fn validate_harvest(
     room: &RoomState,
+    time: u32,
     user: UserId,
     creep: &Creep,
     target_id: ObjId,
@@ -713,7 +783,60 @@ fn validate_harvest(
     if let Some(mineral) = room.minerals.iter().find(|m| m.id == target_id) {
         return validate_harvest_mineral(room, user, creep, mineral);
     }
+    if let Some(deposit) = room.deposit(target_id) {
+        if deposit.cooldown_time > time {
+            return Err(ErrorCode::Tired);
+        }
+        if !creep.pos.is_near_to(deposit.pos) {
+            return Err(ErrorCode::NotInRange);
+        }
+        return Ok(());
+    }
     Err(ErrorCode::InvalidTarget)
+}
+
+fn validate_claim(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    creep: &Creep,
+    target_id: ObjId,
+) -> Result<(), ErrorCode> {
+    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if creep.active_parts(BodyPartType::Claim) == 0 {
+        return Err(ErrorCode::NoBodypart);
+    }
+    if !creep.pos.is_near_to(target.pos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    let StructureData::Controller { level, reservation, .. } = &target.data else {
+        return Err(ErrorCode::InvalidTarget);
+    };
+    if *level > 0 {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if reservation.as_ref().is_some_and(|r| r.user != user) {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    check_safe_mode_blocked(room, time, user)
+}
+
+fn validate_generate_safe_mode(
+    room: &RoomState,
+    creep: &Creep,
+    target_id: ObjId,
+) -> Result<(), ErrorCode> {
+    if creep.store.amount(ResourceType::Ghodium) < SAFE_MODE_COST {
+        return Err(ErrorCode::NotEnough);
+    }
+    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if target.structure_type() != StructureType::Controller {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if !creep.pos.is_near_to(target.pos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    Ok(())
 }
 
 fn validate_harvest_source(
@@ -808,6 +931,9 @@ fn validate_attack(
     if !creep.pos.in_range_to(target_pos, range) {
         return Err(ErrorCode::NotInRange);
     }
+    if has_fortify_effect(room, target_id, time, false) {
+        return Err(ErrorCode::InvalidTarget);
+    }
     Ok(())
 }
 
@@ -895,6 +1021,9 @@ fn validate_dismantle(
     if !creep.pos.is_near_to(target.pos) {
         return Err(ErrorCode::NotInRange);
     }
+    if has_fortify_effect(room, target_id, time, false) {
+        return Err(ErrorCode::InvalidTarget);
+    }
     Ok(())
 }
 
@@ -975,7 +1104,11 @@ fn validate_attack_controller(
     if upgrade_blocked.is_some_and(|end| end > time) {
         return Err(ErrorCode::Tired);
     }
-    check_safe_mode_blocked(room, time, user)
+    check_safe_mode_blocked(room, time, user)?;
+    if is_invulnerable(room, target_id, time) {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    Ok(())
 }
 
 fn validate_drop(
@@ -1140,6 +1273,18 @@ fn validate_spawn_action(
             }
             if spawning.is_none() {
                 return Err(ErrorCode::InvalidTarget);
+            }
+            Ok(())
+        }
+        SpawnAction::SetDirections(dirs) => {
+            if spawn.owner != Some(user) {
+                return Err(ErrorCode::NotOwner);
+            }
+            if spawning.is_none() {
+                return Err(ErrorCode::InvalidTarget);
+            }
+            if dirs.is_empty() {
+                return Err(ErrorCode::InvalidArgs);
             }
             Ok(())
         }

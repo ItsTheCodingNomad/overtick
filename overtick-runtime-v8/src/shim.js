@@ -284,9 +284,11 @@ function wrapCreep(raw, room, myUserId) {
   c.build = (t) => (t && t.id ? act({ Build: t.id }) : ERR_INVALID_TARGET);
   c.repair = (t) => (t && t.id ? act({ Repair: t.id }) : ERR_INVALID_TARGET);
   c.dismantle = (t) => (t && t.id ? act({ Dismantle: t.id }) : ERR_INVALID_TARGET);
+  c.claimController = (t) => (t && t.id ? act({ ClaimController: t.id }) : ERR_INVALID_TARGET);
   c.upgradeController = (t) => (t && t.id ? act({ UpgradeController: t.id }) : ERR_INVALID_TARGET);
   c.reserveController = (t) => (t && t.id ? act({ ReserveController: t.id }) : ERR_INVALID_TARGET);
   c.attackController = (t) => (t && t.id ? act({ AttackController: t.id }) : ERR_INVALID_TARGET);
+  c.generateSafeMode = (t) => (t && t.id ? act({ GenerateSafeMode: t.id }) : ERR_INVALID_TARGET);
   c.signController = (t, text) =>
     t && t.id ? act({ SignController: { target: t.id, text: String(text) } }) : ERR_INVALID_TARGET;
   c.drop = (resource, amount) =>
@@ -360,6 +362,14 @@ function wrapStructure(raw, room, myUserId) {
           remainingTime: raw.data.Spawn.spawning.spawn_time - globalThis.Game.time,
           cancel: () =>
             submitIntent(room.name, { Spawn: { actor: s.id, action: 'CancelSpawning' } }),
+          setDirections: (directions) => {
+            const dirs = Array.isArray(directions)
+              ? directions.map((d) => DIR_TO_ENUM[d]).filter(Boolean)
+              : [];
+            return submitIntent(room.name, {
+              Spawn: { actor: s.id, action: { SetDirections: dirs } },
+            });
+          },
         }
       : null;
     s.spawnCreep = (body, name, opts) => {
@@ -447,6 +457,38 @@ function wrapStructure(raw, room, myUserId) {
             },
           })
         : ERR_INVALID_ARGS;
+  } else if (raw.data && raw.data.Lab) {
+    s.cooldown = Math.max(0, raw.data.Lab.cooldown_time - globalThis.Game.time);
+    s.runReaction = (l1, l2) =>
+      l1 && l1.id && l2 && l2.id
+        ? submitIntent(room.name, {
+            Lab: { actor: s.id, action: { RunReaction: { lab1: l1.id, lab2: l2.id } } },
+          })
+        : ERR_INVALID_TARGET;
+    s.reverseReaction = (l1, l2) =>
+      l1 && l1.id && l2 && l2.id
+        ? submitIntent(room.name, {
+            Lab: { actor: s.id, action: { ReverseReaction: { lab1: l1.id, lab2: l2.id } } },
+          })
+        : ERR_INVALID_TARGET;
+    s.boostCreep = (creep, bodyPartsCount) =>
+      creep && creep.id
+        ? submitIntent(room.name, {
+            Lab: {
+              actor: s.id,
+              action: {
+                BoostCreep: {
+                  target: creep.id,
+                  body_parts_count: bodyPartsCount === undefined ? null : bodyPartsCount,
+                },
+              },
+            },
+          })
+        : ERR_INVALID_TARGET;
+    s.unboostCreep = (creep) =>
+      creep && creep.id
+        ? submitIntent(room.name, { Lab: { actor: s.id, action: { UnboostCreep: creep.id } } })
+        : ERR_INVALID_TARGET;
   } else if (raw.data && raw.data.Factory) {
     s.level = raw.data.Factory.level;
     s.produce = (resource) => submitIntent(room.name, { FactoryProduce: { actor: s.id, resource } });

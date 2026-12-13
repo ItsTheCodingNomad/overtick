@@ -1,6 +1,9 @@
 use overtick_types::{
-    BodyPartType, ObjId, ResourceType, Store, StructureData, StructureType,
-    boosts::{can_boost_part, reaction_product, reaction_time, total_reaction_time},
+    BodyPartType, EffectId, ObjId, ResourceType, Store, StructureData, StructureType,
+    boosts::{
+        can_boost_part, reaction_product, reaction_time, reverse_reaction_reagents,
+        total_reaction_time,
+    },
     constants::{
         LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, LAB_MINERAL_CAPACITY, LAB_REACTION_AMOUNT,
         LAB_UNBOOST_ENERGY, LAB_UNBOOST_MINERAL,
@@ -12,8 +15,19 @@ use crate::{
     state::{RoomIdGen, RoomState},
 };
 
+const OPERATE_LAB_BONUS: [u32; 5] = [2, 4, 6, 8, 10];
+
 pub(crate) fn lab_mineral(store: &Store) -> Option<(ResourceType, u32)> {
     store.iter().find(|&(r, amt)| r != ResourceType::Energy && amt > 0)
+}
+
+fn lab_reaction_amount(room: &RoomState, lab_id: ObjId, time: u32) -> u32 {
+    let bonus = room.effects.get(&lab_id).map_or(0, |list| {
+        list.iter()
+            .find(|e| e.id == EffectId::PWR_OPERATE_LAB && e.end_time > time && e.level >= 1)
+            .map_or(0, |e| OPERATE_LAB_BONUS[usize::from((e.level - 1).min(4))])
+    });
+    LAB_REACTION_AMOUNT + bonus
 }
 
 pub(crate) fn exec_lab_run_reaction(
@@ -23,7 +37,9 @@ pub(crate) fn exec_lab_run_reaction(
     lab1_id: ObjId,
     lab2_id: ObjId,
 ) {
-    let Some((product, m1, m2)) = validate_reaction_exec(room, time, lab_id, lab1_id, lab2_id)
+    let amount = lab_reaction_amount(room, lab_id, time);
+    let Some((product, m1, m2)) =
+        validate_reaction_exec(room, time, lab_id, lab1_id, lab2_id, amount)
     else {
         return;
     };
@@ -32,13 +48,13 @@ pub(crate) fn exec_lab_run_reaction(
     };
     if let Some(lab) = room.structure_mut(lab_id) {
         lab.store.set_resource_capacity(product, LAB_MINERAL_CAPACITY);
-        lab.store.add(product, LAB_REACTION_AMOUNT);
+        lab.store.add(product, amount);
         if let StructureData::Lab { ref mut cooldown_time } = lab.data {
             *cooldown_time = time + r_time;
         }
     }
-    consume_lab_mineral(room, lab1_id, m1, LAB_REACTION_AMOUNT);
-    consume_lab_mineral(room, lab2_id, m2, LAB_REACTION_AMOUNT);
+    consume_lab_mineral(room, lab1_id, m1, amount);
+    consume_lab_mineral(room, lab2_id, m2, amount);
 }
 
 fn validate_reaction_exec(
@@ -47,6 +63,7 @@ fn validate_reaction_exec(
     lab_id: ObjId,
     lab1_id: ObjId,
     lab2_id: ObjId,
+    amount: u32,
 ) -> Option<(ResourceType, ResourceType, ResourceType)> {
     let lab = room.structure(lab_id)?;
     let StructureData::Lab { cooldown_time } = lab.data else {
@@ -66,16 +83,93 @@ fn validate_reaction_exec(
     }
     let (m1, a1) = lab_mineral(&lab1.store)?;
     let (m2, a2) = lab_mineral(&lab2.store)?;
-    if a1 < LAB_REACTION_AMOUNT || a2 < LAB_REACTION_AMOUNT {
+    if a1 < amount || a2 < amount {
         return None;
     }
     let product = reaction_product(m1, m2)?;
     if let Some((cur_m, cur_a)) = lab_mineral(&lab.store)
-        && (cur_m != product || cur_a + LAB_REACTION_AMOUNT > LAB_MINERAL_CAPACITY)
+        && (cur_m != product || cur_a + amount > LAB_MINERAL_CAPACITY)
     {
         return None;
     }
     Some((product, m1, m2))
+}
+
+pub(crate) fn exec_lab_reverse_reaction(
+    room: &mut RoomState,
+    time: u32,
+    lab_id: ObjId,
+    lab1_id: ObjId,
+    lab2_id: ObjId,
+) {
+    let amount = lab_reaction_amount(room, lab_id, time);
+    let Some((compound, r1, r2)) =
+        validate_reverse_reaction_exec(room, time, lab_id, lab1_id, lab2_id, amount)
+    else {
+        return;
+    };
+    let Some(r_time) = reaction_time(compound) else {
+        return;
+    };
+    consume_lab_mineral(room, lab_id, compound, amount);
+    if let Some(lab) = room.structure_mut(lab_id)
+        && let StructureData::Lab { ref mut cooldown_time } = lab.data
+    {
+        *cooldown_time = time + r_time;
+    }
+    add_lab_mineral(room, lab1_id, r1, amount);
+    add_lab_mineral(room, lab2_id, r2, amount);
+}
+
+fn validate_reverse_reaction_exec(
+    room: &RoomState,
+    time: u32,
+    lab_id: ObjId,
+    lab1_id: ObjId,
+    lab2_id: ObjId,
+    amount: u32,
+) -> Option<(ResourceType, ResourceType, ResourceType)> {
+    if lab1_id == lab2_id {
+        return None;
+    }
+    let lab = room.structure(lab_id)?;
+    let StructureData::Lab { cooldown_time } = lab.data else {
+        return None;
+    };
+    if cooldown_time > time || !room.is_structure_active(lab) {
+        return None;
+    }
+    let (compound, amt) = lab_mineral(&lab.store)?;
+    if amt < amount {
+        return None;
+    }
+    let lab1 = room.structure(lab1_id)?;
+    let lab2 = room.structure(lab2_id)?;
+    if lab1.structure_type() != StructureType::Lab || lab2.structure_type() != StructureType::Lab {
+        return None;
+    }
+    let m1 = check_reverse_target(lab1, amount)?;
+    let m2 = check_reverse_target(lab2, amount)?;
+    let (r1, r2) = reverse_reaction_reagents(compound, m1, m2)?;
+    Some((compound, r1, r2))
+}
+
+fn check_reverse_target(
+    lab: &overtick_types::Structure,
+    amount: u32,
+) -> Option<Option<ResourceType>> {
+    match lab_mineral(&lab.store) {
+        Some((_, a)) if a + amount > LAB_MINERAL_CAPACITY => None,
+        Some((m, _)) => Some(Some(m)),
+        None => Some(None),
+    }
+}
+
+fn add_lab_mineral(room: &mut RoomState, lab_id: ObjId, mineral: ResourceType, amount: u32) {
+    if let Some(lab) = room.structure_mut(lab_id) {
+        lab.store.set_resource_capacity(mineral, LAB_MINERAL_CAPACITY);
+        lab.store.add(mineral, amount);
+    }
 }
 
 fn consume_lab_mineral(room: &mut RoomState, lab_id: ObjId, mineral: ResourceType, amount: u32) {

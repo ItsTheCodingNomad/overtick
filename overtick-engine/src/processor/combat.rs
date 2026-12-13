@@ -1,10 +1,11 @@
 use overtick_types::{
-    AttackType, BodyPartType, BoostAction, Creep, DestroyedObjectType, EventKind, HealType, ObjId,
-    Pos, ResourceType, RoomEvent, Store, StructureType, Tombstone, UserId,
+    AttackType, BodyPartType, BoostAction, Creep, DestroyedObjectType, EffectId, EventKind,
+    HealType, ObjId, Pos, ResourceType, RoomEvent, Store, StructureType, Tombstone, UserId,
     boosts::tough_damage_ratio,
     constants::{
         ATTACK_POWER, BODYPART_HITS, HEAL_POWER, LAB_BOOST_ENERGY, LAB_BOOST_MINERAL,
-        RANGED_ATTACK_POWER, RANGED_HEAL_POWER, creep_life_time, tombstone_decay_time,
+        POWER_BANK_HIT_BACK, RANGED_ATTACK_POWER, RANGED_HEAL_POWER, creep_life_time,
+        tombstone_decay_time,
     },
 };
 use rustc_hash::FxHashMap;
@@ -40,6 +41,31 @@ impl CombatLedger {
     pub(crate) fn add_heal(&mut self, id: ObjId, amount: u32) {
         *self.heal.entry(id).or_default() += amount;
     }
+}
+
+pub(crate) fn is_invulnerable(room: &RoomState, id: ObjId, time: u32) -> bool {
+    room.effects.get(&id).is_some_and(|list| {
+        list.iter().any(|e| e.id == EffectId::INVULNERABILITY && e.end_time > time)
+    })
+}
+
+pub(crate) fn has_fortify_effect(room: &RoomState, id: ObjId, time: u32, inclusive: bool) -> bool {
+    room.effects.get(&id).is_some_and(|list| {
+        list.iter().any(|e| {
+            let active = if inclusive { e.end_time >= time } else { e.end_time > time };
+            active && matches!(e.id, EffectId::PWR_FORTIFY | EffectId::INVULNERABILITY)
+        })
+    })
+}
+
+pub(crate) fn is_structure_fortified(
+    room: &RoomState,
+    id: ObjId,
+    stype: StructureType,
+    time: u32,
+) -> bool {
+    matches!(stype, StructureType::ConstructedWall | StructureType::Rampart)
+        && has_fortify_effect(room, id, time, false)
 }
 
 fn safe_mode_blocks(room: &RoomState, time: u32, actor_owner: UserId) -> bool {
@@ -165,7 +191,7 @@ pub(crate) fn exec_ranged_mass_attack(
         return;
     }
 
-    let targets = collect_mass_attack_targets(room, attacker_pos, attacker_owner, base_power);
+    let targets = collect_mass_attack_targets(room, time, attacker_pos, attacker_owner, base_power);
     for (tid, tpos, is_creep, dmg) in targets {
         apply_hit(
             room,
@@ -187,19 +213,20 @@ pub(crate) fn exec_ranged_mass_attack(
 
 fn collect_mass_attack_targets(
     room: &RoomState,
+    time: u32,
     origin: Pos,
     owner: UserId,
     base_power: u32,
 ) -> Vec<(ObjId, Pos, bool, u32)> {
     let mut targets = Vec::new();
     for c in &room.creeps {
-        if is_mass_attack_creep(room, origin, owner, c) {
+        if is_mass_attack_creep(room, time, origin, owner, c) {
             let dmg = mass_attack_damage(base_power, origin.range_to(c.pos));
             targets.push((c.id, c.pos, true, dmg));
         }
     }
     for s in &room.structures {
-        if is_mass_attack_structure(room, origin, owner, s) {
+        if is_mass_attack_structure(room, time, origin, owner, s) {
             let dmg = mass_attack_damage(base_power, origin.range_to(s.pos));
             targets.push((s.id, s.pos, false, dmg));
         }
@@ -217,24 +244,37 @@ fn mass_attack_damage(base_power: u32, dist: u8) -> u32 {
     (f64::from(base_power) * rate).round() as u32
 }
 
-fn is_mass_attack_creep(room: &RoomState, origin: Pos, owner: UserId, c: &Creep) -> bool {
+fn is_mass_attack_creep(
+    room: &RoomState,
+    time: u32,
+    origin: Pos,
+    owner: UserId,
+    c: &Creep,
+) -> bool {
     c.owner != owner
         && !c.spawning
         && c.hits > 0
         && origin.in_range_to(c.pos, 3)
         && room.rampart_at(c.pos).is_none()
+        && !has_fortify_effect(room, c.id, time, true)
 }
 
 fn is_mass_attack_structure(
     room: &RoomState,
+    time: u32,
     origin: Pos,
     owner: UserId,
     s: &overtick_types::Structure,
 ) -> bool {
-    let is_enemy = s.owner.is_some_and(|o| o != owner);
+    let is_enemy =
+        s.owner.is_some_and(|o| o != owner) || s.structure_type() == StructureType::PowerBank;
     let unshielded =
         s.structure_type() == StructureType::Rampart || room.rampart_at(s.pos).is_none();
-    is_enemy && s.hits > 0 && unshielded && origin.in_range_to(s.pos, 3)
+    is_enemy
+        && s.hits > 0
+        && unshielded
+        && origin.in_range_to(s.pos, 3)
+        && !has_fortify_effect(room, s.id, time, true)
 }
 
 pub(crate) fn exec_heal(
@@ -324,12 +364,15 @@ fn apply_hit(
     attack_type: AttackType,
     target_attack_back: u32,
 ) {
+    let mut is_power_bank = false;
     if target_is_creep {
         ledger.add_damage(target_id, damage);
     } else if let Some(idx) = room.structures.iter().position(|s| s.id == target_id) {
-        if room.structures[idx].hits == 0 {
+        let stype = room.structures[idx].structure_type();
+        if room.structures[idx].hits == 0 || is_structure_fortified(room, target_id, stype, time) {
             return;
         }
+        is_power_bank = stype == StructureType::PowerBank;
         room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
         if room.structures[idx].hits == 0 {
             destroy_structure(room, id_gen, target_id, time, true);
@@ -338,15 +381,17 @@ fn apply_hit(
 
     let attacker_in_safe_mode =
         room.safe_mode_owner(time).is_some_and(|owner| owner == attacker_owner);
-    let hit_back = if target_is_creep
+    let raw_hit_back = if is_power_bank {
+        (f64::from(damage) * POWER_BANK_HIT_BACK) as u32
+    } else if target_is_creep
         && attack_type == AttackType::Melee
-        && !attacker_in_safe_mode
         && room.rampart_at(attacker_pos).is_none()
     {
         target_attack_back
     } else {
         0
     };
+    let hit_back = if attacker_in_safe_mode { 0 } else { raw_hit_back };
 
     if hit_back > 0 {
         ledger.add_damage(attacker_id, hit_back);
@@ -455,7 +500,8 @@ pub(crate) fn apply_ranged_structure_hit(
     if target_is_creep {
         ledger.add_damage(target_id, damage);
     } else if let Some(idx) = room.structures.iter().position(|s| s.id == target_id) {
-        if room.structures[idx].hits == 0 {
+        let stype = room.structures[idx].structure_type();
+        if room.structures[idx].hits == 0 || is_structure_fortified(room, target_id, stype, time) {
             return;
         }
         room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);

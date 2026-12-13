@@ -2,9 +2,10 @@ use overtick_types::{
     BodyPartType, BoostAction, DroppedResource, EventKind, ObjId, Pos, ResourceType, RoomEvent,
     StructureData, StructureType,
     constants::{
-        ENERGY_DECAY, ENERGY_REGEN_TIME, EXTRACTOR_COOLDOWN, HARVEST_MINERAL_POWER, HARVEST_POWER,
-        MINERAL_DENSITY, MINERAL_REGEN_TIME, SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_KEEPER_CAPACITY,
-        SOURCE_ENERGY_NEUTRAL_CAPACITY,
+        DEPOSIT_DECAY_TIME, DEPOSIT_EXHAUST_MULTIPLY, DEPOSIT_EXHAUST_POW, ENERGY_DECAY,
+        ENERGY_REGEN_TIME, EXTRACTOR_COOLDOWN, HARVEST_DEPOSIT_POWER, HARVEST_MINERAL_POWER,
+        HARVEST_POWER, MINERAL_DENSITY, MINERAL_REGEN_TIME, SOURCE_ENERGY_CAPACITY,
+        SOURCE_ENERGY_KEEPER_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY,
     },
 };
 
@@ -72,6 +73,8 @@ pub(crate) fn exec_harvest(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
     extractor_cooldowns: &mut Vec<ObjId>,
+    deposit_cooldowns: &mut Vec<(ObjId, u32)>,
+    time: u32,
     creep_id: ObjId,
     target_id: ObjId,
 ) {
@@ -85,6 +88,8 @@ pub(crate) fn exec_harvest(
         exec_harvest_source(room, id_gen, c_idx, s_idx);
     } else if let Some(m_idx) = room.minerals.iter().position(|m| m.id == target_id) {
         exec_harvest_mineral(room, id_gen, extractor_cooldowns, c_idx, m_idx);
+    } else if let Some(d_idx) = room.deposits.iter().position(|d| d.id == target_id) {
+        exec_harvest_deposit(room, id_gen, deposit_cooldowns, time, c_idx, d_idx);
     }
 }
 
@@ -159,6 +164,50 @@ fn exec_harvest_mineral(
         object_id: creep_id,
         kind: EventKind::Harvest { target_id, amount: power },
     });
+}
+
+fn exec_harvest_deposit(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    deposit_cooldowns: &mut Vec<(ObjId, u32)>,
+    time: u32,
+    c_idx: usize,
+    d_idx: usize,
+) {
+    let creep_pos = room.creeps[c_idx].pos;
+    let deposit_pos = room.deposits[d_idx].pos;
+    let deposit_type = room.deposits[d_idx].deposit_type;
+    let deposit_id = room.deposits[d_idx].id;
+    if !creep_pos.is_near_to(deposit_pos) || room.deposits[d_idx].cooldown_time > time {
+        return;
+    }
+    let amount = room.creeps[c_idx].part_effectiveness(
+        BodyPartType::Work,
+        BoostAction::Harvest,
+        HARVEST_DEPOSIT_POWER,
+        false,
+    );
+    if amount == 0 {
+        return;
+    }
+    deposit_harvested(room, id_gen, c_idx, deposit_type, amount);
+    room.deposits[d_idx].harvested = room.deposits[d_idx].harvested.saturating_add(amount);
+    let harvested = room.deposits[d_idx].harvested;
+    let cd =
+        (DEPOSIT_EXHAUST_MULTIPLY * f64::from(harvested).powf(DEPOSIT_EXHAUST_POW)).ceil() as u32;
+    if cd > 1 {
+        deposit_cooldowns.push((deposit_id, cd));
+    }
+    room.deposits[d_idx].decay_time = time + DEPOSIT_DECAY_TIME;
+}
+
+pub(crate) fn tick_deposits(room: &mut RoomState, deposit_cooldowns: &[(ObjId, u32)], time: u32) {
+    for &(id, cd) in deposit_cooldowns {
+        if let Some(dep) = room.deposits.iter_mut().find(|d| d.id == id) {
+            dep.cooldown_time = time + cd;
+        }
+    }
+    room.deposits.retain(|d| !(d.decay_time > 0 && time >= d.decay_time.saturating_sub(1)));
 }
 
 fn active_ready_extractor(

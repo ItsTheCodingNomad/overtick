@@ -74,6 +74,11 @@ impl RoomState {
     }
 
     #[must_use]
+    pub fn deposit(&self, id: ObjId) -> Option<&Deposit> {
+        self.deposits.iter().find(|d| d.id == id)
+    }
+
+    #[must_use]
     pub fn site(&self, id: ObjId) -> Option<&ConstructionSite> {
         self.sites.iter().find(|s| s.id == id)
     }
