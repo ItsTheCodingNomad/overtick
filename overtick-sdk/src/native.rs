@@ -63,6 +63,14 @@ impl HostBackend for NativeBackend<'_, '_, '_> {
         self.sink.submit(room, intent)
     }
 
+    fn raw_memory(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(self.snapshot.raw_memory())
+    }
+
+    fn set_raw_memory(&mut self, bytes: &[u8]) -> Result<(), ErrorCode> {
+        self.sink.set_raw_memory(bytes.to_vec())
+    }
+
     fn cpu_used(&self) -> f64 {
         self.sink.cpu_used()
     }

@@ -20,6 +20,8 @@ pub trait HostBackend {
     fn room(&self, name: RoomName) -> Option<&RoomState>;
     fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>>;
     fn submit_intent(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode>;
+    fn raw_memory(&self) -> Cow<'_, [u8]>;
+    fn set_raw_memory(&mut self, bytes: &[u8]) -> Result<(), ErrorCode>;
     fn cpu_used(&self) -> f64;
     fn log(&mut self, message: &str);
 }
@@ -70,6 +72,15 @@ impl<'a> GameCtx<'a> {
     #[must_use]
     pub fn gcl_level(&self) -> u32 {
         self.backend.user().map_or(1, |u| gcl_level(u.gcl))
+    }
+
+    #[must_use]
+    pub fn raw_memory(&self) -> Cow<'_, [u8]> {
+        self.backend.raw_memory()
+    }
+
+    pub fn set_raw_memory(&mut self, bytes: &[u8]) -> Result<(), ErrorCode> {
+        self.backend.set_raw_memory(bytes)
     }
 
     #[must_use]

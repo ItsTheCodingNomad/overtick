@@ -97,7 +97,15 @@ impl ColonyBot {
 
 impl SdkBot for ColonyBot {
     fn tick(&mut self, ctx: &mut GameCtx<'_>) {
+        if self.ticks_run == 0 {
+            let saved = ctx.raw_memory();
+            if saved.len() == 4 {
+                self.ticks_run = u32::from_le_bytes([saved[0], saved[1], saved[2], saved[3]]);
+            }
+        }
         self.ticks_run += 1;
+        let _ = ctx.set_raw_memory(&self.ticks_run.to_le_bytes());
+
         let room_names = ctx.room_names();
         let Some(&home) = room_names.first() else {
             return;

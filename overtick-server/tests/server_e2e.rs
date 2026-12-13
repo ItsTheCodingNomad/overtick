@@ -269,7 +269,7 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
             .body(Body::from(
                 json!({
                     "modules": {
-                        "main": "module.exports.loop = function() { console.log('bob tick ' + Game.time); };"
+                        "main": "module.exports.loop = function() { Memory.count = (Memory.count || 0) + 1; console.log('bob tick ' + Game.time + ' count=' + Memory.count); };"
                     }
                 })
                 .to_string(),
@@ -280,9 +280,52 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(js_up["ok"], 1);
     state.step_once();
-    assert!(state.recent_logs(bob_uid).iter().any(|l| l.starts_with("bob tick ")));
+    assert!(state.recent_logs(bob_uid).iter().any(|l| l.contains("count=1")));
 
-    // 8. Flush dirty-room ACID snapshot to redb, drop ServerState, reopen and verify bit-exact recovery + auto-reloaded Wasm & V8 bots!
+    // 7b. Hot-reload BOTH alice (.wasm) and bob (JS v2) -> RawMemory must survive Global Reset!
+    let alice_ticks_before_reload =
+        u32::from_le_bytes(state.raw_memory(alice).try_into().expect("4-byte wasm RawMemory"));
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/code")
+            .header("x-token", &token)
+            .header("content-type", "application/wasm")
+            .body(Body::from(colony_wasm_bytes().to_vec()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/code")
+            .header("x-token", &bob_token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "modules": {
+                        "main": "module.exports.loop = function() { Memory.count = (Memory.count || 0) + 1; console.log('bob-v2 tick ' + Game.time + ' count=' + Memory.count); };"
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    state.step_once();
+    let alice_ticks_after_reload =
+        u32::from_le_bytes(state.raw_memory(alice).try_into().expect("4-byte wasm RawMemory"));
+    assert_eq!(alice_ticks_after_reload, alice_ticks_before_reload + 1);
+    assert!(
+        state.recent_logs(bob_uid).iter().any(|l| l.contains("bob-v2") && l.contains("count=2"))
+    );
+
+    // 8. Flush dirty-room ACID snapshot to redb, drop ServerState, reopen and verify bit-exact recovery + auto-reloaded Wasm & V8 bots + persisted RawMemory!
     state.flush_snapshot().unwrap();
     let saved_world = state.world_clone();
     drop(app);
@@ -295,11 +338,19 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
     assert_eq!(recovered.authenticate(&token), Some(alice));
     assert_eq!(recovered.authenticate(&bob_token), Some(bob_uid));
 
-    // Confirm both auto-reloaded Wasm and V8 bots keep advancing cleanly after restart!
+    // Confirm both auto-reloaded Wasm and V8 bots continue RawMemory seamlessly after restart!
     let t_before = recovered.time();
     recovered.step_once();
     assert_eq!(recovered.time(), t_before + 1);
-    assert!(recovered.recent_logs(bob_uid).iter().any(|l| l == &format!("bob tick {t_before}")));
+    let alice_ticks_after_restart =
+        u32::from_le_bytes(recovered.raw_memory(alice).try_into().expect("4-byte wasm RawMemory"));
+    assert_eq!(alice_ticks_after_restart, alice_ticks_after_reload + 1);
+    assert!(
+        recovered
+            .recent_logs(bob_uid)
+            .iter()
+            .any(|l| l == &format!("bob-v2 tick {t_before} count=3"))
+    );
 
     let _ = std::fs::remove_file(&tmp_db);
 }

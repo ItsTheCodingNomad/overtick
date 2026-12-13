@@ -101,4 +101,5 @@ pub struct WasmTickResult {
     pub accepted_intents: u32,
     pub intents: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     pub logs: Vec<String>,
+    pub updated_raw_memory: Option<Vec<u8>>,
 }

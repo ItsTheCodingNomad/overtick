@@ -88,13 +88,15 @@ impl V8BotInstance {
     pub fn run_snapshot(&mut self, snapshot: &WorldSnapshot<'_>) -> Result<V8TickResult, V8Error> {
         let tick_snapshot = snapshot.to_tick_snapshot();
         let terrains = snapshot.all_terrains();
-        self.run_owned_snapshot(tick_snapshot, terrains)
+        let raw_memory = snapshot.raw_memory().to_vec();
+        self.run_owned_snapshot(tick_snapshot, terrains, raw_memory)
     }
 
     pub fn run_owned_snapshot(
         &mut self,
         tick_snapshot: TickSnapshot,
         terrains: BTreeMap<RoomName, Terrain>,
+        raw_memory: Vec<u8>,
     ) -> Result<V8TickResult, V8Error> {
         let snapshot_json =
             serde_json::to_string(&tick_snapshot).map_err(|e| V8Error::Encode(e.to_string()))?;
@@ -102,6 +104,8 @@ impl V8BotInstance {
         if let Some(slot) = self.isolate.get_slot_mut::<V8HostSlot>() {
             slot.active = Some(ActiveV8Tick {
                 snapshot: tick_snapshot,
+                raw_memory,
+                updated_raw_memory: None,
                 terrains,
                 validation_ctx: Default::default(),
                 accepted: BTreeMap::new(),
@@ -118,13 +122,14 @@ impl V8BotInstance {
             self.isolate.cancel_terminate_execution();
         }
 
-        let (cpu_used, accepted_intents, intents, logs) =
+        let (cpu_used, accepted_intents, intents, logs, updated_raw_memory) =
             self.isolate.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.take()).map_or_else(
-                || (0.0, 0, BTreeMap::new(), Vec::new()),
-                |a| (a.cpu_used(), a.accepted_count, a.accepted, a.logs),
+                || (0.0, 0, BTreeMap::new(), Vec::new(), None),
+                |a| (a.cpu_used(), a.accepted_count, a.accepted, a.logs, a.updated_raw_memory),
             );
 
-        let result = V8TickResult { outcome, cpu_used, accepted_intents, intents, logs };
+        let result =
+            V8TickResult { outcome, cpu_used, accepted_intents, intents, logs, updated_raw_memory };
         self.last_result = Some(result.clone());
         Ok(result)
     }
@@ -169,6 +174,9 @@ impl Bot for V8BotInstance {
         let Ok(res) = self.run_snapshot(snapshot) else {
             return;
         };
+        if let Some(mem) = res.updated_raw_memory {
+            let _ = sink.set_raw_memory(mem);
+        }
         for (room_name, list) in res.intents {
             for (_user, intent) in list {
                 let _ = sink.submit(room_name, intent);
@@ -249,8 +257,12 @@ fn spawn_watchdog(isolate_handle: v8::IsolateHandle, timeout_ms: u64) -> Watchdo
     WatchdogGuard { state, handle: Some(handle) }
 }
 
-type TickReq =
-    (TickSnapshot, BTreeMap<RoomName, Terrain>, mpsc::SyncSender<Result<V8TickResult, V8Error>>);
+type TickReq = (
+    TickSnapshot,
+    BTreeMap<RoomName, Terrain>,
+    Vec<u8>,
+    mpsc::SyncSender<Result<V8TickResult, V8Error>>,
+);
 
 /// Thread-safe (`Send`) handle owning a `V8BotInstance` pinned to its own OS thread,
 /// avoiding cross-thread V8 isolate migration and keeping `#![forbid(unsafe_code)]`.
@@ -283,8 +295,8 @@ impl V8BotWorker {
                     return;
                 }
             };
-            while let Ok((snap, terrains, reply)) = req_rx.recv() {
-                let _ = reply.send(inst.run_owned_snapshot(snap, terrains));
+            while let Ok((snap, terrains, raw_memory, reply)) = req_rx.recv() {
+                let _ = reply.send(inst.run_owned_snapshot(snap, terrains, raw_memory));
             }
         });
         match init_rx.recv() {
@@ -305,8 +317,13 @@ impl V8BotWorker {
             return Err(V8Error::Runtime("v8 worker closed".to_owned()));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send((snapshot.to_tick_snapshot(), snapshot.all_terrains(), reply_tx))
-            .map_err(|_| V8Error::Runtime("v8 worker channel closed".to_owned()))?;
+        tx.send((
+            snapshot.to_tick_snapshot(),
+            snapshot.all_terrains(),
+            snapshot.raw_memory().to_vec(),
+            reply_tx,
+        ))
+        .map_err(|_| V8Error::Runtime("v8 worker channel closed".to_owned()))?;
         reply_rx.recv().map_err(|_| V8Error::Runtime("v8 worker dropped response".to_owned()))?
     }
 }
@@ -325,6 +342,9 @@ impl Bot for V8BotWorker {
         let Ok(res) = self.run_snapshot(snapshot) else {
             return;
         };
+        if let Some(mem) = res.updated_raw_memory {
+            let _ = sink.set_raw_memory(mem);
+        }
         for (room_name, list) in res.intents {
             for (_user, intent) in list {
                 let _ = sink.submit(room_name, intent);

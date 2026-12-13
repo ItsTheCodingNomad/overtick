@@ -13,6 +13,7 @@ const META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("world
 const ROOMS_TABLE: TableDefinition<'_, i32, &[u8]> = TableDefinition::new("world_rooms");
 const WASM_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_wasm");
 const JS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_js");
+const MEMORY_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_memory");
 const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_tokens");
 
 const META_KEY: &str = "latest";
@@ -69,6 +70,7 @@ impl WorldStore {
             let _ = tx.open_table(ROOMS_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
             let _ = tx.open_table(WASM_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
             let _ = tx.open_table(JS_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+            let _ = tx.open_table(MEMORY_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
             let _ = tx.open_table(TOKEN_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
         }
         tx.commit().map_err(|e| StorageError::Db(e.to_string()))?;
@@ -215,6 +217,14 @@ impl WorldStore {
             out.push((uid, mods));
         }
         Ok(out)
+    }
+
+    pub fn save_user_memory(&self, user: UserId, bytes: &[u8]) -> Result<(), StorageError> {
+        self.put_entry(MEMORY_TABLE, user.0, bytes)
+    }
+
+    pub fn list_user_memories(&self) -> Result<Vec<(UserId, Vec<u8>)>, StorageError> {
+        self.scan_entries(MEMORY_TABLE, |k, v| (UserId(k), v.to_vec()))
     }
 
     pub fn save_token(&self, token: &str, user: UserId) -> Result<(), StorageError> {

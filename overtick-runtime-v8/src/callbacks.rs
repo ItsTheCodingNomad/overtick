@@ -4,7 +4,7 @@ use overtick_engine::{IntentValidationCtx, validate_intent};
 use overtick_pathfinder::{Goal, RoomDecision, SearchOpts, WorldPos, search};
 use overtick_types::{
     ErrorCode, Intent, Pos, RoomName, SpawnAction, Terrain, TickSnapshot, UserId,
-    constants::INTENT_CPU_COST,
+    constants::{INTENT_CPU_COST, RAW_MEMORY_MAX_BYTES},
 };
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,8 @@ use crate::config::V8SandboxConfig;
 
 pub(crate) struct ActiveV8Tick {
     pub snapshot: TickSnapshot,
+    pub raw_memory: Vec<u8>,
+    pub updated_raw_memory: Option<Vec<u8>>,
     pub terrains: BTreeMap<RoomName, Terrain>,
     pub validation_ctx: IntentValidationCtx,
     pub accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
@@ -38,6 +40,8 @@ pub(crate) fn install_host_callbacks(
 ) {
     bind_fn(scope, global, "__overtick_submit_intent", cb_submit_intent);
     bind_fn(scope, global, "__overtick_pathfind", cb_pathfind);
+    bind_fn(scope, global, "__overtick_get_raw_memory", cb_get_raw_memory);
+    bind_fn(scope, global, "__overtick_set_raw_memory", cb_set_raw_memory);
     bind_fn(scope, global, "__overtick_cpu_used", cb_cpu_used);
     bind_fn(scope, global, "__overtick_log", cb_log);
 }
@@ -224,6 +228,43 @@ fn cb_cpu_used(
         .and_then(|s| s.active.as_ref())
         .map_or(0.0, ActiveV8Tick::cpu_used);
     rv.set_double(used);
+}
+
+fn cb_get_raw_memory(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let text = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_ref()).map_or_else(
+        String::new,
+        |a| {
+            let src = a.updated_raw_memory.as_deref().unwrap_or(&a.raw_memory);
+            String::from_utf8_lossy(src).into_owned()
+        },
+    );
+    if let Some(s) = v8::String::new(scope, &text) {
+        rv.set(s.into());
+    }
+}
+
+fn cb_set_raw_memory(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let text = args.get(0).to_rust_string_lossy(scope);
+    if text.len() > RAW_MEMORY_MAX_BYTES {
+        rv.set_int32(i32::from(ErrorCode::InvalidArgs.as_i8()));
+        return;
+    }
+    let code =
+        if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
+            active.updated_raw_memory = Some(text.into_bytes());
+            0
+        } else {
+            i32::from(ErrorCode::Busy.as_i8())
+        };
+    rv.set_int32(code);
 }
 
 fn cb_log(

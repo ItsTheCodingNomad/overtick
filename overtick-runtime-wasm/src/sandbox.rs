@@ -5,11 +5,11 @@ use overtick_engine::{
 };
 use overtick_sdk::wasm_abi::{
     ABI_MODULE, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED, FN_GET_TERRAIN, FN_LOG,
-    FN_SUBMIT_INTENT, TICK_OK,
+    FN_RAW_MEMORY_LEN, FN_READ_RAW_MEMORY, FN_SUBMIT_INTENT, FN_WRITE_RAW_MEMORY, TICK_OK,
 };
 use overtick_types::{
     ErrorCode, Intent, IntentEnvelope, RoomName, SpawnAction, TERRAIN_BYTES, Terrain, TickSnapshot,
-    UserId,
+    UserId, constants::RAW_MEMORY_MAX_BYTES,
 };
 use wasmtime::{
     Caller, Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits,
@@ -74,6 +74,8 @@ impl WasmModule {
 
 struct ActiveTick {
     snapshot: TickSnapshot,
+    raw_memory: Vec<u8>,
+    updated_raw_memory: Option<Vec<u8>>,
     validation_ctx: IntentValidationCtx,
     accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     accepted_count: u32,
@@ -161,6 +163,8 @@ impl WasmBotInstance {
         self.store.data_mut().terrains = terrains;
         self.store.data_mut().active = Some(ActiveTick {
             snapshot: tick_snapshot,
+            raw_memory: snapshot.raw_memory().to_vec(),
+            updated_raw_memory: None,
             validation_ctx: IntentValidationCtx::default(),
             accepted: BTreeMap::new(),
             accepted_count: 0,
@@ -176,13 +180,23 @@ impl WasmBotInstance {
         let fuel_consumed = fuel_budget.saturating_sub(remaining_fuel);
         let cpu_used = config.fuel_to_cpu(fuel_consumed);
 
-        let (intents, accepted_intents, logs) = match self.store.data_mut().active.take() {
-            Some(active) => (active.accepted, active.accepted_count, active.logs),
-            None => (BTreeMap::new(), 0, Vec::new()),
-        };
+        let (intents, accepted_intents, logs, updated_raw_memory) =
+            match self.store.data_mut().active.take() {
+                Some(active) => {
+                    (active.accepted, active.accepted_count, active.logs, active.updated_raw_memory)
+                }
+                None => (BTreeMap::new(), 0, Vec::new(), None),
+            };
 
-        let result =
-            WasmTickResult { outcome, cpu_used, fuel_consumed, accepted_intents, intents, logs };
+        let result = WasmTickResult {
+            outcome,
+            cpu_used,
+            fuel_consumed,
+            accepted_intents,
+            intents,
+            logs,
+            updated_raw_memory,
+        };
         self.last_result = Some(result.clone());
         Ok(result)
     }
@@ -215,6 +229,9 @@ impl Bot for WasmBotInstance {
         let Ok(res) = self.run_snapshot(snapshot) else {
             return;
         };
+        if let Some(mem) = res.updated_raw_memory {
+            let _ = sink.set_raw_memory(mem);
+        }
         for (room_name, list) in res.intents {
             for (_user, intent) in list {
                 let _ = sink.submit(room_name, intent);
@@ -240,6 +257,15 @@ fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), WasmError
         .map_err(|e| WasmError::Instantiate(e.to_string()))?;
     linker
         .func_wrap(ABI_MODULE, FN_GET_TERRAIN, host_get_terrain)
+        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
+    linker
+        .func_wrap(ABI_MODULE, FN_RAW_MEMORY_LEN, host_raw_memory_len)
+        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
+    linker
+        .func_wrap(ABI_MODULE, FN_READ_RAW_MEMORY, host_read_raw_memory)
+        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
+    linker
+        .func_wrap(ABI_MODULE, FN_WRITE_RAW_MEMORY, host_write_raw_memory)
         .map_err(|e| WasmError::Instantiate(e.to_string()))?;
     linker
         .func_wrap(ABI_MODULE, FN_CPU_USED, host_cpu_used)
@@ -332,6 +358,45 @@ fn host_cpu_used(caller: Caller<'_, HostState>) -> f64 {
     let budget = caller.data().active.as_ref().map_or(0, |a| a.fuel_budget);
     let remaining = caller.get_fuel().unwrap_or(0);
     config.fuel_to_cpu(budget.saturating_sub(remaining))
+}
+
+fn host_raw_memory_len(caller: Caller<'_, HostState>) -> i32 {
+    let len = caller
+        .data()
+        .active
+        .as_ref()
+        .map_or(0, |a| a.updated_raw_memory.as_ref().map_or(a.raw_memory.len(), Vec::len));
+    i32::try_from(len).unwrap_or(0)
+}
+
+fn host_read_raw_memory(mut caller: Caller<'_, HostState>, out_ptr: i32, out_len: i32) -> i32 {
+    let (Ok(offset), Ok(cap)) = (usize::try_from(out_ptr), usize::try_from(out_len)) else {
+        return 0;
+    };
+    let bytes = caller.data().active.as_ref().map_or_else(Vec::new, |a| {
+        let src = a.updated_raw_memory.as_deref().unwrap_or(&a.raw_memory);
+        src[..src.len().min(cap)].to_vec()
+    });
+    let Some(memory) = caller.get_export(EXPORT_MEMORY).and_then(wasmtime::Extern::into_memory)
+    else {
+        return 0;
+    };
+    if memory.write(&mut caller, offset, &bytes).is_err() {
+        return 0;
+    }
+    i32::try_from(bytes.len()).unwrap_or(0)
+}
+
+fn host_write_raw_memory(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i32 {
+    let Some(bytes) = read_guest_bytes(&mut caller, ptr, len, RAW_MEMORY_MAX_BYTES) else {
+        return i32::from(ErrorCode::InvalidArgs.as_i8());
+    };
+    if let Some(active) = caller.data_mut().active.as_mut() {
+        active.updated_raw_memory = Some(bytes);
+        0
+    } else {
+        i32::from(ErrorCode::Busy.as_i8())
+    }
 }
 
 fn host_log(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) {

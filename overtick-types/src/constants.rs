@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const INTENT_CPU_COST: f64 = 0.2;
+pub const RAW_MEMORY_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 pub const CREEP_LIFE_TIME: u32 = 1500;
 pub const CREEP_CLAIM_LIFE_TIME: u32 = 600;

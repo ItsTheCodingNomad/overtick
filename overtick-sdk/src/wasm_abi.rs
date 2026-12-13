@@ -2,6 +2,9 @@
 pub const ABI_MODULE: &str = "overtick";
 pub const FN_SUBMIT_INTENT: &str = "submit_intent";
 pub const FN_GET_TERRAIN: &str = "get_terrain";
+pub const FN_RAW_MEMORY_LEN: &str = "raw_memory_len";
+pub const FN_READ_RAW_MEMORY: &str = "read_raw_memory";
+pub const FN_WRITE_RAW_MEMORY: &str = "write_raw_memory";
 pub const FN_CPU_USED: &str = "cpu_used";
 pub const FN_LOG: &str = "log";
 
@@ -31,6 +34,9 @@ mod guest {
     unsafe extern "C" {
         fn submit_intent(ptr: i32, len: i32) -> i32;
         fn get_terrain(wx: i32, wy: i32, out_ptr: i32) -> i32;
+        fn raw_memory_len() -> i32;
+        fn read_raw_memory(out_ptr: i32, out_len: i32) -> i32;
+        fn write_raw_memory(ptr: i32, len: i32) -> i32;
         fn cpu_used() -> f64;
         fn log(ptr: i32, len: i32);
     }
@@ -111,6 +117,29 @@ mod guest {
                 return Err(ErrorCode::InvalidArgs);
             };
             let code = unsafe { submit_intent(encoded.as_ptr() as usize as i32, len) };
+            ErrorCode::from_ffi_code(code)
+        }
+
+        fn raw_memory(&self) -> Cow<'_, [u8]> {
+            let len = unsafe { raw_memory_len() };
+            let Ok(byte_len) = usize::try_from(len) else {
+                return Cow::Borrowed(&[]);
+            };
+            if byte_len == 0 {
+                return Cow::Borrowed(&[]);
+            }
+            let mut buf = vec![0u8; byte_len];
+            let copied = unsafe { read_raw_memory(buf.as_mut_ptr() as usize as i32, len) };
+            let copied_len = usize::try_from(copied).unwrap_or(0).min(byte_len);
+            buf.truncate(copied_len);
+            Cow::Owned(buf)
+        }
+
+        fn set_raw_memory(&mut self, bytes: &[u8]) -> Result<(), ErrorCode> {
+            let Ok(len) = i32::try_from(bytes.len()) else {
+                return Err(ErrorCode::InvalidArgs);
+            };
+            let code = unsafe { write_raw_memory(bytes.as_ptr() as usize as i32, len) };
             ErrorCode::from_ffi_code(code)
         }
 

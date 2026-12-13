@@ -565,8 +565,24 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
   return room;
 }
 
-// Persistent JS heap state + CommonJS module loader
+// Persistent JS heap state + official RawMemory bridge + CommonJS module loader
+let __memoryHydrated = false;
+let __rawMemoryWrittenThisTick = false;
+
 globalThis.Memory = { creeps: {} };
+globalThis.RawMemory = {
+  get() {
+    return __overtick_get_raw_memory();
+  },
+  set(value) {
+    const str = String(value);
+    const code = __overtick_set_raw_memory(str);
+    if (code !== 0) {
+      throw new RangeError('RawMemory exceeds 2 MB limit');
+    }
+    __rawMemoryWrittenThisTick = true;
+  },
+};
 globalThis.console = {
   log(...args) {
     __overtick_log(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
@@ -594,6 +610,21 @@ globalThis.require = function (name) {
 };
 
 globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit) {
+  __rawMemoryWrittenThisTick = false;
+  if (!__memoryHydrated) {
+    __memoryHydrated = true;
+    const raw = __overtick_get_raw_memory();
+    if (raw && raw.length > 0) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          if (!parsed.creeps) parsed.creeps = {};
+          globalThis.Memory = parsed;
+        }
+      } catch (_) {}
+    }
+  }
+
   const snap = JSON.parse(snapshotJson);
   const objById = Object.create(null);
   const rooms = Object.create(null);
@@ -625,5 +656,11 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit) {
   const mainMod = globalThis.require('main');
   if (mainMod && typeof mainMod.loop === 'function') {
     mainMod.loop();
+  }
+
+  if (!__rawMemoryWrittenThisTick) {
+    try {
+      __overtick_set_raw_memory(JSON.stringify(globalThis.Memory));
+    } catch (_) {}
   }
 };

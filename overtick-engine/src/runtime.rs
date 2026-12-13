@@ -5,7 +5,8 @@ use overtick_pathfinder::{
 };
 use overtick_types::{
     Creep, ErrorCode, Intent, RoomName, SpawnAction, Structure, StructureType, Terrain,
-    TickSnapshot, UserId, constants::gcl_level,
+    TickSnapshot, UserId,
+    constants::{RAW_MEMORY_MAX_BYTES, gcl_level},
 };
 
 use crate::{
@@ -20,18 +21,29 @@ pub struct WorldSnapshot<'a> {
     world: &'a World,
     user: UserId,
     visible_rooms: BTreeMap<RoomName, &'a RoomState>,
+    raw_memory: &'a [u8],
 }
 
 impl<'a> WorldSnapshot<'a> {
     #[must_use]
     pub fn for_user(world: &'a World, user: UserId) -> Self {
+        Self::for_user_with_memory(world, user, &[])
+    }
+
+    #[must_use]
+    pub fn for_user_with_memory(world: &'a World, user: UserId, raw_memory: &'a [u8]) -> Self {
         let mut visible_rooms = BTreeMap::new();
         for (&name, room) in &world.rooms {
             if world.has_vision(user, name) {
                 visible_rooms.insert(name, room);
             }
         }
-        Self { world, user, visible_rooms }
+        Self { world, user, visible_rooms, raw_memory }
+    }
+
+    #[must_use]
+    pub const fn raw_memory(&self) -> &'a [u8] {
+        self.raw_memory
     }
 
     #[must_use]
@@ -123,6 +135,7 @@ pub struct IntentSink<'a> {
     meter: &'a mut dyn CpuMeter,
     ctx: IntentValidationCtx,
     accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+    updated_raw_memory: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for IntentSink<'_> {
@@ -137,7 +150,25 @@ impl std::fmt::Debug for IntentSink<'_> {
 
 impl<'a> IntentSink<'a> {
     pub fn new(snapshot: &'a WorldSnapshot<'a>, meter: &'a mut dyn CpuMeter) -> Self {
-        Self { snapshot, meter, ctx: IntentValidationCtx::default(), accepted: BTreeMap::new() }
+        Self {
+            snapshot,
+            meter,
+            ctx: IntentValidationCtx::default(),
+            accepted: BTreeMap::new(),
+            updated_raw_memory: None,
+        }
+    }
+
+    pub fn set_raw_memory(&mut self, bytes: Vec<u8>) -> Result<(), ErrorCode> {
+        if bytes.len() > RAW_MEMORY_MAX_BYTES {
+            return Err(ErrorCode::InvalidArgs);
+        }
+        self.updated_raw_memory = Some(bytes);
+        Ok(())
+    }
+
+    pub fn take_raw_memory(&mut self) -> Option<Vec<u8>> {
+        self.updated_raw_memory.take()
     }
 
     pub fn submit(&mut self, room_name: RoomName, intent: Intent) -> Result<(), ErrorCode> {
@@ -182,6 +213,7 @@ pub struct SimTickStats {
 pub struct SimRunner {
     world: World,
     bots: BTreeMap<UserId, Box<dyn Bot>>,
+    raw_memories: BTreeMap<UserId, Vec<u8>>,
     rule_mod: Box<dyn RuleMod>,
 }
 
@@ -198,7 +230,21 @@ impl std::fmt::Debug for SimRunner {
 impl SimRunner {
     #[must_use]
     pub fn new(world: World) -> Self {
-        Self { world, bots: BTreeMap::new(), rule_mod: Box::new(NoopMod) }
+        Self {
+            world,
+            bots: BTreeMap::new(),
+            raw_memories: BTreeMap::new(),
+            rule_mod: Box::new(NoopMod),
+        }
+    }
+
+    #[must_use]
+    pub fn raw_memory(&self, user: UserId) -> &[u8] {
+        self.raw_memories.get(&user).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn set_raw_memory(&mut self, user: UserId, bytes: Vec<u8>) {
+        self.raw_memories.insert(user, bytes);
     }
 
     pub fn with_rule_mod(mut self, rule_mod: Box<dyn RuleMod>) -> Self {
@@ -231,12 +277,21 @@ impl SimRunner {
         let mut bot_cpu = BTreeMap::new();
 
         for (&user, bot) in &mut self.bots {
-            let snapshot = WorldSnapshot::for_user(&self.world, user);
-            let mut meter = UnlimitedMeter::default();
-            let mut sink = IntentSink::new(&snapshot, &mut meter);
-            bot.tick(&snapshot, &mut sink);
-            bot_cpu.insert(user, sink.cpu_used());
-            for (room_name, list) in sink.into_intents() {
+            let (used_cpu, updated_mem, intents) = {
+                let mem = self.raw_memories.get(&user).map_or(&[][..], Vec::as_slice);
+                let snapshot = WorldSnapshot::for_user_with_memory(&self.world, user, mem);
+                let mut meter = UnlimitedMeter::default();
+                let mut sink = IntentSink::new(&snapshot, &mut meter);
+                bot.tick(&snapshot, &mut sink);
+                let used = sink.cpu_used();
+                let updated = sink.take_raw_memory();
+                (used, updated, sink.into_intents())
+            };
+            bot_cpu.insert(user, used_cpu);
+            if let Some(updated) = updated_mem {
+                self.raw_memories.insert(user, updated);
+            }
+            for (room_name, list) in intents {
                 combined.entry(room_name).or_default().extend(list);
             }
         }

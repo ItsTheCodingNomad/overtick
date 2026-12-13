@@ -68,13 +68,14 @@ impl std::fmt::Debug for ServerState {
 }
 
 type RoomIntentsMap = BTreeMap<RoomName, Vec<(UserId, Intent)>>;
-type BotTickBatch = (RoomIntentsMap, BTreeMap<UserId, Vec<String>>);
+type BotTickBatch = (RoomIntentsMap, BTreeMap<UserId, Vec<String>>, BTreeMap<UserId, Vec<u8>>);
 
 struct ServerInner {
     config: ServerConfig,
     wasm_engine: WasmEngine,
     world: RwLock<World>,
     bots: Mutex<BTreeMap<UserId, SeatedBot>>,
+    user_memories: RwLock<BTreeMap<UserId, Vec<u8>>>,
     tokens: RwLock<BTreeMap<String, UserId>>,
     hub: Mutex<SubscriptionHub>,
     diffs: Mutex<RoomDiffTracker>,
@@ -94,6 +95,7 @@ impl ServerState {
         let mut world = initial_world;
         let mut tokens = BTreeMap::new();
         let mut bots = BTreeMap::new();
+        let mut user_memories = BTreeMap::new();
 
         let mut loaded_from_db = false;
         if let Some(ref db) = store {
@@ -104,6 +106,9 @@ impl ServerState {
             for (tok, uid) in db.load_tokens().map_err(|e| e.to_string())? {
                 tokens.insert(tok, uid);
             }
+            for (uid, mem) in db.list_user_memories().map_err(|e| e.to_string())? {
+                user_memories.insert(uid, mem);
+            }
             reload_persisted_bots(db, &wasm_engine, &config, &mut bots)?;
         }
 
@@ -113,6 +118,7 @@ impl ServerState {
                 wasm_engine,
                 world: RwLock::new(world),
                 bots: Mutex::new(bots),
+                user_memories: RwLock::new(user_memories),
                 tokens: RwLock::new(tokens),
                 hub: Mutex::new(SubscriptionHub::default()),
                 diffs: Mutex::new(RoomDiffTracker::default()),
@@ -242,6 +248,11 @@ impl ServerState {
     }
 
     #[must_use]
+    pub fn raw_memory(&self, user: UserId) -> Vec<u8> {
+        self.inner.user_memories.read().ok().and_then(|m| m.get(&user).cloned()).unwrap_or_default()
+    }
+
+    #[must_use]
     pub fn tracked_diff_rooms(&self) -> usize {
         self.inner.diffs.lock().map_or(0, |d| d.tracked_rooms())
     }
@@ -311,7 +322,8 @@ impl ServerState {
     /// Advances the simulation by one tick, runs all seated bots, pushes diffs ONLY for
     /// observed rooms, and persists periodic snapshots. Returns the new `world.time`.
     pub fn step_once(&self) -> u32 {
-        let (combined, logs_by_user) = self.run_all_bots();
+        let (combined, logs_by_user, updated_memories) = self.run_all_bots();
+        self.apply_updated_memories(updated_memories);
         let (new_time, active_snapshot) = {
             let Ok(mut world) = self.inner.world.write() else {
                 return 0;
@@ -333,27 +345,50 @@ impl ServerState {
         new_time
     }
 
+    fn apply_updated_memories(&self, updates: BTreeMap<UserId, Vec<u8>>) {
+        if updates.is_empty() {
+            return;
+        }
+        if let Ok(mut mems) = self.inner.user_memories.write() {
+            for (uid, bytes) in &updates {
+                mems.insert(*uid, bytes.clone());
+            }
+        }
+        if let Some(ref db_lock) = self.inner.store
+            && let Ok(db) = db_lock.lock()
+        {
+            for (uid, bytes) in &updates {
+                let _ = db.save_user_memory(*uid, bytes);
+            }
+        }
+    }
+
     fn run_all_bots(&self) -> BotTickBatch {
         let mut combined: RoomIntentsMap = BTreeMap::new();
         let mut logs_by_user: BTreeMap<UserId, Vec<String>> = BTreeMap::new();
+        let mut updated_memories: BTreeMap<UserId, Vec<u8>> = BTreeMap::new();
 
         let Ok(world) = self.inner.world.read() else {
-            return (combined, logs_by_user);
+            return (combined, logs_by_user, updated_memories);
         };
         let Ok(mut bots) = self.inner.bots.lock() else {
-            return (combined, logs_by_user);
+            return (combined, logs_by_user, updated_memories);
         };
 
         for (&user, seated) in &mut *bots {
-            let (intents, logs) = run_seated_bot(&world, user, seated);
+            let mem = self.raw_memory(user);
+            let (intents, logs, new_mem) = run_seated_bot(&world, user, &mem, seated);
             if !logs.is_empty() {
                 logs_by_user.insert(user, logs);
+            }
+            if let Some(bytes) = new_mem {
+                updated_memories.insert(user, bytes);
             }
             for (room_name, list) in intents {
                 combined.entry(room_name).or_default().extend(list);
             }
         }
-        (combined, logs_by_user)
+        (combined, logs_by_user, updated_memories)
     }
 
     fn publish_logs(&self, logs_by_user: BTreeMap<UserId, Vec<String>>) {
@@ -427,23 +462,25 @@ fn reload_persisted_bots(
 fn run_seated_bot(
     world: &World,
     user: UserId,
+    raw_memory: &[u8],
     seated: &mut SeatedBot,
-) -> (RoomIntentsMap, Vec<String>) {
-    let snapshot = WorldSnapshot::for_user(world, user);
+) -> (RoomIntentsMap, Vec<String>, Option<Vec<u8>>) {
+    let snapshot = WorldSnapshot::for_user_with_memory(world, user, raw_memory);
     match seated {
         SeatedBot::Wasm(inst) => match inst.run_snapshot(&snapshot) {
-            Ok(res) => (res.intents, res.logs),
-            Err(_) => (BTreeMap::new(), Vec::new()),
+            Ok(res) => (res.intents, res.logs, res.updated_raw_memory),
+            Err(_) => (BTreeMap::new(), Vec::new(), None),
         },
         SeatedBot::V8(inst) => match inst.run_snapshot(&snapshot) {
-            Ok(res) => (res.intents, res.logs),
-            Err(_) => (BTreeMap::new(), Vec::new()),
+            Ok(res) => (res.intents, res.logs, res.updated_raw_memory),
+            Err(_) => (BTreeMap::new(), Vec::new(), None),
         },
         SeatedBot::Native(bot) => {
             let mut meter = UnlimitedMeter::default();
             let mut sink = IntentSink::new(&snapshot, &mut meter);
             bot.tick(&snapshot, &mut sink);
-            (sink.into_intents(), Vec::new())
+            let mem = sink.take_raw_memory();
+            (sink.into_intents(), Vec::new(), mem)
         }
     }
 }
