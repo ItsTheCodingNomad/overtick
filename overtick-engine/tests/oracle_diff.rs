@@ -131,37 +131,6 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
         objs.push(obj);
     }
 
-    for c in &room.creeps {
-        let body: Vec<Value> = c
-            .body
-            .iter()
-            .map(|p| match p.boost {
-                Some(b) => json!({ "type": p.kind.screeps_name(), "hits": p.hits, "boost": simd_json::serde::to_owned_value(b).unwrap() }),
-                None => json!({ "type": p.kind.screeps_name(), "hits": p.hits }),
-            })
-            .collect();
-        let mut obj = json!({
-            "_id": c.id.to_string(),
-            "type": "creep",
-            "room": room_name,
-            "x": c.pos.x(),
-            "y": c.pos.y(),
-            "user": uid_str(c.owner),
-            "name": c.name,
-            "hits": c.hits,
-            "hitsMax": c.hits_max,
-            "fatigue": c.fatigue,
-            "spawning": c.spawning,
-            "store": store_to_json(&c.store),
-            "storeCapacity": c.store.capacity_for(ResourceType::Energy).unwrap_or(0),
-            "body": body,
-        });
-        if let Some(age) = c.age_time {
-            obj.insert("ageTime", age).unwrap();
-        }
-        objs.push(obj);
-    }
-
     for st in &room.structures {
         let mut obj = json!({
             "_id": st.id.to_string(),
@@ -366,6 +335,37 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 ),
             )
             .unwrap();
+        }
+        objs.push(obj);
+    }
+
+    for c in &room.creeps {
+        let body: Vec<Value> = c
+            .body
+            .iter()
+            .map(|p| match p.boost {
+                Some(b) => json!({ "type": p.kind.screeps_name(), "hits": p.hits, "boost": simd_json::serde::to_owned_value(b).unwrap() }),
+                None => json!({ "type": p.kind.screeps_name(), "hits": p.hits }),
+            })
+            .collect();
+        let mut obj = json!({
+            "_id": c.id.to_string(),
+            "type": "creep",
+            "room": room_name,
+            "x": c.pos.x(),
+            "y": c.pos.y(),
+            "user": uid_str(c.owner),
+            "name": c.name,
+            "hits": c.hits,
+            "hitsMax": c.hits_max,
+            "fatigue": c.fatigue,
+            "spawning": c.spawning,
+            "store": store_to_json(&c.store),
+            "storeCapacity": c.store.capacity_for(ResourceType::Energy).unwrap_or(0),
+            "body": body,
+        });
+        if let Some(age) = c.age_time {
+            obj.insert("ageTime", age).unwrap();
         }
         objs.push(obj);
     }
@@ -4735,4 +4735,135 @@ fn diff_invader_fortification_breach_and_fresh_age_time() {
     room.creeps.push(inv);
 
     assert_parity(&room, 100, &[vec![], vec![]]);
+}
+
+#[test]
+fn diff_spawn_birth_vacating_tile_and_actor_intent_order() {
+    // 1. A creep vacating Direction::Top on a spawn's birth tick still blocks that tile in
+    //    official `_born-creep.js`, so the newborn spawns at Direction::TopRight instead.
+    // 2. When a user submits `spawn.spawnCreep` before `creep.transfer`, official `processor.js`
+    //    executes the spawn drain before the transfer so transferred energy stays in the spawn.
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    room.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 3,
+            progress: 0,
+            downgrade_time: Some(20_100),
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+    let mut spawn_store = Store::with_resource_capacity(ResourceType::Energy, 300);
+    spawn_store.add(ResourceType::Energy, 150);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(25, 10).unwrap(),
+        owner: Some(U1),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store: spawn_store,
+        off: false,
+        data: StructureData::Spawn {
+            name: "Spawn1".into(),
+            spawning: Some(overtick_types::SpawningCreep {
+                name: "born1".into(),
+                need_time: 3,
+                spawn_time: 101,
+                directions: Default::default(),
+            }),
+        },
+    });
+    let mut ext_store = Store::with_resource_capacity(ResourceType::Energy, 50);
+    ext_store.add(ResourceType::Energy, 50);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(26, 11).unwrap(),
+        owner: Some(U1),
+        hits: overtick_types::constants::EXTENSION_HITS,
+        hits_max: overtick_types::constants::EXTENSION_HITS,
+        store: ext_store,
+        off: false,
+        data: StructureData::Extension,
+    });
+
+    let mut spawning_creep = Creep::new(
+        ObjId::from_u64(10),
+        "born1",
+        U1,
+        Pos::new(25, 10).unwrap(),
+        &[BodyPartType::Move],
+    );
+    spawning_creep.spawning = true;
+    spawning_creep.age_time = None;
+
+    let mut mover = Creep::new(
+        ObjId::from_u64(11),
+        "mover",
+        U1,
+        Pos::new(25, 9).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Move],
+    );
+    mover.age_time = Some(1000);
+    mover.store.add(ResourceType::Energy, 50);
+
+    let mut hauler = Creep::new(
+        ObjId::from_u64(12),
+        "hauler",
+        U1,
+        Pos::new(24, 10).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Move],
+    );
+    hauler.age_time = Some(1000);
+    hauler.store.add(ResourceType::Energy, 50);
+
+    room.creeps.extend([spawning_creep, mover, hauler]);
+
+    // Tick 100: mover vacates (25, 9) while Spawn1 finishes `born1` -> `born1` must land at (26, 9).
+    let tick0 = vec![(
+        U1,
+        Intent::Creep {
+            actor: ObjId::from_u64(11),
+            action: CreepAction::Move(Direction::TopRight),
+        },
+    )];
+    // Tick 101: Spawn1 issues SpawnCreep (cost 200) BEFORE hauler transfers 50 into Spawn1.
+    // Spawn1 drains Spawn1 (150) + Ext (50), THEN hauler refills Spawn1 to 50 (+1 regen = 51).
+    let tick1 = vec![
+        (
+            U1,
+            Intent::Spawn {
+                actor: ObjId::from_u64(2),
+                action: SpawnAction::SpawnCreep {
+                    name: "born2".into(),
+                    body: vec![BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
+                    directions: Default::default(),
+                    energy_structures: vec![],
+                },
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(12),
+                action: CreepAction::Transfer {
+                    target: ObjId::from_u64(2),
+                    resource: ResourceType::Energy,
+                    amount: Some(50),
+                },
+            },
+        ),
+    ];
+
+    assert_parity(&room, 100, &[tick0, tick1]);
 }

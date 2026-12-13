@@ -222,6 +222,12 @@ fn collect_mass_attack_targets(
     base_power: u32,
 ) -> Vec<(ObjId, Pos, bool, bool, u32)> {
     let mut targets = Vec::new();
+    for s in &room.structures {
+        if is_mass_attack_structure(room, time, origin, owner, s) {
+            let dmg = mass_attack_damage(base_power, origin.range_to(s.pos));
+            targets.push((s.id, s.pos, false, s.structure_type() == StructureType::Rampart, dmg));
+        }
+    }
     for c in &room.creeps {
         if is_mass_attack_creep(room, time, origin, owner, c) {
             let dmg = mass_attack_damage(base_power, origin.range_to(c.pos));
@@ -232,12 +238,6 @@ fn collect_mass_attack_targets(
         if pc.owner != owner && pc.hits > 0 && origin.in_range_to(pc.pos, 3) {
             let dmg = mass_attack_damage(base_power, origin.range_to(pc.pos));
             targets.push((pc.id, pc.pos, true, false, dmg));
-        }
-    }
-    for s in &room.structures {
-        if is_mass_attack_structure(room, time, origin, owner, s) {
-            let dmg = mass_attack_damage(base_power, origin.range_to(s.pos));
-            targets.push((s.id, s.pos, false, s.structure_type() == StructureType::Rampart, dmg));
         }
     }
     targets

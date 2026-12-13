@@ -49,7 +49,7 @@ use crate::{
             create_dropped_resource, exec_drop, exec_harvest, tick_deposits,
             tick_dropped_resources, tick_minerals_and_extractors, tick_sources,
         },
-        intents::{CreepIntentSet, MoveTarget, RoomIntentTable},
+        intents::{CreepIntentSet, DispatchEntry, MoveTarget, RoomIntentTable},
         labs::{
             exec_lab_boost_creep, exec_lab_reverse_reaction, exec_lab_run_reaction,
             exec_lab_unboost_creep,
@@ -59,7 +59,7 @@ use crate::{
         movement::{FatigueLedger, MovementPlanner, execute_creep_move},
         npc::{run_npc_pretick, tick_keeper_lairs},
         power_creeps::{
-            execute_power_creep_intents, flush_power_creep_exits, process_global_power_creeps,
+            execute_single_pc_intents, flush_power_creep_exits, process_global_power_creeps,
             tick_power_creeps,
         },
         room_intents::{
@@ -744,18 +744,7 @@ fn process_room_with_context(
 
     let mut outbox = Outbox::default();
     sync_spawn_and_extension_active(room);
-    execute_creep_intents(room, &mut exec, time, &table, gcl_capped_users);
-    execute_power_creep_intents(
-        room,
-        &mut exec.id_gen,
-        &mut exec.pending_structures,
-        &mut exec.planner,
-        time,
-        &table.power_creeps,
-    );
-    execute_spawn_intents(room, &mut exec, time, &table);
-    execute_structure_intents(room, &mut exec, &mut outbox, time, &table);
-    execute_room_intents(room, &mut exec, time, &table);
+    execute_intents_in_user_order(room, &mut exec, &mut outbox, time, &table, gcl_capped_users);
 
     let safe_mode_owner = room.safe_mode_owner(time);
     exec.planner.resolve(room, safe_mode_owner);
@@ -901,47 +890,85 @@ fn record_valid_intent(
                 CreepAction::Transfer { target, resource: ResourceType::Energy, .. }
                     if room.structure(*target).is_some_and(|s| s.structure_type() == StructureType::Controller)
             );
-            table.record_creep(*actor, action, redirect);
+            table.record_creep(user, *actor, action, redirect);
         }
-        Intent::Spawn { actor, action } => table.record_spawn(*actor, action),
-        Intent::Tower { actor, action } => table.record_tower(*actor, action),
-        Intent::Lab { actor, action } => table.record_lab(*actor, action),
-        Intent::Controller { actor, action } => table.record_controller(*actor, action),
+        Intent::Spawn { actor, action } => table.record_spawn(user, *actor, action),
+        Intent::Tower { actor, action } => table.record_tower(user, *actor, action),
+        Intent::Lab { actor, action } => table.record_lab(user, *actor, action),
+        Intent::Controller { actor, action } => table.record_controller(user, *actor, action),
         Intent::LinkTransfer { actor, target, amount } => {
-            table.link_transfers.insert(*actor, (*target, *amount));
+            table.record_link_transfer(user, *actor, *target, *amount);
         }
         Intent::TerminalSend { actor, resource, amount, target_room } => {
-            table.terminal_sends.insert(*actor, (*resource, *amount, *target_room));
+            table.record_terminal_send(user, *actor, *resource, *amount, *target_room);
         }
         Intent::ObserveRoom { actor, target_room } => {
-            table.observe_rooms.insert(*actor, *target_room);
+            table.record_observe_room(user, *actor, *target_room);
         }
-        Intent::ProcessPower { actor } => table.power_spawns.insert(*actor, ()),
+        Intent::ProcessPower { actor } => table.record_process_power(user, *actor),
         Intent::LaunchNuke { actor, target_room, target_pos } => {
-            table.nuke_launches.insert(*actor, (*target_room, *target_pos));
+            table.record_launch_nuke(user, *actor, *target_room, *target_pos);
         }
         Intent::FactoryProduce { actor, resource } => {
-            table.factory_produces.insert(*actor, *resource);
+            table.record_factory_produce(user, *actor, *resource);
         }
         Intent::SetPublic { actor, is_public } => {
-            table.rampart_public.insert(*actor, *is_public);
+            table.record_rampart_public(user, *actor, *is_public);
         }
-        Intent::PowerCreep { actor, action } => table.record_power_creep(*actor, action),
-        Intent::Room(action) => table.room_actions.push((user, action.clone())),
+        Intent::PowerCreep { actor, action } => table.record_power_creep(user, *actor, action),
+        Intent::Room(action) => table.record_room_action(user, action.clone()),
     }
 }
 
-fn execute_creep_intents(
+fn execute_intents_in_user_order(
     room: &mut RoomState,
     exec: &mut RoomExecCtx,
+    outbox: &mut Outbox,
     time: u32,
     table: &RoomIntentTable,
     gcl_capped_users: &std::collections::BTreeSet<UserId>,
 ) {
-    for &creep_id in &table.creep_order {
-        if let Some(set) = table.creeps.get(&creep_id) {
-            execute_single_creep_intents(room, exec, time, creep_id, set, gcl_capped_users);
+    for &user in &table.user_order {
+        let Some(entries) = table.user_dispatch.get(&user) else {
+            continue;
+        };
+        for &entry in entries {
+            dispatch_actor_intent(room, exec, outbox, time, table, gcl_capped_users, entry);
         }
+    }
+}
+
+fn dispatch_actor_intent(
+    room: &mut RoomState,
+    exec: &mut RoomExecCtx,
+    outbox: &mut Outbox,
+    time: u32,
+    table: &RoomIntentTable,
+    gcl_capped_users: &std::collections::BTreeSet<UserId>,
+    entry: DispatchEntry,
+) {
+    match entry {
+        DispatchEntry::Creep(id) => {
+            if let Some(set) = table.creeps.get(&id) {
+                execute_single_creep_intents(room, exec, time, id, set, gcl_capped_users);
+            }
+        }
+        DispatchEntry::PowerCreep(id) => {
+            if let Some(set) = table.power_creeps.get(&id) {
+                execute_single_pc_intents(
+                    room,
+                    &mut exec.id_gen,
+                    &mut exec.pending_structures,
+                    &mut exec.planner,
+                    time,
+                    id,
+                    set,
+                );
+            }
+        }
+        DispatchEntry::Spawn(id) => execute_single_spawn_intents(room, exec, time, table, id),
+        DispatchEntry::Room(user) => execute_user_room_intents(room, exec, time, table, user),
+        other => dispatch_structure_intent(room, exec, outbox, time, table, other),
     }
 }
 
@@ -1113,115 +1140,155 @@ fn exec_creep_controller(
     }
 }
 
-fn execute_spawn_intents(
+fn execute_single_spawn_intents(
     room: &mut RoomState,
     exec: &mut RoomExecCtx,
     time: u32,
     table: &RoomIntentTable,
+    spawn_id: ObjId,
 ) {
-    for &spawn_id in &table.spawn_order {
-        let Some(set) = table.spawns.get(&spawn_id) else {
-            continue;
-        };
-        if let Some(ref action) = set.create_creep {
-            exec_spawn_create(
-                room,
-                &mut exec.id_gen,
-                &mut exec.pending_creeps,
-                time,
-                spawn_id,
-                action,
-            );
-        }
-        if let Some(target) = set.renew_creep {
-            exec_spawn_renew(room, &mut exec.id_gen, time, spawn_id, target);
-        }
-        if let Some(target) = set.recycle_creep {
-            exec_spawn_recycle(room, &mut exec.id_gen, &exec.ledger, time, spawn_id, target);
-        }
-        if set.cancel_spawning {
-            exec_spawn_cancel(room, spawn_id);
-        }
-        if let Some(ref dirs) = set.set_directions {
-            exec_spawn_set_directions(room, spawn_id, dirs);
-        }
+    let Some(set) = table.spawns.get(&spawn_id) else {
+        return;
+    };
+    if let Some(ref action) = set.create_creep {
+        exec_spawn_create(room, &mut exec.id_gen, &mut exec.pending_creeps, time, spawn_id, action);
+    }
+    if let Some(target) = set.renew_creep {
+        exec_spawn_renew(room, &mut exec.id_gen, time, spawn_id, target);
+    }
+    if let Some(target) = set.recycle_creep {
+        exec_spawn_recycle(room, &mut exec.id_gen, &exec.ledger, time, spawn_id, target);
+    }
+    if set.cancel_spawning {
+        exec_spawn_cancel(room, spawn_id);
+    }
+    if let Some(ref dirs) = set.set_directions {
+        exec_spawn_set_directions(room, spawn_id, dirs);
     }
 }
 
-fn execute_structure_intents(
+fn dispatch_structure_intent(
     room: &mut RoomState,
     exec: &mut RoomExecCtx,
     outbox: &mut Outbox,
     time: u32,
     table: &RoomIntentTable,
+    entry: DispatchEntry,
 ) {
-    for &tower_id in &table.tower_order {
-        if let Some(action) = table.towers.get(&tower_id).and_then(intents::TowerIntentSet::chosen)
-        {
-            exec_tower_action(room, &mut exec.id_gen, &mut exec.ledger, time, tower_id, &action);
+    match entry {
+        DispatchEntry::Tower(id) => {
+            if let Some(action) = table.towers.get(&id).and_then(intents::TowerIntentSet::chosen) {
+                exec_tower_action(room, &mut exec.id_gen, &mut exec.ledger, time, id, &action);
+            }
         }
+        DispatchEntry::Link(id) => {
+            if let Some(&(target, amount)) = table.link_transfers.get(&id) {
+                exec_link_transfer(room, id, target, amount);
+            }
+        }
+        DispatchEntry::Lab(id) => execute_single_lab_intents(room, exec, time, table, id),
+        DispatchEntry::Controller(id) => {
+            execute_single_controller_intents(room, exec, time, table, id);
+        }
+        DispatchEntry::Rampart(id) => {
+            if let Some(&is_public) = table.rampart_public.get(&id) {
+                exec_rampart_set_public(room, id, is_public);
+            }
+        }
+        other => dispatch_endgame_structure_intent(room, outbox, time, table, other),
     }
-    for (actor, &(target, amount)) in table.link_transfers.iter() {
-        exec_link_transfer(room, actor, target, amount);
-    }
-    for (actor, &(resource, amount, target_room)) in table.terminal_sends.iter() {
-        exec_terminal_send(room, outbox, time, actor, resource, amount, target_room);
-    }
-    for (actor, &target_room) in table.observe_rooms.iter() {
-        exec_observe_room(room, outbox, time, actor, target_room);
-    }
-    for (actor, ()) in table.power_spawns.iter() {
-        exec_process_power(room, outbox, time, actor);
-    }
-    for (actor, &(target_room, target_pos)) in table.nuke_launches.iter() {
-        exec_launch_nuke(room, outbox, time, actor, target_room, target_pos);
-    }
-    for (actor, &resource) in table.factory_produces.iter() {
-        exec_factory_produce(room, time, actor, resource);
-    }
-    for (actor, &is_public) in table.rampart_public.iter() {
-        exec_rampart_set_public(room, actor, is_public);
-    }
-    execute_lab_and_controller_intents(room, exec, time, table);
 }
 
-fn execute_lab_and_controller_intents(
+fn dispatch_endgame_structure_intent(
+    room: &mut RoomState,
+    outbox: &mut Outbox,
+    time: u32,
+    table: &RoomIntentTable,
+    entry: DispatchEntry,
+) {
+    match entry {
+        DispatchEntry::Terminal(id) => {
+            if let Some(&(resource, amount, target_room)) = table.terminal_sends.get(&id) {
+                exec_terminal_send(room, outbox, time, id, resource, amount, target_room);
+            }
+        }
+        DispatchEntry::Observer(id) => {
+            if let Some(&target_room) = table.observe_rooms.get(&id) {
+                exec_observe_room(room, outbox, time, id, target_room);
+            }
+        }
+        DispatchEntry::PowerSpawn(id) => {
+            if table.power_spawns.contains_key(&id) {
+                exec_process_power(room, outbox, time, id);
+            }
+        }
+        DispatchEntry::Nuker(id) => {
+            if let Some(&(target_room, target_pos)) = table.nuke_launches.get(&id) {
+                exec_launch_nuke(room, outbox, time, id, target_room, target_pos);
+            }
+        }
+        DispatchEntry::Factory(id) => {
+            if let Some(&resource) = table.factory_produces.get(&id) {
+                exec_factory_produce(room, time, id, resource);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn execute_single_lab_intents(
     room: &mut RoomState,
     exec: &mut RoomExecCtx,
     time: u32,
     table: &RoomIntentTable,
+    actor: ObjId,
 ) {
+    let Some(set) = table.labs.get(&actor) else {
+        return;
+    };
     // Official labs/intents.js order: boostCreep -> unboostCreep -> (runReaction else reverseReaction).
-    for (actor, set) in table.labs.iter() {
-        if let Some((target, body_parts_count)) = set.boost {
-            exec_lab_boost_creep(room, actor, target, body_parts_count);
-        }
-        if let Some(target) = set.unboost {
-            exec_lab_unboost_creep(room, &mut exec.id_gen, time, actor, target);
-        }
-        if let Some((lab1, lab2)) = set.run_reaction {
-            exec_lab_run_reaction(room, time, actor, lab1, lab2);
-        } else if let Some((lab1, lab2)) = set.reverse_reaction {
-            exec_lab_reverse_reaction(room, time, actor, lab1, lab2);
-        }
+    if let Some((target, body_parts_count)) = set.boost {
+        exec_lab_boost_creep(room, actor, target, body_parts_count);
     }
-    for (actor, set) in table.controllers.iter() {
-        if set.unclaim {
-            exec_controller_unclaim(room, time, actor);
-        }
-        if set.activate_safe_mode {
-            exec_controller_activate_safe_mode(room, &mut exec.ctrl_state, time, actor);
-        }
+    if let Some(target) = set.unboost {
+        exec_lab_unboost_creep(room, &mut exec.id_gen, time, actor, target);
+    }
+    if let Some((lab1, lab2)) = set.run_reaction {
+        exec_lab_run_reaction(room, time, actor, lab1, lab2);
+    } else if let Some((lab1, lab2)) = set.reverse_reaction {
+        exec_lab_reverse_reaction(room, time, actor, lab1, lab2);
     }
 }
 
-fn execute_room_intents(
+fn execute_single_controller_intents(
     room: &mut RoomState,
     exec: &mut RoomExecCtx,
     time: u32,
     table: &RoomIntentTable,
+    actor: ObjId,
 ) {
-    for &(user, ref action) in &table.room_actions {
+    let Some(set) = table.controllers.get(&actor) else {
+        return;
+    };
+    if set.unclaim {
+        exec_controller_unclaim(room, time, actor);
+    }
+    if set.activate_safe_mode {
+        exec_controller_activate_safe_mode(room, &mut exec.ctrl_state, time, actor);
+    }
+}
+
+fn execute_user_room_intents(
+    room: &mut RoomState,
+    exec: &mut RoomExecCtx,
+    time: u32,
+    table: &RoomIntentTable,
+    user: UserId,
+) {
+    let Some(actions) = table.room_actions.get(&user) else {
+        return;
+    };
+    for action in actions {
         match action {
             RoomAction::CreateConstructionSite { pos, structure_type, name } => {
                 exec_create_construction_site(

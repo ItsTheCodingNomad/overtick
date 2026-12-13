@@ -213,29 +213,22 @@ impl TowerIntentSet {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct OrderedActorMap<V> {
-    pub order: Vec<ObjId>,
-    pub map: FxHashMap<ObjId, V>,
-}
-
-impl<V> Default for OrderedActorMap<V> {
-    fn default() -> Self {
-        Self { order: Vec::new(), map: FxHashMap::default() }
-    }
-}
-
-impl<V> OrderedActorMap<V> {
-    pub(crate) fn insert(&mut self, actor: ObjId, value: V) {
-        if !self.map.contains_key(&actor) {
-            self.order.push(actor);
-        }
-        self.map.insert(actor, value);
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (ObjId, &V)> {
-        self.order.iter().filter_map(|id| self.map.get(id).map(|v| (*id, v)))
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchEntry {
+    Creep(ObjId),
+    PowerCreep(ObjId),
+    Spawn(ObjId),
+    Tower(ObjId),
+    Lab(ObjId),
+    Controller(ObjId),
+    Link(ObjId),
+    Terminal(ObjId),
+    Observer(ObjId),
+    PowerSpawn(ObjId),
+    Nuker(ObjId),
+    Factory(ObjId),
+    Rampart(ObjId),
+    Room(UserId),
 }
 
 #[derive(Debug, Default)]
@@ -315,70 +308,173 @@ impl PowerCreepIntentSet {
 
 #[derive(Debug, Default)]
 pub(crate) struct RoomIntentTable {
-    pub creep_order: Vec<ObjId>,
+    // Official `processor.js` executes intents per user in first-seen actor insertion order.
+    pub user_order: Vec<UserId>,
+    pub user_dispatch: FxHashMap<UserId, Vec<DispatchEntry>>,
     pub creeps: FxHashMap<ObjId, CreepIntentSet>,
-    pub spawn_order: Vec<ObjId>,
     pub spawns: FxHashMap<ObjId, SpawnIntentSet>,
-    pub tower_order: Vec<ObjId>,
     pub towers: FxHashMap<ObjId, TowerIntentSet>,
-    pub labs: OrderedActorMap<LabIntentSet>,
-    pub controllers: OrderedActorMap<ControllerIntentSet>,
-    pub room_actions: Vec<(UserId, RoomAction)>,
-    pub link_transfers: OrderedActorMap<(ObjId, Option<u32>)>,
-    pub terminal_sends: OrderedActorMap<(ResourceType, u32, overtick_types::RoomName)>,
-    pub observe_rooms: OrderedActorMap<overtick_types::RoomName>,
-    pub power_spawns: OrderedActorMap<()>,
-    pub nuke_launches: OrderedActorMap<(overtick_types::RoomName, overtick_types::Pos)>,
-    pub factory_produces: OrderedActorMap<ResourceType>,
-    pub rampart_public: OrderedActorMap<bool>,
-    pub power_creeps: OrderedActorMap<PowerCreepIntentSet>,
+    pub labs: FxHashMap<ObjId, LabIntentSet>,
+    pub controllers: FxHashMap<ObjId, ControllerIntentSet>,
+    pub room_actions: FxHashMap<UserId, Vec<RoomAction>>,
+    pub link_transfers: FxHashMap<ObjId, (ObjId, Option<u32>)>,
+    pub terminal_sends: FxHashMap<ObjId, (ResourceType, u32, overtick_types::RoomName)>,
+    pub observe_rooms: FxHashMap<ObjId, overtick_types::RoomName>,
+    pub power_spawns: FxHashMap<ObjId, ()>,
+    pub nuke_launches: FxHashMap<ObjId, (overtick_types::RoomName, overtick_types::Pos)>,
+    pub factory_produces: FxHashMap<ObjId, ResourceType>,
+    pub rampart_public: FxHashMap<ObjId, bool>,
+    pub power_creeps: FxHashMap<ObjId, PowerCreepIntentSet>,
 }
 
 impl RoomIntentTable {
+    fn push_dispatch(&mut self, user: UserId, entry: DispatchEntry) {
+        if !self.user_dispatch.contains_key(&user) {
+            self.user_order.push(user);
+        }
+        self.user_dispatch.entry(user).or_default().push(entry);
+    }
+
     pub(crate) fn record_creep(
         &mut self,
+        user: UserId,
         actor: ObjId,
         action: &CreepAction,
         redirect_transfer_to_upgrade: bool,
     ) {
         if !self.creeps.contains_key(&actor) {
-            self.creep_order.push(actor);
+            self.push_dispatch(user, DispatchEntry::Creep(actor));
         }
         self.creeps.entry(actor).or_default().record(action, redirect_transfer_to_upgrade);
     }
 
-    pub(crate) fn record_spawn(&mut self, actor: ObjId, action: &SpawnAction) {
+    pub(crate) fn record_spawn(&mut self, user: UserId, actor: ObjId, action: &SpawnAction) {
         if !self.spawns.contains_key(&actor) {
-            self.spawn_order.push(actor);
+            self.push_dispatch(user, DispatchEntry::Spawn(actor));
         }
         self.spawns.entry(actor).or_default().record(action);
     }
 
-    pub(crate) fn record_tower(&mut self, actor: ObjId, action: &TowerAction) {
+    pub(crate) fn record_tower(&mut self, user: UserId, actor: ObjId, action: &TowerAction) {
         if !self.towers.contains_key(&actor) {
-            self.tower_order.push(actor);
+            self.push_dispatch(user, DispatchEntry::Tower(actor));
         }
         self.towers.entry(actor).or_default().record(action);
     }
 
-    pub(crate) fn record_lab(&mut self, actor: ObjId, action: &LabAction) {
-        if !self.labs.map.contains_key(&actor) {
-            self.labs.order.push(actor);
+    pub(crate) fn record_lab(&mut self, user: UserId, actor: ObjId, action: &LabAction) {
+        if !self.labs.contains_key(&actor) {
+            self.push_dispatch(user, DispatchEntry::Lab(actor));
         }
-        self.labs.map.entry(actor).or_default().record(action);
+        self.labs.entry(actor).or_default().record(action);
     }
 
-    pub(crate) fn record_controller(&mut self, actor: ObjId, action: &ControllerAction) {
-        if !self.controllers.map.contains_key(&actor) {
-            self.controllers.order.push(actor);
+    pub(crate) fn record_controller(
+        &mut self,
+        user: UserId,
+        actor: ObjId,
+        action: &ControllerAction,
+    ) {
+        if !self.controllers.contains_key(&actor) {
+            self.push_dispatch(user, DispatchEntry::Controller(actor));
         }
-        self.controllers.map.entry(actor).or_default().record(action);
+        self.controllers.entry(actor).or_default().record(action);
     }
 
-    pub(crate) fn record_power_creep(&mut self, actor: ObjId, action: &PowerCreepAction) {
-        if !self.power_creeps.map.contains_key(&actor) {
-            self.power_creeps.order.push(actor);
+    pub(crate) fn record_power_creep(
+        &mut self,
+        user: UserId,
+        actor: ObjId,
+        action: &PowerCreepAction,
+    ) {
+        if !self.power_creeps.contains_key(&actor) {
+            self.push_dispatch(user, DispatchEntry::PowerCreep(actor));
         }
-        self.power_creeps.map.entry(actor).or_default().record(action);
+        self.power_creeps.entry(actor).or_default().record(action);
+    }
+
+    pub(crate) fn record_link_transfer(
+        &mut self,
+        user: UserId,
+        actor: ObjId,
+        target: ObjId,
+        amount: Option<u32>,
+    ) {
+        if !self.link_transfers.contains_key(&actor) {
+            self.push_dispatch(user, DispatchEntry::Link(actor));
+        }
+        self.link_transfers.insert(actor, (target, amount));
+    }
+
+    pub(crate) fn record_terminal_send(
+        &mut self,
+        user: UserId,
+        actor: ObjId,
+        resource: ResourceType,
+        amount: u32,
+        target_room: overtick_types::RoomName,
+    ) {
+        if !self.terminal_sends.contains_key(&actor) {
+            self.push_dispatch(user, DispatchEntry::Terminal(actor));
+        }
+        self.terminal_sends.insert(actor, (resource, amount, target_room));
+    }
+
+    pub(crate) fn record_observe_room(
+        &mut self,
+        user: UserId,
+        actor: ObjId,
+        target_room: overtick_types::RoomName,
+    ) {
+        if !self.observe_rooms.contains_key(&actor) {
+            self.push_dispatch(user, DispatchEntry::Observer(actor));
+        }
+        self.observe_rooms.insert(actor, target_room);
+    }
+
+    pub(crate) fn record_process_power(&mut self, user: UserId, actor: ObjId) {
+        if !self.power_spawns.contains_key(&actor) {
+            self.push_dispatch(user, DispatchEntry::PowerSpawn(actor));
+        }
+        self.power_spawns.insert(actor, ());
+    }
+
+    pub(crate) fn record_launch_nuke(
+        &mut self,
+        user: UserId,
+        actor: ObjId,
+        target_room: overtick_types::RoomName,
+        target_pos: overtick_types::Pos,
+    ) {
+        if !self.nuke_launches.contains_key(&actor) {
+            self.push_dispatch(user, DispatchEntry::Nuker(actor));
+        }
+        self.nuke_launches.insert(actor, (target_room, target_pos));
+    }
+
+    pub(crate) fn record_factory_produce(
+        &mut self,
+        user: UserId,
+        actor: ObjId,
+        resource: ResourceType,
+    ) {
+        if !self.factory_produces.contains_key(&actor) {
+            self.push_dispatch(user, DispatchEntry::Factory(actor));
+        }
+        self.factory_produces.insert(actor, resource);
+    }
+
+    pub(crate) fn record_rampart_public(&mut self, user: UserId, actor: ObjId, is_public: bool) {
+        if !self.rampart_public.contains_key(&actor) {
+            self.push_dispatch(user, DispatchEntry::Rampart(actor));
+        }
+        self.rampart_public.insert(actor, is_public);
+    }
+
+    pub(crate) fn record_room_action(&mut self, user: UserId, action: RoomAction) {
+        if !self.room_actions.contains_key(&user) {
+            self.push_dispatch(user, DispatchEntry::Room(user));
+        }
+        self.room_actions.entry(user).or_default().push(action);
     }
 }

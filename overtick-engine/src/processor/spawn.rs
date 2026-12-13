@@ -510,7 +510,7 @@ fn try_born_creep(
             return place_born_creep(room, spawn_pos, creep_name, pos, time);
         }
         if hostile_on_preferred.is_none() {
-            hostile_on_preferred = find_hostile_at(room, pos, spawn_owner);
+            hostile_on_preferred = find_hostile_at(room, planner, pos, spawn_owner);
         }
     }
 
@@ -530,11 +530,15 @@ fn try_born_creep(
 
 fn find_hostile_at(
     room: &RoomState,
+    planner: &MovementPlanner,
     pos: Pos,
     spawn_owner: Option<UserId>,
 ) -> Option<(ObjId, Pos)> {
     let owner = spawn_owner?;
-    room.creeps.iter().find(|c| c.pos == pos && c.owner != owner).map(|c| (c.id, c.pos))
+    room.creeps
+        .iter()
+        .find(|c| planner.pre_move_pos(c.id, c.pos) == pos && c.owner != owner)
+        .map(|c| (c.id, pos))
 }
 
 fn has_alternative_open_tile(
@@ -554,7 +558,7 @@ fn is_spawn_tile_blocked(
     pos: Pos,
     allow_road_on_wall: bool,
 ) -> bool {
-    if planner.is_tile_busy(pos) || has_spawn_obstacle_entity(room, pos) {
+    if planner.is_tile_busy(pos) || has_spawn_obstacle_entity(room, planner, pos) {
         return true;
     }
     if room.structures.iter().any(|s| s.pos == pos && s.structure_type().is_obstacle()) {
@@ -566,9 +570,11 @@ fn is_spawn_tile_blocked(
     room.terrain.get(pos) == TileTerrain::Wall && (!allow_road_on_wall || !room.has_road_at(pos))
 }
 
-fn has_spawn_obstacle_entity(room: &RoomState, pos: Pos) -> bool {
-    room.creeps.iter().any(|c| c.pos == pos)
-        || room.power_creeps.iter().any(|pc| pc.pos == pos)
+fn has_spawn_obstacle_entity(room: &RoomState, planner: &MovementPlanner, pos: Pos) -> bool {
+    // Official `_born-creep.js` reads `roomObjects` before `bulk.execute()` commits moves, so
+    // tiles being vacated this tick still block spawning alongside incoming `is_tile_busy` tiles.
+    room.creeps.iter().any(|c| planner.pre_move_pos(c.id, c.pos) == pos)
+        || room.power_creeps.iter().any(|pc| planner.pre_move_pos(pc.id, pc.pos) == pos)
         || room.sources.iter().any(|s| s.pos == pos)
         || room.minerals.iter().any(|m| m.pos == pos)
         || room.deposits.iter().any(|d| d.pos == pos)

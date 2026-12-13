@@ -19,6 +19,7 @@ pub(crate) struct MovementPlanner {
     pulled_by: FxHashMap<ObjId, ObjId>,
     pub resolved: FxHashMap<ObjId, Pos>,
     occupied_dest: FxHashMap<Pos, ObjId>,
+    pre_move: FxHashMap<ObjId, Pos>,
 }
 
 impl MovementPlanner {
@@ -56,6 +57,7 @@ impl MovementPlanner {
             return;
         }
         self.old_fatigue.insert(creep_id, creep.fatigue);
+        self.pre_move.entry(creep_id).or_insert(creep.pos);
         let Some(dest) = creep.pos.step(dir) else {
             return;
         };
@@ -75,6 +77,7 @@ impl MovementPlanner {
             return;
         }
         self.old_fatigue.insert(creep_id, creep.fatigue);
+        self.pre_move.entry(creep_id).or_insert(creep.pos);
         self.enqueue_move(room, creep_id, creep.owner, target.pos);
     }
 
@@ -87,6 +90,7 @@ impl MovementPlanner {
         let Some(pc) = room.power_creep(pc_id) else {
             return;
         };
+        self.pre_move.entry(pc_id).or_insert(pc.pos);
         let Some(dest) = pc.pos.step(dir) else {
             return;
         };
@@ -186,6 +190,11 @@ impl MovementPlanner {
     #[must_use]
     pub(crate) fn is_tile_busy(&self, pos: Pos) -> bool {
         self.occupied_dest.contains_key(&pos)
+    }
+
+    #[must_use]
+    pub(crate) fn pre_move_pos(&self, id: ObjId, current: Pos) -> Pos {
+        self.pre_move.get(&id).copied().unwrap_or(current)
     }
 
     #[must_use]

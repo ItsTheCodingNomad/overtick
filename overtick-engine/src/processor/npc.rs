@@ -201,7 +201,7 @@ fn move_keeper_to_guard(room: &RoomState, creep: &Creep, table: &mut RoomIntentT
         require_complete: false,
     };
     if let Some((dir, _)) = step_toward(room, creep.owner, creep.pos, &[goal], opts) {
-        table.record_creep(creep.id, &CreepAction::Move(dir), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
     }
 }
 
@@ -223,7 +223,7 @@ fn engage_keeper_hostiles(room: &RoomState, creep: &Creep, table: &mut RoomInten
     if let Some(&(target, ..)) =
         hostiles.iter().filter(|&&(_, _, d)| d <= 1).min_by_key(|&&(_, h, _)| h)
     {
-        table.record_creep(creep.id, &CreepAction::Attack(target), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Attack(target), false);
     }
     if hostiles.is_empty() {
         return;
@@ -231,9 +231,9 @@ fn engage_keeper_hostiles(room: &RoomState, creep: &Creep, table: &mut RoomInten
     const MASS_BY_RANGE: [u32; 4] = [10, 10, 4, 1];
     let mass: u32 = hostiles.iter().map(|&(_, _, d)| MASS_BY_RANGE[usize::from(d)]).sum();
     if mass > 13 {
-        table.record_creep(creep.id, &CreepAction::RangedMassAttack, false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::RangedMassAttack, false);
     } else if let Some(&(target, ..)) = hostiles.iter().min_by_key(|&&(_, h, _)| h) {
-        table.record_creep(creep.id, &CreepAction::RangedAttack(target), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::RangedAttack(target), false);
     }
 }
 
@@ -292,7 +292,7 @@ fn issue_invader_heal(room: &RoomState, creep: &Creep, table: &mut RoomIntentTab
         } else {
             CreepAction::RangedHeal(target.id)
         };
-        table.record_creep(creep.id, &action, false);
+        table.record_creep(creep.owner, creep.id, &action, false);
     }
 }
 
@@ -303,7 +303,7 @@ fn retreat_invader_healer(
     table: &mut RoomIntentTable,
 ) {
     if let Some(dir) = flee_direction(room, creep.owner, creep.pos, hostiles, 4) {
-        table.record_creep(creep.id, &CreepAction::Move(dir), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
         return;
     }
     let other_healers = invader_allies(room, creep, |c| c.active_parts(BodyPartType::Heal) > 0);
@@ -327,12 +327,12 @@ fn advance_invader_healer(
         return;
     }
     if let Some(dir) = flee_direction(room, creep.owner, creep.pos, hostiles, 4) {
-        table.record_creep(creep.id, &CreepAction::Move(dir), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
         return;
     }
     let fighters = invader_allies(room, creep, |c| c.active_parts(BodyPartType::Heal) == 0);
     if fighters.is_empty() {
-        table.record_creep(creep.id, &CreepAction::Suicide, false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Suicide, false);
         return;
     }
     move_healer_toward(room, creep, &fighters, table);
@@ -357,7 +357,7 @@ fn move_healer_toward(
     if let Some(&adj) = targets.iter().find(|&&p| p != creep.pos && creep.pos.range_to(p) <= 1)
         && let Some(dir) = creep.pos.direction_to(adj)
     {
-        table.record_creep(creep.id, &CreepAction::Move(dir), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
         return;
     }
     let goals: Vec<Goal> = targets
@@ -373,7 +373,7 @@ fn move_healer_toward(
         require_complete: false,
     };
     if let Some((dir, _)) = step_toward(room, creep.owner, creep.pos, &goals, opts) {
-        table.record_creep(creep.id, &CreepAction::Move(dir), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
     }
 }
 
@@ -386,7 +386,7 @@ fn run_invader_attacker(room: &RoomState, creep: &Creep, table: &mut RoomIntentT
         && have_ranged
         && let Some(dir) = flee_direction(room, creep.owner, creep.pos, &hostiles, 3)
     {
-        table.record_creep(creep.id, &CreepAction::Move(dir), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
         return;
     }
 
@@ -407,7 +407,7 @@ fn run_invader_attacker(room: &RoomState, creep: &Creep, table: &mut RoomIntentT
                 require_complete: true,
             };
             if let Some((dir, _)) = step_toward(room, creep.owner, creep.pos, &goals, opts) {
-                table.record_creep(creep.id, &CreepAction::Move(dir), false);
+                table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
                 return;
             }
         }
@@ -419,7 +419,7 @@ fn run_invader_attacker(room: &RoomState, creep: &Creep, table: &mut RoomIntentT
 
     if hostiles.is_empty() {
         if room.controller().and_then(|c| c.owner).is_some() {
-            table.record_creep(creep.id, &CreepAction::Suicide, false);
+            table.record_creep(creep.owner, creep.id, &CreepAction::Suicide, false);
         }
         return;
     }
@@ -447,7 +447,7 @@ fn melee_nearest_hostile(room: &RoomState, creep: &Creep, table: &mut RoomIntent
         )
         .next();
     if let Some(id) = near {
-        table.record_creep(creep.id, &CreepAction::Attack(id), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Attack(id), false);
     }
 }
 
@@ -493,7 +493,7 @@ fn pursue_invader_hostiles(
     for opts in passes {
         if let Some((dir, next_pos)) = step_toward(room, creep.owner, creep.pos, &goals, opts) {
             if have_attack || min_dist > 3 {
-                table.record_creep(creep.id, &CreepAction::Move(dir), false);
+                table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
             }
             attack_blocking_structure(room, creep, next_pos, table);
             return;
@@ -515,10 +515,10 @@ fn pursue_invader_hostiles(
     if let Some((dir, next_pos)) =
         step_toward(room, creep.owner, creep.pos, &spawn_goals, break_opts)
     {
-        table.record_creep(creep.id, &CreepAction::Move(dir), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
         attack_blocking_structure(room, creep, next_pos, table);
     } else if spawn_goals.is_empty() && room.controller().and_then(|c| c.owner).is_some() {
-        table.record_creep(creep.id, &CreepAction::Suicide, false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Suicide, false);
     }
 }
 
@@ -536,12 +536,12 @@ fn attack_blocking_structure(
         return;
     };
     if creep.active_parts(BodyPartType::RangedAttack) > 0 {
-        table.record_creep(creep.id, &CreepAction::RangedAttack(target.id), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::RangedAttack(target.id), false);
     }
     if creep.active_parts(BodyPartType::Work) > 0 {
-        table.record_creep(creep.id, &CreepAction::Dismantle(target.id), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Dismantle(target.id), false);
     } else if creep.active_parts(BodyPartType::Attack) > 0 {
-        table.record_creep(creep.id, &CreepAction::Attack(target.id), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::Attack(target.id), false);
     }
 }
 
@@ -569,7 +569,7 @@ fn run_invader_shoot_at_will(room: &RoomState, creep: &Creep, table: &mut RoomIn
         )
         .min_by_key(|&(_, hits)| hits);
     if let Some((tid, _)) = target {
-        table.record_creep(creep.id, &CreepAction::RangedAttack(tid), false);
+        table.record_creep(creep.owner, creep.id, &CreepAction::RangedAttack(tid), false);
     }
 }
 

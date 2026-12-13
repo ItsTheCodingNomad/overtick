@@ -1048,7 +1048,7 @@ fn run_towers_maintenance(
         .copied()
         .find(|d| d.hits < d.hits_max && ramparts.iter().any(|r| r.pos == d.pos))
     {
-        table.record_tower(tower_id, &TowerAction::Heal(def.id));
+        table.record_tower(UserId::INVADER, tower_id, &TowerAction::Heal(def.id));
         return Some(tower_id);
     }
     if let Some(road) = room.structures.iter().find(|s| {
@@ -1056,7 +1056,7 @@ fn run_towers_maintenance(
             && s.hits < s.hits_max
             && ramparts.iter().any(|r| r.pos == s.pos)
     }) {
-        table.record_tower(tower_id, &TowerAction::Repair(road.id));
+        table.record_tower(UserId::INVADER, tower_id, &TowerAction::Repair(road.id));
         return Some(tower_id);
     }
     None
@@ -1093,7 +1093,7 @@ fn run_stronghold_towers_on_target(
             && tower.owner == Some(UserId::INVADER)
             && tower.store.amount(ResourceType::Energy) >= TOWER_ENERGY_COST
         {
-            table.record_tower(tower.id, &TowerAction::Attack(target_id));
+            table.record_tower(UserId::INVADER, tower.id, &TowerAction::Attack(target_id));
         }
     }
 }
@@ -1115,7 +1115,7 @@ fn run_stronghold_defenders(
         }
         let dist = def.pos.range_to(target_pos);
         if has_melee && dist <= 1 {
-            table.record_creep(def.id, &CreepAction::Attack(target_id), false);
+            table.record_creep(UserId::INVADER, def.id, &CreepAction::Attack(target_id), false);
         }
         if has_ranged && dist <= 3 {
             let act = if dist <= 1 {
@@ -1123,14 +1123,14 @@ fn run_stronghold_defenders(
             } else {
                 CreepAction::RangedAttack(target_id)
             };
-            table.record_creep(def.id, &act, false);
+            table.record_creep(UserId::INVADER, def.id, &act, false);
         }
         let desired_range = if has_melee { 1 } else { 3 };
         if dist > desired_range
             && let Some(dir) =
                 step_inside_ramparts(room, def.pos, target_pos, u32::from(desired_range), &safe_cm)
         {
-            table.record_creep(def.id, &CreepAction::Move(dir), false);
+            table.record_creep(UserId::INVADER, def.id, &CreepAction::Move(dir), false);
         }
     }
 }
@@ -1170,11 +1170,16 @@ fn run_fortifiers(
             continue;
         }
         if def.pos.range_to(repair_target.pos) <= 3 {
-            table.record_creep(def.id, &CreepAction::Repair(repair_target.id), false);
+            table.record_creep(
+                UserId::INVADER,
+                def.id,
+                &CreepAction::Repair(repair_target.id),
+                false,
+            );
         } else if let Some(dir) =
             step_inside_ramparts(room, def.pos, repair_target.pos, 3, &safe_cm)
         {
-            table.record_creep(def.id, &CreepAction::Move(dir), false);
+            table.record_creep(UserId::INVADER, def.id, &CreepAction::Move(dir), false);
         }
     }
 }

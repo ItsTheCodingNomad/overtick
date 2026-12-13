@@ -14,7 +14,7 @@ use crate::{
     processor::{
         combat::CombatLedger,
         harvest::create_dropped_resource,
-        intents::{OrderedActorMap, PowerCreepIntentSet},
+        intents::PowerCreepIntentSet,
         logistics::{take_from_target, transfer_into_target},
         movement::{MovementPlanner, execute_power_creep_move},
         room_intents::tile_accepts_site,
@@ -324,22 +324,9 @@ fn die_power_creep(world: &mut World, time: u32, id: ObjId, killed_by_nuke: bool
     }
 }
 
-pub(crate) fn execute_power_creep_intents(
-    room: &mut RoomState,
-    id_gen: &mut RoomIdGen,
-    pending_structures: &mut Vec<Structure>,
-    planner: &mut MovementPlanner,
-    time: u32,
-    actions: &OrderedActorMap<PowerCreepIntentSet>,
-) {
-    for (actor, set) in actions.iter() {
-        execute_single_pc_intents(room, id_gen, pending_structures, planner, time, actor, set);
-    }
-}
-
 /// Official `power-creeps/intents.js` order:
 /// `move -> usePower -> withdraw -> transfer -> say -> drop -> pickup -> enableRoom -> renew`.
-fn execute_single_pc_intents(
+pub(crate) fn execute_single_pc_intents(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
     pending_structures: &mut Vec<Structure>,
