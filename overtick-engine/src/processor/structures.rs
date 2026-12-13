@@ -13,7 +13,10 @@ use overtick_types::{
 use smallvec::SmallVec;
 
 use crate::{
-    processor::{harvest::create_dropped_resource, work::road_terrain_multiplier},
+    processor::{
+        combat::CombatLedger, harvest::create_dropped_resource, movement::MovementPlanner,
+        work::road_terrain_multiplier,
+    },
     state::{RoomIdGen, RoomState},
 };
 
@@ -81,7 +84,13 @@ pub(crate) fn destroy_structure(
     }
 }
 
-pub(crate) fn tick_structures_decay(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
+pub(crate) fn tick_structures_decay(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    planner: &MovementPlanner,
+    ledger: &CombatLedger,
+    time: u32,
+) {
     tick_roads(room, time);
     tick_ramparts(room, time);
     tick_extensions_terminals_factories_walls(room);
@@ -89,7 +98,7 @@ pub(crate) fn tick_structures_decay(room: &mut RoomState, id_gen: &mut RoomIdGen
     tick_containers(room, id_gen, time);
     tick_portals(room, time);
     tick_power_banks(room, time);
-    tick_invader_cores(room, id_gen, time);
+    tick_invader_cores(room, id_gen, planner, ledger, time);
     tick_ruins(room, id_gen, time);
     tick_effects(room, time);
 }
@@ -101,22 +110,67 @@ pub(crate) fn reset_controller_after_core(room: &mut RoomState) {
     {
         let cid = ctrl.id;
         ctrl.owner = None;
-        ctrl.data = StructureData::Controller {
-            level: 0,
-            progress: 0,
-            downgrade_time: None,
-            safe_mode: None,
-            safe_mode_available: 0,
-            safe_mode_cooldown: None,
-            reservation: None,
-            upgrade_blocked: None,
-            sign: None,
-        };
+        if let StructureData::Controller {
+            ref mut level,
+            ref mut progress,
+            ref mut downgrade_time,
+            ref mut safe_mode,
+            ref mut safe_mode_available,
+            ref mut safe_mode_cooldown,
+            ref mut upgrade_blocked,
+            ..
+        } = ctrl.data
+        {
+            // Official `invader-core/{tick,destroy}.js` preserves `reservation` and `sign`.
+            *level = 0;
+            *progress = 0;
+            *downgrade_time = None;
+            *safe_mode = None;
+            *safe_mode_available = 0;
+            *safe_mode_cooldown = None;
+            *upgrade_blocked = None;
+        }
         room.effects.remove(&cid);
     }
 }
 
-fn tick_invader_cores(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
+/// Runs official `invader-core/pretick.js` (`deploy` / `handleController`) and core intents
+/// (`transfer`, `createCreep`) before player intents execute.
+pub(crate) fn run_invader_core_intents(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    pending_creeps: &mut Vec<overtick_types::Creep>,
+    time: u32,
+) {
+    let core_info = room.structures.iter().find_map(|s| match &s.data {
+        StructureData::InvaderCore { deploy_time, spawning, .. } => Some((
+            s.id,
+            s.owner.unwrap_or(UserId::INVADER),
+            deploy_time.is_some(),
+            spawning.is_some(),
+        )),
+        _ => None,
+    });
+    let Some((core_id, core_owner, is_deploying, is_spawning)) = core_info else {
+        return;
+    };
+
+    invader_core_controller_action(room, core_id, core_owner, is_spawning, time);
+    if is_deploying {
+        crate::stronghold::maybe_deploy_core(room, id_gen, time);
+        return;
+    }
+    crate::stronghold::tick_stronghold_refills(room, time);
+    crate::stronghold::maybe_start_defender_spawn(room, id_gen, pending_creeps, time);
+}
+
+fn tick_invader_cores(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    planner: &MovementPlanner,
+    ledger: &CombatLedger,
+    time: u32,
+) {
     let collapsed: Vec<(ObjId, bool)> = room
         .structures
         .iter()
@@ -137,25 +191,14 @@ fn tick_invader_cores(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
         }
     }
 
-    crate::stronghold::maybe_deploy_core(room, id_gen, time);
-    crate::stronghold::tick_stronghold_spawning(room, id_gen, time);
-    crate::stronghold::tick_stronghold_refills(room, time);
-
-    let active_core = room.structures.iter().find_map(|s| match s.data {
-        StructureData::InvaderCore { deploy_time: None, .. } => {
-            Some((s.id, s.owner.unwrap_or(UserId::INVADER)))
-        }
-        _ => None,
-    });
-    if let Some((core_id, core_owner)) = active_core {
-        invader_core_controller_action(room, core_id, core_owner, time);
-    }
+    crate::stronghold::tick_stronghold_birth(room, id_gen, planner, ledger, time);
 }
 
 fn invader_core_controller_action(
     room: &mut RoomState,
     core_id: ObjId,
     core_owner: UserId,
+    core_spawning: bool,
     time: u32,
 ) {
     let Some(c_idx) =
@@ -179,7 +222,13 @@ fn invader_core_controller_action(
     else {
         return;
     };
-    if ctrl_owner.is_none() && reservation.as_ref().is_none_or(|r| r.user == core_owner) {
+    // Official `stronghold.js:143-147`: if no reservation or own reservation, issues
+    // `reserveController` (no-op on player-claimed controller); only hostile reservations trigger
+    // `attackController`, which itself skips while `core.spawning` is active.
+    if reservation.as_ref().is_none_or(|r| r.user == core_owner) {
+        if ctrl_owner.is_some() {
+            return;
+        }
         let res = reservation.get_or_insert(Reservation { user: core_owner, end_time: time + 1 });
         let effect = INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE;
         if res.end_time + effect <= time + CONTROLLER_RESERVE_MAX {
@@ -189,6 +238,9 @@ fn invader_core_controller_action(
                 kind: EventKind::ReserveController { amount: effect },
             });
         }
+        return;
+    }
+    if core_spawning {
         return;
     }
     let blocked = safe_mode.is_some_and(|sm| sm > time && ctrl_owner != Some(core_owner))
@@ -231,10 +283,13 @@ fn invader_core_upgrade_controller(
     }
     let end_time = time + INVADER_CORE_CONTROLLER_DOWNGRADE;
     *downgrade_time = Some(end_time);
-    room.effects.insert(
-        ctrl_id,
-        SmallVec::from_slice(&[Effect { id: EffectId::INVULNERABILITY, level: 0, end_time }]),
-    );
+    let effects = room.effects.entry(ctrl_id).or_default();
+    if let Some(invuln) = effects.iter_mut().find(|e| e.id == EffectId::INVULNERABILITY) {
+        invuln.end_time = end_time;
+    } else {
+        *effects =
+            SmallVec::from_slice(&[Effect { id: EffectId::INVULNERABILITY, level: 0, end_time }]);
+    }
     room.events.push(RoomEvent {
         object_id: core_id,
         kind: EventKind::UpgradeController { amount: 1, energy_spent: 0 },

@@ -21,36 +21,65 @@ impl TerrainProvider for SingleRoomTerrain<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct PathOpts {
     ignore_roads: bool,
     ignore_creeps: bool,
     ignore_fortifications: bool,
     ignore_destructible: bool,
-    require_complete: bool,
+}
+
+fn is_npc_destructible_ignored(stype: StructureType) -> bool {
+    matches!(
+        stype,
+        StructureType::ConstructedWall
+            | StructureType::Rampart
+            | StructureType::Spawn
+            | StructureType::Extension
+            | StructureType::Link
+            | StructureType::Storage
+            | StructureType::Observer
+            | StructureType::Tower
+            | StructureType::PowerBank
+            | StructureType::PowerSpawn
+            | StructureType::Lab
+            | StructureType::Terminal
+    )
 }
 
 fn is_npc_blocking_structure(s: &overtick_types::Structure, user: UserId, opts: PathOpts) -> bool {
     let stype = s.structure_type();
-    if matches!(stype, StructureType::Road | StructureType::Container) {
+    if stype == StructureType::Portal {
+        return true;
+    }
+    if opts.ignore_destructible && is_npc_destructible_ignored(stype) {
         return false;
     }
-    if opts.ignore_fortifications
-        && matches!(stype, StructureType::Rampart | StructureType::ConstructedWall)
-    {
-        return false;
+    if stype == StructureType::Rampart {
+        return !opts.ignore_destructible && !s.is_walkable_for(user);
     }
-    if opts.ignore_destructible && s.hits > 0 {
-        return false;
-    }
-    !s.is_walkable_for(user)
+    stype.is_obstacle()
 }
 
 fn npc_cost_matrix(room: &RoomState, user: UserId, opts: PathOpts) -> CostMatrix {
     let mut cm = CostMatrix::new();
+    mark_npc_static_obstacles(room, user, opts, &mut cm);
+    mark_npc_units(room, opts, &mut cm);
+    mark_npc_roads_and_fortifications(room, opts, &mut cm);
+    cm
+}
+
+fn mark_npc_static_obstacles(room: &RoomState, user: UserId, opts: PathOpts, cm: &mut CostMatrix) {
     for s in &room.structures {
         if is_npc_blocking_structure(s, user, opts) {
             cm.set(s.pos, CostMatrix::IMPASSABLE);
+        }
+    }
+    if !opts.ignore_destructible {
+        for site in &room.sites {
+            if site.owner == user && site.structure_type.is_obstacle() {
+                cm.set(site.pos, CostMatrix::IMPASSABLE);
+            }
         }
     }
     for pos in room
@@ -62,14 +91,21 @@ fn npc_cost_matrix(room: &RoomState, user: UserId, opts: PathOpts) -> CostMatrix
     {
         cm.set(pos, CostMatrix::IMPASSABLE);
     }
+}
+
+fn mark_npc_units(room: &RoomState, opts: PathOpts, cm: &mut CostMatrix) {
+    // Official `fake-runtime.js:118-120` only removes `'creep'` on `ignoreCreeps`, not `'powerCreep'`.
+    for pc in &room.power_creeps {
+        cm.set(pc.pos, CostMatrix::IMPASSABLE);
+    }
     if !opts.ignore_creeps {
         for c in &room.creeps {
             cm.set(c.pos, CostMatrix::IMPASSABLE);
         }
-        for pc in &room.power_creeps {
-            cm.set(pc.pos, CostMatrix::IMPASSABLE);
-        }
     }
+}
+
+fn mark_npc_roads_and_fortifications(room: &RoomState, opts: PathOpts, cm: &mut CostMatrix) {
     if !opts.ignore_roads {
         for s in &room.structures {
             if s.structure_type() == StructureType::Road && cm.get(s.pos) < CostMatrix::IMPASSABLE {
@@ -77,18 +113,27 @@ fn npc_cost_matrix(room: &RoomState, user: UserId, opts: PathOpts) -> CostMatrix
             }
         }
     }
-    cm
+    // Official `findAttack.js:21-23` runs `costCallbackIgnoreRamparts` after `defaultCostMatrix`,
+    // overwriting fortification tiles to `0` even when another obstacle shares the tile.
+    if opts.ignore_fortifications {
+        for s in &room.structures {
+            if matches!(s.structure_type(), StructureType::Rampart | StructureType::ConstructedWall)
+            {
+                cm.set(s.pos, 0);
+            }
+        }
+    }
 }
 
-fn step_toward(
+fn npc_search_path(
     room: &RoomState,
     user: UserId,
     from: Pos,
     goals: &[Goal],
     opts: PathOpts,
-) -> Option<(Direction, Pos)> {
+) -> Vec<Pos> {
     if goals.is_empty() {
-        return None;
+        return Vec::new();
     }
     let cm = npc_cost_matrix(room, user, opts);
     let (plain_cost, swamp_cost) = if opts.ignore_roads { (1, 5) } else { (2, 10) };
@@ -100,12 +145,60 @@ fn step_toward(
         &SingleRoomTerrain(room),
         |r| if r == room.name { RoomDecision::Matrix(cm.clone()) } else { RoomDecision::Blocked },
     );
-    if opts.require_complete && res.incomplete {
+    res.path.into_iter().map(|wp| wp.pos).collect()
+}
+
+fn find_closest_by_path(
+    room: &RoomState,
+    user: UserId,
+    from: Pos,
+    targets: &[(ObjId, Pos)],
+    opts: PathOpts,
+) -> Option<(ObjId, Pos)> {
+    if targets.is_empty() {
         return None;
     }
-    let first = res.path.first()?;
-    let dir = from.direction_to(first.pos)?;
-    Some((dir, first.pos))
+    if let Some(&here) = targets.iter().find(|&&(_, p)| p == from) {
+        return Some(here);
+    }
+    let goals: Vec<Goal> = targets
+        .iter()
+        .map(|&(_, pos)| Goal { pos: WorldPos::new(room.name, pos), range: 1 })
+        .collect();
+    let path = npc_search_path(room, user, from, &goals, opts);
+    let last_pos = path.last().copied().unwrap_or(from);
+    // Official `fake-runtime.js:302-306` updates `result` in forward order (last match wins).
+    targets.iter().copied().rfind(|&(_, p)| last_pos.range_to(p) <= 1)
+}
+
+fn npc_move_step(
+    room: &RoomState,
+    user: UserId,
+    from: Pos,
+    target: Pos,
+    range: u32,
+    opts: PathOpts,
+) -> Option<(Direction, Pos)> {
+    if u32::from(from.range_to(target)) <= range {
+        return None;
+    }
+    let goal = Goal { pos: WorldPos::new(room.name, target), range };
+    let mut path = npc_search_path(room, user, from, &[goal], opts);
+    if range == 0 && path.last().copied().unwrap_or(from).range_to(target) == 1 {
+        path.push(target);
+    }
+    let first = *path.first()?;
+    let dir = from.direction_to(first)?;
+    Some((dir, first))
+}
+
+fn check_path_reaches(room: &RoomState, user: UserId, from: Pos, target: Pos) -> bool {
+    let goal = Goal { pos: WorldPos::new(room.name, target), range: 0 };
+    let mut path = npc_search_path(room, user, from, &[goal], PathOpts::default());
+    if path.last().copied().unwrap_or(from).range_to(target) == 1 {
+        path.push(target);
+    }
+    path.last().copied() == Some(target)
 }
 
 fn flee_direction(
@@ -124,17 +217,7 @@ fn flee_direction(
     if near.is_empty() {
         return None;
     }
-    let cm = npc_cost_matrix(
-        room,
-        user,
-        PathOpts {
-            ignore_roads: false,
-            ignore_creeps: false,
-            ignore_fortifications: false,
-            ignore_destructible: false,
-            require_complete: false,
-        },
-    );
+    let cm = npc_cost_matrix(room, user, PathOpts::default());
     let search_opts = SearchOpts {
         plain_cost: 2,
         swamp_cost: 10,
@@ -155,7 +238,7 @@ fn flee_direction(
 
 /// Generates official Source Keeper (`UserId::SOURCE_KEEPER`), Invader (`UserId::INVADER`),
 /// and Stronghold intents before room intent execution.
-pub(crate) fn run_npc_pretick(room: &RoomState, table: &mut RoomIntentTable) {
+pub(crate) fn run_npc_pretick(room: &RoomState, time: u32, table: &mut RoomIntentTable) {
     let npc_ids: Vec<(ObjId, UserId)> = room
         .creeps
         .iter()
@@ -177,7 +260,7 @@ pub(crate) fn run_npc_pretick(room: &RoomState, table: &mut RoomIntentTable) {
             run_invader(room, creep, table);
         }
     }
-    crate::stronghold::run_stronghold_ai(room, table);
+    crate::stronghold::run_stronghold_ai(room, time, table);
 }
 
 fn run_keeper(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
@@ -186,21 +269,15 @@ fn run_keeper(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
 }
 
 fn move_keeper_to_guard(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
-    let Some(target_pos) = find_keeper_resource_pos(room, creep.pos) else {
+    // Anchor resource lookup on the keeper's home lair (matching official `memory_sourceId`
+    // binding at spawn time so a mineral keeper never abandons its mineral for a range-5 source).
+    let anchor = keeper_lair_pos(room, &creep.name).unwrap_or(creep.pos);
+    let Some(target_pos) = find_keeper_resource_pos(room, anchor) else {
         return;
     };
-    if creep.pos.range_to(target_pos) <= 1 {
-        return;
-    }
-    let goal = Goal { pos: WorldPos::new(room.name, target_pos), range: 1 };
-    let opts = PathOpts {
-        ignore_roads: false,
-        ignore_creeps: false,
-        ignore_fortifications: false,
-        ignore_destructible: false,
-        require_complete: false,
-    };
-    if let Some((dir, _)) = step_toward(room, creep.owner, creep.pos, &[goal], opts) {
+    if let Some((dir, _)) =
+        npc_move_step(room, creep.owner, creep.pos, target_pos, 1, PathOpts::default())
+    {
         table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
     }
 }
@@ -237,6 +314,14 @@ fn engage_keeper_hostiles(room: &RoomState, creep: &Creep, table: &mut RoomInten
     }
 }
 
+fn keeper_lair_pos(room: &RoomState, creep_name: &str) -> Option<Pos> {
+    let lair_id = creep_name.strip_prefix("Keeper")?.parse::<ObjId>().ok()?;
+    room.structures
+        .iter()
+        .find(|s| s.id == lair_id && s.structure_type() == StructureType::KeeperLair)
+        .map(|s| s.pos)
+}
+
 fn find_keeper_resource_pos(room: &RoomState, from: Pos) -> Option<Pos> {
     room.sources
         .iter()
@@ -256,23 +341,23 @@ fn run_invader(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
     run_invader_shoot_at_will(room, creep, table);
 }
 
-fn invader_hostile_positions(room: &RoomState) -> Vec<Pos> {
+fn invader_hostiles(room: &RoomState) -> Vec<(ObjId, Pos)> {
     room.creeps
         .iter()
         .filter(|c| !c.spawning && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
-        .map(|c| c.pos)
+        .map(|c| (c.id, c.pos))
         .chain(
             room.power_creeps
                 .iter()
                 .filter(|c| !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
-                .map(|c| c.pos),
+                .map(|c| (c.id, c.pos)),
         )
         .collect()
 }
 
 fn run_invader_healer(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
     issue_invader_heal(room, creep, table);
-    let hostiles = invader_hostile_positions(room);
+    let hostiles: Vec<Pos> = invader_hostiles(room).into_iter().map(|(_, p)| p).collect();
     if creep.hits < creep.hits_max / 2 {
         retreat_invader_healer(room, creep, &hostiles, table);
         return;
@@ -281,11 +366,12 @@ fn run_invader_healer(room: &RoomState, creep: &Creep, table: &mut RoomIntentTab
 }
 
 fn issue_invader_heal(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
+    // Official `invaders/healer.js:13`: first target with maximum missing HP wins ties.
     let best_heal = room
         .creeps
         .iter()
         .filter(|c| !c.spawning && c.owner == creep.owner && creep.pos.range_to(c.pos) <= 3)
-        .max_by_key(|c| c.hits_max.saturating_sub(c.hits));
+        .min_by_key(|c| std::cmp::Reverse(c.hits_max.saturating_sub(c.hits)));
     if let Some(target) = best_heal {
         let action = if creep.pos.range_to(target.pos) <= 1 {
             CreepAction::Heal(target.id)
@@ -307,7 +393,13 @@ fn retreat_invader_healer(
         return;
     }
     let other_healers = invader_allies(room, creep, |c| c.active_parts(BodyPartType::Heal) > 0);
-    move_healer_toward(room, creep, &other_healers, table);
+    if let Some((_, pos)) =
+        find_closest_by_path(room, creep.owner, creep.pos, &other_healers, PathOpts::default())
+        && let Some((dir, _)) =
+            npc_move_step(room, creep.owner, creep.pos, pos, 1, PathOpts::default())
+    {
+        table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
+    }
 }
 
 fn advance_invader_healer(
@@ -316,209 +408,157 @@ fn advance_invader_healer(
     hostiles: &[Pos],
     table: &mut RoomIntentTable,
 ) {
-    let injured: Vec<Pos> = room
+    let injured: Vec<(ObjId, Pos)> = room
         .creeps
         .iter()
         .filter(|c| !c.spawning && c.owner == creep.owner && c.hits < c.hits_max)
-        .map(|c| c.pos)
+        .map(|c| (c.id, c.pos))
         .collect();
-    if !injured.is_empty() {
-        move_healer_toward(room, creep, &injured, table);
-        return;
+    let mut target =
+        find_closest_by_path(room, creep.owner, creep.pos, &injured, PathOpts::default());
+    if target.is_none() {
+        if let Some(dir) = flee_direction(room, creep.owner, creep.pos, hostiles, 4) {
+            table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
+            return;
+        }
+        let fighters = invader_allies(room, creep, |c| c.active_parts(BodyPartType::Heal) == 0);
+        target = find_closest_by_path(room, creep.owner, creep.pos, &fighters, PathOpts::default());
     }
-    if let Some(dir) = flee_direction(room, creep.owner, creep.pos, hostiles, 4) {
-        table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
-        return;
-    }
-    let fighters = invader_allies(room, creep, |c| c.active_parts(BodyPartType::Heal) == 0);
-    if fighters.is_empty() {
+    let Some((_, target_pos)) = target else {
         table.record_creep(creep.owner, creep.id, &CreepAction::Suicide, false);
         return;
+    };
+    let dir = if creep.pos.range_to(target_pos) <= 1 {
+        creep.pos.direction_to(target_pos)
+    } else {
+        npc_move_step(room, creep.owner, creep.pos, target_pos, 1, PathOpts::default())
+            .map(|(d, _)| d)
+    };
+    if let Some(dir) = dir {
+        table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
     }
-    move_healer_toward(room, creep, &fighters, table);
 }
 
-fn invader_allies(room: &RoomState, self_creep: &Creep, pred: impl Fn(&Creep) -> bool) -> Vec<Pos> {
+fn invader_allies(
+    room: &RoomState,
+    self_creep: &Creep,
+    pred: impl Fn(&Creep) -> bool,
+) -> Vec<(ObjId, Pos)> {
     room.creeps
         .iter()
         .filter(|c| !c.spawning && c.owner == self_creep.owner && c.id != self_creep.id && pred(c))
-        .map(|c| c.pos)
+        .map(|c| (c.id, c.pos))
         .collect()
-}
-
-fn move_healer_toward(
-    room: &RoomState,
-    creep: &Creep,
-    targets: &[Pos],
-    table: &mut RoomIntentTable,
-) {
-    // Official `invaders/healer.js`: at range 1, step into the target's tile so the healer
-    // pulls/swaps past its fighter instead of blocking it in a corridor or along a room edge.
-    if let Some(&adj) = targets.iter().find(|&&p| p != creep.pos && creep.pos.range_to(p) <= 1)
-        && let Some(dir) = creep.pos.direction_to(adj)
-    {
-        table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
-        return;
-    }
-    let goals: Vec<Goal> = targets
-        .iter()
-        .copied()
-        .map(|pos| Goal { pos: WorldPos::new(room.name, pos), range: 1 })
-        .collect();
-    let opts = PathOpts {
-        ignore_roads: false,
-        ignore_creeps: false,
-        ignore_fortifications: false,
-        ignore_destructible: false,
-        require_complete: false,
-    };
-    if let Some((dir, _)) = step_toward(room, creep.owner, creep.pos, &goals, opts) {
-        table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
-    }
 }
 
 fn run_invader_attacker(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
     let have_attack = creep.active_parts(BodyPartType::Attack) > 0;
     let have_ranged = creep.active_parts(BodyPartType::RangedAttack) > 0;
-    let hostiles = invader_hostile_positions(room);
+    let hostiles = invader_hostiles(room);
+    let hostile_positions: Vec<Pos> = hostiles.iter().map(|&(_, p)| p).collect();
 
     if !have_attack
         && have_ranged
-        && let Some(dir) = flee_direction(room, creep.owner, creep.pos, &hostiles, 3)
+        && let Some(dir) = flee_direction(room, creep.owner, creep.pos, &hostile_positions, 3)
     {
         table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
         return;
     }
 
-    // Official `invaders/findAttack.js`: wounded ranged attackers retreat to nearby healers.
-    if !have_attack && creep.hits < creep.hits_max / 2 {
-        let healers = invader_allies(room, creep, |c| c.active_parts(BodyPartType::Heal) > 0);
-        if !healers.is_empty() {
-            let goals: Vec<Goal> = healers
-                .iter()
-                .copied()
-                .map(|pos| Goal { pos: WorldPos::new(room.name, pos), range: 1 })
-                .collect();
-            let opts = PathOpts {
-                ignore_roads: true,
-                ignore_creeps: false,
-                ignore_fortifications: false,
-                ignore_destructible: false,
-                require_complete: true,
-            };
-            if let Some((dir, _)) = step_toward(room, creep.owner, creep.pos, &goals, opts) {
-                table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
-                return;
-            }
-        }
+    let (mut target, mut next_step) = retreat_wounded_ranged(room, creep, have_attack, table);
+
+    if have_attack
+        && let Some(&(near_id, _)) = hostiles.iter().find(|&&(_, p)| creep.pos.range_to(p) <= 1)
+    {
+        table.record_creep(creep.owner, creep.id, &CreepAction::Attack(near_id), false);
     }
 
-    // Official `findAttack.js` line 101 issues `attack(target)` unconditionally even after the
-    // Invader's ATTACK parts are destroyed, which still triggers defender melee hit-back.
-    melee_nearest_hostile(room, creep, table);
+    if target.is_none() {
+        (target, next_step) = pursue_invader_hostiles(room, creep, &hostiles, have_attack, table);
+    }
 
-    if hostiles.is_empty() {
-        if room.controller().and_then(|c| c.owner).is_some() {
-            table.record_creep(creep.owner, creep.id, &CreepAction::Suicide, false);
-        }
+    let Some((target_id, _)) = target else {
+        pursue_unreachable_spawns(room, creep, table);
         return;
+    };
+
+    // Official `findAttack.js:101` always emits `attack(target)` (even with 0 active ATTACK parts).
+    table.record_creep(creep.owner, creep.id, &CreepAction::Attack(target_id), false);
+    if (have_attack || creep.active_parts(BodyPartType::Work) > 0)
+        && let Some(next_pos) = next_step
+    {
+        attack_blocking_structure(room, creep, next_pos, table);
     }
-    pursue_invader_hostiles(room, creep, &hostiles, have_attack, table);
 }
 
-fn melee_nearest_hostile(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
-    let near = room
-        .creeps
-        .iter()
-        .filter(|c| {
-            !c.spawning
-                && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-                && creep.pos.range_to(c.pos) <= 1
-        })
-        .map(|c| c.id)
-        .chain(
-            room.power_creeps
-                .iter()
-                .filter(|c| {
-                    !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-                        && creep.pos.range_to(c.pos) <= 1
-                })
-                .map(|c| c.id),
-        )
-        .next();
-    if let Some(id) = near {
-        table.record_creep(creep.owner, creep.id, &CreepAction::Attack(id), false);
+fn retreat_wounded_ranged(
+    room: &RoomState,
+    creep: &Creep,
+    have_attack: bool,
+    table: &mut RoomIntentTable,
+) -> (Option<(ObjId, Pos)>, Option<Pos>) {
+    if have_attack || creep.hits >= creep.hits_max / 2 {
+        return (None, None);
     }
+    let healers = invader_allies(room, creep, |c| c.active_parts(BodyPartType::Heal) > 0);
+    let opts = PathOpts { ignore_roads: true, ..PathOpts::default() };
+    let Some(target) = find_closest_by_path(room, creep.owner, creep.pos, &healers, opts) else {
+        return (None, None);
+    };
+    let Some((dir, next_pos)) = npc_move_step(room, creep.owner, creep.pos, target.1, 0, opts)
+    else {
+        return (None, None);
+    };
+    table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
+    (Some(target), Some(next_pos))
 }
 
 fn pursue_invader_hostiles(
     room: &RoomState,
     creep: &Creep,
-    hostiles: &[Pos],
+    hostiles: &[(ObjId, Pos)],
     have_attack: bool,
     table: &mut RoomIntentTable,
-) {
-    let min_dist = hostiles.iter().map(|&p| creep.pos.range_to(p)).min().unwrap_or(u8::MAX);
-    if min_dist <= 1 {
-        return;
-    }
-    let goals: Vec<Goal> = hostiles
-        .iter()
-        .copied()
-        .map(|pos| Goal { pos: WorldPos::new(room.name, pos), range: 1 })
-        .collect();
+) -> (Option<(ObjId, Pos)>, Option<Pos>) {
     let passes = [
-        PathOpts {
-            ignore_roads: true,
-            ignore_creeps: true,
-            ignore_fortifications: false,
-            ignore_destructible: false,
-            require_complete: true,
-        },
-        PathOpts {
-            ignore_roads: true,
-            ignore_creeps: false,
-            ignore_fortifications: true,
-            ignore_destructible: false,
-            require_complete: true,
-        },
-        PathOpts {
-            ignore_roads: true,
-            ignore_creeps: false,
-            ignore_fortifications: false,
-            ignore_destructible: true,
-            require_complete: true,
-        },
+        PathOpts { ignore_roads: true, ignore_creeps: true, ..PathOpts::default() },
+        PathOpts { ignore_roads: true, ignore_fortifications: true, ..PathOpts::default() },
+        PathOpts { ignore_roads: true, ignore_destructible: true, ..PathOpts::default() },
     ];
     for opts in passes {
-        if let Some((dir, next_pos)) = step_toward(room, creep.owner, creep.pos, &goals, opts) {
-            if have_attack || min_dist > 3 {
+        if let Some(target) = find_closest_by_path(room, creep.owner, creep.pos, hostiles, opts) {
+            let mut next_step = None;
+            if (have_attack || creep.pos.range_to(target.1) > 3)
+                && let Some((dir, next_pos)) =
+                    npc_move_step(room, creep.owner, creep.pos, target.1, 0, opts)
+            {
                 table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
+                next_step = Some(next_pos);
             }
-            attack_blocking_structure(room, creep, next_pos, table);
-            return;
+            return (Some(target), next_step);
         }
     }
-    let spawn_goals: Vec<Goal> = room
+    (None, None)
+}
+
+fn pursue_unreachable_spawns(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
+    let unreachable_spawn = room
         .structures
         .iter()
-        .filter(|s| s.structure_type() == StructureType::Spawn)
-        .map(|s| Goal { pos: WorldPos::new(room.name, s.pos), range: 1 })
-        .collect();
-    let break_opts = PathOpts {
-        ignore_roads: true,
-        ignore_creeps: false,
-        ignore_fortifications: false,
-        ignore_destructible: true,
-        require_complete: false,
+        .find(|s| {
+            s.structure_type() == StructureType::Spawn
+                && !check_path_reaches(room, creep.owner, creep.pos, s.pos)
+        })
+        .map(|s| s.pos);
+    let Some(spawn_pos) = unreachable_spawn else {
+        if room.controller().and_then(|c| c.owner).is_some() {
+            table.record_creep(creep.owner, creep.id, &CreepAction::Suicide, false);
+        }
+        return;
     };
-    if let Some((dir, next_pos)) =
-        step_toward(room, creep.owner, creep.pos, &spawn_goals, break_opts)
-    {
+    let opts = PathOpts { ignore_roads: true, ignore_destructible: true, ..PathOpts::default() };
+    if let Some((dir, _)) = npc_move_step(room, creep.owner, creep.pos, spawn_pos, 0, opts) {
         table.record_creep(creep.owner, creep.id, &CreepAction::Move(dir), false);
-        attack_blocking_structure(room, creep, next_pos, table);
-    } else if spawn_goals.is_empty() && room.controller().and_then(|c| c.owner).is_some() {
-        table.record_creep(creep.owner, creep.id, &CreepAction::Suicide, false);
     }
 }
 
@@ -540,7 +580,7 @@ fn attack_blocking_structure(
     }
     if creep.active_parts(BodyPartType::Work) > 0 {
         table.record_creep(creep.owner, creep.id, &CreepAction::Dismantle(target.id), false);
-    } else if creep.active_parts(BodyPartType::Attack) > 0 {
+    } else {
         table.record_creep(creep.owner, creep.id, &CreepAction::Attack(target.id), false);
     }
 }
@@ -579,6 +619,7 @@ pub(crate) fn tick_keeper_lairs(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
     pending_creeps: &mut Vec<Creep>,
+    expired_keepers: &mut Vec<ObjId>,
     time: u32,
 ) {
     let lair_indices: Vec<usize> = room
@@ -611,9 +652,16 @@ pub(crate) fn tick_keeper_lairs(
         if let Some(spawn_t) = next_spawn_time
             && time + 1 >= spawn_t
         {
-            room.creeps.retain(|c| {
-                !(c.owner == UserId::SOURCE_KEEPER && is_lair_keeper(&c.name, lair_id))
-            });
+            // Official `keeper-lairs/tick.js:22` calls `bulk.remove` without deleting from
+            // `roomObjects`, so the replaced keeper still finishes its final `creeps/tick`.
+            expired_keepers.extend(
+                room.creeps
+                    .iter()
+                    .filter(|c| {
+                        c.owner == UserId::SOURCE_KEEPER && is_lair_keeper(&c.name, lair_id)
+                    })
+                    .map(|c| c.id),
+            );
             pending_creeps.push(make_source_keeper(id_gen.alloc(), keeper_name, lair_pos));
             next_spawn_time = None;
         }

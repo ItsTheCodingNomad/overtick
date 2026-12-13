@@ -23,10 +23,13 @@ pub(crate) fn exec_transfer(
     if held == 0 {
         return;
     }
+    let Some(req) = resolve_transfer_request(held, requested) else {
+        return;
+    };
 
     if target_id == creep_id {
         let free = room.creeps[c_idx].store.free_for(resource);
-        let qty = requested.filter(|&a| a > 0).unwrap_or(held).min(held).min(free);
+        let qty = req.min(free);
         if qty > 0 {
             room.events.push(RoomEvent {
                 object_id: creep_id,
@@ -36,7 +39,7 @@ pub(crate) fn exec_transfer(
         return;
     }
 
-    let transferred = transfer_into_target(room, creep_pos, target_id, resource, held, requested);
+    let transferred = transfer_into_target(room, creep_pos, target_id, resource, held, Some(req));
     if transferred == 0 {
         return;
     }
@@ -47,6 +50,15 @@ pub(crate) fn exec_transfer(
     });
 }
 
+fn resolve_transfer_request(held: u32, requested: Option<u32>) -> Option<u32> {
+    // Official `creeps/transfer.js:12` rejects `!(store[resourceType] >= intent.amount)`.
+    match requested.filter(|&a| a > 0) {
+        Some(req) if req > held => None,
+        Some(req) => Some(req),
+        None => Some(held),
+    }
+}
+
 pub(crate) fn transfer_into_target(
     room: &mut RoomState,
     actor_pos: Pos,
@@ -55,16 +67,15 @@ pub(crate) fn transfer_into_target(
     held: u32,
     requested: Option<u32>,
 ) -> u32 {
+    let Some(req) = resolve_transfer_request(held, requested) else {
+        return 0;
+    };
     if let Some(t_idx) = room.creeps.iter().position(|c| c.id == target_id) {
         let target = &mut room.creeps[t_idx];
         if target.spawning || !actor_pos.is_near_to(target.pos) {
             return 0;
         }
-        let qty = requested
-            .filter(|&a| a > 0)
-            .unwrap_or(held)
-            .min(held)
-            .min(target.store.free_for(resource));
+        let qty = req.min(target.store.free_for(resource));
         return target.store.add(resource, qty);
     }
     if let Some(p_idx) = room.power_creeps.iter().position(|p| p.id == target_id) {
@@ -72,15 +83,11 @@ pub(crate) fn transfer_into_target(
         if !actor_pos.is_near_to(target.pos) {
             return 0;
         }
-        let qty = requested
-            .filter(|&a| a > 0)
-            .unwrap_or(held)
-            .min(held)
-            .min(target.store.free_for(resource));
+        let qty = req.min(target.store.free_for(resource));
         return target.store.add(resource, qty);
     }
     if let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) {
-        return transfer_into_structure(room, actor_pos, s_idx, resource, held, requested);
+        return transfer_into_structure(room, actor_pos, s_idx, resource, req);
     }
     0
 }
@@ -90,22 +97,35 @@ fn transfer_into_structure(
     actor_pos: Pos,
     s_idx: usize,
     resource: ResourceType,
-    held: u32,
-    requested: Option<u32>,
+    req: u32,
 ) -> u32 {
     let target = &mut room.structures[s_idx];
     if !actor_pos.is_near_to(target.pos) {
         return 0;
     }
-    if target.structure_type() == StructureType::Lab && resource != ResourceType::Energy {
+    let is_lab_mineral =
+        target.structure_type() == StructureType::Lab && resource != ResourceType::Energy;
+    let free = if is_lab_mineral {
         if let Some((cur, _)) = lab_mineral(&target.store)
             && cur != resource
         {
             return 0;
         }
+        if target.store.capacity_for(resource).is_some() {
+            target.store.free_for(resource)
+        } else {
+            LAB_MINERAL_CAPACITY
+        }
+    } else {
+        target.store.free_for(resource)
+    };
+    let qty = req.min(free);
+    if qty == 0 {
+        return 0;
+    }
+    if is_lab_mineral {
         target.store.set_resource_capacity(resource, LAB_MINERAL_CAPACITY);
     }
-    let qty = requested.unwrap_or(held).min(held).min(target.store.free_for(resource));
     target.store.add(resource, qty)
 }
 
@@ -158,7 +178,10 @@ pub(crate) fn take_from_target(
     }
     if let Some(t_idx) = room.tombstones.iter().position(|t| t.id == target_id) {
         let pos = room.tombstones[t_idx].pos;
-        return if actor_pos.is_near_to(pos) && !room.has_hostile_closed_rampart(pos, actor_owner) {
+        let own = room.tombstones[t_idx].creep_owner == actor_owner;
+        return if actor_pos.is_near_to(pos)
+            && (own || !room.has_hostile_closed_rampart(pos, actor_owner))
+        {
             room.tombstones[t_idx].store.remove(resource, max_take)
         } else {
             0
@@ -166,7 +189,10 @@ pub(crate) fn take_from_target(
     }
     if let Some(r_idx) = room.ruins.iter().position(|r| r.id == target_id) {
         let pos = room.ruins[r_idx].pos;
-        return if actor_pos.is_near_to(pos) && !room.has_hostile_closed_rampart(pos, actor_owner) {
+        let own = room.ruins[r_idx].structure_owner == Some(actor_owner);
+        return if actor_pos.is_near_to(pos)
+            && (own || !room.has_hostile_closed_rampart(pos, actor_owner))
+        {
             room.ruins[r_idx].store.remove(resource, max_take)
         } else {
             0

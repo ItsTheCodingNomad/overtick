@@ -325,5 +325,7 @@ fn strip_creep_boosts(creep: &mut overtick_types::Creep) -> Vec<(ResourceType, u
             }
         }
     }
+    // Official `labs/unboost-creep.js:32` returns resources in `C.RESOURCES_ALL` order.
+    counts.sort_by_key(|(res, _)| *res);
     counts
 }

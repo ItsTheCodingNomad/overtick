@@ -50,6 +50,7 @@ const tickHandlers = {
   factory: require(path.join(engineSrc, 'processor/intents/factories/tick')),
   keeperLair: require(path.join(engineSrc, 'processor/intents/keeper-lairs/tick')),
   portal: require(path.join(engineSrc, 'processor/intents/portals/tick')),
+  constructedWall: require(path.join(engineSrc, 'processor/intents/constructedWalls/tick')),
   invaderCore: require(path.join(engineSrc, 'processor/intents/invader-core/tick')),
   nuke: require(path.join(engineSrc, 'processor/intents/nukes/tick')),
 };
@@ -345,6 +346,7 @@ function stepTick(state, tickIntents) {
   if (roomSpawns.length || roomExtensions.length) {
     calcSpawns(roomSpawns, roomExtensions, scope);
   }
+  driver.pathFinder.make({ RoomPosition: fakeRuntime.RoomPosition });
 
   const usersIntentWrap = { users: {} };
   for (const [userId, { recorded }] of byUser.entries()) {

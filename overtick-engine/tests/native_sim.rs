@@ -378,9 +378,10 @@ fn invader_core_reserve_tower_defense_destroy_and_collapse() {
     assert!(r.structure(core_id).is_none());
     assert_eq!(r.ruins.len(), 1);
     assert_eq!(r.ruins[0].decay_time, 5000);
+    assert!(r.controller().unwrap().owner.is_none());
     assert!(matches!(
         r.controller().unwrap().data,
-        StructureData::Controller { level: 0, reservation: None, .. }
+        StructureData::Controller { level: 0, reservation: Some(_), .. }
     ));
 
     // Collapse timer expiry clears InvaderCore cleanly without player intervention

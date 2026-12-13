@@ -189,11 +189,11 @@ fn exec_harvest_deposit(
         HARVEST_DEPOSIT_POWER,
         false,
     );
-    if amount == 0 {
-        return;
+    // Official `creeps/harvest.js:114-139` still refreshes cooldown & decayTime when `amount == 0`.
+    if amount > 0 {
+        deposit_harvested(room, id_gen, c_idx, deposit_type, amount);
+        room.deposits[d_idx].harvested = room.deposits[d_idx].harvested.saturating_add(amount);
     }
-    deposit_harvested(room, id_gen, c_idx, deposit_type, amount);
-    room.deposits[d_idx].harvested = room.deposits[d_idx].harvested.saturating_add(amount);
     let harvested = room.deposits[d_idx].harvested;
     let cd =
         (DEPOSIT_EXHAUST_MULTIPLY * f64::from(harvested).powf(DEPOSIT_EXHAUST_POW)).ceil() as u32;

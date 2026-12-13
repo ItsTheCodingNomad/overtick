@@ -10,6 +10,15 @@ use crate::{
     state::{RoomIdGen, RoomState},
 };
 
+#[derive(Debug, Clone, Copy)]
+struct MoverSnapshot {
+    pos: Pos,
+    owner: UserId,
+    is_power_creep: bool,
+    has_move_part: bool,
+    rate4: f64,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct MovementPlanner {
     candidates: FxHashMap<Pos, Vec<ObjId>>,
@@ -19,7 +28,7 @@ pub(crate) struct MovementPlanner {
     pulled_by: FxHashMap<ObjId, ObjId>,
     pub resolved: FxHashMap<ObjId, Pos>,
     occupied_dest: FxHashMap<Pos, ObjId>,
-    pre_move: FxHashMap<ObjId, Pos>,
+    movers: FxHashMap<ObjId, MoverSnapshot>,
 }
 
 impl MovementPlanner {
@@ -57,7 +66,7 @@ impl MovementPlanner {
             return;
         }
         self.old_fatigue.insert(creep_id, creep.fatigue);
-        self.pre_move.entry(creep_id).or_insert(creep.pos);
+        self.movers.insert(creep_id, creep_snapshot(creep));
         let Some(dest) = creep.pos.step(dir) else {
             return;
         };
@@ -77,7 +86,7 @@ impl MovementPlanner {
             return;
         }
         self.old_fatigue.insert(creep_id, creep.fatigue);
-        self.pre_move.entry(creep_id).or_insert(creep.pos);
+        self.movers.insert(creep_id, creep_snapshot(creep));
         self.enqueue_move(room, creep_id, creep.owner, target.pos);
     }
 
@@ -90,7 +99,16 @@ impl MovementPlanner {
         let Some(pc) = room.power_creep(pc_id) else {
             return;
         };
-        self.pre_move.entry(pc_id).or_insert(pc.pos);
+        self.movers.insert(
+            pc_id,
+            MoverSnapshot {
+                pos: pc.pos,
+                owner: pc.owner,
+                is_power_creep: true,
+                has_move_part: true,
+                rate4: 0.0,
+            },
+        );
         let Some(dest) = pc.pos.step(dir) else {
             return;
         };
@@ -130,7 +148,7 @@ impl MovementPlanner {
                 continue;
             };
             if !can_move || is_blocked_at(room, dest, owner, safe_mode_owner, &self.resolved) {
-                cascade_remove(room, dest, &mut winners, &mut self.resolved);
+                cascade_remove(room, &self.movers, dest, &mut winners, &mut self.resolved);
             }
         }
 
@@ -141,15 +159,29 @@ impl MovementPlanner {
         if let Some(creep) = room.creep(mover_id) {
             return Some((creep.pos, creep.owner, self.can_move(creep)));
         }
-        room.power_creep(mover_id).map(|pc| (pc.pos, pc.owner, true))
+        if let Some(pc) = room.power_creep(mover_id) {
+            return Some((pc.pos, pc.owner, true));
+        }
+        // Official `movement.js` keeps a reference to a mover that suicided/recycled after `move`,
+        // so `canMove` and obstacle checks still evaluate against its pre-death snapshot.
+        self.movers.get(&mover_id).map(|snap| {
+            let ok = snap.is_power_creep
+                || self.pulled_by.contains_key(&mover_id)
+                || (self.old_fatigue.get(&mover_id).copied().unwrap_or(0) == 0
+                    && snap.has_move_part);
+            (snap.pos, snap.owner, ok)
+        })
     }
 
     fn verify_pull_link(&mut self, room: &RoomState, creep_id: ObjId, dest: Pos) {
         let Some(&puller_id) = self.pulled_by.get(&creep_id) else {
             return;
         };
-        let valid = self.pull.get(&puller_id).copied() == Some(creep_id)
-            && room.creep(puller_id).is_some_and(|p| p.pos == dest);
+        // Official `movement.js:176` only checks the pull link if the puller is still in `roomObjects`.
+        let Some(puller) = room.creep(puller_id) else {
+            return;
+        };
+        let valid = self.pull.get(&puller_id).copied() == Some(creep_id) && puller.pos == dest;
         if !valid {
             self.pull.remove(&puller_id);
             self.pulled_by.remove(&creep_id);
@@ -166,22 +198,21 @@ impl MovementPlanner {
 
     fn pick_winner(&self, room: &RoomState, dest: Pos, list: &[ObjId]) -> ObjId {
         let mut best_id = list[0];
-        let mut best_key = (0u32, 0u8, 0u8, 0.0_f64);
-        for (idx, &cid) in list.iter().enumerate() {
-            let Some((pos, r4)) = mover_pos_and_rate(room, cid) else {
+        let mut best_key: Option<(u32, u8, u8, f64)> = None;
+        for &cid in list {
+            let Some((pos, r4)) = mover_pos_and_rate(room, &self.movers, cid) else {
                 continue;
             };
-            let is_swap = self
-                .candidates
-                .get(&pos)
-                .is_some_and(|back| back.iter().any(|&other| mover_pos(room, other) == Some(dest)));
+            let is_swap = self.candidates.get(&pos).is_some_and(|back| {
+                back.iter().any(|&other| mover_pos(room, &self.movers, other) == Some(dest))
+            });
             let r1 = if is_swap { 100 } else { self.affected_cnt.get(&pos).copied().unwrap_or(0) };
             let r2 = u8::from(self.pulled_by.contains_key(&cid));
             let r3 = u8::from(self.pull.contains_key(&cid));
             let key = (r1, r2, r3, r4);
-            if idx == 0 || key > best_key {
+            if best_key.is_none_or(|best| key > best) {
                 best_id = cid;
-                best_key = key;
+                best_key = Some(key);
             }
         }
         best_id
@@ -194,34 +225,59 @@ impl MovementPlanner {
 
     #[must_use]
     pub(crate) fn pre_move_pos(&self, id: ObjId, current: Pos) -> Pos {
-        self.pre_move.get(&id).copied().unwrap_or(current)
+        self.movers.get(&id).map_or(current, |m| m.pos)
     }
 
     #[must_use]
-    pub(crate) fn pull_chain_root(&self, mut creep_id: ObjId) -> ObjId {
-        while let Some(&puller) = self.pulled_by.get(&creep_id) {
+    pub(crate) fn pull_chain_root(&self, room: &RoomState, mut creep_id: ObjId) -> ObjId {
+        // Official `_add-fatigue.js:24`: stop walking `_pulled` if the puller is no longer alive.
+        while let Some(&puller) = self.pulled_by.get(&creep_id)
+            && room.creep(puller).is_some()
+        {
             creep_id = puller;
         }
         creep_id
     }
 }
 
-fn mover_pos(room: &RoomState, id: ObjId) -> Option<Pos> {
-    room.creep(id).map(|c| c.pos).or_else(|| room.power_creep(id).map(|p| p.pos))
+fn creep_snapshot(c: &Creep) -> MoverSnapshot {
+    let moves = c.part_effectiveness(BodyPartType::Move, BoostAction::Fatigue, 1, false);
+    MoverSnapshot {
+        pos: c.pos,
+        owner: c.owner,
+        is_power_creep: false,
+        has_move_part: c.active_parts(BodyPartType::Move) > 0,
+        rate4: f64::from(moves) / f64::from(c.movement_weight().max(1)),
+    }
 }
 
-fn mover_pos_and_rate(room: &RoomState, id: ObjId) -> Option<(Pos, f64)> {
+fn mover_pos(room: &RoomState, movers: &FxHashMap<ObjId, MoverSnapshot>, id: ObjId) -> Option<Pos> {
+    room.creep(id)
+        .map(|c| c.pos)
+        .or_else(|| room.power_creep(id).map(|p| p.pos))
+        .or_else(|| movers.get(&id).map(|m| m.pos))
+}
+
+fn mover_pos_and_rate(
+    room: &RoomState,
+    movers: &FxHashMap<ObjId, MoverSnapshot>,
+    id: ObjId,
+) -> Option<(Pos, f64)> {
     if let Some(c) = room.creep(id) {
         let r4 =
             f64::from(c.part_effectiveness(BodyPartType::Move, BoostAction::Fatigue, 1, false))
                 / f64::from(c.movement_weight().max(1));
         return Some((c.pos, r4));
     }
-    room.power_creep(id).map(|p| (p.pos, 0.0))
+    if let Some(p) = room.power_creep(id) {
+        return Some((p.pos, 0.0));
+    }
+    movers.get(&id).map(|m| (m.pos, m.rate4))
 }
 
 fn cascade_remove(
     room: &RoomState,
+    movers: &FxHashMap<ObjId, MoverSnapshot>,
     tile: Pos,
     winners: &mut FxHashMap<Pos, ObjId>,
     resolved: &mut FxHashMap<ObjId, Pos>,
@@ -230,10 +286,10 @@ fn cascade_remove(
         return;
     };
     resolved.remove(&mover_id);
-    if let Some(pos) = mover_pos(room, mover_id)
+    if let Some(pos) = mover_pos(room, movers, mover_id)
         && winners.contains_key(&pos)
     {
-        cascade_remove(room, pos, winners, resolved);
+        cascade_remove(room, movers, pos, winners, resolved);
     }
 }
 
@@ -294,7 +350,13 @@ impl FatigueLedger {
         self.pending.insert(id, 0);
     }
 
-    pub(crate) fn add_fatigue(&mut self, planner: &MovementPlanner, id: ObjId, mut delta: i32) {
+    pub(crate) fn add_fatigue(
+        &mut self,
+        room: &RoomState,
+        planner: &MovementPlanner,
+        id: ObjId,
+        mut delta: i32,
+    ) {
         let cur = self.pending.entry(id).or_default();
         if *cur > 0 && delta < 0 {
             let resting = (*cur).min(-delta);
@@ -304,7 +366,7 @@ impl FatigueLedger {
                 return;
             }
         }
-        let target = planner.pull_chain_root(id);
+        let target = planner.pull_chain_root(room, id);
         *self.pending.entry(target).or_default() += delta;
     }
 
@@ -351,7 +413,7 @@ pub(crate) fn execute_creep_move(
         fatigue.set_zero(creep_id);
         room.creeps[creep_idx].fatigue = 0;
     } else {
-        fatigue.add_fatigue(planner, creep_id, add_fatigue as i32);
+        fatigue.add_fatigue(room, planner, creep_id, add_fatigue as i32);
     }
 }
 

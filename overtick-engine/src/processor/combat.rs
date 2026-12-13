@@ -17,7 +17,7 @@ use crate::{
 
 #[derive(Debug, Default)]
 pub(crate) struct CombatLedger {
-    pub damage: FxHashMap<ObjId, u32>,
+    pub damage: FxHashMap<ObjId, f64>,
     pub heal: FxHashMap<ObjId, u32>,
     pub start_ttl: FxHashMap<ObjId, u32>,
 }
@@ -35,6 +35,10 @@ impl CombatLedger {
     }
 
     pub(crate) fn add_damage(&mut self, id: ObjId, amount: u32) {
+        *self.damage.entry(id).or_default() += f64::from(amount);
+    }
+
+    pub(crate) fn add_damage_f64(&mut self, id: ObjId, amount: f64) {
         *self.damage.entry(id).or_default() += amount;
     }
 
@@ -235,7 +239,11 @@ fn collect_mass_attack_targets(
         }
     }
     for pc in &room.power_creeps {
-        if pc.owner != owner && pc.hits > 0 && origin.in_range_to(pc.pos, 3) {
+        if pc.owner != owner
+            && pc.hits > 0
+            && origin.in_range_to(pc.pos, 3)
+            && !has_fortify_effect(room, pc.id, time, true)
+        {
             let dmg = mass_attack_damage(base_power, origin.range_to(pc.pos));
             targets.push((pc.id, pc.pos, true, false, dmg));
         }
@@ -399,24 +407,24 @@ fn apply_hit(
     let attacker_in_safe_mode =
         room.safe_mode_owner(time).is_some_and(|owner| owner == attacker_owner);
     let raw_hit_back = if is_power_bank {
-        (f64::from(damage) * POWER_BANK_HIT_BACK) as u32
+        f64::from(damage) * POWER_BANK_HIT_BACK
     } else if target_is_creep
         && attack_type == AttackType::Melee
         && room.rampart_at(attacker_pos).is_none()
     {
-        target_attack_back
+        f64::from(target_attack_back)
     } else {
-        0
+        0.0
     };
-    let hit_back = if attacker_in_safe_mode { 0 } else { raw_hit_back };
+    let hit_back = if attacker_in_safe_mode { 0.0 } else { raw_hit_back };
 
-    if hit_back > 0 {
-        ledger.add_damage(attacker_id, hit_back);
+    if hit_back > 0.0 {
+        ledger.add_damage_f64(attacker_id, hit_back);
         room.events.push(RoomEvent {
             object_id: target_id,
             kind: EventKind::Attack {
                 target_id: attacker_id,
-                damage: hit_back,
+                damage: hit_back as u32,
                 attack_type: AttackType::HitBack,
             },
         });
@@ -431,17 +439,17 @@ fn apply_hit(
 /// Applies accumulated damage (with boosted TOUGH reduction) and healing to a creep at end-of-tick.
 pub(crate) fn settle_creep_vitals(
     creep: &mut Creep,
-    damage: u32,
+    damage: f64,
     heal: u32,
 ) -> (bool, Vec<(ResourceType, u32)>) {
     let old_hits = creep.hits;
     let effective_dmg = apply_tough_boost_reduction(creep, damage);
-    let signed_hits = i64::from(creep.hits) - i64::from(effective_dmg) + i64::from(heal);
-    if signed_hits <= 0 {
+    let signed_hits = f64::from(creep.hits) - effective_dmg + f64::from(heal);
+    if signed_hits <= 0.0 {
         creep.hits = 0;
         return (true, Vec::new());
     }
-    let clamped = (signed_hits as u32).min(creep.hits_max);
+    let clamped = (signed_hits.floor() as u32).min(creep.hits_max);
     creep.hits = clamped;
     if clamped == old_hits {
         return (false, Vec::new());
@@ -453,12 +461,12 @@ pub(crate) fn settle_creep_vitals(
 
 /// Official `creeps/tick.js` `_applyDamage`: walks body front-to-back reducing
 /// damage by boosted `TOUGH` parts' damage ratio.
-fn apply_tough_boost_reduction(creep: &Creep, damage: u32) -> u32 {
-    if damage == 0 || !creep.body.iter().any(|p| p.boost.is_some()) {
+fn apply_tough_boost_reduction(creep: &Creep, damage: f64) -> f64 {
+    if damage <= 0.0 || !creep.body.iter().any(|p| p.boost.is_some()) {
         return damage;
     }
     let mut damage_reduce = 0.0_f64;
-    let mut damage_effective = f64::from(damage);
+    let mut damage_effective = damage;
     for part in &creep.body {
         if damage_effective <= 0.0 {
             break;
@@ -469,7 +477,7 @@ fn apply_tough_boost_reduction(creep: &Creep, damage: u32) -> u32 {
         damage_reduce += absorbed * (1.0 - ratio);
         damage_effective -= absorbed;
     }
-    damage.saturating_sub(damage_reduce.round() as u32)
+    (damage - damage_reduce.round()).max(0.0)
 }
 
 pub(crate) fn recalc_creep_body(creep: &mut Creep) {

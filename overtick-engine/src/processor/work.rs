@@ -4,13 +4,13 @@ use overtick_types::{
     boosts::boost_multiplier,
     constants::{
         BUILD_POWER, CONTAINER_CAPACITY, CONTAINER_DECAY_TIME, CONTAINER_HITS, DISMANTLE_POWER,
-        EXTENSION_ENERGY_CAPACITY, EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
-        LAB_ENERGY_CAPACITY, LAB_HITS, LINK_CAPACITY, LINK_HITS, NUKER_COOLDOWN,
-        NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS,
-        POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY,
-        RAMPART_DECAY_TIME, RAMPART_HITS, RAMPART_HITS_MAX, REPAIR_POWER, ROAD_DECAY_TIME,
-        ROAD_HITS, SPAWN_ENERGY_CAPACITY, SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS,
-        TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_CAPACITY, TOWER_HITS, WALL_HITS, WALL_HITS_MAX,
+        EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS, LAB_ENERGY_CAPACITY,
+        LAB_HITS, LINK_CAPACITY, LINK_HITS, NUKER_COOLDOWN, NUKER_ENERGY_CAPACITY,
+        NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS, POWER_SPAWN_ENERGY_CAPACITY,
+        POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY, RAMPART_DECAY_TIME, RAMPART_HITS,
+        RAMPART_HITS_MAX, REPAIR_POWER, ROAD_DECAY_TIME, ROAD_HITS, SPAWN_ENERGY_CAPACITY,
+        SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS, TERMINAL_CAPACITY, TERMINAL_HITS,
+        TOWER_CAPACITY, TOWER_HITS, WALL_HITS, WALL_HITS_MAX,
     },
 };
 use smallvec::SmallVec;
@@ -27,7 +27,6 @@ use crate::{
 pub(crate) fn exec_build(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
-    pending_structures: &mut Vec<Structure>,
     time: u32,
     creep_id: ObjId,
     site_id: ObjId,
@@ -56,9 +55,6 @@ pub(crate) fn exec_build(
     let bonus =
         boosted_work_bonus(&room.creeps[c_idx], BoostAction::Build, BUILD_POWER, base_effect);
     let effect = ((f64::from(base_effect) + bonus).floor() as u32).min(remaining);
-    if effect == 0 {
-        return;
-    }
 
     room.creeps[c_idx].store.remove(ResourceType::Energy, base_effect);
     room.sites[s_idx].progress += effect;
@@ -82,11 +78,13 @@ pub(crate) fn exec_build(
             id_gen,
             site.pos,
             site.owner,
+            creep_owner,
             site.structure_type,
             site.name,
             time,
         );
-        pending_structures.push(built);
+        // Official `creeps/build.js:289` inserts completed structures directly into `roomObjects`.
+        room.structures.push(built);
     }
 }
 
@@ -115,17 +113,19 @@ fn can_build_site(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_built_structure(
     room: &RoomState,
     id_gen: &mut RoomIdGen,
     pos: Pos,
     owner: UserId,
+    builder: UserId,
     stype: StructureType,
     name: Option<SmolStr>,
     time: u32,
 ) -> Structure {
     let rcl = room.controller().map_or(0, |c| match c.data {
-        StructureData::Controller { level, .. } if c.owner == Some(owner) => level,
+        StructureData::Controller { level, .. } if c.owner == Some(builder) => level,
         _ => 0,
     });
     let (struct_owner, hits, hits_max, store, data) =
@@ -197,10 +197,7 @@ fn initial_structure_spec(
             Some(owner),
             EXTENSION_HITS,
             EXTENSION_HITS,
-            Store::with_resource_capacity(
-                ResourceType::Energy,
-                EXTENSION_ENERGY_CAPACITY[usize::from(rcl.min(8))],
-            ),
+            Store::with_resource_capacity(ResourceType::Energy, 0),
             StructureData::Extension,
         ),
         _ => initial_advanced_structure_spec(owner, stype, time),
@@ -400,14 +397,16 @@ pub(crate) fn exec_dismantle(
     let energy_gain = if energy_blocked { 0 } else { amount / 200 };
     if energy_gain > 0 {
         room.creeps[c_idx].store.add_unchecked(ResourceType::Energy, energy_gain);
-        let used = room.creeps[c_idx].store.used();
-        let cap = room.creeps[c_idx].store.capacity_for(ResourceType::Energy).unwrap_or(0);
-        if used > cap {
-            let overflow = used - cap;
-            let removed = room.creeps[c_idx].store.remove(ResourceType::Energy, overflow);
-            if removed > 0 {
-                create_dropped_resource(room, id_gen, creep_pos, ResourceType::Energy, removed);
-            }
+    }
+    // Official `dismantle.js:42-50` delegates overflow to `drop.js`, which runs whenever `amount > 0`
+    // and only drops if `store.energy >= overflow`.
+    let used = room.creeps[c_idx].store.used();
+    let cap = room.creeps[c_idx].store.capacity_for(ResourceType::Energy).unwrap_or(0);
+    if used > cap {
+        let overflow = used - cap;
+        if room.creeps[c_idx].store.amount(ResourceType::Energy) >= overflow {
+            room.creeps[c_idx].store.remove(ResourceType::Energy, overflow);
+            create_dropped_resource(room, id_gen, creep_pos, ResourceType::Energy, overflow);
         }
     }
 

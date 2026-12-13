@@ -4980,3 +4980,456 @@ fn diff_keeper_lair_timer_and_road_wearout_tick_after_damage_and_move() {
     ];
     assert_parity(&room, 100, &[tick0, vec![]]);
 }
+
+#[test]
+fn diff_build_visibility_controller_downgrade_and_claim_attack() {
+    // 1. Completing a wall site in intents immediately blocks a creep trying to step onto it
+    //    on the same tick, and completing a spawn regens +1 energy on its completion tick.
+    // 2. Controller downgrade 1->0 stops spawn regen on the same tick and switches container
+    //    decay timer to unowned (100 ticks).
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(5, 5).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 1,
+            progress: 0,
+            downgrade_time: Some(101),
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+    room.structures.push(make_spawn(2, Pos::new(10, 10).unwrap(), U1, "S1", 0, false));
+    room.structures.push(Structure {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(12, 10).unwrap(),
+        owner: None,
+        hits: CONTAINER_HITS,
+        hits_max: CONTAINER_HITS,
+        store: Store::with_general_capacity(CONTAINER_CAPACITY),
+        off: false,
+        data: StructureData::Container { next_decay_time: 101 },
+    });
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(4),
+        pos: Pos::new(20, 20).unwrap(),
+        owner: U1,
+        structure_type: StructureType::ConstructedWall,
+        progress: 0,
+        progress_total: 1,
+        name: None,
+    });
+
+    let mut builder = Creep::new(
+        ObjId::from_u64(10),
+        "bld",
+        U1,
+        Pos::new(20, 21).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
+    );
+    builder.store.add(ResourceType::Energy, 10);
+    builder.age_time = Some(1000);
+
+    let mut walker = Creep::new(
+        ObjId::from_u64(11),
+        "wlk",
+        U1,
+        Pos::new(19, 20).unwrap(),
+        &[BodyPartType::Move],
+    );
+    walker.age_time = Some(1000);
+
+    room.creeps.extend([builder, walker]);
+
+    let tick0 = vec![
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::Build(ObjId::from_u64(4)),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(11),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+    ];
+    assert_parity(&room, 100, &[tick0, vec![]]);
+
+    // Same-tick claimController + attackController (downgradeTime unset -> immediate downgrade).
+    let mut room2 = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room2.structures.push(make_controller(1, Pos::new(10, 10).unwrap(), None, 0, None));
+    let mut claimer = Creep::new(
+        ObjId::from_u64(10),
+        "clm",
+        U1,
+        Pos::new(10, 11).unwrap(),
+        &[BodyPartType::Claim, BodyPartType::Move],
+    );
+    claimer.age_time = Some(1000);
+    let mut attacker = Creep::new(
+        ObjId::from_u64(11),
+        "atk",
+        U2,
+        Pos::new(11, 10).unwrap(),
+        &[BodyPartType::Claim, BodyPartType::Move],
+    );
+    attacker.age_time = Some(1000);
+    room2.creeps.extend([claimer, attacker]);
+
+    let claim_and_attack = vec![
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::ClaimController(ObjId::from_u64(1)),
+            },
+        ),
+        (
+            U2,
+            Intent::Creep {
+                actor: ObjId::from_u64(11),
+                action: CreepAction::AttackController(ObjId::from_u64(1)),
+            },
+        ),
+    ];
+    assert_parity(&room2, 100, &[claim_and_attack, vec![]]);
+}
+
+#[test]
+fn diff_spawnstomp_moving_hostile_dead_puller_and_room_intent_phases() {
+    // 1. Spawnstomp kills a moving hostile at its pre-move tile (before `tick_creeps` moves it).
+    // 2. Puller suiciding after `pull` still allows 0-MOVE pulled creep to move and keep fatigue.
+    // 3. Room intents run `createConstructionSite` before `removeConstructionSite`.
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 2, Some(20_000)));
+    let mut sp = make_spawn(2, Pos::new(10, 10).unwrap(), U1, "S1", 300, false);
+    if let StructureData::Spawn { ref mut spawning, .. } = sp.data {
+        *spawning = Some(overtick_types::SpawningCreep {
+            name: "born".into(),
+            need_time: 3,
+            spawn_time: 101,
+            directions: smallvec::smallvec![Direction::Right],
+        });
+    }
+    room.structures.push(sp);
+    // Wall off all other 7 directions around (10,10) so Right (11,10) must spawnstomp.
+    let mut next_id = 30u64;
+    for dir in Direction::ALL {
+        if dir == Direction::Right {
+            continue;
+        }
+        let pos = Pos::new(10, 10).unwrap().step(dir).unwrap();
+        room.structures.push(Structure {
+            id: ObjId::from_u64(next_id),
+            pos,
+            owner: None,
+            hits: overtick_types::constants::WALL_HITS,
+            hits_max: overtick_types::constants::WALL_HITS_MAX,
+            store: Store::default(),
+            off: false,
+            data: StructureData::ConstructedWall,
+        });
+        next_id += 1;
+    }
+
+    let mut baby = Creep::new(
+        ObjId::from_u64(10),
+        "born",
+        U1,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Move],
+    );
+    baby.spawning = true;
+    let mut hostile = Creep::new(
+        ObjId::from_u64(11),
+        "foe",
+        U2,
+        Pos::new(11, 10).unwrap(),
+        &[BodyPartType::Move],
+    );
+    hostile.age_time = Some(1000);
+
+    let mut puller = Creep::new(
+        ObjId::from_u64(12),
+        "puller",
+        U1,
+        Pos::new(25, 25).unwrap(),
+        &[BodyPartType::Move],
+    );
+    puller.age_time = Some(1000);
+    let mut pulled = Creep::new(
+        ObjId::from_u64(13),
+        "pulled",
+        U1,
+        Pos::new(24, 25).unwrap(),
+        &[BodyPartType::Work],
+    );
+    pulled.age_time = Some(1000);
+
+    room.creeps.extend([baby, hostile, puller, pulled]);
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(50),
+        pos: Pos::new(30, 30).unwrap(),
+        owner: U1,
+        structure_type: StructureType::Road,
+        progress: 0,
+        progress_total: 300,
+        name: None,
+    });
+
+    let tick0 = vec![
+        (
+            U2,
+            Intent::Creep {
+                actor: ObjId::from_u64(11),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(12),
+                action: CreepAction::Pull(ObjId::from_u64(13)),
+            },
+        ),
+        (U1, Intent::Creep { actor: ObjId::from_u64(12), action: CreepAction::Suicide }),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(13),
+                action: CreepAction::MoveToCreep(ObjId::from_u64(12)),
+            },
+        ),
+        // Submit Remove before Create on same tile: official runs Create first (fails), then Remove.
+        (U1, Intent::Room(RoomAction::RemoveConstructionSite(ObjId::from_u64(50)))),
+        (
+            U1,
+            Intent::Room(RoomAction::CreateConstructionSite {
+                pos: Pos::new(30, 30).unwrap(),
+                structure_type: StructureType::Container,
+                name: None,
+            }),
+        ),
+    ];
+
+    assert_parity(&room, 100, &[tick0]);
+}
+
+#[test]
+fn diff_transfer_abort_own_tombstone_rampart_overflow_and_powerbank_half_hitback() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 3, Some(20_000)));
+    room.structures.push(make_spawn(2, Pos::new(10, 10).unwrap(), U1, "S1", 0, false));
+    // Enemy closed rampart over U1's own tombstone at (15, 15).
+    room.structures.push(Structure {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(15, 15).unwrap(),
+        owner: Some(U2),
+        hits: 5000,
+        hits_max: 5000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 500 },
+    });
+    let mut tomb_store = Store::default();
+    tomb_store.add_unchecked(ResourceType::Energy, 40);
+    room.tombstones.push(Tombstone {
+        id: ObjId::from_u64(4),
+        pos: Pos::new(15, 15).unwrap(),
+        creep_id: ObjId::from_u64(99),
+        creep_name: "fallen".into(),
+        creep_owner: U1,
+        creep_body: vec![BodyPartType::Move],
+        creep_ticks_to_live: 100,
+        death_time: 99,
+        decay_time: 150,
+        store: tomb_store,
+    });
+    // PowerBank at range 3 from a 3-RANGED_ATTACK attacker (deals 3 dmg -> 1.5 hit-back).
+    let mut pb_store = Store::default();
+    pb_store.add_unchecked(ResourceType::Power, 500);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(5),
+        pos: Pos::new(30, 30).unwrap(),
+        owner: None,
+        hits: 10_000,
+        hits_max: 10_000,
+        store: pb_store,
+        off: false,
+        data: StructureData::PowerBank { decay_time: 5000 },
+    });
+
+    let mut dropper = Creep::new(
+        ObjId::from_u64(10),
+        "drp",
+        U1,
+        Pos::new(11, 10).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Move],
+    );
+    dropper.store.add(ResourceType::Energy, 30);
+    dropper.age_time = Some(1000);
+
+    let mut scavenger = Creep::new(
+        ObjId::from_u64(11),
+        "scv",
+        U1,
+        Pos::new(15, 16).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Move],
+    );
+    scavenger.age_time = Some(1000);
+
+    // Creep holding K and L taking damage to lose 1 CARRY -> must drop K before L (RESOURCES_ALL).
+    let mut mule = Creep::new(
+        ObjId::from_u64(12),
+        "mule",
+        U1,
+        Pos::new(20, 20).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Carry, BodyPartType::Move],
+    );
+    mule.store.add(ResourceType::Lemergium, 50);
+    mule.store.add(ResourceType::Keanium, 50);
+    mule.age_time = Some(1000);
+
+    let mut hitter = Creep::new(
+        ObjId::from_u64(13),
+        "hit",
+        U2,
+        Pos::new(21, 20).unwrap(),
+        &[
+            BodyPartType::Attack,
+            BodyPartType::Attack,
+            BodyPartType::Attack,
+            BodyPartType::Attack,
+            BodyPartType::Move,
+        ],
+    );
+    hitter.age_time = Some(1000);
+
+    let mut pb_ranger = Creep::new(
+        ObjId::from_u64(14),
+        "pbr",
+        U1,
+        Pos::new(33, 30).unwrap(),
+        &[
+            BodyPartType::RangedAttack,
+            BodyPartType::RangedAttack,
+            BodyPartType::RangedAttack,
+            BodyPartType::Move,
+        ],
+    );
+    pb_ranger.age_time = Some(1000);
+
+    room.creeps.extend([dropper, scavenger, mule, hitter, pb_ranger]);
+
+    let tick0 = vec![
+        // Drop 20 leaving 10, then transfer 25 -> must abort (requested > held).
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::Drop { resource: ResourceType::Energy, amount: Some(20) },
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::Transfer {
+                    target: ObjId::from_u64(2),
+                    resource: ResourceType::Energy,
+                    amount: Some(25),
+                },
+            },
+        ),
+        // Withdraw from own tombstone under enemy closed rampart -> succeeds!
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(11),
+                action: CreepAction::Withdraw {
+                    target: ObjId::from_u64(4),
+                    resource: ResourceType::Energy,
+                    amount: Some(20),
+                },
+            },
+        ),
+        (
+            U2,
+            Intent::Creep {
+                actor: ObjId::from_u64(13),
+                action: CreepAction::Attack(ObjId::from_u64(12)),
+            },
+        ),
+        // Range-3 RMA with 3 RANGED_ATTACK parts -> 3 dmg on PowerBank -> 1.5 hit-back.
+        (U1, Intent::Creep { actor: ObjId::from_u64(14), action: CreepAction::RangedMassAttack }),
+    ];
+
+    assert_parity(&room, 100, &[tick0]);
+}
+
+#[test]
+fn diff_invader_adjacent_chase_and_ranged_wall_restraint() {
+    // 1. Adjacent melee Invader steps into a retreating defender's vacated tile (`range: 0`).
+    // 2. Pure ranged Invader surrounded by walls does NOT attack blocking walls.
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    let mut inv_melee = Creep::new(
+        ObjId::from_u64(10),
+        "inv_m",
+        UserId::INVADER,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Move],
+    );
+    inv_melee.age_time = Some(1000);
+    let mut defender = Creep::new(
+        ObjId::from_u64(11),
+        "def",
+        U1,
+        Pos::new(11, 10).unwrap(),
+        &[BodyPartType::Move, BodyPartType::Move],
+    );
+    defender.age_time = Some(1000);
+
+    // Box in a pure ranged Invader at (30, 30) with constructedWalls.
+    let mut inv_ranged = Creep::new(
+        ObjId::from_u64(12),
+        "inv_r",
+        UserId::INVADER,
+        Pos::new(30, 30).unwrap(),
+        &[BodyPartType::RangedAttack, BodyPartType::Move],
+    );
+    inv_ranged.age_time = Some(1000);
+    for (wall_id, dir) in (30u64..).zip(Direction::ALL) {
+        let pos = Pos::new(30, 30).unwrap().step(dir).unwrap();
+        room.structures.push(Structure {
+            id: ObjId::from_u64(wall_id),
+            pos,
+            owner: None,
+            hits: 1000,
+            hits_max: overtick_types::constants::WALL_HITS_MAX,
+            store: Store::default(),
+            off: false,
+            data: StructureData::ConstructedWall,
+        });
+    }
+
+    room.creeps.extend([inv_melee, defender, inv_ranged]);
+
+    let tick0 = vec![(
+        U1,
+        Intent::Creep { actor: ObjId::from_u64(11), action: CreepAction::Move(Direction::Right) },
+    )];
+    assert_parity(&room, 100, &[tick0, vec![]]);
+}

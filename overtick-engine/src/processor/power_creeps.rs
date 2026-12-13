@@ -379,16 +379,15 @@ pub(crate) fn tick_power_creeps(
         execute_power_creep_move(room, id_gen, planner, time, i);
 
         let pc_id = room.power_creeps[i].id;
-        let dmg = ledger.damage.get(&pc_id).copied().unwrap_or(0);
+        let dmg = ledger.damage.get(&pc_id).copied().unwrap_or(0.0);
         let heal = ledger.heal.get(&pc_id).copied().unwrap_or(0);
-        let hits = (i64::from(room.power_creeps[i].hits) - i64::from(dmg) + i64::from(heal))
-            .clamp(0, i64::from(room.power_creeps[i].hits_max)) as u32;
+        let hits = (f64::from(room.power_creeps[i].hits) - dmg + f64::from(heal))
+            .clamp(0.0, f64::from(room.power_creeps[i].hits_max))
+            .floor() as u32;
         room.power_creeps[i].hits = hits;
 
-        // Dead or expiring PowerCreeps stay in this room so `sweep_dying_power_creeps` kills them here.
-        if hits == 0 || time >= room.power_creeps[i].age_time.saturating_sub(1) {
-            continue;
-        }
+        // Official `power-creeps/tick.js:16-67` + `global.js:35-48`: edge/portal transfer
+        // runs even for dying/expiring PowerCreeps, so `_diePowerCreep` sees the destination room.
         if let Some((dest_room, dest_pos)) = room.name.exit_transition(room.power_creeps[i].pos) {
             room.events.push(RoomEvent {
                 object_id: pc_id,
@@ -407,7 +406,7 @@ pub(crate) fn flush_power_creep_exits(
     outbox: &mut Outbox,
 ) {
     for (pc_id, dest_room, dest_pos) in pending_pc_exits {
-        if let Some(idx) = room.power_creeps.iter().position(|p| p.id == pc_id && p.hits > 0) {
+        if let Some(idx) = room.power_creeps.iter().position(|p| p.id == pc_id) {
             let pc = room.power_creeps.remove(idx);
             outbox.power_creep_exits.push(PowerCreepExit { power_creep: pc, dest_room, dest_pos });
         }

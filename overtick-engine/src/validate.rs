@@ -1510,7 +1510,7 @@ fn withdraw_target(
         return Ok((t.pos, None, &t.store, true));
     }
     if let Some(r) = room.ruin(target_id) {
-        return Ok((r.pos, None, &r.store, true));
+        return Ok((r.pos, None, &r.store, false));
     }
     Err(ErrorCode::InvalidTarget)
 }

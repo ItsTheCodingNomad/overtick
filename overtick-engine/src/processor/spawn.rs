@@ -19,54 +19,42 @@ use crate::{
 /// Official `_calc_spawns.js`: updates `off` on spawns and extensions by RCL cap
 /// and distance to room controller.
 pub(crate) fn sync_spawn_and_extension_active(room: &mut RoomState) {
-    let Some((ctrl_owner, ctrl_pos, rcl)) = room.controller().map(|c| match c.data {
-        StructureData::Controller { level, .. } => (c.owner, c.pos, level),
-        _ => (c.owner, c.pos, 0),
+    let Some((ctrl_pos, rcl)) = room.controller().map(|c| match c.data {
+        StructureData::Controller { level, .. } => (c.pos, level),
+        _ => (c.pos, 0),
     }) else {
         return;
     };
     sync_structure_kind_off(
         room,
-        ctrl_owner,
         ctrl_pos,
         StructureType::Spawn,
         controller_structures(StructureType::Spawn, rcl),
     );
     sync_structure_kind_off(
         room,
-        ctrl_owner,
         ctrl_pos,
         StructureType::Extension,
         controller_structures(StructureType::Extension, rcl),
     );
 }
 
-fn sync_structure_kind_off(
-    room: &mut RoomState,
-    ctrl_owner: Option<UserId>,
-    ctrl_pos: Pos,
-    stype: StructureType,
-    cap: u16,
-) {
-    let mut owned_indices = Vec::new();
-    for (i, s) in room.structures.iter_mut().enumerate() {
-        if s.structure_type() != stype {
-            continue;
-        }
-        if ctrl_owner.is_none() || s.owner != ctrl_owner {
-            s.off = true;
-        } else {
-            owned_indices.push(i);
-        }
-    }
-    if owned_indices.len() <= usize::from(cap) {
-        for i in owned_indices {
+fn sync_structure_kind_off(room: &mut RoomState, ctrl_pos: Pos, stype: StructureType, cap: u16) {
+    let mut indices: Vec<usize> = room
+        .structures
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.structure_type() == stype)
+        .map(|(i, _)| i)
+        .collect();
+    if indices.len() <= usize::from(cap) {
+        for i in indices {
             room.structures[i].off = false;
         }
         return;
     }
-    owned_indices.sort_by_key(|&i| ctrl_pos.range_to(room.structures[i].pos));
-    for (rank, i) in owned_indices.into_iter().enumerate() {
+    indices.sort_by_key(|&i| ctrl_pos.range_to(room.structures[i].pos));
+    for (rank, i) in indices.into_iter().enumerate() {
         room.structures[i].off = rank >= usize::from(cap);
     }
 }
@@ -91,6 +79,12 @@ pub(crate) fn exec_spawn_create(
     let Some(owner) = room.structures[s_idx].owner else {
         return;
     };
+    if !room.controller().is_some_and(|c| {
+        c.owner == Some(owner)
+            && matches!(c.data, StructureData::Controller { level, .. } if level >= 1)
+    }) {
+        return;
+    }
     let spawn_pos = room.structures[s_idx].pos;
     let is_busy =
         matches!(room.structures[s_idx].data, StructureData::Spawn { spawning: Some(_), .. });
@@ -415,7 +409,6 @@ fn tick_single_spawn(
     };
     let spawn_pos = room.structures[s_idx].pos;
     let spawn_owner = room.structures[s_idx].owner;
-    let spawn_active = !room.structures[s_idx].off;
 
     let disrupted = room.effects.get(&spawn_id).is_some_and(|list| {
         list.iter().any(|e| e.id == PowerId::DisruptSpawn.effect_id() && e.end_time > time)
@@ -451,7 +444,7 @@ fn tick_single_spawn(
         }
     }
 
-    if spawn_active && energy_available_snapshot < SPAWN_ENERGY_CAPACITY {
+    if energy_available_snapshot < SPAWN_ENERGY_CAPACITY {
         regen_spawn_energy(room, spawn_id, spawn_owner);
     }
 }
@@ -470,17 +463,50 @@ fn update_spawn_after_birth(room: &mut RoomState, spawn_id: ObjId, born_ok: bool
 }
 
 fn regen_spawn_energy(room: &mut RoomState, spawn_id: ObjId, spawn_owner: Option<UserId>) {
-    let owned_ctrl = room.controller().is_some_and(|ctrl| {
-        ctrl.owner.is_some()
-            && ctrl.owner == spawn_owner
-            && matches!(ctrl.data, StructureData::Controller { level, .. } if level >= 1)
-    });
-    if owned_ctrl
-        && let Some(s) = room.structure_mut(spawn_id)
+    let Some((ctrl_pos, rcl)) = room.controller().and_then(|ctrl| {
+        if ctrl.owner.is_some() && ctrl.owner == spawn_owner {
+            match ctrl.data {
+                StructureData::Controller { level, .. } if level >= 1 => Some((ctrl.pos, level)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }) else {
+        return;
+    };
+    let cap = usize::from(controller_structures(StructureType::Spawn, rcl));
+    let mut spawns: Vec<(ObjId, Pos)> = room
+        .structures
+        .iter()
+        .filter(|s| s.structure_type() == StructureType::Spawn)
+        .map(|s| (s.id, s.pos))
+        .collect();
+    if spawns.len() > cap {
+        spawns.sort_by_key(|(_, pos)| ctrl_pos.range_to(*pos));
+        if !spawns.iter().take(cap).any(|(id, _)| *id == spawn_id) {
+            return;
+        }
+    }
+    if let Some(s) = room.structure_mut(spawn_id)
         && s.store.amount(ResourceType::Energy) < SPAWN_ENERGY_CAPACITY
     {
         s.store.add(ResourceType::Energy, 1);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_born_orphaned_creep(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    planner: &MovementPlanner,
+    ledger: &CombatLedger,
+    spawn_pos: Pos,
+    spawn_owner: Option<UserId>,
+    creep_name: &str,
+    time: u32,
+) -> bool {
+    try_born_creep(room, id_gen, planner, ledger, spawn_pos, spawn_owner, creep_name, &[], time)
 }
 
 #[allow(clippy::too_many_arguments)]

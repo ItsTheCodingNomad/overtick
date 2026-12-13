@@ -71,10 +71,8 @@ pub(crate) fn exec_upgrade_controller(
         }
         base_effect = base_effect.min(limit - ctrl_state.upgraded);
     }
-    if base_effect == 0 {
-        return;
-    }
-    // Official upgradeController.js clamps base_effect to RCL 8 limit BEFORE slicing boosted parts.
+    // Official upgradeController.js clamps base_effect to RCL 8 limit BEFORE slicing boosted parts,
+    // and does not early-return on `base_effect == 0` (still runs level-up check & emits event).
     let bonus = boosted_work_bonus(
         &room.creeps[c_idx],
         BoostAction::UpgradeController,
@@ -215,9 +213,10 @@ pub(crate) fn exec_attack_controller(
         res.end_time = res.end_time.saturating_sub(claim_parts * CONTROLLER_RESERVE);
     }
     if owned {
-        if let Some(dt) = downgrade_time.as_mut() {
-            *dt = dt.saturating_sub(claim_parts * CONTROLLER_CLAIM_DOWNGRADE);
-        }
+        // Official `attackController.js:46` subtracts from `null` (`0 - effect < 0`) when
+        // `downgradeTime` is unset (e.g. same-tick `claimController`), forcing immediate downgrade.
+        let prev = downgrade_time.unwrap_or(0);
+        *downgrade_time = Some(prev.saturating_sub(claim_parts * CONTROLLER_CLAIM_DOWNGRADE));
         ctrl_state.pending_upgrade_blocked = Some(time + CONTROLLER_ATTACK_BLOCKED_UPGRADE);
     }
     room.events.push(RoomEvent { object_id: creep_id, kind: EventKind::AttackController });

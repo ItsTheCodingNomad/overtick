@@ -349,10 +349,10 @@ pub enum ResourceType {
     Oxygen,
     #[serde(rename = "U")]
     Utrium,
-    #[serde(rename = "L")]
-    Lemergium,
     #[serde(rename = "K")]
     Keanium,
+    #[serde(rename = "L")]
+    Lemergium,
     #[serde(rename = "Z")]
     Zynthium,
     #[serde(rename = "X")]

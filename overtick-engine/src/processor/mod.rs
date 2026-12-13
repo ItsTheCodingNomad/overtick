@@ -24,6 +24,7 @@ use overtick_types::{
     StructureType, TerminalNetwork, UserId, constants::creep_life_time,
 };
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 
 use crate::{
     meter::RuleMod,
@@ -68,8 +69,9 @@ use crate::{
         spawn::{
             exec_spawn_cancel, exec_spawn_create, exec_spawn_recycle, exec_spawn_renew,
             exec_spawn_set_directions, sync_spawn_and_extension_active, tick_spawns,
+            try_born_orphaned_creep,
         },
-        structures::{tick_structures_decay, tick_tombstones},
+        structures::{run_invader_core_intents, tick_structures_decay, tick_tombstones},
         terminal_nodes::{
             maybe_respawn_terminal_node, rebuild_terminal_network, tick_terminal_nodes,
         },
@@ -646,6 +648,7 @@ struct RoomExecCtx {
     extractor_cooldowns: Vec<ObjId>,
     deposit_cooldowns: Vec<(ObjId, u32)>,
     pending_creeps: Vec<overtick_types::Creep>,
+    expired_keepers: Vec<ObjId>,
     pending_structures: Vec<Structure>,
     pending_exits: Vec<(ObjId, RoomName, Pos)>,
     pending_pc_exits: Vec<(ObjId, RoomName, Pos)>,
@@ -709,6 +712,7 @@ fn process_room_with_context(
         extractor_cooldowns: Vec::new(),
         deposit_cooldowns: Vec::new(),
         pending_creeps: Vec::new(),
+        expired_keepers: Vec::new(),
         pending_structures: Vec::new(),
         pending_exits: Vec::new(),
         pending_pc_exits: Vec::new(),
@@ -723,6 +727,17 @@ fn process_room_with_context(
         maybe_respawn_terminal_node(room, &mut exec.id_gen, &mut exec.pending_structures, time);
     }
 
+    let pre_tick_tombstones: FxHashSet<ObjId> = if room.nukes.is_empty() {
+        FxHashSet::default()
+    } else {
+        room.tombstones.iter().map(|t| t.id).collect()
+    };
+    let pre_tick_ruins: FxHashSet<ObjId> = if room.nukes.is_empty() {
+        FxHashSet::default()
+    } else {
+        room.ruins.iter().map(|r| r.id).collect()
+    };
+
     exec.ledger.record_start_ttl(room, time);
     exec.fatigue.init(room);
 
@@ -736,7 +751,8 @@ fn process_room_with_context(
         site_counts,
     );
     pretick_nukes(room, time, &mut table);
-    run_npc_pretick(room, &mut table);
+    run_npc_pretick(room, time, &mut table);
+    run_invader_core_intents(room, &mut exec.id_gen, &mut exec.pending_creeps, time);
     let mut extra_ctx = IntentValidationCtx::default();
     for (user, intent) in extra_intents {
         record_valid_intent(room, *user, intent, &mut extra_ctx, &mut table);
@@ -751,14 +767,30 @@ fn process_room_with_context(
 
     let energy_available_snapshot = room_spawn_energy_snapshot(room);
 
+    // Official `processor.js` iterates `roomObjects` in creation order: worldgen objects
+    // (controller, sources, deposits, minerals, keeper lairs) tick before player structures
+    // (spawns, roads, containers) and creeps.
+    tick_controller(room, &exec.ctrl_state, time);
     tick_dropped_resources(room);
     tick_sources(room, time);
     tick_deposits(room, &exec.deposit_cooldowns, time);
     tick_minerals_and_extractors(room, &exec.extractor_cooldowns, time);
-    // Structures (roads, ramparts, containers, keeper lairs) exist in `roomObjects` before creeps,
-    // so road decay and lair damage checks observe pre-move/pre-damage state from this tick.
-    tick_structures_decay(room, &mut exec.id_gen, time);
-    tick_keeper_lairs(room, &mut exec.id_gen, &mut exec.pending_creeps, time);
+    tick_structures_decay(room, &mut exec.id_gen, &exec.planner, &exec.ledger, time);
+    tick_keeper_lairs(
+        room,
+        &mut exec.id_gen,
+        &mut exec.pending_creeps,
+        &mut exec.expired_keepers,
+        time,
+    );
+    tick_spawns(
+        room,
+        &mut exec.id_gen,
+        &exec.planner,
+        &exec.ledger,
+        energy_available_snapshot,
+        time,
+    );
     tick_creeps(room, &mut exec, time);
     tick_power_creeps(
         room,
@@ -769,24 +801,18 @@ fn process_room_with_context(
         &mut exec.pending_pc_exits,
     );
     exec.fatigue.commit(room);
-    tick_spawns(
-        room,
-        &mut exec.id_gen,
-        &exec.planner,
-        &exec.ledger,
-        energy_available_snapshot,
-        time,
-    );
     tick_links(room);
-    tick_controller(room, &exec.ctrl_state, time);
     tick_tombstones(room, &mut exec.id_gen, time);
-    tick_nukes(room, &mut outbox, time);
+    tick_nukes(room, &mut outbox, &pre_tick_tombstones, &pre_tick_ruins, time);
     flush_creep_exits(room, exec.pending_exits, &mut outbox);
     flush_power_creep_exits(room, exec.pending_pc_exits, &mut outbox);
     tick_terminal_nodes(room, &pre_tick_node_ids);
 
     collect_gcl_gains(room, &mut outbox);
 
+    if !exec.expired_keepers.is_empty() {
+        room.creeps.retain(|c| !exec.expired_keepers.contains(&c.id));
+    }
     room.creeps.extend(exec.pending_creeps);
     room.structures.extend(exec.pending_structures);
 
@@ -1074,7 +1100,7 @@ fn exec_creep_work_and_ranged(
     if set.allow_build()
         && let Some(target) = set.build
     {
-        exec_build(room, &mut exec.id_gen, &mut exec.pending_structures, time, creep_id, target);
+        exec_build(room, &mut exec.id_gen, time, creep_id, target);
     }
     if set.allow_ranged_mass_attack() {
         exec_ranged_mass_attack(room, &mut exec.id_gen, &mut exec.ledger, time, creep_id);
@@ -1290,24 +1316,27 @@ fn execute_user_room_intents(
     let Some(actions) = table.room_actions.get(&user) else {
         return;
     };
+    // Official `room/intents.js:22-36` runs createSite -> removeSite -> destroyStructure in phases.
     for action in actions {
-        match action {
-            RoomAction::CreateConstructionSite { pos, structure_type, name } => {
-                exec_create_construction_site(
-                    room,
-                    &mut exec.id_gen,
-                    user,
-                    *pos,
-                    *structure_type,
-                    name.clone(),
-                );
-            }
-            RoomAction::RemoveConstructionSite(site_id) => {
-                exec_remove_construction_site(room, &mut exec.id_gen, user, *site_id);
-            }
-            RoomAction::DestroyStructure(struct_id) => {
-                exec_destroy_structure(room, &mut exec.id_gen, time, user, *struct_id);
-            }
+        if let RoomAction::CreateConstructionSite { pos, structure_type, name } = action {
+            exec_create_construction_site(
+                room,
+                &mut exec.id_gen,
+                user,
+                *pos,
+                *structure_type,
+                name.clone(),
+            );
+        }
+    }
+    for action in actions {
+        if let RoomAction::RemoveConstructionSite(site_id) = action {
+            exec_remove_construction_site(room, &mut exec.id_gen, user, *site_id);
+        }
+    }
+    for action in actions {
+        if let RoomAction::DestroyStructure(struct_id) = action {
+            exec_destroy_structure(room, &mut exec.id_gen, time, user, *struct_id);
         }
     }
 }
@@ -1320,13 +1349,36 @@ fn tick_creeps(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32) {
 }
 
 fn tick_single_creep(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32, creep_id: ObjId) {
-    let Some(idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
+    let Some(mut idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
         return;
     };
     if room.creeps[idx].spawning {
-        if !has_spawner_at(room, room.creeps[idx].pos) {
-            room.creeps.remove(idx);
-            return;
+        let pos = room.creeps[idx].pos;
+        let creep_name = room.creeps[idx].name.clone();
+        match find_spawner_at(room, pos) {
+            None => {
+                room.creeps.remove(idx);
+                return;
+            }
+            Some((spawner_owner, spawning_name))
+                if spawning_name.as_deref() != Some(creep_name.as_str()) =>
+            {
+                try_born_orphaned_creep(
+                    room,
+                    &mut exec.id_gen,
+                    &exec.planner,
+                    &exec.ledger,
+                    pos,
+                    spawner_owner,
+                    &creep_name,
+                    time,
+                );
+                let Some(new_idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
+                    return;
+                };
+                idx = new_idx;
+            }
+            Some(_) => {}
         }
     } else if !tick_active_creep_motion(room, exec, time, idx) {
         return;
@@ -1335,7 +1387,7 @@ fn tick_single_creep(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32, cr
     let moves =
         room.creeps[idx].part_effectiveness(BodyPartType::Move, BoostAction::Fatigue, 1, false);
     if moves > 0 {
-        exec.fatigue.add_fatigue(&exec.planner, creep_id, -(2 * moves as i32));
+        exec.fatigue.add_fatigue(room, &exec.planner, creep_id, -(2 * moves as i32));
     }
 
     if room.creeps[idx].hits == 0 {
@@ -1345,7 +1397,7 @@ fn tick_single_creep(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32, cr
         return;
     }
 
-    let dmg = exec.ledger.damage.get(&creep_id).copied().unwrap_or(0);
+    let dmg = exec.ledger.damage.get(&creep_id).copied().unwrap_or(0.0);
     let heal = exec.ledger.heal.get(&creep_id).copied().unwrap_or(0);
     let pos = room.creeps[idx].pos;
     let (died, overflow) = settle_creep_vitals(&mut room.creeps[idx], dmg, heal);
@@ -1360,10 +1412,23 @@ fn tick_single_creep(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32, cr
     }
 }
 
-fn has_spawner_at(room: &RoomState, pos: Pos) -> bool {
-    room.structures.iter().any(|s| {
-        s.pos == pos
-            && matches!(s.structure_type(), StructureType::Spawn | StructureType::InvaderCore)
+fn find_spawner_at(
+    room: &RoomState,
+    pos: Pos,
+) -> Option<(Option<UserId>, Option<smol_str::SmolStr>)> {
+    room.structures.iter().find_map(|s| {
+        if s.pos != pos {
+            return None;
+        }
+        match &s.data {
+            StructureData::Spawn { spawning, .. } => {
+                Some((s.owner, spawning.as_ref().map(|sp| sp.name.clone())))
+            }
+            StructureData::InvaderCore { spawning, .. } => {
+                Some((s.owner, spawning.as_ref().map(|sp| sp.name.clone())))
+            }
+            _ => None,
+        }
     })
 }
 
