@@ -575,7 +575,12 @@ fn run_invader_shoot_at_will(room: &RoomState, creep: &Creep, table: &mut RoomIn
 
 /// Official `keeper-lairs/tick.js`: schedules respawn (`+300`) when keeper is missing or damaged,
 /// and spawns a fresh 50-part Source Keeper at `time >= next_spawn_time - 1`.
-pub(crate) fn tick_keeper_lairs(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
+pub(crate) fn tick_keeper_lairs(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    pending_creeps: &mut Vec<Creep>,
+    time: u32,
+) {
     let lair_indices: Vec<usize> = room
         .structures
         .iter()
@@ -609,7 +614,7 @@ pub(crate) fn tick_keeper_lairs(room: &mut RoomState, id_gen: &mut RoomIdGen, ti
             room.creeps.retain(|c| {
                 !(c.owner == UserId::SOURCE_KEEPER && is_lair_keeper(&c.name, lair_id))
             });
-            room.creeps.push(make_source_keeper(id_gen.alloc(), keeper_name, lair_pos));
+            pending_creeps.push(make_source_keeper(id_gen.alloc(), keeper_name, lair_pos));
             next_spawn_time = None;
         }
 

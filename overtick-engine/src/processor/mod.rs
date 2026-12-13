@@ -755,6 +755,10 @@ fn process_room_with_context(
     tick_sources(room, time);
     tick_deposits(room, &exec.deposit_cooldowns, time);
     tick_minerals_and_extractors(room, &exec.extractor_cooldowns, time);
+    // Structures (roads, ramparts, containers, keeper lairs) exist in `roomObjects` before creeps,
+    // so road decay and lair damage checks observe pre-move/pre-damage state from this tick.
+    tick_structures_decay(room, &mut exec.id_gen, time);
+    tick_keeper_lairs(room, &mut exec.id_gen, &mut exec.pending_creeps, time);
     tick_creeps(room, &mut exec, time);
     tick_power_creeps(
         room,
@@ -774,10 +778,8 @@ fn process_room_with_context(
         time,
     );
     tick_links(room);
-    tick_structures_decay(room, &mut exec.id_gen, time);
     tick_controller(room, &exec.ctrl_state, time);
     tick_tombstones(room, &mut exec.id_gen, time);
-    tick_keeper_lairs(room, &mut exec.id_gen, time);
     tick_nukes(room, &mut outbox, time);
     flush_creep_exits(room, exec.pending_exits, &mut outbox);
     flush_power_creep_exits(room, exec.pending_pc_exits, &mut outbox);

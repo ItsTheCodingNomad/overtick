@@ -4897,3 +4897,86 @@ fn diff_disabled_invader_still_triggers_melee_hitback() {
     room.creeps.extend([defender, inv]);
     assert_parity(&room, 100, &[vec![]]);
 }
+
+#[test]
+fn diff_keeper_lair_timer_and_road_wearout_tick_after_damage_and_move() {
+    // 1. Damaging a full-HP Source Keeper on tick 100 does not arm its lair's respawn timer
+    //    until tick 101 (`nextSpawnTime = 101 + 300 = 401`) because `keeperLair` ticks before
+    //    `creep` vitals settle in official `roomObjects` order.
+    // 2. Stepping onto a road whose `nextDecayTime` drops below `time + 1` via `ROAD_WEAROUT`
+    //    does not decay the road until the following tick.
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    let lair_id = ObjId::from_u64(2);
+    room.structures.push(Structure {
+        id: lair_id,
+        pos: Pos::new(20, 20).unwrap(),
+        owner: Some(UserId::SOURCE_KEEPER),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::KeeperLair { next_spawn_time: None },
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(11, 10).unwrap(),
+        owner: None,
+        hits: overtick_types::constants::ROAD_HITS,
+        hits_max: overtick_types::constants::ROAD_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Road { next_decay_time: 103 },
+    });
+
+    let mut sk_body = Vec::with_capacity(50);
+    sk_body.extend(std::iter::repeat_n(BodyPartType::Tough, 17));
+    sk_body.extend(std::iter::repeat_n(BodyPartType::Move, 13));
+    for _ in 0..10 {
+        sk_body.push(BodyPartType::Attack);
+        sk_body.push(BodyPartType::RangedAttack);
+    }
+    let sk = Creep::new(
+        ObjId::from_u64(10),
+        format!("Keeper{lair_id}"),
+        UserId::SOURCE_KEEPER,
+        Pos::new(20, 20).unwrap(),
+        &sk_body,
+    );
+    let mut attacker = Creep::new(
+        ObjId::from_u64(11),
+        "atk",
+        U1,
+        Pos::new(21, 20).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Move],
+    );
+    attacker.age_time = Some(1000);
+
+    let mut walker = Creep::new(
+        ObjId::from_u64(12),
+        "walk",
+        U1,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Move, BodyPartType::Move, BodyPartType::Move, BodyPartType::Move],
+    );
+    walker.age_time = Some(1000);
+
+    room.creeps.extend([sk, attacker, walker]);
+
+    let tick0 = vec![
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(11),
+                action: CreepAction::Attack(ObjId::from_u64(10)),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(12),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+    ];
+    assert_parity(&room, 100, &[tick0, vec![]]);
+}
