@@ -93,6 +93,7 @@ struct ServerInner {
     hub: Mutex<SubscriptionHub>,
     diffs: Mutex<RoomDiffTracker>,
     recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
+    pending_console: Mutex<BTreeMap<UserId, Vec<String>>>,
     dirty_rooms: Mutex<BTreeSet<RoomName>>,
     persisted_once: AtomicBool,
     store: Option<Mutex<WorldStore>>,
@@ -136,6 +137,7 @@ impl ServerState {
                 hub: Mutex::new(SubscriptionHub::default()),
                 diffs: Mutex::new(RoomDiffTracker::default()),
                 recent_logs: Mutex::new(BTreeMap::new()),
+                pending_console: Mutex::new(BTreeMap::new()),
                 dirty_rooms: Mutex::new(BTreeSet::new()),
                 persisted_once: AtomicBool::new(loaded_from_db),
                 store: store.map(Mutex::new),
@@ -258,6 +260,19 @@ impl ServerState {
     #[must_use]
     pub fn recent_logs(&self, user: UserId) -> Vec<String> {
         self.inner.recent_logs.lock().ok().and_then(|m| m.get(&user).cloned()).unwrap_or_default()
+    }
+
+    pub fn queue_console(&self, user: UserId, expression: String) {
+        if let Ok(mut q) = self.inner.pending_console.lock() {
+            let entry = q.entry(user).or_default();
+            if entry.len() < 32 {
+                entry.push(expression);
+            }
+        }
+    }
+
+    fn take_console_queue(&self, user: UserId) -> Vec<String> {
+        self.inner.pending_console.lock().ok().and_then(|mut q| q.remove(&user)).unwrap_or_default()
     }
 
     #[must_use]
@@ -468,7 +483,9 @@ impl ServerState {
 
         for (&user, seated) in &mut *bots {
             let mem = self.raw_memory(user);
-            let (intents, globals, logs, new_mem) = run_seated_bot(&world, user, &mem, seated);
+            let cmds = self.take_console_queue(user);
+            let (intents, globals, logs, new_mem) =
+                run_seated_bot(&world, user, &mem, cmds, seated);
             if !logs.is_empty() {
                 batch.logs_by_user.insert(user, logs);
             }
@@ -555,6 +572,7 @@ fn run_seated_bot(
     world: &World,
     user: UserId,
     raw_memory: &[u8],
+    console_cmds: Vec<String>,
     seated: &mut SeatedBot,
 ) -> (RoomIntentsMap, GlobalIntentsVec, Vec<String>, Option<Vec<u8>>) {
     let snapshot = WorldSnapshot::for_user_with_memory(world, user, raw_memory);
@@ -563,7 +581,7 @@ fn run_seated_bot(
             Ok(res) => (res.intents, res.global_intents, res.logs, res.updated_raw_memory),
             Err(_) => (BTreeMap::new(), Vec::new(), Vec::new(), None),
         },
-        SeatedBot::V8(inst) => match inst.run_snapshot(&snapshot) {
+        SeatedBot::V8(inst) => match inst.run_snapshot_with_console(&snapshot, console_cmds) {
             Ok(res) => (res.intents, res.global_intents, res.logs, res.updated_raw_memory),
             Err(_) => (BTreeMap::new(), Vec::new(), Vec::new(), None),
         },

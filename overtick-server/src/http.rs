@@ -37,7 +37,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/user/world-start-room", get(api_world_start_room))
         .route("/api/user/memory", get(api_get_memory).post(api_set_memory))
         .route("/api/user/code", post(api_user_code))
-        .route("/api/user/console", get(api_user_console))
+        .route("/api/user/console", get(api_user_console).post(api_post_console))
         .route("/socket/info", get(sockjs_info))
         .route("/socket/websocket", get(ws_raw))
         .route("/socket/{server_id}/{session_id}/websocket", get(ws_sockjs))
@@ -194,6 +194,23 @@ async fn api_user_console(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
     (StatusCode::OK, Json(json!({ "ok": 1, "log": state.recent_logs(uid) })))
+}
+
+#[derive(Deserialize)]
+struct ConsoleRequest {
+    expression: String,
+}
+
+async fn api_post_console(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<ConsoleRequest>,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    state.queue_console(uid, req.expression);
+    (StatusCode::OK, Json(json!({ "ok": 1 })))
 }
 
 async fn api_room_status(

@@ -66,4 +66,6 @@ pub struct V8TickResult {
     pub global_intents: Vec<(UserId, GlobalIntent)>,
     pub logs: Vec<String>,
     pub updated_raw_memory: Option<Vec<u8>>,
+    pub updated_segments: BTreeMap<u8, String>,
+    pub active_segments: Option<Vec<u8>>,
 }

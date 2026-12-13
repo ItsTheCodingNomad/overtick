@@ -39,17 +39,101 @@ const CONSTANTS = {
 
   RESOURCE_ENERGY: 'energy',
   RESOURCE_POWER: 'power',
+  RESOURCE_OPS: 'ops',
+  RESOURCE_HYDROGEN: 'H',
+  RESOURCE_OXYGEN: 'O',
+  RESOURCE_UTRIUM: 'U',
+  RESOURCE_LEMERGIUM: 'L',
+  RESOURCE_KEANIUM: 'K',
+  RESOURCE_ZYNTHIUM: 'Z',
+  RESOURCE_CATALYST: 'X',
   RESOURCE_GHODIUM: 'G',
+  RESOURCE_SILICON: 'silicon',
+  RESOURCE_METAL: 'metal',
+  RESOURCE_BIOMASS: 'biomass',
+  RESOURCE_MIST: 'mist',
+  RESOURCE_HYDROXIDE: 'OH',
+  RESOURCE_ZYNTHIUM_KEANITE: 'ZK',
+  RESOURCE_UTRIUM_LEMERGITE: 'UL',
+  RESOURCE_UTRIUM_HYDRIDE: 'UH',
+  RESOURCE_UTRIUM_OXIDE: 'UO',
+  RESOURCE_KEANIUM_HYDRIDE: 'KH',
+  RESOURCE_KEANIUM_OXIDE: 'KO',
+  RESOURCE_LEMERGIUM_HYDRIDE: 'LH',
+  RESOURCE_LEMERGIUM_OXIDE: 'LO',
+  RESOURCE_ZYNTHIUM_HYDRIDE: 'ZH',
+  RESOURCE_ZYNTHIUM_OXIDE: 'ZO',
+  RESOURCE_GHODIUM_HYDRIDE: 'GH',
+  RESOURCE_GHODIUM_OXIDE: 'GO',
+  RESOURCE_UTRIUM_ACID: 'UH2O',
+  RESOURCE_UTRIUM_ALKALIDE: 'UHO2',
+  RESOURCE_KEANIUM_ACID: 'KH2O',
+  RESOURCE_KEANIUM_ALKALIDE: 'KHO2',
+  RESOURCE_LEMERGIUM_ACID: 'LH2O',
+  RESOURCE_LEMERGIUM_ALKALIDE: 'LHO2',
+  RESOURCE_ZYNTHIUM_ACID: 'ZH2O',
+  RESOURCE_ZYNTHIUM_ALKALIDE: 'ZHO2',
+  RESOURCE_GHODIUM_ACID: 'GH2O',
+  RESOURCE_GHODIUM_ALKALIDE: 'GHO2',
+  RESOURCE_CATALYZED_UTRIUM_ACID: 'XUH2O',
+  RESOURCE_CATALYZED_UTRIUM_ALKALIDE: 'XUHO2',
+  RESOURCE_CATALYZED_KEANIUM_ACID: 'XKH2O',
+  RESOURCE_CATALYZED_KEANIUM_ALKALIDE: 'XKHO2',
+  RESOURCE_CATALYZED_LEMERGIUM_ACID: 'XLH2O',
+  RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE: 'XLHO2',
+  RESOURCE_CATALYZED_ZYNTHIUM_ACID: 'XZH2O',
+  RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE: 'XZHO2',
+  RESOURCE_CATALYZED_GHODIUM_ACID: 'XGH2O',
+  RESOURCE_CATALYZED_GHODIUM_ALKALIDE: 'XGHO2',
+  RESOURCE_UTRIUM_BAR: 'utrium_bar',
+  RESOURCE_LEMERGIUM_BAR: 'lemergium_bar',
+  RESOURCE_ZYNTHIUM_BAR: 'zynthium_bar',
+  RESOURCE_KEANIUM_BAR: 'keanium_bar',
+  RESOURCE_GHODIUM_MELT: 'ghodium_melt',
+  RESOURCE_OXIDANT: 'oxidant',
+  RESOURCE_REDUCTANT: 'reductant',
+  RESOURCE_PURIFIER: 'purifier',
+  RESOURCE_BATTERY: 'battery',
+  RESOURCE_COMPOSITE: 'composite',
+  RESOURCE_CRYSTAL: 'crystal',
+  RESOURCE_LIQUID: 'liquid',
+  RESOURCE_WIRE: 'wire',
+  RESOURCE_SWITCH: 'switch',
+  RESOURCE_TRANSISTOR: 'transistor',
+  RESOURCE_MICROCHIP: 'microchip',
+  RESOURCE_CIRCUIT: 'circuit',
+  RESOURCE_DEVICE: 'device',
+  RESOURCE_CELL: 'cell',
+  RESOURCE_PHLEGM: 'phlegm',
+  RESOURCE_TISSUE: 'tissue',
+  RESOURCE_MUSCLE: 'muscle',
+  RESOURCE_ORGANOID: 'organoid',
+  RESOURCE_ORGANISM: 'organism',
+  RESOURCE_ALLOY: 'alloy',
+  RESOURCE_TUBE: 'tube',
+  RESOURCE_FIXTURES: 'fixtures',
+  RESOURCE_FRAME: 'frame',
+  RESOURCE_HYDRAULICS: 'hydraulics',
+  RESOURCE_MACHINE: 'machine',
+  RESOURCE_CONDENSATE: 'condensate',
+  RESOURCE_CONCENTRATE: 'concentrate',
+  RESOURCE_EXTRACT: 'extract',
+  RESOURCE_SPIRIT: 'spirit',
+  RESOURCE_EMANATION: 'emanation',
+  RESOURCE_ESSENCE: 'essence',
 
   STRUCTURE_SPAWN: 'spawn',
   STRUCTURE_EXTENSION: 'extension',
   STRUCTURE_ROAD: 'road',
   STRUCTURE_WALL: 'constructedWall',
   STRUCTURE_RAMPART: 'rampart',
+  STRUCTURE_KEEPER_LAIR: 'keeperLair',
+  STRUCTURE_PORTAL: 'portal',
   STRUCTURE_LINK: 'link',
   STRUCTURE_STORAGE: 'storage',
   STRUCTURE_TOWER: 'tower',
   STRUCTURE_OBSERVER: 'observer',
+  STRUCTURE_POWER_BANK: 'powerBank',
   STRUCTURE_POWER_SPAWN: 'powerSpawn',
   STRUCTURE_EXTRACTOR: 'extractor',
   STRUCTURE_LAB: 'lab',
@@ -57,8 +141,14 @@ const CONSTANTS = {
   STRUCTURE_CONTAINER: 'container',
   STRUCTURE_NUKER: 'nuker',
   STRUCTURE_FACTORY: 'factory',
+  STRUCTURE_INVADER_CORE: 'invaderCore',
   STRUCTURE_CONTROLLER: 'controller',
 
+  FIND_EXIT_TOP: 1,
+  FIND_EXIT_RIGHT: 3,
+  FIND_EXIT_BOTTOM: 5,
+  FIND_EXIT_LEFT: 7,
+  FIND_EXIT: 10,
   FIND_SOURCES: 105,
   FIND_SOURCES_ACTIVE: 104,
   FIND_CREEPS: 101,
@@ -77,6 +167,202 @@ const CONSTANTS = {
   FIND_NUKES: 117,
 };
 Object.assign(globalThis, CONSTANTS);
+globalThis.RESOURCES_ALL = Object.entries(CONSTANTS)
+  .filter(([k]) => k.startsWith('RESOURCE_'))
+  .map(([, v]) => v);
+
+globalThis.__overtick_init_constants = function (jsonStr) {
+  const tables = JSON.parse(jsonStr);
+  Object.assign(globalThis, tables);
+};
+
+// Official Screeps prototype class hierarchy (enables `instanceof` & `Creep.prototype.xxx` extensions)
+class Room {}
+class RoomObject {}
+class Creep extends RoomObject {}
+class PowerCreep extends RoomObject {}
+class Flag extends RoomObject {}
+class Source extends RoomObject {}
+class Mineral extends RoomObject {}
+class Deposit extends RoomObject {}
+class Resource extends RoomObject {}
+class Tombstone extends RoomObject {}
+class Ruin extends RoomObject {}
+class ConstructionSite extends RoomObject {}
+class Nuke extends RoomObject {}
+class Structure extends RoomObject {}
+class OwnedStructure extends Structure {}
+class StructureSpawn extends OwnedStructure {}
+class StructureExtension extends OwnedStructure {}
+class StructureLink extends OwnedStructure {}
+class StructureStorage extends OwnedStructure {}
+class StructureTower extends OwnedStructure {}
+class StructureObserver extends OwnedStructure {}
+class StructurePowerSpawn extends OwnedStructure {}
+class StructureExtractor extends OwnedStructure {}
+class StructureLab extends OwnedStructure {}
+class StructureTerminal extends OwnedStructure {}
+class StructureNuker extends OwnedStructure {}
+class StructureFactory extends OwnedStructure {}
+class StructureController extends OwnedStructure {}
+class StructureRampart extends OwnedStructure {}
+class StructureInvaderCore extends OwnedStructure {}
+class StructureKeeperLair extends OwnedStructure {}
+class StructurePowerBank extends OwnedStructure {}
+class StructureRoad extends Structure {}
+class StructureWall extends Structure {}
+class StructureContainer extends Structure {}
+class StructurePortal extends Structure {}
+class StructureTerminalNode extends Structure {}
+
+Object.assign(globalThis, {
+  Room, RoomObject, Creep, PowerCreep, Flag, Source, Mineral, Deposit, Resource,
+  Tombstone, Ruin, ConstructionSite, Nuke, Structure, OwnedStructure,
+  StructureSpawn, StructureExtension, StructureLink, StructureStorage, StructureTower,
+  StructureObserver, StructurePowerSpawn, StructureExtractor, StructureLab, StructureTerminal,
+  StructureNuker, StructureFactory, StructureController, StructureRampart, StructureInvaderCore,
+  StructureKeeperLair, StructurePowerBank, StructureRoad, StructureWall, StructureContainer,
+  StructurePortal, StructureTerminalNode,
+});
+
+const STRUCTURE_PROTOTYPES = {
+  spawn: StructureSpawn.prototype,
+  extension: StructureExtension.prototype,
+  link: StructureLink.prototype,
+  storage: StructureStorage.prototype,
+  tower: StructureTower.prototype,
+  observer: StructureObserver.prototype,
+  powerSpawn: StructurePowerSpawn.prototype,
+  extractor: StructureExtractor.prototype,
+  lab: StructureLab.prototype,
+  terminal: StructureTerminal.prototype,
+  nuker: StructureNuker.prototype,
+  factory: StructureFactory.prototype,
+  controller: StructureController.prototype,
+  rampart: StructureRampart.prototype,
+  invaderCore: StructureInvaderCore.prototype,
+  keeperLair: StructureKeeperLair.prototype,
+  powerBank: StructurePowerBank.prototype,
+  road: StructureRoad.prototype,
+  constructedWall: StructureWall.prototype,
+  container: StructureContainer.prototype,
+  portal: StructurePortal.prototype,
+  terminalNode: StructureTerminalNode.prototype,
+};
+
+// Lightweight global `_` (lodash compat used by Screeps JS bots)
+(function installLodashCompat() {
+  const toIter = (pred) => {
+    if (typeof pred === 'function') return pred;
+    if (typeof pred === 'string') return (o) => (o ? o[pred] : undefined);
+    if (pred && typeof pred === 'object') {
+      return (o) => o && Object.entries(pred).every(([k, v]) => o[k] === v);
+    }
+    return (x) => x;
+  };
+  const vals = (c) => (Array.isArray(c) ? c : c && typeof c === 'object' ? Object.values(c) : []);
+  const _ = {
+    isUndefined: (v) => v === undefined,
+    isNull: (v) => v === null,
+    isArray: Array.isArray,
+    isString: (v) => typeof v === 'string',
+    isNumber: (v) => typeof v === 'number',
+    isFunction: (v) => typeof v === 'function',
+    isObject: (v) => v !== null && (typeof v === 'object' || typeof v === 'function'),
+    isEmpty: (c) => (c == null ? true : Array.isArray(c) || typeof c === 'string' ? c.length === 0 : Object.keys(c).length === 0),
+    size: (c) => (c == null ? 0 : Array.isArray(c) || typeof c === 'string' ? c.length : Object.keys(c).length),
+    keys: (o) => (o ? Object.keys(o) : []),
+    values: vals,
+    forEach(c, fn) {
+      if (Array.isArray(c)) c.forEach(fn);
+      else if (c && typeof c === 'object') Object.entries(c).forEach(([k, v]) => fn(v, k, c));
+      return c;
+    },
+    map: (c, p) => vals(c).map(toIter(p)),
+    filter: (c, p) => vals(c).filter(toIter(p)),
+    find: (c, p) => vals(c).find(toIter(p)),
+    some: (c, p) => vals(c).some(toIter(p)),
+    every: (c, p) => vals(c).every(toIter(p)),
+    includes: (c, v) => (typeof c === 'string' ? c.includes(v) : vals(c).includes(v)),
+    reduce: (c, fn, acc) => (acc === undefined ? vals(c).reduce(fn) : vals(c).reduce(fn, acc)),
+    sum: (c, p) => vals(c).reduce((a, x) => a + (p ? Number(toIter(p)(x)) || 0 : Number(x) || 0), 0),
+    min(c, p) {
+      const fn = p ? toIter(p) : (x) => x;
+      let best = Infinity, bestVal = Infinity;
+      for (const x of vals(c)) {
+        const v = fn(x);
+        if (v < bestVal) { bestVal = v; best = x; }
+      }
+      return best;
+    },
+    max(c, p) {
+      const fn = p ? toIter(p) : (x) => x;
+      let best = -Infinity, bestVal = -Infinity;
+      for (const x of vals(c)) {
+        const v = fn(x);
+        if (v > bestVal) { bestVal = v; best = x; }
+      }
+      return best;
+    },
+    sortBy(c, p) {
+      const fn = toIter(p);
+      return vals(c).slice().sort((a, b) => {
+        const va = fn(a), vb = fn(b);
+        return va < vb ? -1 : va > vb ? 1 : 0;
+      });
+    },
+    groupBy(c, p) {
+      const fn = toIter(p), out = {};
+      for (const x of vals(c)) {
+        const k = fn(x);
+        (out[k] = out[k] || []).push(x);
+      }
+      return out;
+    },
+    keyBy(c, p) {
+      const fn = toIter(p), out = {};
+      for (const x of vals(c)) out[fn(x)] = x;
+      return out;
+    },
+    uniq: (a) => Array.from(new Set(vals(a))),
+    compact: (a) => vals(a).filter(Boolean),
+    flatten: (a) => vals(a).flat(),
+    first: (a) => vals(a)[0],
+    last: (a) => { const arr = vals(a); return arr[arr.length - 1]; },
+    take: (a, n = 1) => vals(a).slice(0, n),
+    drop: (a, n = 1) => vals(a).slice(n),
+    clone: (o) => (Array.isArray(o) ? o.slice() : o && typeof o === 'object' ? Object.assign({}, o) : o),
+    cloneDeep: (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o))),
+    assign: Object.assign,
+    pick(o, ...ks) {
+      const flat = ks.flat(), out = {};
+      if (o) for (const k of flat) if (k in o) out[k] = o[k];
+      return out;
+    },
+    omit(o, ...ks) {
+      const skip = new Set(ks.flat()), out = {};
+      if (o) for (const [k, v] of Object.entries(o)) if (!skip.has(k)) out[k] = v;
+      return out;
+    },
+    range(start, end, step = 1) {
+      if (end === undefined) { end = start; start = 0; }
+      const out = [];
+      for (let i = start; step > 0 ? i < end : i > end; i += step) out.push(i);
+      return out;
+    },
+  };
+  _.each = _.forEach;
+  _.any = _.some;
+  _.all = _.every;
+  _.contains = _.includes;
+  _.indexBy = _.keyBy;
+  _.pluck = _.map;
+  _.extend = _.assign;
+  _.sumBy = _.sum;
+  _.minBy = _.min;
+  _.maxBy = _.max;
+  globalThis._ = _;
+})();
 
 const BODY_TO_ENUM = {
   move: 'move',
@@ -263,25 +549,55 @@ function posFromPacked(packed, roomName) {
   return new RoomPosition(packed % 50, Math.floor(packed / 50), roomName);
 }
 
+class CostMatrix {
+  constructor() {
+    this._bits = new Uint8Array(2500);
+  }
+  set(x, y, cost) {
+    this._bits[x * 50 + y] = Math.min(Math.max(0, Math.trunc(cost)), 255);
+  }
+  get(x, y) {
+    return this._bits[x * 50 + y];
+  }
+  clone() {
+    const next = new CostMatrix();
+    next._bits.set(this._bits);
+    return next;
+  }
+  serialize() {
+    return Array.from(new Uint32Array(this._bits.buffer));
+  }
+  static deserialize(data) {
+    const cm = new CostMatrix();
+    cm._bits = new Uint8Array(new Uint32Array(data).buffer);
+    return cm;
+  }
+}
+
 globalThis.PathFinder = {
+  CostMatrix,
   search(origin, goals, opts) {
     const goalList = (Array.isArray(goals) ? goals : [goals]).map((g) => {
       const p = g.pos || g;
       return { room: p.roomName, x: p.x, y: p.y, range: g.range || 0 };
     });
+    const cleanOpts = opts ? Object.assign({}, opts) : {};
+    const roomCb = typeof cleanOpts.roomCallback === 'function' ? cleanOpts.roomCallback : undefined;
+    delete cleanOpts.roomCallback;
     const req = {
       origin: { room: origin.roomName, x: origin.x, y: origin.y },
       goals: goalList,
-      opts: opts || {},
+      opts: cleanOpts,
     };
-    const res = JSON.parse(__overtick_pathfind(JSON.stringify(req)));
+    const res = JSON.parse(__overtick_pathfind(JSON.stringify(req), roomCb));
     res.path = res.path.map((p) => new RoomPosition(p.x, p.y, p.room));
     return res;
   },
 };
 
 function wrapCreep(raw, room, myUserId) {
-  const c = {
+  const c = Object.create(Creep.prototype);
+  Object.assign(c, {
     id: raw.id,
     name: raw.name,
     my: raw.owner === myUserId,
@@ -295,7 +611,7 @@ function wrapCreep(raw, room, myUserId) {
     store: makeStore(raw.store),
     ticksToLive: raw.age_time != null ? raw.age_time - globalThis.Game.time : undefined,
     memory: (globalThis.Memory.creeps && globalThis.Memory.creeps[raw.name]) || {},
-  };
+  });
   const act = (action) => submitIntent(room.name, { Creep: { actor: c.id, action } });
   c.move = (target) => {
     if (typeof target === 'number') {
@@ -383,7 +699,8 @@ function structureTypeFromData(data) {
 
 function wrapStructure(raw, room, myUserId) {
   const stype = structureTypeFromData(raw.data);
-  const s = {
+  const s = Object.create(STRUCTURE_PROTOTYPES[stype] || Structure.prototype);
+  Object.assign(s, {
     id: raw.id,
     structureType: stype,
     my: raw.owner === myUserId,
@@ -393,7 +710,7 @@ function wrapStructure(raw, room, myUserId) {
     hitsMax: raw.hits_max,
     store: makeStore(raw.store),
     destroy: () => submitIntent(room.name, { Room: { DestroyStructure: raw.id } }),
-  };
+  });
   if (raw.data && raw.data.Spawn) {
     s.name = raw.data.Spawn.name;
     s.spawning = raw.data.Spawn.spawning
@@ -540,22 +857,23 @@ function wrapStructure(raw, room, myUserId) {
 }
 
 function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, structsMap) {
-  const room = {
+  const room = Object.create(Room.prototype);
+  Object.assign(room, {
     name: roomName,
     controller: undefined,
     storage: undefined,
     terminal: undefined,
     energyAvailable: 0,
     energyCapacityAvailable: 0,
-  };
+  });
   const sources = (raw.sources || []).map((src) => {
-    const o = {
+    const o = Object.assign(Object.create(Source.prototype), {
       id: src.id,
       pos: posFromPacked(src.pos, roomName),
       room,
       energy: src.energy,
       energyCapacity: src.energy_capacity,
-    };
+    });
     objById[o.id] = o;
     return o;
   });
@@ -644,14 +962,27 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
   });
   const roomFlags = () =>
     Object.values(globalThis.Game.flags || {}).filter((f) => f.pos.roomName === roomName);
+  const findExits = (dir) => {
+    const terr = room.getTerrain();
+    const out = [];
+    const pushIfOpen = (x, y) => { if (terr.get(x, y) !== 1) out.push(new RoomPosition(x, y, roomName)); };
+    if (dir === FIND_EXIT_TOP || dir === FIND_EXIT) for (let x = 0; x < 50; x++) pushIfOpen(x, 0);
+    if (dir === FIND_EXIT_RIGHT || dir === FIND_EXIT) for (let y = 0; y < 50; y++) pushIfOpen(49, y);
+    if (dir === FIND_EXIT_BOTTOM || dir === FIND_EXIT) for (let x = 0; x < 50; x++) pushIfOpen(x, 49);
+    if (dir === FIND_EXIT_LEFT || dir === FIND_EXIT) for (let y = 0; y < 50; y++) pushIfOpen(0, y);
+    return out;
+  };
 
   room.visual = new RoomVisual(roomName);
+  room.getEventLog = (asRaw) => (asRaw ? JSON.stringify(raw.events || []) : (raw.events || []));
   room.getTerrain = () => globalThis.Game.map.getRoomTerrain(roomName);
   room.getPositionAt = (x, y) =>
     x >= 0 && x <= 49 && y >= 0 && y <= 49 ? new RoomPosition(x, y, roomName) : null;
   room.find = (type, opts) => {
     let list = [];
-    if (type === FIND_SOURCES) list = sources;
+    if (type === FIND_EXIT_TOP || type === FIND_EXIT_RIGHT || type === FIND_EXIT_BOTTOM || type === FIND_EXIT_LEFT || type === FIND_EXIT) {
+      list = findExits(type);
+    } else if (type === FIND_SOURCES) list = sources;
     else if (type === FIND_SOURCES_ACTIVE) list = sources.filter((s) => s.energy > 0);
     else if (type === FIND_CREEPS) list = creeps;
     else if (type === FIND_MY_CREEPS) list = creeps.filter((c) => c.my);
@@ -762,6 +1093,7 @@ let __rawMemoryWrittenThisTick = false;
 
 globalThis.Memory = { creeps: {} };
 globalThis.RawMemory = {
+  segments: {},
   get() {
     return __overtick_get_raw_memory();
   },
@@ -772,6 +1104,10 @@ globalThis.RawMemory = {
       throw new RangeError('RawMemory exceeds 2 MB limit');
     }
     __rawMemoryWrittenThisTick = true;
+  },
+  setActiveSegments(ids) {
+    if (!Array.isArray(ids) || ids.length > 10) throw new Error('At most 10 active segments allowed');
+    __overtick_set_active_segments(JSON.stringify(ids.map((n) => Number(n))));
   },
 };
 globalThis.console = {
@@ -937,7 +1273,7 @@ function hydratePowerMap(rawPowers) {
 }
 
 function wrapRoomPowerCreep(raw, room, myUserId) {
-  const pc = {
+  const pc = Object.assign(Object.create(PowerCreep.prototype), {
     id: raw.id,
     name: raw.name,
     className: raw.class,
@@ -951,7 +1287,7 @@ function wrapRoomPowerCreep(raw, room, myUserId) {
     store: makeStore(raw.store),
     powers: hydratePowerMap(raw.powers),
     memory: (globalThis.Memory.powerCreeps && globalThis.Memory.powerCreeps[raw.name]) || {},
-  };
+  });
   const act = (action) => submitIntent(room.name, { PowerCreep: { actor: pc.id, action } });
   pc.move = (dir) => {
     const d = DIR_TO_ENUM[dir];
@@ -1008,19 +1344,17 @@ function attachPowerCreepGlobalMethods(pc) {
   pc.rename = (name) => submitGlobalIntent({ PowerCreep: { Rename: { id: pc.id, name: String(name) } } });
 }
 
-globalThis.PowerCreep = {
-  create(name, className) {
-    return submitGlobalIntent({
-      PowerCreep: { Create: { name: String(name), class: String(className || 'operator') } },
-    });
-  },
+PowerCreep.create = function (name, className) {
+  return submitGlobalIntent({
+    PowerCreep: { Create: { name: String(name), class: String(className || 'operator') } },
+  });
 };
 
 function wrapFlag(raw, rooms) {
   const color = ENUM_TO_COLOR[raw.color] || COLOR_WHITE;
   const secondaryColor = ENUM_TO_COLOR[raw.secondary_color] || color;
   const pos = posFromPacked(raw.pos, raw.room);
-  const f = {
+  const f = Object.assign(Object.create(Flag.prototype), {
     name: raw.name,
     color,
     secondaryColor,
@@ -1042,7 +1376,7 @@ function wrapFlag(raw, rooms) {
         Flag: { SetColor: { name: raw.name, color: ce, secondary_color: sce } },
       });
     },
-  };
+  });
   return f;
 }
 
@@ -1174,8 +1508,9 @@ function hydrateMarket(snap) {
   };
 }
 
-globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit) {
+globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) {
   __rawMemoryWrittenThisTick = false;
+  globalThis.RawMemory.segments = JSON.parse(__overtick_get_segments() || '{}');
   if (!__memoryHydrated) {
     __memoryHydrated = true;
     const raw = __overtick_get_raw_memory();
@@ -1251,7 +1586,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit) {
     if (spawned) {
       powerCreeps[acc.name] = spawned;
     } else {
-      const unspawned = {
+      const unspawned = Object.assign(Object.create(PowerCreep.prototype), {
         id: acc.id,
         name: acc.name,
         className: acc.class,
@@ -1262,7 +1597,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit) {
         spawnCooldownTime: acc.spawn_cooldown_time,
         room: undefined,
         pos: undefined,
-      };
+      });
       attachPowerCreepGlobalMethods(unspawned);
       powerCreeps[acc.name] = unspawned;
     }
@@ -1271,6 +1606,24 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit) {
   const mainMod = globalThis.require('main');
   if (mainMod && typeof mainMod.loop === 'function') {
     mainMod.loop();
+  }
+
+  const consoleCmds = consoleJson ? JSON.parse(consoleJson) : [];
+  for (const expr of consoleCmds) {
+    try {
+      const val = (0, eval)(expr);
+      if (val !== undefined) console.log(typeof val === 'string' ? val : JSON.stringify(val));
+    } catch (e) {
+      console.log(`ConsoleError: ${e && e.message ? e.message : e}`);
+    }
+  }
+
+  const segsOut = {};
+  for (const [k, v] of Object.entries(globalThis.RawMemory.segments || {})) {
+    if (typeof v === 'string') segsOut[k] = v;
+  }
+  if (Object.keys(segsOut).length > 0) {
+    __overtick_save_segments(JSON.stringify(segsOut));
   }
 
   if (!__rawMemoryWrittenThisTick) {

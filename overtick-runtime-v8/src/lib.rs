@@ -2,6 +2,7 @@
 
 pub mod callbacks;
 pub mod config;
+pub(crate) mod constants_bridge;
 pub mod sandbox;
 
 pub use config::{V8Error, V8SandboxConfig, V8TickOutcome, V8TickResult};

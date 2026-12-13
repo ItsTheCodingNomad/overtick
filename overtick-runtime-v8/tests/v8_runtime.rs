@@ -552,3 +552,89 @@ fn js_power_creep_flag_visual_look_and_map_apis_end_to_end() {
     assert_eq!(world.rooms[&r0].power_creeps.len(), 1);
     assert_eq!(world.rooms[&r2].name, r2);
 }
+
+#[test]
+fn js_prototypes_cost_matrix_lodash_constants_segments_and_console() {
+    let user = UserId(1);
+    let r0: RoomName = "W0N0".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(user, "p1");
+    let mut room = make_colony_room(r0, 100, user);
+    room.creeps.push(Creep::new(
+        ObjId::from_u64(500),
+        "scout",
+        user,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Move],
+    ));
+    world.insert_room(room);
+
+    let src = r#"
+    Creep.prototype.tag = function() { return 'creep:' + this.name; };
+    Room.prototype.summary = function() { return this.name + ':' + this.find(FIND_MY_SPAWNS).length; };
+
+    module.exports.loop = function() {
+      const r = Game.rooms['W0N0'];
+      const c = Game.creeps['scout'];
+      const sp = Game.spawns['Spawn100'];
+      if (Game.time === 100) {
+        // 1. Prototype & instanceof checks
+        const protoOk = (c instanceof Creep) && (c instanceof RoomObject)
+          && (sp instanceof StructureSpawn) && (sp instanceof OwnedStructure) && (sp instanceof Structure)
+          && (r instanceof Room) && c.tag() === 'creep:scout' && r.summary() === 'W0N0:1';
+
+        // 2. PathFinder.CostMatrix + roomCallback steering around blocked column x=12 (except y=15)
+        const cm = new PathFinder.CostMatrix();
+        for (let y = 1; y < 49; y++) {
+          if (y !== 15) cm.set(12, y, 255);
+        }
+        const rt = PathFinder.CostMatrix.deserialize(cm.clone().serialize());
+        const pathRes = PathFinder.search(
+          new RoomPosition(10, 10, 'W0N0'),
+          { pos: new RoomPosition(14, 10, 'W0N0'), range: 0 },
+          { roomCallback: () => rt }
+        );
+        const crossedAt15 = pathRes.path.some(p => p.x === 12 && p.y === 15);
+        const blocked = PathFinder.search(
+          new RoomPosition(10, 10, 'W0N0'),
+          { pos: new RoomPosition(14, 10, 'W0N0'), range: 0 },
+          { roomCallback: () => false }
+        ).incomplete;
+
+        // 3. Single-source constants & global lodash `_`
+        const constOk = BODYPART_COST.claim === 600
+          && CONSTRUCTION_COST.spawn === 15000
+          && CONTROLLER_STRUCTURES.tower[8] === 6
+          && POWER_INFO[PWR_GENERATE_OPS].cooldown === 50
+          && !!COMMODITIES[RESOURCE_BATTERY]
+          && _.sum([10, 20, 30]) === 60
+          && _.size(_.groupBy([{ k: 'a' }, { k: 'b' }, { k: 'a' }], 'k').a) === 2;
+
+        // 4. RawMemory.segments
+        RawMemory.setActiveSegments([5]);
+        RawMemory.segments[5] = 'seg5-payload';
+        console.log([protoOk, crossedAt15, blocked, constOk].join('|'));
+      } else {
+        console.log('seg5=' + RawMemory.segments[5]);
+      }
+    };
+    "#;
+
+    let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
+    let snap1 = overtick_engine::WorldSnapshot::for_user(&world, user);
+    let r1 = bot
+        .run_owned_snapshot_with_console(
+            snap1.to_tick_snapshot(),
+            snap1.all_terrains(),
+            vec![],
+            &["'console:' + (Game.time + 1)".to_owned()],
+        )
+        .unwrap();
+    assert_eq!(r1.outcome, V8TickOutcome::Ok);
+    assert_eq!(r1.logs, vec!["true|true|true|true", "console:101"]);
+
+    world.time = 101;
+    let r2 = bot.run_tick(&world, user).unwrap();
+    assert_eq!(r2.outcome, V8TickOutcome::Ok);
+    assert_eq!(r2.logs, vec!["seg5=seg5-payload"]);
+}

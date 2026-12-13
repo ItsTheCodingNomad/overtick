@@ -4,7 +4,7 @@ use overtick_engine::{
     GlobalValidationCtx, IntentValidationCtx, validate_global_intent_snapshot,
     validate_intent_with_network,
 };
-use overtick_pathfinder::{Goal, RoomDecision, SearchOpts, WorldPos, search};
+use overtick_pathfinder::{CostMatrix, Goal, RoomDecision, SearchOpts, WorldPos, search};
 use overtick_types::{
     ErrorCode, GlobalIntent, Intent, Pos, ROOM_SIZE, RoomName, SpawnAction, Terrain, TickSnapshot,
     TileTerrain, UserId,
@@ -18,6 +18,9 @@ pub(crate) struct ActiveV8Tick {
     pub snapshot: TickSnapshot,
     pub raw_memory: Vec<u8>,
     pub updated_raw_memory: Option<Vec<u8>>,
+    pub segments: BTreeMap<u8, String>,
+    pub updated_segments: BTreeMap<u8, String>,
+    pub active_segments: Option<Vec<u8>>,
     pub terrains: BTreeMap<RoomName, Terrain>,
     pub validation_ctx: IntentValidationCtx,
     pub global_ctx: GlobalValidationCtx,
@@ -52,6 +55,9 @@ pub(crate) fn install_host_callbacks(
     bind_fn(scope, global, "__overtick_pathfind", cb_pathfind);
     bind_fn(scope, global, "__overtick_get_raw_memory", cb_get_raw_memory);
     bind_fn(scope, global, "__overtick_set_raw_memory", cb_set_raw_memory);
+    bind_fn(scope, global, "__overtick_get_segments", cb_get_segments);
+    bind_fn(scope, global, "__overtick_set_active_segments", cb_set_active_segments);
+    bind_fn(scope, global, "__overtick_save_segments", cb_save_segments);
     bind_fn(scope, global, "__overtick_cpu_used", cb_cpu_used);
     bind_fn(scope, global, "__overtick_log", cb_log);
 }
@@ -231,7 +237,8 @@ fn cb_pathfind(
     mut rv: v8::ReturnValue<'_>,
 ) {
     let req_str = args.get(0).to_rust_string_lossy(scope);
-    let resp = run_pathfind_request(scope, &req_str);
+    let room_cb = v8::Local::<v8::Function>::try_from(args.get(1)).ok();
+    let resp = run_pathfind_request(scope, &req_str, room_cb);
     let json = serde_json::to_string(&resp)
         .unwrap_or_else(|_| r#"{"path":[],"ops":0,"cost":0,"incomplete":true}"#.to_owned());
     if let Some(s) = v8::String::new(scope, &json) {
@@ -239,7 +246,11 @@ fn cb_pathfind(
     }
 }
 
-fn run_pathfind_request(scope: &mut v8::PinScope<'_, '_>, req_str: &str) -> JsPathResp {
+fn run_pathfind_request(
+    scope: &mut v8::PinScope<'_, '_>,
+    req_str: &str,
+    room_cb: Option<v8::Local<'_, v8::Function>>,
+) -> JsPathResp {
     let empty = JsPathResp { path: Vec::new(), ops: 0, cost: 0, incomplete: true };
     let Ok(req) = serde_json::from_str::<JsPathReq>(req_str) else {
         return empty;
@@ -264,16 +275,20 @@ fn run_pathfind_request(scope: &mut v8::PinScope<'_, '_>, req_str: &str) -> JsPa
         max_cost: req.opts.max_cost.unwrap_or(defaults.max_cost),
         heuristic_weight: req.opts.heuristic_weight.unwrap_or(defaults.heuristic_weight),
     };
-    let Some(slot) = scope.get_slot_mut::<V8HostSlot>() else {
-        return empty;
-    };
-    let Some(active) = slot.active.as_ref() else {
+    let Some(terrains) = scope
+        .get_slot_mut::<V8HostSlot>()
+        .and_then(|s| s.active.as_mut())
+        .map(|a| std::mem::take(&mut a.terrains))
+    else {
         return empty;
     };
     let res =
-        search(WorldPos::new(req.origin.room, origin_pos), &goals, &opts, &active.terrains, |_| {
-            RoomDecision::Default
+        search(WorldPos::new(req.origin.room, origin_pos), &goals, &opts, &terrains, |room_name| {
+            room_cb.map_or(RoomDecision::Default, |cb| invoke_js_room_cb(scope, cb, room_name))
         });
+    if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
+        active.terrains = terrains;
+    }
     JsPathResp {
         path: res
             .path
@@ -284,6 +299,52 @@ fn run_pathfind_request(scope: &mut v8::PinScope<'_, '_>, req_str: &str) -> JsPa
         cost: res.cost,
         incomplete: res.incomplete,
     }
+}
+
+fn invoke_js_room_cb(
+    scope: &v8::PinScope<'_, '_>,
+    cb: v8::Local<'_, v8::Function>,
+    room_name: RoomName,
+) -> RoomDecision {
+    let Some(arg) = v8::String::new(scope, &room_name.to_string()) else {
+        return RoomDecision::Default;
+    };
+    let undef = v8::undefined(scope);
+    let Some(ret) = cb.call(scope, undef.into(), &[arg.into()]) else {
+        return RoomDecision::Default;
+    };
+    if ret.is_boolean() && !ret.boolean_value(scope) {
+        return RoomDecision::Blocked;
+    }
+    let Ok(obj) = v8::Local::<v8::Object>::try_from(ret) else {
+        return RoomDecision::Default;
+    };
+    let Some(bits_key) = v8::String::new(scope, "_bits") else {
+        return RoomDecision::Default;
+    };
+    let Some(bits_val) = obj.get(scope, bits_key.into()) else {
+        return RoomDecision::Default;
+    };
+    let Ok(arr) = v8::Local::<v8::Uint8Array>::try_from(bits_val) else {
+        return RoomDecision::Default;
+    };
+    let mut raw = [0u8; 2500];
+    if arr.byte_length() < 2500 || arr.copy_contents(&mut raw) < 2500 {
+        return RoomDecision::Default;
+    }
+    // Official Screeps CostMatrix stores `_bits` column-major (`x * 50 + y`); transpose to row-major.
+    let mut cm = CostMatrix::new();
+    for x in 0..50u8 {
+        for y in 0..50u8 {
+            let cost = raw[usize::from(x) * 50 + usize::from(y)];
+            if cost != 0
+                && let Some(pos) = Pos::new(x, y)
+            {
+                cm.set(pos, cost);
+            }
+        }
+    }
+    RoomDecision::Matrix(cm)
 }
 
 fn cb_cpu_used(
@@ -396,6 +457,53 @@ fn compute_room_exits(
         }
     }
     out
+}
+
+fn cb_get_segments(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let json = scope
+        .get_slot_mut::<V8HostSlot>()
+        .and_then(|s| s.active.as_ref())
+        .and_then(|a| serde_json::to_string(&a.segments).ok())
+        .unwrap_or_else(|| "{}".to_owned());
+    if let Some(s) = v8::String::new(scope, &json) {
+        rv.set(s.into());
+    }
+}
+
+fn cb_set_active_segments(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    let raw = args.get(0).to_rust_string_lossy(scope);
+    if let Ok(ids) = serde_json::from_str::<Vec<u8>>(&raw)
+        && ids.len() <= 10
+        && ids.iter().all(|&id| id < 100)
+        && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
+    {
+        active.active_segments = Some(ids);
+    }
+}
+
+fn cb_save_segments(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    let raw = args.get(0).to_rust_string_lossy(scope);
+    if let Ok(map) = serde_json::from_str::<BTreeMap<u8, String>>(&raw)
+        && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
+    {
+        for (id, val) in map {
+            if id < 100 && val.len() <= 100 * 1024 {
+                active.updated_segments.insert(id, val);
+            }
+        }
+    }
 }
 
 fn cb_log(
