@@ -4867,3 +4867,33 @@ fn diff_spawn_birth_vacating_tile_and_actor_intent_order() {
 
     assert_parity(&room, 100, &[tick0, tick1]);
 }
+
+#[test]
+fn diff_disabled_invader_still_triggers_melee_hitback() {
+    // Official `findAttack.js` line 101 sets an `attack` intent against its target even when
+    // the Invader has 0 active ATTACK parts, triggering defender melee hit-back in `_damage.js`.
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    let mut defender = Creep::new(
+        ObjId::from_u64(10),
+        "def",
+        U1,
+        Pos::new(20, 20).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Attack, BodyPartType::Attack, BodyPartType::Move],
+    );
+    defender.age_time = Some(1000);
+
+    let mut inv = Creep::new(
+        ObjId::from_u64(20),
+        "inv",
+        UserId::INVADER,
+        Pos::new(21, 20).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Move],
+    );
+    inv.hits = 80;
+    inv.body[0].hits = 0;
+    inv.body[1].hits = 80;
+    inv.age_time = Some(1000);
+
+    room.creeps.extend([defender, inv]);
+    assert_parity(&room, 100, &[vec![]]);
+}

@@ -413,9 +413,9 @@ fn run_invader_attacker(room: &RoomState, creep: &Creep, table: &mut RoomIntentT
         }
     }
 
-    if have_attack {
-        melee_nearest_hostile(room, creep, table);
-    }
+    // Official `findAttack.js` line 101 issues `attack(target)` unconditionally even after the
+    // Invader's ATTACK parts are destroyed, which still triggers defender melee hit-back.
+    melee_nearest_hostile(room, creep, table);
 
     if hostiles.is_empty() {
         if room.controller().and_then(|c| c.owner).is_some() {
