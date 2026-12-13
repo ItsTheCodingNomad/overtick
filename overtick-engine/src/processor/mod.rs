@@ -1,3 +1,4 @@
+pub(crate) mod active_structures;
 pub(crate) mod combat;
 pub(crate) mod controller;
 pub(crate) mod harvest;
@@ -19,6 +20,9 @@ use rayon::prelude::*;
 use crate::{
     meter::RuleMod,
     processor::{
+        active_structures::{
+            exec_link_transfer, exec_rampart_set_public, exec_tower_action, tick_links,
+        },
         combat::{
             CombatLedger, exec_attack, exec_heal, exec_ranged_attack, exec_ranged_mass_attack,
             kill_creep, settle_creep_vitals,
@@ -30,10 +34,13 @@ use crate::{
         harvest::{
             create_dropped_resource, exec_drop, exec_harvest, tick_dropped_resources, tick_sources,
         },
-        intents::{CreepIntentSet, RoomIntentTable},
+        intents::{CreepIntentSet, MoveTarget, RoomIntentTable},
         logistics::{exec_pickup, exec_transfer, exec_withdraw},
-        movement::{MovementPlanner, execute_creep_move},
-        spawn::{exec_spawn_cancel, exec_spawn_create, tick_spawns},
+        movement::{FatigueLedger, MovementPlanner, execute_creep_move},
+        spawn::{
+            exec_spawn_cancel, exec_spawn_create, exec_spawn_recycle, exec_spawn_renew,
+            sync_spawn_and_extension_active, tick_spawns,
+        },
         structures::{tick_structures_decay, tick_tombstones},
         work::{exec_build, exec_dismantle, exec_repair},
     },
@@ -62,7 +69,6 @@ pub(crate) fn step_world(
         }
     }
 
-    // Room Phase: parallel across active rooms, deterministic per room.
     let results: Vec<(RoomName, RoomState, Vec<ErrorCode>, Outbox)> = work
         .into_par_iter()
         .map(|(name, mut room, room_intents)| {
@@ -73,7 +79,6 @@ pub(crate) fn step_world(
         })
         .collect();
 
-    // Global Phase: single-threaded sync point, sorted by RoomName for bit-exact determinism.
     let report = install_room_results(world, results);
     world.time = time + 1;
     rule_mod.post_global_tick(world);
@@ -118,6 +123,7 @@ struct RoomExecCtx {
     id_gen: RoomIdGen,
     ledger: CombatLedger,
     planner: MovementPlanner,
+    fatigue: FatigueLedger,
     ctrl_state: ControllerTickState,
     pending_creeps: Vec<overtick_types::Creep>,
     pending_structures: Vec<Structure>,
@@ -133,16 +139,20 @@ pub fn process_room(
         id_gen: RoomIdGen::new(room.name, time),
         ledger: CombatLedger::default(),
         planner: MovementPlanner::default(),
+        fatigue: FatigueLedger::default(),
         ctrl_state: ControllerTickState::default(),
         pending_creeps: Vec::new(),
         pending_structures: Vec::new(),
     };
     exec.ledger.record_start_ttl(room, time);
+    exec.fatigue.init(room);
 
     let (codes, table) = collect_intents(room, time, intents);
 
+    sync_spawn_and_extension_active(room);
     execute_creep_intents(room, &mut exec, time, &table);
     execute_spawn_intents(room, &mut exec, time, &table);
+    execute_structure_intents(room, &mut exec, time, &table);
 
     let safe_mode_owner = room.safe_mode_owner(time);
     exec.planner.resolve(room, safe_mode_owner);
@@ -152,6 +162,7 @@ pub fn process_room(
     tick_dropped_resources(room);
     tick_sources(room, time);
     let outbox = tick_creeps(room, &mut exec, time);
+    exec.fatigue.commit(room);
     tick_spawns(
         room,
         &mut exec.id_gen,
@@ -160,6 +171,7 @@ pub fn process_room(
         energy_available_snapshot,
         time,
     );
+    tick_links(room);
     tick_structures_decay(room, &mut exec.id_gen, time);
     tick_controller(room, &exec.ctrl_state, time);
     tick_tombstones(room, &mut exec.id_gen, time);
@@ -224,7 +236,13 @@ fn record_valid_intent(
             }
             table.record_spawn(*actor, action);
         }
-        Intent::SetPublic { .. } | Intent::Tower { .. } => {}
+        Intent::Tower { actor, action } => table.record_tower(*actor, action),
+        Intent::LinkTransfer { actor, target, amount } => {
+            table.link_transfers.push((*actor, *target, *amount));
+        }
+        Intent::SetPublic { actor, is_public } => {
+            table.rampart_public.push((*actor, *is_public));
+        }
     }
 }
 
@@ -250,12 +268,18 @@ fn execute_single_creep_intents(
 ) {
     exec_creep_logistics(room, exec, time, creep_id, set);
     exec_creep_melee_and_harvest(room, exec, time, creep_id, set);
-    if let Some(dir) = set.mv {
-        exec.planner.record_move(room, creep_id, dir);
+    if let Some(target) = set.mv {
+        match target {
+            MoveTarget::Dir(dir) => exec.planner.record_move(room, creep_id, dir),
+            MoveTarget::Creep(tid) => exec.planner.record_move_to_creep(room, creep_id, tid),
+        }
     }
     exec_creep_work_and_ranged(room, exec, time, creep_id, set);
     exec_creep_misc(room, exec, time, creep_id, set);
     exec_creep_controller(room, exec, time, creep_id, set);
+    if let Some(target) = set.pull {
+        exec.planner.record_pull(room, creep_id, target);
+    }
 }
 
 fn exec_creep_logistics(
@@ -399,9 +423,35 @@ fn execute_spawn_intents(
                 action,
             );
         }
+        if let Some(target) = set.renew_creep {
+            exec_spawn_renew(room, time, spawn_id, target);
+        }
+        if let Some(target) = set.recycle_creep {
+            exec_spawn_recycle(room, &mut exec.id_gen, &exec.ledger, time, spawn_id, target);
+        }
         if set.cancel_spawning {
             exec_spawn_cancel(room, spawn_id);
         }
+    }
+}
+
+fn execute_structure_intents(
+    room: &mut RoomState,
+    exec: &mut RoomExecCtx,
+    time: u32,
+    table: &RoomIntentTable,
+) {
+    for &tower_id in &table.tower_order {
+        if let Some(action) = table.towers.get(&tower_id).and_then(intents::TowerIntentSet::chosen)
+        {
+            exec_tower_action(room, &mut exec.id_gen, &mut exec.ledger, time, tower_id, &action);
+        }
+    }
+    for &(actor, target, amount) in &table.link_transfers {
+        exec_link_transfer(room, actor, target, amount);
+    }
+    for &(actor, is_public) in &table.rampart_public {
+        exec_rampart_set_public(room, actor, is_public);
     }
 }
 
@@ -430,7 +480,7 @@ fn tick_single_creep(
 
     let moves = room.creeps[idx].active_parts(BodyPartType::Move);
     if moves > 0 {
-        room.creeps[idx].fatigue = room.creeps[idx].fatigue.saturating_sub(2 * moves);
+        exec.fatigue.add_fatigue(&exec.planner, creep_id, -(2 * moves as i32));
     }
 
     let dmg = exec.ledger.damage.get(&creep_id).copied().unwrap_or(0);
@@ -456,7 +506,7 @@ fn tick_active_creep_motion(
     time: u32,
     idx: usize,
 ) -> bool {
-    execute_creep_move(room, &mut exec.id_gen, &exec.planner, time, idx);
+    execute_creep_move(room, &mut exec.id_gen, &exec.planner, &mut exec.fatigue, time, idx);
 
     let creep_id = room.creeps[idx].id;
     if let Some((dest_room, dest_pos)) = edge_exit_target(room.name, &room.creeps[idx]) {

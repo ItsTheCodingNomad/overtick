@@ -13,6 +13,9 @@ const engineSrc = path.join(engineRoot, 'src');
 const movement = require(path.join(engineSrc, 'processor/intents/movement'));
 const creepIntents = require(path.join(engineSrc, 'processor/intents/creeps/intents'));
 const spawnIntents = require(path.join(engineSrc, 'processor/intents/spawns/intents'));
+const towerIntents = require(path.join(engineSrc, 'processor/intents/towers/intents'));
+const linkIntents = require(path.join(engineSrc, 'processor/intents/links/intents'));
+const rampartSetPublic = require(path.join(engineSrc, 'processor/intents/ramparts/set-public'));
 const calcSpawns = require(path.join(engineSrc, 'processor/intents/_calc_spawns'));
 
 const tickHandlers = {
@@ -20,6 +23,7 @@ const tickHandlers = {
   source: require(path.join(engineSrc, 'processor/intents/sources/tick')),
   creep: require(path.join(engineSrc, 'processor/intents/creeps/tick')),
   spawn: require(path.join(engineSrc, 'processor/intents/spawns/tick')),
+  link: require(path.join(engineSrc, 'processor/intents/links/tick')),
   tombstone: require(path.join(engineSrc, 'processor/intents/tombstones/tick')),
   ruin: require(path.join(engineSrc, 'processor/intents/ruins/tick')),
   road: require(path.join(engineSrc, 'processor/intents/roads/tick')),
@@ -114,6 +118,10 @@ function invokeIntent(Game, intent) {
   switch (intent.method) {
     case 'move':
       return actor.move(p.direction);
+    case 'moveToCreep':
+      return actor.move(Game.getObjectById(p.id));
+    case 'pull':
+      return actor.pull(Game.getObjectById(p.id));
     case 'harvest':
       return actor.harvest(Game.getObjectById(p.id));
     case 'attack':
@@ -162,6 +170,20 @@ function invokeIntent(Game, intent) {
     }
     case 'cancelSpawning':
       return actor.spawning ? actor.spawning.cancel() : C.ERR_INVALID_TARGET;
+    case 'renewCreep':
+      return actor.renewCreep(Game.getObjectById(p.id));
+    case 'recycleCreep':
+      return actor.recycleCreep(Game.getObjectById(p.id));
+    case 'towerAttack':
+      return actor.attack(Game.getObjectById(p.id));
+    case 'towerHeal':
+      return actor.heal(Game.getObjectById(p.id));
+    case 'towerRepair':
+      return actor.repair(Game.getObjectById(p.id));
+    case 'linkTransfer':
+      return actor.transferEnergy(Game.getObjectById(p.id), p.amount);
+    case 'setPublic':
+      return actor.setPublic(p.isPublic);
     default:
       throw new Error(`Unsupported oracle intent method: ${intent.method}`);
   }
@@ -225,6 +247,14 @@ function stepTick(state, tickIntents) {
     if (obj.type === 'controller') roomController = obj;
     if (obj.type === 'spawn') roomSpawns.push(obj);
     if (obj.type === 'extension') roomExtensions.push(obj);
+    if (obj.type === 'tower') {
+      obj._actionLog = obj.actionLog;
+      obj.actionLog = { attack: null, heal: null, repair: null };
+    }
+    if (obj.type === 'link') {
+      obj._actionLog = obj.actionLog;
+      obj.actionLog = { transferEnergy: null };
+    }
   }
 
   const scope = {
@@ -259,6 +289,12 @@ function stepTick(state, tickIntents) {
         creepIntents(object, objectIntents, scope);
       } else if (object.type === 'spawn') {
         spawnIntents(object, objectIntents, scope);
+      } else if (object.type === 'tower') {
+        towerIntents(object, objectIntents, scope);
+      } else if (object.type === 'link') {
+        linkIntents(object, objectIntents, scope);
+      } else if (object.type === 'rampart' && objectIntents.setPublic) {
+        rampartSetPublic(object, objectIntents.setPublic, scope);
       }
     }
   }

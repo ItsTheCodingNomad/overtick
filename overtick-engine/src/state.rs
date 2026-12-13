@@ -161,6 +161,41 @@ impl RoomState {
     pub fn has_road_at(&self, pos: Pos) -> bool {
         self.structures.iter().any(|s| s.pos == pos && s.structure_type() == StructureType::Road)
     }
+
+    /// Official `utils.checkStructureAgainstController`: checks RCL cap and
+    /// distance-to-controller ordering for owned structures.
+    #[must_use]
+    pub fn is_structure_active(&self, structure: &Structure) -> bool {
+        let Some(owner) = structure.owner else {
+            return true;
+        };
+        let Some(ctrl) = self.controller() else {
+            return false;
+        };
+        let StructureData::Controller { level, .. } = ctrl.data else {
+            return false;
+        };
+        if level < 1 || ctrl.owner != Some(owner) {
+            return false;
+        }
+        let stype = structure.structure_type();
+        let allowed = overtick_types::constants::controller_structures(stype, level);
+        if allowed == 0 {
+            return false;
+        }
+        let dist = structure.pos.range_to(ctrl.pos);
+        let closer = self
+            .structures
+            .iter()
+            .filter(|s| {
+                s.id != structure.id
+                    && s.structure_type() == stype
+                    && s.owner == Some(owner)
+                    && s.pos.range_to(ctrl.pos) < dist
+            })
+            .count();
+        closer < usize::from(allowed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

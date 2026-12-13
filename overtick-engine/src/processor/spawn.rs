@@ -1,19 +1,63 @@
 use overtick_types::{
-    Creep, Direction, ObjId, Pos, ResourceType, SpawnAction, SpawningCreep, StructureData,
-    StructureType, TileTerrain, UserId,
+    BodyPartType, Creep, Direction, ObjId, Pos, ResourceType, SpawnAction, SpawningCreep,
+    StructureData, StructureType, TileTerrain, UserId,
     constants::{
-        MAX_CREEP_SIZE, SPAWN_ENERGY_CAPACITY, body_cost, creep_life_time, creep_spawn_time,
+        CREEP_LIFE_TIME, MAX_CREEP_SIZE, SPAWN_ENERGY_CAPACITY, body_cost, controller_structures,
+        creep_life_time, creep_spawn_time, renew_creep_cost, renew_creep_effect,
     },
 };
 use smallvec::SmallVec;
 
 use crate::{
     processor::{
-        combat::{CombatLedger, kill_creep},
+        combat::{CombatLedger, kill_creep, kill_creep_with_rate},
         movement::MovementPlanner,
     },
     state::{RoomIdGen, RoomState},
 };
+
+/// Official `_calc_spawns.js`: updates `off` on spawns and extensions by RCL cap
+/// and distance to room controller.
+pub(crate) fn sync_spawn_and_extension_active(room: &mut RoomState) {
+    let Some((ctrl_pos, rcl)) = room.controller().map(|c| match c.data {
+        StructureData::Controller { level, .. } => (c.pos, level),
+        _ => (c.pos, 0),
+    }) else {
+        return;
+    };
+    sync_structure_kind_off(
+        room,
+        ctrl_pos,
+        StructureType::Spawn,
+        controller_structures(StructureType::Spawn, rcl),
+    );
+    sync_structure_kind_off(
+        room,
+        ctrl_pos,
+        StructureType::Extension,
+        controller_structures(StructureType::Extension, rcl),
+    );
+}
+
+fn sync_structure_kind_off(room: &mut RoomState, ctrl_pos: Pos, stype: StructureType, cap: u8) {
+    let mut indices: Vec<usize> = room
+        .structures
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.structure_type() == stype)
+        .map(|(i, _)| i)
+        .collect();
+    if indices.len() <= usize::from(cap) {
+        for i in indices {
+            room.structures[i].off = false;
+        }
+        return;
+    }
+    indices.sort_by_key(|&i| ctrl_pos.range_to(room.structures[i].pos));
+    for (rank, i) in indices.into_iter().enumerate() {
+        room.structures[i].off = rank >= usize::from(cap);
+    }
+}
 
 pub(crate) fn exec_spawn_create(
     room: &mut RoomState,
@@ -83,6 +127,80 @@ pub(crate) fn exec_spawn_cancel(room: &mut RoomState, spawn_id: ObjId) {
     if let Some(name) = cancelled_name {
         room.creeps.retain(|c| !(c.spawning && c.pos == spawn_pos && c.name == name));
     }
+}
+
+pub(crate) fn exec_spawn_renew(room: &mut RoomState, time: u32, spawn_id: ObjId, target_id: ObjId) {
+    let Some(s_idx) = room.structures.iter().position(|s| s.id == spawn_id) else {
+        return;
+    };
+    let is_busy =
+        matches!(room.structures[s_idx].data, StructureData::Spawn { spawning: Some(_), .. });
+    let Some(owner) = room.structures[s_idx].owner else {
+        return;
+    };
+    let spawn_pos = room.structures[s_idx].pos;
+    if is_busy || room.structures[s_idx].off {
+        return;
+    }
+
+    let Some(c_idx) = room.creeps.iter().position(|c| c.id == target_id) else {
+        return;
+    };
+    let body_types: Vec<BodyPartType> = room.creeps[c_idx].body.iter().map(|p| p.kind).collect();
+    if room.creeps[c_idx].owner != owner
+        || room.creeps[c_idx].spawning
+        || !spawn_pos.is_near_to(room.creeps[c_idx].pos)
+        || body_types.contains(&BodyPartType::Claim)
+    {
+        return;
+    }
+
+    let effect = renew_creep_effect(body_types.len());
+    let Some(age) = room.creeps[c_idx].age_time else {
+        return;
+    };
+    if age + effect > time + CREEP_LIFE_TIME {
+        return;
+    }
+    let cost = renew_creep_cost(&body_types);
+    if !charge_energy(room, owner, spawn_pos, cost, &[]) {
+        return;
+    }
+    if let Some(creep) = room.creep_mut(target_id) {
+        creep.age_time = Some(age + effect);
+        for part in &mut creep.body {
+            part.boost = None;
+        }
+    }
+}
+
+pub(crate) fn exec_spawn_recycle(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    ledger: &CombatLedger,
+    time: u32,
+    spawn_id: ObjId,
+    target_id: ObjId,
+) {
+    let Some(s_idx) = room.structures.iter().position(|s| s.id == spawn_id) else {
+        return;
+    };
+    let Some(owner) = room.structures[s_idx].owner else {
+        return;
+    };
+    let spawn_pos = room.structures[s_idx].pos;
+    let Some(c_idx) = room.creeps.iter().position(|c| c.id == target_id) else {
+        return;
+    };
+    if room.creeps[c_idx].owner != owner
+        || room.creeps[c_idx].spawning
+        || !spawn_pos.is_near_to(room.creeps[c_idx].pos)
+    {
+        return;
+    }
+    let creep = room.creeps.remove(c_idx);
+    let ttl = ledger.start_ttl.get(&creep.id).copied().unwrap_or(0);
+    kill_creep_with_rate(room, id_gen, creep, ttl, time, 1.0);
 }
 
 fn charge_energy(

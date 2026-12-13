@@ -32,11 +32,11 @@ impl CombatLedger {
         }
     }
 
-    fn add_damage(&mut self, id: ObjId, amount: u32) {
+    pub(crate) fn add_damage(&mut self, id: ObjId, amount: u32) {
         *self.damage.entry(id).or_default() += amount;
     }
 
-    fn add_heal(&mut self, id: ObjId, amount: u32) {
+    pub(crate) fn add_heal(&mut self, id: ObjId, amount: u32) {
         *self.heal.entry(id).or_default() += amount;
     }
 }
@@ -391,6 +391,35 @@ fn drop_overflow_resources(creep: &mut Creep) -> Vec<(ResourceType, u32)> {
     dropped
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_ranged_structure_hit(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    ledger: &mut CombatLedger,
+    time: u32,
+    attacker_id: ObjId,
+    target_id: ObjId,
+    target_is_creep: bool,
+    damage: u32,
+    attack_type: AttackType,
+) {
+    if target_is_creep {
+        ledger.add_damage(target_id, damage);
+    } else if let Some(idx) = room.structures.iter().position(|s| s.id == target_id) {
+        if room.structures[idx].hits == 0 {
+            return;
+        }
+        room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
+        if room.structures[idx].hits == 0 {
+            destroy_structure(room, id_gen, target_id, time);
+        }
+    }
+    room.events.push(RoomEvent {
+        object_id: attacker_id,
+        kind: EventKind::Attack { target_id, damage, attack_type },
+    });
+}
+
 pub(crate) fn kill_creep(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
@@ -398,9 +427,20 @@ pub(crate) fn kill_creep(
     start_ttl: u32,
     time: u32,
 ) {
+    kill_creep_with_rate(room, id_gen, creep, start_ttl, time, CREEP_CORPSE_RATE);
+}
+
+pub(crate) fn kill_creep_with_rate(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    creep: Creep,
+    start_ttl: u32,
+    time: u32,
+    drop_rate: f64,
+) {
     let body_types: Vec<BodyPartType> = creep.body.iter().map(|p| p.kind).collect();
     let life_time = creep_life_time(&body_types);
-    let life_rate = CREEP_CORPSE_RATE * f64::from(start_ttl) / f64::from(life_time);
+    let life_rate = drop_rate * f64::from(start_ttl) / f64::from(life_time);
 
     let mut corpse_energy = 0.0_f64;
     for part in &creep.body {

@@ -12,10 +12,10 @@ use overtick_types::{
     BodyPartType, ConstructionSite, Creep, CreepAction, DestroyedObjectType, Direction,
     DroppedResource, ErrorCode, EventKind, Intent, ObjId, Pos, Reservation, ResourceType,
     RoomEvent, RoomName, Ruin, Source, SpawnAction, Store, Structure, StructureData, StructureType,
-    Terrain, TileTerrain, Tombstone, UserId,
+    Terrain, TileTerrain, Tombstone, TowerAction, UserId,
     constants::{
-        CONTAINER_CAPACITY, CONTAINER_HITS, SPAWN_ENERGY_CAPACITY, SPAWN_HITS, STORAGE_CAPACITY,
-        STORAGE_HITS,
+        CONTAINER_CAPACITY, CONTAINER_HITS, LINK_CAPACITY, LINK_HITS, SPAWN_ENERGY_CAPACITY,
+        SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS, TOWER_CAPACITY, TOWER_HITS,
     },
 };
 use serde_json::{Value, json};
@@ -144,6 +144,15 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 obj["storeCapacity"] =
                     json!(st.store.capacity_for(ResourceType::Energy).unwrap_or(STORAGE_CAPACITY));
             }
+            StructureData::Tower => {
+                obj["store"] = store_to_json(&st.store);
+                obj["storeCapacityResource"] = json!({ "energy": TOWER_CAPACITY });
+            }
+            StructureData::Link { cooldown } => {
+                obj["store"] = store_to_json(&st.store);
+                obj["storeCapacityResource"] = json!({ "energy": LINK_CAPACITY });
+                obj["cooldown"] = json!(cooldown);
+            }
             StructureData::Rampart { is_public, next_decay_time } => {
                 obj["isPublic"] = json!(is_public);
                 obj["nextDecayTime"] = json!(next_decay_time);
@@ -267,6 +276,8 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
         Intent::Creep { actor, action } => {
             let (method, payload) = match action {
                 CreepAction::Move(dir) => ("move", json!({ "direction": dir.as_u8() })),
+                CreepAction::MoveToCreep(id) => ("moveToCreep", json!({ "id": id.to_string() })),
+                CreepAction::Pull(id) => ("pull", json!({ "id": id.to_string() })),
                 CreepAction::Harvest(id) => ("harvest", json!({ "id": id.to_string() })),
                 CreepAction::Attack(id) => ("attack", json!({ "id": id.to_string() })),
                 CreepAction::RangedAttack(id) => ("rangedAttack", json!({ "id": id.to_string() })),
@@ -334,8 +345,44 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 "method": "cancelSpawning",
                 "payload": {},
             }),
+            SpawnAction::RenewCreep(id) => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "renewCreep",
+                "payload": { "id": id.to_string() },
+            }),
+            SpawnAction::RecycleCreep(id) => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "recycleCreep",
+                "payload": { "id": id.to_string() },
+            }),
         },
-        _ => panic!("unsupported oracle intent"),
+        Intent::Tower { actor, action } => {
+            let (method, id) = match *action {
+                TowerAction::Attack(id) => ("towerAttack", id),
+                TowerAction::Heal(id) => ("towerHeal", id),
+                TowerAction::Repair(id) => ("towerRepair", id),
+            };
+            json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": method,
+                "payload": { "id": id.to_string() },
+            })
+        }
+        Intent::LinkTransfer { actor, target, amount } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "linkTransfer",
+            "payload": { "id": target.to_string(), "amount": amount },
+        }),
+        Intent::SetPublic { actor, is_public } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "setPublic",
+            "payload": { "isPublic": is_public },
+        }),
     }
 }
 
@@ -578,9 +625,15 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                     };
                 }
                 StructureData::Road { next_decay_time }
-                | StructureData::Container { next_decay_time }
-                | StructureData::Rampart { next_decay_time, .. } => {
+                | StructureData::Container { next_decay_time } => {
                     v["nextDecayTime"] = json!(next_decay_time);
+                }
+                StructureData::Rampart { is_public, next_decay_time } => {
+                    v["nextDecayTime"] = json!(next_decay_time);
+                    v["isPublic"] = json!(is_public);
+                }
+                StructureData::Link { cooldown } => {
+                    v["cooldown"] = json!(cooldown);
                 }
                 StructureData::Controller {
                     level,
@@ -619,6 +672,8 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                     | "constructedWall"
                     | "container"
                     | "storage"
+                    | "tower"
+                    | "link"
             )
         })
         .map(|o| {
@@ -641,8 +696,16 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
                         _ => Value::Null,
                     };
                 }
-                "road" | "container" | "rampart" => {
+                "road" | "container" => {
                     v["nextDecayTime"] = o["nextDecayTime"].clone();
+                }
+                "rampart" => {
+                    v["nextDecayTime"] = o["nextDecayTime"].clone();
+                    v["isPublic"] =
+                        json!(o.get("isPublic").and_then(Value::as_bool).unwrap_or(false));
+                }
+                "link" => {
+                    v["cooldown"] = json!(o.get("cooldown").and_then(Value::as_u64).unwrap_or(0));
                 }
                 "controller" => {
                     v["level"] = o["level"].clone();
@@ -1900,4 +1963,299 @@ fn diff_controller_upgrade_levelup_reserve_attack_and_downgrade() {
         ),
     ];
     assert_parity(&neutral, 100, &[r_tick1]);
+}
+
+fn make_tower(id: u64, pos: Pos, owner: UserId, energy: u32) -> Structure {
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, TOWER_CAPACITY);
+    store.add(ResourceType::Energy, energy);
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner: Some(owner),
+        hits: TOWER_HITS,
+        hits_max: TOWER_HITS,
+        store,
+        off: false,
+        data: StructureData::Tower,
+    }
+}
+
+fn make_link(id: u64, pos: Pos, owner: UserId, energy: u32, cooldown: u16) -> Structure {
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, LINK_CAPACITY);
+    store.add(ResourceType::Energy, energy);
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner: Some(owner),
+        hits: LINK_HITS,
+        hits_max: LINK_HITS,
+        store,
+        off: false,
+        data: StructureData::Link { cooldown },
+    }
+}
+
+#[test]
+fn diff_tower_attack_heal_repair_falloff_and_priority() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    // RCL 5 allows 2 towers; a 3rd farther tower is inactive (RclNotEnough)
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 5, None));
+    room.structures.push(make_tower(2, Pos::new(10, 10).unwrap(), U1, 500));
+    room.structures.push(make_tower(3, Pos::new(12, 10).unwrap(), U1, 500));
+    room.structures.push(make_tower(4, Pos::new(40, 40).unwrap(), U1, 500));
+    room.structures.push(Structure {
+        id: ObjId::from_u64(5),
+        pos: Pos::new(22, 10).unwrap(),
+        owner: None,
+        hits: 3000,
+        hits_max: 5000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Road { next_decay_time: 500 },
+    });
+
+    // Enemy at range 5 from tower 2 (full 600 dmg!)
+    let mut foe_near = Creep::new(
+        ObjId::from_u64(10),
+        "foeNear",
+        U2,
+        Pos::new(15, 10).unwrap(),
+        &[
+            BodyPartType::Tough,
+            BodyPartType::Tough,
+            BodyPartType::Tough,
+            BodyPartType::Tough,
+            BodyPartType::Tough,
+            BodyPartType::Tough,
+            BodyPartType::Move,
+        ],
+    );
+    foe_near.age_time = Some(1000);
+
+    // Enemy at range 25 from tower 2 (clamped to 20 -> 150 dmg!)
+    let mut foe_far = Creep::new(
+        ObjId::from_u64(11),
+        "foeFar",
+        U2,
+        Pos::new(35, 10).unwrap(),
+        &[BodyPartType::Tough, BodyPartType::Move],
+    );
+    foe_far.age_time = Some(1000);
+
+    // Damaged friendly creep at range 12 from tower 3 -> healed (priority beats attack!)
+    let mut hurt_ally = Creep::new(
+        ObjId::from_u64(12),
+        "ally",
+        U1,
+        Pos::new(24, 10).unwrap(),
+        &[BodyPartType::Tough, BodyPartType::Tough, BodyPartType::Tough, BodyPartType::Move],
+    );
+    hurt_ally.hits = 100;
+    hurt_ally.body[0].hits = 0;
+    hurt_ally.body[1].hits = 0;
+    hurt_ally.body[2].hits = 0;
+    hurt_ally.body[3].hits = 100;
+    hurt_ally.age_time = Some(1000);
+
+    room.creeps.extend([foe_near, foe_far, hurt_ally]);
+
+    // Tick 1: tower 2 attacks near foe (600); tower 3 issues heal + attack (heal wins!); tower 4 is inactive (RclNotEnough)
+    let tick1 = vec![
+        (
+            U1,
+            Intent::Tower {
+                actor: ObjId::from_u64(2),
+                action: TowerAction::Attack(ObjId::from_u64(10)),
+            },
+        ),
+        (
+            U1,
+            Intent::Tower {
+                actor: ObjId::from_u64(3),
+                action: TowerAction::Attack(ObjId::from_u64(11)),
+            },
+        ),
+        (
+            U1,
+            Intent::Tower {
+                actor: ObjId::from_u64(3),
+                action: TowerAction::Heal(ObjId::from_u64(12)),
+            },
+        ),
+        (
+            U1,
+            Intent::Tower {
+                actor: ObjId::from_u64(4),
+                action: TowerAction::Attack(ObjId::from_u64(11)),
+            },
+        ),
+    ];
+    // Tick 2: tower 2 attacks far foe (150); tower 3 repairs road at range 10
+    let tick2 = vec![
+        (
+            U1,
+            Intent::Tower {
+                actor: ObjId::from_u64(2),
+                action: TowerAction::Attack(ObjId::from_u64(11)),
+            },
+        ),
+        (
+            U1,
+            Intent::Tower {
+                actor: ObjId::from_u64(3),
+                action: TowerAction::Repair(ObjId::from_u64(5)),
+            },
+        ),
+    ];
+
+    assert_parity(&room, 100, &[tick1, tick2]);
+}
+
+#[test]
+fn diff_link_transfer_loss_cooldown_and_rampart_set_public() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 5, None));
+    room.structures.push(make_link(2, Pos::new(10, 10).unwrap(), U1, 400, 0));
+    room.structures.push(make_link(3, Pos::new(16, 10).unwrap(), U1, 100, 0));
+    room.structures.push(Structure {
+        id: ObjId::from_u64(4),
+        pos: Pos::new(20, 20).unwrap(),
+        owner: Some(U1),
+        hits: 50_000,
+        hits_max: 10_000_000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 500 },
+    });
+
+    let mut enemy = Creep::new(
+        ObjId::from_u64(10),
+        "foe",
+        U2,
+        Pos::new(19, 20).unwrap(),
+        &[BodyPartType::Move],
+    );
+    enemy.age_time = Some(1000);
+    room.creeps.push(enemy);
+
+    // Tick 1: link 2 -> link 3 (dist 6, amount 350 -> loss ceil(10.5)=11, cooldown = 6-1 = 5); rampart setPublic(true)
+    let tick1 = vec![
+        (
+            U1,
+            Intent::LinkTransfer {
+                actor: ObjId::from_u64(2),
+                target: ObjId::from_u64(3),
+                amount: Some(350),
+            },
+        ),
+        (U1, Intent::SetPublic { actor: ObjId::from_u64(4), is_public: true }),
+    ];
+    // Tick 2: link 2 transfer returns ERR_TIRED; enemy steps onto now-public rampart!
+    let tick2 = vec![
+        (
+            U1,
+            Intent::LinkTransfer {
+                actor: ObjId::from_u64(2),
+                target: ObjId::from_u64(3),
+                amount: Some(10),
+            },
+        ),
+        (
+            U2,
+            Intent::Creep {
+                actor: ObjId::from_u64(10),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+    ];
+
+    assert_parity(&room, 100, &[tick1, tick2]);
+}
+
+#[test]
+fn diff_spawn_renew_recycle_and_creep_pull_chain() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 3, None));
+    room.structures.push(make_spawn(2, Pos::new(25, 25).unwrap(), U1, "Spawn1", 250, false));
+    room.structures.push(make_spawn(3, Pos::new(30, 25).unwrap(), U1, "Spawn2", 250, false));
+
+    let mut c_renew = Creep::new(
+        ObjId::from_u64(10),
+        "renewMe",
+        U1,
+        Pos::new(25, 26).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
+    );
+    c_renew.age_time = Some(500);
+
+    let mut c_recycle = Creep::new(
+        ObjId::from_u64(11),
+        "recMe",
+        U1,
+        Pos::new(30, 26).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Move],
+    );
+    c_recycle.age_time = Some(850);
+    c_recycle.store.add(ResourceType::Energy, 0);
+
+    // Puller (4 MOVE) pulls a 0-MOVE heavy creep (3 WORK) onto (11,10) while puller moves to (12,10)!
+    let mut puller = Creep::new(
+        ObjId::from_u64(12),
+        "puller",
+        U1,
+        Pos::new(11, 10).unwrap(),
+        &[BodyPartType::Move, BodyPartType::Move, BodyPartType::Move, BodyPartType::Move],
+    );
+    puller.age_time = Some(1000);
+
+    let mut heavy = Creep::new(
+        ObjId::from_u64(13),
+        "heavy",
+        U1,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Work, BodyPartType::Work],
+    );
+    heavy.age_time = Some(1000);
+
+    room.creeps.extend([c_renew, c_recycle, puller, heavy]);
+
+    let tick1 = vec![
+        (
+            U1,
+            Intent::Spawn {
+                actor: ObjId::from_u64(2),
+                action: SpawnAction::RenewCreep(ObjId::from_u64(10)),
+            },
+        ),
+        (
+            U1,
+            Intent::Spawn {
+                actor: ObjId::from_u64(3),
+                action: SpawnAction::RecycleCreep(ObjId::from_u64(11)),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(12),
+                action: CreepAction::Pull(ObjId::from_u64(13)),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(12),
+                action: CreepAction::Move(Direction::Right),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(13),
+                action: CreepAction::MoveToCreep(ObjId::from_u64(12)),
+            },
+        ),
+    ];
+
+    assert_parity(&room, 100, &[tick1]);
 }

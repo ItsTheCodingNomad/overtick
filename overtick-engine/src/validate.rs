@@ -1,7 +1,10 @@
 use overtick_types::{
     BodyPartType, Creep, CreepAction, ErrorCode, Intent, ObjId, Pos, ResourceType, SpawnAction,
-    Store, Structure, StructureData, StructureType, UserId,
-    constants::{MAX_CREEP_SIZE, body_cost},
+    Store, Structure, StructureData, StructureType, TowerAction, UserId,
+    constants::{
+        CREEP_LIFE_TIME, MAX_CREEP_SIZE, TOWER_ENERGY_COST, body_cost, renew_creep_cost,
+        renew_creep_effect,
+    },
 };
 
 use crate::state::RoomState;
@@ -40,15 +43,96 @@ pub fn validate_intent(
         }
         Intent::Spawn { actor, action } => {
             let spawn = room.structure(*actor).ok_or(ErrorCode::NotFound)?;
-            validate_spawn_action(room, user, spawn, action, ctx)
+            validate_spawn_action(room, time, user, spawn, action, ctx)
         }
         Intent::SetPublic { actor, .. } => {
             validate_owned_structure(room, user, *actor, StructureType::Rampart)
         }
-        Intent::Tower { actor, .. } => {
-            validate_owned_structure(room, user, *actor, StructureType::Tower)
+        Intent::Tower { actor, action } => validate_tower_action(room, user, *actor, action),
+        Intent::LinkTransfer { actor, target, amount } => {
+            validate_link_transfer(room, user, *actor, *target, *amount)
         }
     }
+}
+
+fn validate_tower_action(
+    room: &RoomState,
+    user: UserId,
+    actor: ObjId,
+    action: &TowerAction,
+) -> Result<(), ErrorCode> {
+    let tower = room.structure(actor).ok_or(ErrorCode::NotFound)?;
+    if tower.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if tower.structure_type() != StructureType::Tower {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    match *action {
+        TowerAction::Attack(tid) => {
+            let valid = room.creep(tid).is_some() || room.structure(tid).is_some();
+            if !valid {
+                return Err(ErrorCode::InvalidTarget);
+            }
+        }
+        TowerAction::Heal(tid) => {
+            if room.creep(tid).is_none() {
+                return Err(ErrorCode::InvalidTarget);
+            }
+        }
+        TowerAction::Repair(tid) => {
+            let target = room.structure(tid).ok_or(ErrorCode::InvalidTarget)?;
+            if !target.structure_type().is_constructible() {
+                return Err(ErrorCode::InvalidTarget);
+            }
+        }
+    }
+    if tower.store.amount(ResourceType::Energy) < TOWER_ENERGY_COST {
+        return Err(ErrorCode::NotEnough);
+    }
+    if !room.is_structure_active(tower) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    Ok(())
+}
+
+fn validate_link_transfer(
+    room: &RoomState,
+    user: UserId,
+    actor: ObjId,
+    target_id: ObjId,
+    amount: Option<u32>,
+) -> Result<(), ErrorCode> {
+    let link = room.structure(actor).ok_or(ErrorCode::NotFound)?;
+    if link.structure_type() != StructureType::Link {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if target.id == link.id || target.structure_type() != StructureType::Link {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if target.owner != Some(user) || link.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if matches!(link.data, StructureData::Link { cooldown } if cooldown > 0) {
+        return Err(ErrorCode::Tired);
+    }
+    if !room.is_structure_active(link) {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    let held = link.store.amount(ResourceType::Energy);
+    if held == 0 {
+        return Err(ErrorCode::NotEnough);
+    }
+    let free = target.store.free_for(ResourceType::Energy);
+    let qty = amount.unwrap_or_else(|| held.min(free));
+    if held < qty {
+        return Err(ErrorCode::NotEnough);
+    }
+    if qty > free {
+        return Err(ErrorCode::Full);
+    }
+    Ok(())
 }
 
 fn validate_owned_structure(
@@ -95,6 +179,8 @@ fn validate_creep_action(
     check_creep_ready(user, creep)?;
     match action {
         CreepAction::Move(_) => validate_move(creep),
+        CreepAction::MoveToCreep(id) => validate_move_to_creep(room, creep, *id),
+        CreepAction::Pull(id) => validate_pull(room, creep, *id),
         CreepAction::Drop { resource, amount } => validate_drop(creep, *resource, *amount),
         CreepAction::Pickup(id) => validate_pickup(room, creep, *id),
         CreepAction::Transfer { target, resource, amount } => {
@@ -144,6 +230,35 @@ fn validate_move(creep: &Creep) -> Result<(), ErrorCode> {
     }
     if creep.active_parts(BodyPartType::Move) == 0 {
         return Err(ErrorCode::NoBodypart);
+    }
+    Ok(())
+}
+
+fn validate_move_to_creep(
+    room: &RoomState,
+    creep: &Creep,
+    target_id: ObjId,
+) -> Result<(), ErrorCode> {
+    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if !creep.pos.is_near_to(target.pos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    Ok(())
+}
+
+fn validate_pull(room: &RoomState, creep: &Creep, target_id: ObjId) -> Result<(), ErrorCode> {
+    if creep.fatigue > 0 {
+        return Err(ErrorCode::Tired);
+    }
+    if creep.active_parts(BodyPartType::Move) == 0 {
+        return Err(ErrorCode::NoBodypart);
+    }
+    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if target.id == creep.id || target.spawning {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if !creep.pos.is_near_to(target.pos) {
+        return Err(ErrorCode::NotInRange);
     }
     Ok(())
 }
@@ -528,6 +643,7 @@ fn withdraw_target(
 
 fn validate_spawn_action(
     room: &RoomState,
+    time: u32,
     user: UserId,
     spawn: &Structure,
     action: &SpawnAction,
@@ -546,6 +662,10 @@ fn validate_spawn_action(
             }
             Ok(())
         }
+        SpawnAction::RenewCreep(tid) => {
+            validate_spawn_renew(room, time, user, spawn, spawning.is_some(), *tid)
+        }
+        SpawnAction::RecycleCreep(tid) => validate_spawn_recycle(room, user, spawn, *tid),
         SpawnAction::SpawnCreep { name, body, energy_structures, .. } => validate_spawn_creep(
             room,
             user,
@@ -557,6 +677,66 @@ fn validate_spawn_action(
             ctx,
         ),
     }
+}
+
+fn validate_spawn_renew(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    spawn: &Structure,
+    is_busy: bool,
+    target_id: ObjId,
+) -> Result<(), ErrorCode> {
+    if is_busy {
+        return Err(ErrorCode::Busy);
+    }
+    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let body_types: Vec<BodyPartType> = target.body.iter().map(|p| p.kind).collect();
+    if target.spawning || body_types.contains(&BodyPartType::Claim) {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if spawn.owner != Some(user) || target.owner != user {
+        return Err(ErrorCode::NotOwner);
+    }
+    if spawn.off {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    if !spawn.pos.is_near_to(target.pos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    if room.energy_available(user) < renew_creep_cost(&body_types) {
+        return Err(ErrorCode::NotEnough);
+    }
+    let ttl = target.age_time.map_or(0, |a| a.saturating_sub(time));
+    if ttl + renew_creep_effect(body_types.len()) > CREEP_LIFE_TIME {
+        return Err(ErrorCode::Full);
+    }
+    Ok(())
+}
+
+fn validate_spawn_recycle(
+    room: &RoomState,
+    user: UserId,
+    spawn: &Structure,
+    target_id: ObjId,
+) -> Result<(), ErrorCode> {
+    if spawn.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if target.spawning {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    if spawn.off {
+        return Err(ErrorCode::RclNotEnough);
+    }
+    if target.owner != user {
+        return Err(ErrorCode::NotOwner);
+    }
+    if !spawn.pos.is_near_to(target.pos) {
+        return Err(ErrorCode::NotInRange);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

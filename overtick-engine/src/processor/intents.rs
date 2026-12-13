@@ -1,6 +1,12 @@
-use overtick_types::{CreepAction, Direction, ObjId, ResourceType, SpawnAction};
+use overtick_types::{CreepAction, Direction, ObjId, ResourceType, SpawnAction, TowerAction};
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MoveTarget {
+    Dir(Direction),
+    Creep(ObjId),
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct CreepIntentSet {
@@ -13,7 +19,8 @@ pub(crate) struct CreepIntentSet {
     pub dismantle: Option<ObjId>,
     pub attack: Option<ObjId>,
     pub harvest: Option<ObjId>,
-    pub mv: Option<Direction>,
+    pub mv: Option<MoveTarget>,
+    pub pull: Option<ObjId>,
     pub repair: Option<ObjId>,
     pub build: Option<ObjId>,
     pub ranged_mass_attack: bool,
@@ -40,7 +47,9 @@ impl CreepIntentSet {
                 self.withdraw = Some((*target, *resource, *amount));
             }
             CreepAction::Pickup(id) => self.pickup = Some(*id),
-            CreepAction::Move(dir) => self.mv = Some(*dir),
+            CreepAction::Move(dir) => self.mv = Some(MoveTarget::Dir(*dir)),
+            CreepAction::MoveToCreep(id) => self.mv = Some(MoveTarget::Creep(*id)),
+            CreepAction::Pull(id) => self.pull = Some(*id),
             CreepAction::Say { message, is_public } => {
                 self.say = Some((message.clone(), *is_public));
             }
@@ -146,6 +155,8 @@ impl CreepIntentSet {
 #[derive(Debug, Default)]
 pub(crate) struct SpawnIntentSet {
     pub create_creep: Option<SpawnAction>,
+    pub renew_creep: Option<ObjId>,
+    pub recycle_creep: Option<ObjId>,
     pub cancel_spawning: bool,
 }
 
@@ -153,7 +164,37 @@ impl SpawnIntentSet {
     pub(crate) fn record(&mut self, action: &SpawnAction) {
         match action {
             SpawnAction::SpawnCreep { .. } => self.create_creep = Some(action.clone()),
+            SpawnAction::RenewCreep(id) => self.renew_creep = Some(*id),
+            SpawnAction::RecycleCreep(id) => self.recycle_creep = Some(*id),
             SpawnAction::CancelSpawning => self.cancel_spawning = true,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TowerIntentSet {
+    pub heal: Option<ObjId>,
+    pub repair: Option<ObjId>,
+    pub attack: Option<ObjId>,
+}
+
+impl TowerIntentSet {
+    pub(crate) fn record(&mut self, action: &TowerAction) {
+        match *action {
+            TowerAction::Heal(id) => self.heal = Some(id),
+            TowerAction::Repair(id) => self.repair = Some(id),
+            TowerAction::Attack(id) => self.attack = Some(id),
+        }
+    }
+
+    /// Official `towers/intents.js` priority: heal > repair > attack.
+    pub(crate) fn chosen(&self) -> Option<TowerAction> {
+        if let Some(id) = self.heal {
+            Some(TowerAction::Heal(id))
+        } else if let Some(id) = self.repair {
+            Some(TowerAction::Repair(id))
+        } else {
+            self.attack.map(TowerAction::Attack)
         }
     }
 }
@@ -164,6 +205,10 @@ pub(crate) struct RoomIntentTable {
     pub creeps: FxHashMap<ObjId, CreepIntentSet>,
     pub spawn_order: Vec<ObjId>,
     pub spawns: FxHashMap<ObjId, SpawnIntentSet>,
+    pub tower_order: Vec<ObjId>,
+    pub towers: FxHashMap<ObjId, TowerIntentSet>,
+    pub link_transfers: Vec<(ObjId, ObjId, Option<u32>)>,
+    pub rampart_public: Vec<(ObjId, bool)>,
 }
 
 impl RoomIntentTable {
@@ -184,5 +229,12 @@ impl RoomIntentTable {
             self.spawn_order.push(actor);
         }
         self.spawns.entry(actor).or_default().record(action);
+    }
+
+    pub(crate) fn record_tower(&mut self, actor: ObjId, action: &TowerAction) {
+        if !self.towers.contains_key(&actor) {
+            self.tower_order.push(actor);
+        }
+        self.towers.entry(actor).or_default().record(action);
     }
 }

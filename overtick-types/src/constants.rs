@@ -50,8 +50,18 @@ pub const STORAGE_HITS: u32 = 10_000;
 pub const STORAGE_CAPACITY: u32 = 1_000_000;
 pub const TOWER_HITS: u32 = 3000;
 pub const TOWER_CAPACITY: u32 = 1000;
+pub const TOWER_ENERGY_COST: u32 = 10;
+pub const TOWER_POWER_ATTACK: u32 = 600;
+pub const TOWER_POWER_HEAL: u32 = 400;
+pub const TOWER_POWER_REPAIR: u32 = 800;
+pub const TOWER_OPTIMAL_RANGE: u8 = 5;
+pub const TOWER_FALLOFF_RANGE: u8 = 20;
+pub const TOWER_FALLOFF: f64 = 0.75;
 pub const LINK_HITS: u32 = 1000;
 pub const LINK_CAPACITY: u32 = 800;
+pub const LINK_COOLDOWN: u16 = 1;
+pub const LINK_LOSS_RATIO: f64 = 0.03;
+pub const SPAWN_RENEW_RATIO: f64 = 1.2;
 pub const OBSERVER_HITS: u32 = 500;
 pub const EXTRACTOR_HITS: u32 = 500;
 pub const LAB_HITS: u32 = 500;
@@ -395,4 +405,64 @@ pub const fn ranged_mass_attack_power(distance: u8) -> u32 {
 #[must_use]
 pub const fn tombstone_decay_time(body_len: usize) -> u32 {
     (body_len as u32) * TOMBSTONE_DECAY_PER_PART
+}
+
+#[must_use]
+pub fn tower_effectiveness(base_power: u32, range: u8) -> u32 {
+    let mut amount = f64::from(base_power);
+    if range > TOWER_OPTIMAL_RANGE {
+        let clamped = range.min(TOWER_FALLOFF_RANGE);
+        let span = f64::from(TOWER_FALLOFF_RANGE - TOWER_OPTIMAL_RANGE);
+        let delta = f64::from(clamped - TOWER_OPTIMAL_RANGE);
+        amount -= amount * TOWER_FALLOFF * delta / span;
+    }
+    amount.floor() as u32
+}
+
+#[must_use]
+pub fn renew_creep_effect(body_len: usize) -> u32 {
+    if body_len == 0 {
+        return 0;
+    }
+    (SPAWN_RENEW_RATIO * f64::from(CREEP_LIFE_TIME)
+        / f64::from(CREEP_SPAWN_TIME)
+        / (body_len as f64))
+        .floor() as u32
+}
+
+#[must_use]
+pub fn renew_creep_cost(body: &[BodyPartType]) -> u32 {
+    if body.is_empty() {
+        return 0;
+    }
+    (SPAWN_RENEW_RATIO * f64::from(body_cost(body))
+        / f64::from(CREEP_SPAWN_TIME)
+        / (body.len() as f64))
+        .ceil() as u32
+}
+
+#[must_use]
+pub const fn controller_structures(structure_type: StructureType, rcl: u8) -> u8 {
+    let lvl = if rcl > 8 { 8 } else { rcl } as usize;
+    match structure_type {
+        StructureType::Spawn => [0, 1, 1, 1, 1, 1, 1, 2, 3][lvl],
+        StructureType::Extension => [0, 0, 5, 10, 20, 30, 40, 50, 60][lvl],
+        StructureType::Tower => [0, 0, 0, 1, 1, 2, 2, 3, 6][lvl],
+        StructureType::Link => [0, 0, 0, 0, 0, 2, 3, 4, 6][lvl],
+        StructureType::Storage => [0, 0, 0, 0, 1, 1, 1, 1, 1][lvl],
+        StructureType::Observer => [0, 0, 0, 0, 0, 0, 0, 0, 1][lvl],
+        StructureType::PowerSpawn => [0, 0, 0, 0, 0, 0, 0, 0, 1][lvl],
+        StructureType::Extractor => [0, 0, 0, 0, 0, 0, 1, 1, 1][lvl],
+        StructureType::Lab => [0, 0, 0, 0, 0, 0, 3, 6, 10][lvl],
+        StructureType::Terminal => [0, 0, 0, 0, 0, 0, 1, 1, 1][lvl],
+        StructureType::Nuker => [0, 0, 0, 0, 0, 0, 0, 0, 1][lvl],
+        StructureType::Factory => [0, 0, 0, 0, 0, 0, 0, 1, 1][lvl],
+        StructureType::Container => 5,
+        StructureType::Road | StructureType::ConstructedWall | StructureType::Rampart => u8::MAX,
+        StructureType::KeeperLair
+        | StructureType::Portal
+        | StructureType::Controller
+        | StructureType::PowerBank
+        | StructureType::InvaderCore => 0,
+    }
 }

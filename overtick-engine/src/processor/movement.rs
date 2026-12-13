@@ -12,17 +12,42 @@ use crate::{
 
 #[derive(Debug, Default)]
 pub(crate) struct MovementPlanner {
-    /// Tile index -> candidate creep IDs wishing to move onto that tile.
     candidates: FxHashMap<Pos, Vec<ObjId>>,
     affected_cnt: FxHashMap<Pos, u32>,
     old_fatigue: FxHashMap<ObjId, u32>,
-    /// Final resolved destination tile per creep ID.
+    pull: FxHashMap<ObjId, ObjId>,
+    pulled_by: FxHashMap<ObjId, ObjId>,
     pub resolved: FxHashMap<ObjId, Pos>,
-    /// Final resolved winner per destination tile.
     occupied_dest: FxHashMap<Pos, ObjId>,
 }
 
 impl MovementPlanner {
+    pub(crate) fn record_pull(&mut self, room: &RoomState, puller_id: ObjId, target_id: ObjId) {
+        let (Some(puller), Some(target)) = (room.creep(puller_id), room.creep(target_id)) else {
+            return;
+        };
+        if puller.spawning || target.spawning || !puller.pos.is_near_to(target.pos) {
+            return;
+        }
+        if self.has_pull_cycle(puller_id, target_id) {
+            return;
+        }
+        self.pull.insert(puller_id, target_id);
+        self.pulled_by.insert(target_id, puller_id);
+    }
+
+    fn has_pull_cycle(&self, origin: ObjId, mut cur: ObjId) -> bool {
+        loop {
+            if cur == origin {
+                return true;
+            }
+            let Some(&next) = self.pull.get(&cur) else {
+                return false;
+            };
+            cur = next;
+        }
+    }
+
     pub(crate) fn record_move(&mut self, room: &RoomState, creep_id: ObjId, dir: Direction) {
         let Some(creep) = room.creep(creep_id) else {
             return;
@@ -34,7 +59,27 @@ impl MovementPlanner {
         let Some(dest) = creep.pos.step(dir) else {
             return;
         };
-        if has_static_blocker(room, dest, creep.owner) {
+        self.enqueue_move(room, creep_id, creep.owner, dest);
+    }
+
+    pub(crate) fn record_move_to_creep(
+        &mut self,
+        room: &RoomState,
+        creep_id: ObjId,
+        target_id: ObjId,
+    ) {
+        let (Some(creep), Some(target)) = (room.creep(creep_id), room.creep(target_id)) else {
+            return;
+        };
+        if creep.spawning || creep.pos.range_to(target.pos) != 1 {
+            return;
+        }
+        self.old_fatigue.insert(creep_id, creep.fatigue);
+        self.enqueue_move(room, creep_id, creep.owner, target.pos);
+    }
+
+    fn enqueue_move(&mut self, room: &RoomState, creep_id: ObjId, owner: UserId, dest: Pos) {
+        if has_static_blocker(room, dest, owner) {
             return;
         }
         self.candidates.entry(dest).or_default().push(creep_id);
@@ -42,7 +87,6 @@ impl MovementPlanner {
     }
 
     pub(crate) fn resolve(&mut self, room: &RoomState, safe_mode_owner: Option<UserId>) {
-        // Deterministic ordering by destination Pos.
         let mut tiles: Vec<Pos> = self.candidates.keys().copied().collect();
         tiles.sort_unstable();
 
@@ -51,29 +95,23 @@ impl MovementPlanner {
             let Some(list) = self.candidates.get(&dest) else {
                 continue;
             };
-            let winner = if list.len() == 1 {
-                list[0]
-            } else {
-                pick_winner(room, dest, list, &self.candidates, &self.affected_cnt)
-            };
+            let winner = if list.len() == 1 { list[0] } else { self.pick_winner(room, dest, list) };
             winners.insert(dest, winner);
             self.resolved.insert(winner, dest);
         }
 
-        // Remove blocked moves and cascade back to creeps moving into vacated tiles.
         let mut check_tiles: Vec<Pos> = winners.keys().copied().collect();
         check_tiles.sort_unstable();
-
         for dest in check_tiles {
             let Some(&creep_id) = winners.get(&dest) else {
                 continue;
             };
+            self.verify_pull_link(room, creep_id, dest);
             let Some(creep) = room.creep(creep_id) else {
                 continue;
             };
-            let old_f = self.old_fatigue.get(&creep_id).copied().unwrap_or(creep.fatigue);
-            let can_move = old_f == 0 && creep.active_parts(BodyPartType::Move) > 0;
-            if !can_move || is_blocked_at(room, dest, creep.owner, safe_mode_owner, &self.resolved)
+            if !self.can_move(creep)
+                || is_blocked_at(room, dest, creep.owner, safe_mode_owner, &self.resolved)
             {
                 cascade_remove(room, dest, &mut winners, &mut self.resolved);
             }
@@ -82,38 +120,63 @@ impl MovementPlanner {
         self.occupied_dest = winners;
     }
 
+    fn verify_pull_link(&mut self, room: &RoomState, creep_id: ObjId, dest: Pos) {
+        let Some(&puller_id) = self.pulled_by.get(&creep_id) else {
+            return;
+        };
+        let valid = self.pull.get(&puller_id).copied() == Some(creep_id)
+            && room.creep(puller_id).is_some_and(|p| p.pos == dest);
+        if !valid {
+            self.pull.remove(&puller_id);
+            self.pulled_by.remove(&creep_id);
+        }
+    }
+
+    fn can_move(&self, creep: &Creep) -> bool {
+        if self.pulled_by.contains_key(&creep.id) {
+            return true;
+        }
+        let old_f = self.old_fatigue.get(&creep.id).copied().unwrap_or(creep.fatigue);
+        old_f == 0 && creep.active_parts(BodyPartType::Move) > 0
+    }
+
+    fn pick_winner(&self, room: &RoomState, dest: Pos, list: &[ObjId]) -> ObjId {
+        let mut best_id = list[0];
+        let mut best_key = (0u32, 0u8, 0u8, 0.0_f64);
+        for (idx, &cid) in list.iter().enumerate() {
+            let Some(c) = room.creep(cid) else {
+                continue;
+            };
+            let is_swap = self.candidates.get(&c.pos).is_some_and(|back| {
+                back.iter().any(|&other| room.creep(other).is_some_and(|o| o.pos == dest))
+            });
+            let r1 =
+                if is_swap { 100 } else { self.affected_cnt.get(&c.pos).copied().unwrap_or(0) };
+            let r2 = u8::from(self.pulled_by.contains_key(&cid));
+            let r3 = u8::from(self.pull.contains_key(&cid));
+            let r4 = f64::from(c.active_parts(BodyPartType::Move))
+                / f64::from(calc_movement_weight(c).max(1));
+            let key = (r1, r2, r3, r4);
+            if idx == 0 || key > best_key {
+                best_id = cid;
+                best_key = key;
+            }
+        }
+        best_id
+    }
+
     #[must_use]
     pub(crate) fn is_tile_busy(&self, pos: Pos) -> bool {
         self.occupied_dest.contains_key(&pos)
     }
-}
 
-fn pick_winner(
-    room: &RoomState,
-    dest: Pos,
-    list: &[ObjId],
-    candidates: &FxHashMap<Pos, Vec<ObjId>>,
-    affected_cnt: &FxHashMap<Pos, u32>,
-) -> ObjId {
-    let mut best_id = list[0];
-    let mut best_key = (0u32, 0.0_f64);
-    for (idx, &cid) in list.iter().enumerate() {
-        let Some(c) = room.creep(cid) else {
-            continue;
-        };
-        let is_swap = candidates.get(&c.pos).is_some_and(|back| {
-            back.iter().any(|&other| room.creep(other).is_some_and(|o| o.pos == dest))
-        });
-        let rate1 = if is_swap { 100 } else { affected_cnt.get(&c.pos).copied().unwrap_or(0) };
-        let moves = f64::from(c.active_parts(BodyPartType::Move));
-        let weight = f64::from(calc_movement_weight(c).max(1));
-        let rate4 = moves / weight;
-        if idx == 0 || rate1 > best_key.0 || (rate1 == best_key.0 && rate4 > best_key.1) {
-            best_id = cid;
-            best_key = (rate1, rate4);
+    #[must_use]
+    pub(crate) fn pull_chain_root(&self, mut creep_id: ObjId) -> ObjId {
+        while let Some(&puller) = self.pulled_by.get(&creep_id) {
+            creep_id = puller;
         }
+        creep_id
     }
-    best_id
 }
 
 fn cascade_remove(
@@ -157,7 +220,6 @@ fn is_blocked_at(
         if other.pos != pos || resolved.contains_key(&other.id) {
             return false;
         }
-        // In safeMode, owner's creeps can walk through hostile creeps.
         !matches!(safe_mode_owner, Some(sm) if sm == mover_owner && other.owner != mover_owner)
     });
     if has_blocking_creep {
@@ -188,10 +250,51 @@ pub(crate) fn calc_movement_weight(creep: &Creep) -> u32 {
     body_weight + carry_weight
 }
 
+/// Official `_add-fatigue.js` signed fatigue ledger supporting pull-chain transfer.
+#[derive(Debug, Default)]
+pub(crate) struct FatigueLedger {
+    pending: FxHashMap<ObjId, i32>,
+}
+
+impl FatigueLedger {
+    pub(crate) fn init(&mut self, room: &RoomState) {
+        for c in &room.creeps {
+            self.pending.insert(c.id, c.fatigue as i32);
+        }
+    }
+
+    pub(crate) fn set_zero(&mut self, id: ObjId) {
+        self.pending.insert(id, 0);
+    }
+
+    pub(crate) fn add_fatigue(&mut self, planner: &MovementPlanner, id: ObjId, mut delta: i32) {
+        let cur = self.pending.entry(id).or_default();
+        if *cur > 0 && delta < 0 {
+            let resting = (*cur).min(-delta);
+            *cur -= resting;
+            delta += resting;
+            if delta == 0 {
+                return;
+            }
+        }
+        let target = planner.pull_chain_root(id);
+        *self.pending.entry(target).or_default() += delta;
+    }
+
+    pub(crate) fn commit(self, room: &mut RoomState) {
+        for creep in &mut room.creeps {
+            if let Some(&val) = self.pending.get(&creep.id) {
+                creep.fatigue = val.max(0) as u32;
+            }
+        }
+    }
+}
+
 pub(crate) fn execute_creep_move(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
     planner: &MovementPlanner,
+    fatigue: &mut FatigueLedger,
     time: u32,
     creep_idx: usize,
 ) {
@@ -222,17 +325,13 @@ pub(crate) fn execute_creep_move(
 
     trample_hostile_site(room, id_gen, dest, creep_owner, time);
 
-    let add_fatigue = if dest.is_edge() && !old_pos.is_edge() {
-        0
-    } else {
-        calc_movement_weight(&room.creeps[creep_idx]) * fatigue_rate
-    };
-
+    let add_fatigue = calc_movement_weight(&room.creeps[creep_idx]) * fatigue_rate;
     room.creeps[creep_idx].pos = dest;
     if dest.is_edge() && !old_pos.is_edge() {
+        fatigue.set_zero(creep_id);
         room.creeps[creep_idx].fatigue = 0;
     } else {
-        room.creeps[creep_idx].fatigue = room.creeps[creep_idx].fatigue.saturating_add(add_fatigue);
+        fatigue.add_fatigue(planner, creep_id, add_fatigue as i32);
     }
 }
 

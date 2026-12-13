@@ -11,6 +11,8 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CreepAction {
     Move(Direction),
+    MoveToCreep(ObjId),
+    Pull(ObjId),
     Harvest(ObjId),
     Attack(ObjId),
     RangedAttack(ObjId),
@@ -39,6 +41,8 @@ pub enum SpawnAction {
         directions: SmallVec<[Direction; 8]>,
         energy_structures: Vec<ObjId>,
     },
+    RenewCreep(ObjId),
+    RecycleCreep(ObjId),
     CancelSpawning,
 }
 
@@ -54,6 +58,7 @@ pub enum Intent {
     Creep { actor: ObjId, action: CreepAction },
     Spawn { actor: ObjId, action: SpawnAction },
     Tower { actor: ObjId, action: TowerAction },
+    LinkTransfer { actor: ObjId, target: ObjId, amount: Option<u32> },
     SetPublic { actor: ObjId, is_public: bool },
 }
 
