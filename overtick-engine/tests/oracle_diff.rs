@@ -4523,3 +4523,164 @@ fn gcl_claim_cap_structure_ticks_and_market_stage_order() {
         Some(0)
     );
 }
+
+#[test]
+fn diff_validation_order_mass_attack_rampart_and_mineral_regen() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    let ctrl_id = ObjId::from_u64(1);
+    room.structures.push(Structure {
+        id: ctrl_id,
+        pos: Pos::new(5, 5).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 6,
+            progress: 0,
+            downgrade_time: Some(50_000),
+            safe_mode: None,
+            safe_mode_available: 1,
+            safe_mode_cooldown: Some(100), // exact time == 100 -> allowed!
+            reservation: None,
+            upgrade_blocked: None,
+            sign: None,
+        },
+    });
+    // Deposit on cooldown at (30, 30); far creep at (20, 20) -> NotInRange before Tired!
+    let dep_id = ObjId::from_u64(2);
+    room.deposits.push(Deposit {
+        id: dep_id,
+        pos: Pos::new(30, 30).unwrap(),
+        deposit_type: ResourceType::Mist,
+        harvested: 100,
+        cooldown_time: 120,
+        decay_time: 50_000,
+    });
+    // Fortified rampart at (25, 25); far melee creep at (20, 20) -> InvalidTarget before NotInRange!
+    let fort_rampart_id = ObjId::from_u64(3);
+    room.structures.push(Structure {
+        id: fort_rampart_id,
+        pos: Pos::new(25, 25).unwrap(),
+        owner: Some(U2),
+        hits: 10_000,
+        hits_max: 10_000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 500 },
+    });
+    room.effects.entry(fort_rampart_id).or_default().push(Effect {
+        id: EffectId::PWR_FORTIFY,
+        level: 1,
+        end_time: 150,
+    });
+    // Lab with PWR_OPERATE_LAB (+2) at (10, 10) + input labs with only 5 mineral (< 7 needed!)
+    let out_lab = ObjId::from_u64(4);
+    let in_lab1 = ObjId::from_u64(5);
+    let in_lab2 = ObjId::from_u64(6);
+    room.structures.push(make_lab(out_lab.raw() as u64, Pos::new(10, 10).unwrap(), U1, 2000, None));
+    room.structures.push(make_lab(
+        in_lab1.raw() as u64,
+        Pos::new(11, 10).unwrap(),
+        U1,
+        2000,
+        Some((ResourceType::Hydrogen, 5)),
+    ));
+    room.structures.push(make_lab(
+        in_lab2.raw() as u64,
+        Pos::new(10, 11).unwrap(),
+        U1,
+        2000,
+        Some((ResourceType::Oxygen, 5)),
+    ));
+    room.effects.entry(out_lab).or_default().push(Effect {
+        id: EffectId::PWR_OPERATE_LAB,
+        level: 1,
+        end_time: 150,
+    });
+    // Fragile 1-HP enemy rampart at (21, 20) shielding enemy creep; U1 ranged attacker at (20, 20)
+    let weak_rampart = ObjId::from_u64(7);
+    room.structures.push(Structure {
+        id: weak_rampart,
+        pos: Pos::new(21, 20).unwrap(),
+        owner: Some(U2),
+        hits: 1,
+        hits_max: 10_000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 500 },
+    });
+    let mut victim =
+        Creep::new(ObjId::from_u64(8), "v1", U2, Pos::new(21, 20).unwrap(), &[BodyPartType::Move]);
+    victim.age_time = Some(1000);
+    room.creeps.push(victim);
+
+    let mut actor = Creep::new(
+        ObjId::from_u64(9),
+        "a1",
+        U1,
+        Pos::new(20, 20).unwrap(),
+        &[
+            BodyPartType::Work,
+            BodyPartType::Attack,
+            BodyPartType::RangedAttack,
+            BodyPartType::Carry,
+        ],
+    );
+    actor.age_time = Some(1000);
+    actor.store.add(ResourceType::Energy, 25);
+    room.creeps.push(actor);
+
+    // Depleted mineral regenerating at tick 100 with active PWR_REGEN_MINERAL
+    let min_id = ObjId::from_u64(10);
+    room.minerals.push(Mineral {
+        id: min_id,
+        pos: Pos::new(35, 35).unwrap(),
+        mineral_type: ResourceType::Hydrogen,
+        amount: 0,
+        density: 2,
+        next_regeneration_time: Some(101),
+    });
+    room.effects.entry(min_id).or_default().push(Effect {
+        id: overtick_types::PowerId::RegenMineral.effect_id(),
+        level: 1,
+        end_time: 111, // (111 - 100 - 1) % 10 == 0 -> fires on regen tick 100!
+    });
+
+    let tick0 = vec![
+        (U1, Intent::Creep { actor: ObjId::from_u64(9), action: CreepAction::Harvest(dep_id) }),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(9),
+                action: CreepAction::Attack(fort_rampart_id),
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(9),
+                action: CreepAction::SignController { target: weak_rampart, text: "x".into() },
+            },
+        ),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(9),
+                action: CreepAction::Drop { resource: ResourceType::Energy, amount: Some(0) },
+            },
+        ),
+        (U1, Intent::Creep { actor: ObjId::from_u64(9), action: CreepAction::RangedMassAttack }),
+        (
+            U1,
+            Intent::Lab {
+                actor: out_lab,
+                action: LabAction::RunReaction { lab1: in_lab1, lab2: in_lab2 },
+            },
+        ),
+        (U1, Intent::Controller { actor: ctrl_id, action: ControllerAction::ActivateSafeMode }),
+    ];
+
+    assert_parity(&room, 100, &[tick0]);
+}

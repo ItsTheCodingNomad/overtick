@@ -60,7 +60,7 @@ pub(crate) fn exec_drop(
         return;
     }
     let held = room.creeps[idx].store.amount(resource);
-    let amount = requested.unwrap_or(held);
+    let amount = requested.filter(|&a| a > 0).unwrap_or(held);
     if amount == 0 || amount > held {
         return;
     }
@@ -284,11 +284,16 @@ fn tick_single_mineral(
         let regen = *mineral.next_regeneration_time.get_or_insert(time + MINERAL_REGEN_TIME);
         if time >= regen.saturating_sub(1) {
             mineral.next_regeneration_time = None;
-            mineral.amount = MINERAL_DENSITY[usize::from(mineral.density.min(4))];
+            let old_density = mineral.density.clamp(1, 4);
+            mineral.amount = MINERAL_DENSITY[usize::from(old_density)];
+            mineral.density = next_mineral_density(mineral.id, old_density, time);
         }
+        // Official `minerals/tick.js` uses `bulk.update` without mutating `object.mineralAmount`,
+        // so `PWR_REGEN_MINERAL` does not fire on the regeneration tick.
         return;
     }
     if mineral.next_regeneration_time.is_none()
+        && mineral.amount > 0
         && let Some((lvl, end_time)) = regen_eff
     {
         let info = PowerId::RegenMineral.info();
@@ -296,6 +301,37 @@ fn tick_single_mineral(
             mineral.amount = mineral.amount.saturating_add(info.effect_for(lvl) as u32);
         }
     }
+}
+
+fn next_mineral_density(id: ObjId, old_density: u8, time: u32) -> u8 {
+    use overtick_types::constants::{
+        DENSITY_LOW, DENSITY_ULTRA, MINERAL_DENSITY_CHANGE, MINERAL_DENSITY_PROBABILITY,
+    };
+    let mut seed = (id.raw() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(time);
+    let mut next_unit = || {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    let must_change = old_density == DENSITY_LOW || old_density == DENSITY_ULTRA;
+    if !must_change && next_unit() >= MINERAL_DENSITY_CHANGE {
+        return old_density;
+    }
+    for _ in 0..16 {
+        let r = next_unit();
+        for d in 1..=4u8 {
+            if r <= MINERAL_DENSITY_PROBABILITY[usize::from(d)] {
+                if d != old_density {
+                    return d;
+                }
+                break;
+            }
+        }
+    }
+    if old_density == 2 { 3 } else { 2 }
 }
 
 struct SourceTickEffect {

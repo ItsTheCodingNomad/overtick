@@ -404,8 +404,10 @@ pub(crate) fn exec_dismantle(
         let cap = room.creeps[c_idx].store.capacity_for(ResourceType::Energy).unwrap_or(0);
         if used > cap {
             let overflow = used - cap;
-            room.creeps[c_idx].store.remove(ResourceType::Energy, overflow);
-            create_dropped_resource(room, id_gen, creep_pos, ResourceType::Energy, overflow);
+            let removed = room.creeps[c_idx].store.remove(ResourceType::Energy, overflow);
+            if removed > 0 {
+                create_dropped_resource(room, id_gen, creep_pos, ResourceType::Energy, removed);
+            }
         }
     }
 

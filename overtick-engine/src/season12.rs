@@ -148,7 +148,22 @@ impl RuleMod for Season12Mod {
 
     fn post_global_tick(&self, world: &mut World) {
         if self.config.npc_market_only {
-            world.orders.retain(|_, order| order.user.is_none());
+            let mut refunds: Vec<(UserId, u64)> = Vec::new();
+            world.orders.retain(|_, order| {
+                if let Some(uid) = order.user {
+                    let fee = ((u128::from(order.price_milli) * u128::from(order.total_amount))
+                        / 20) as u64;
+                    refunds.push((uid, fee));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (uid, fee) in refunds {
+                if let Some(u) = world.users.get_mut(&uid) {
+                    u.credits_milli = u.credits_milli.saturating_add(fee);
+                }
+            }
         }
         if self.config.rotating_traders {
             score_season12_sales(world, self.config.score_per_level);
@@ -296,14 +311,22 @@ fn push_highway_keeper_intents(
     node_pos: Pos,
     out: &mut Vec<(UserId, Intent)>,
 ) {
-    let hostile_near_melee = room.creeps.iter().any(|c| {
-        !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-            && creep.pos.range_to(c.pos) <= 1
-    });
-    let hostile_near_ranged = room.creeps.iter().any(|c| {
-        !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-            && creep.pos.range_to(c.pos) <= 3
-    });
+    let melee_hostile = room
+        .creeps
+        .iter()
+        .find(|c| {
+            !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
+                && creep.pos.range_to(c.pos) <= 1
+        })
+        .map(|c| c.id);
+    let ranged_hostile = room
+        .creeps
+        .iter()
+        .find(|c| {
+            !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
+                && creep.pos.range_to(c.pos) <= 3
+        })
+        .map(|c| c.id);
     let dist = creep.pos.range_to(node_pos);
     if dist > 1
         && let Some(dir) = step_toward_node(room, creep.pos, node_pos)
@@ -313,16 +336,16 @@ fn push_highway_keeper_intents(
             Intent::Creep { actor: creep.id, action: CreepAction::Move(dir) },
         ));
     }
-    if !hostile_near_melee && dist <= 1 {
+    if let Some(target) = melee_hostile.or_else(|| (dist <= 1).then_some(node_id)) {
         out.push((
             UserId::SOURCE_KEEPER,
-            Intent::Creep { actor: creep.id, action: CreepAction::Attack(node_id) },
+            Intent::Creep { actor: creep.id, action: CreepAction::Attack(target) },
         ));
     }
-    if !hostile_near_ranged && dist <= 3 {
+    if let Some(target) = ranged_hostile.or_else(|| (dist <= 3).then_some(node_id)) {
         out.push((
             UserId::SOURCE_KEEPER,
-            Intent::Creep { actor: creep.id, action: CreepAction::RangedAttack(node_id) },
+            Intent::Creep { actor: creep.id, action: CreepAction::RangedAttack(target) },
         ));
     }
 }

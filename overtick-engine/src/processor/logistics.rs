@@ -26,7 +26,7 @@ pub(crate) fn exec_transfer(
 
     if target_id == creep_id {
         let free = room.creeps[c_idx].store.free_for(resource);
-        let qty = requested.unwrap_or(held).min(held).min(free);
+        let qty = requested.filter(|&a| a > 0).unwrap_or(held).min(held).min(free);
         if qty > 0 {
             room.events.push(RoomEvent {
                 object_id: creep_id,
@@ -60,7 +60,11 @@ pub(crate) fn transfer_into_target(
         if target.spawning || !actor_pos.is_near_to(target.pos) {
             return 0;
         }
-        let qty = requested.unwrap_or(held).min(held).min(target.store.free_for(resource));
+        let qty = requested
+            .filter(|&a| a > 0)
+            .unwrap_or(held)
+            .min(held)
+            .min(target.store.free_for(resource));
         return target.store.add(resource, qty);
     }
     if let Some(p_idx) = room.power_creeps.iter().position(|p| p.id == target_id) {
@@ -68,7 +72,11 @@ pub(crate) fn transfer_into_target(
         if !actor_pos.is_near_to(target.pos) {
             return 0;
         }
-        let qty = requested.unwrap_or(held).min(held).min(target.store.free_for(resource));
+        let qty = requested
+            .filter(|&a| a > 0)
+            .unwrap_or(held)
+            .min(held)
+            .min(target.store.free_for(resource));
         return target.store.add(resource, qty);
     }
     if let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) {
@@ -124,7 +132,7 @@ pub(crate) fn exec_withdraw(
     if empty == 0 {
         return;
     }
-    let max_take = requested.map_or(empty, |r| r.min(empty));
+    let max_take = requested.filter(|&r| r > 0).map_or(empty, |r| r.min(empty));
     let taken = take_from_target(room, time, creep_pos, creep_owner, target_id, resource, max_take);
     if taken == 0 {
         return;

@@ -13,7 +13,7 @@ use overtick_types::{
         POWER_BANK_HITS, POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY,
         RAMPART_HITS, RAMPART_HITS_MAX, ROAD_HITS, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY,
         SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS, TERMINAL_CAPACITY, TERMINAL_HITS,
-        TOWER_CAPACITY, TOWER_HITS, WALL_HITS, WALL_HITS_MAX,
+        TERMINAL_NODE_HITS, TOWER_CAPACITY, TOWER_HITS, WALL_HITS, WALL_HITS_MAX,
     },
 };
 use simd_json::{OwnedValue as Value, StaticNode, owned::Object, prelude::*};
@@ -661,10 +661,12 @@ fn default_structure_stats(stype: StructureType) -> (u32, u32, StoreCapacity) {
             (INVADER_CORE_HITS, INVADER_CORE_HITS, StoreCapacity::General(0))
         }
         StructureType::PowerBank => (POWER_BANK_HITS, POWER_BANK_HITS, StoreCapacity::General(0)),
-        StructureType::Controller
-        | StructureType::KeeperLair
-        | StructureType::Portal
-        | StructureType::TerminalNode => (0, 0, StoreCapacity::General(0)),
+        StructureType::TerminalNode => {
+            (TERMINAL_NODE_HITS, TERMINAL_NODE_HITS, StoreCapacity::General(0))
+        }
+        StructureType::Controller | StructureType::KeeperLair | StructureType::Portal => {
+            (0, 0, StoreCapacity::General(0))
+        }
     }
 }
 

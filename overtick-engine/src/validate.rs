@@ -423,15 +423,28 @@ fn validate_lab_reverse_reaction(
     if l1.id == l2.id {
         return Err(ErrorCode::InvalidArgs);
     }
-    check_reverse_reaction_stores(lab, l1, l2)
+    check_reverse_reaction_stores(room, time, lab, l1, l2)
+}
+
+fn lab_reaction_amount(room: &RoomState, lab_id: ObjId, time: u32) -> u32 {
+    let bonus = room
+        .effects
+        .get(&lab_id)
+        .and_then(|list| {
+            list.iter().find(|e| e.id == EffectId::PWR_OPERATE_LAB && e.end_time > time)
+        })
+        .map_or(0, |e| PowerId::OperateLab.info().effect_for(e.level) as u32);
+    LAB_REACTION_AMOUNT + bonus
 }
 
 fn check_reverse_reaction_stores(
+    room: &RoomState,
+    time: u32,
     lab: &Structure,
     l1: &Structure,
     l2: &Structure,
 ) -> Result<(), ErrorCode> {
-    let amount = LAB_REACTION_AMOUNT;
+    let amount = lab_reaction_amount(room, lab.id, time);
     let Some((compound, held)) = lab_mineral(&lab.store) else {
         return Err(ErrorCode::NotEnough);
     };
@@ -480,21 +493,24 @@ fn validate_lab_reaction(
     if !lab.pos.in_range_to(lab1.pos, 2) || !lab.pos.in_range_to(lab2.pos, 2) {
         return Err(ErrorCode::NotInRange);
     }
-    check_lab_reaction_stores(lab, lab1, lab2)
+    check_lab_reaction_stores(room, time, lab, lab1, lab2)
 }
 
 fn check_lab_reaction_stores(
+    room: &RoomState,
+    time: u32,
     lab: &Structure,
     lab1: &Structure,
     lab2: &Structure,
 ) -> Result<(), ErrorCode> {
+    let amount = lab_reaction_amount(room, lab.id, time);
     let cur = lab_mineral(&lab.store);
-    if cur.is_some_and(|(_, amt)| amt > LAB_MINERAL_CAPACITY - LAB_REACTION_AMOUNT) {
+    if cur.is_some_and(|(_, amt)| amt + amount > LAB_MINERAL_CAPACITY) {
         return Err(ErrorCode::Full);
     }
     let (m1, a1) = lab_mineral(&lab1.store).ok_or(ErrorCode::NotEnough)?;
     let (m2, a2) = lab_mineral(&lab2.store).ok_or(ErrorCode::NotEnough)?;
-    if a1 < LAB_REACTION_AMOUNT || a2 < LAB_REACTION_AMOUNT {
+    if a1 < amount || a2 < amount {
         return Err(ErrorCode::NotEnough);
     }
     let product = reaction_product(m1, m2).ok_or(ErrorCode::InvalidArgs)?;
@@ -594,7 +610,7 @@ fn validate_controller_action(
             if safe_mode_available == 0 {
                 return Err(ErrorCode::NotEnough);
             }
-            if safe_mode_cooldown.is_some_and(|cd| cd >= time)
+            if safe_mode_cooldown.is_some_and(|cd| cd > time)
                 || upgrade_blocked.is_some_and(|ub| ub > time)
             {
                 return Err(ErrorCode::Tired);
@@ -619,11 +635,8 @@ fn validate_room_action(
     action: &RoomAction,
 ) -> Result<(), ErrorCode> {
     match action {
-        RoomAction::CreateConstructionSite { pos, structure_type, .. } => {
-            if !can_place_construction_site(room, user, *pos, *structure_type) {
-                return Err(ErrorCode::InvalidTarget);
-            }
-            Ok(())
+        RoomAction::CreateConstructionSite { pos, structure_type, name } => {
+            validate_create_site(room, user, *pos, *structure_type, name.as_deref())
         }
         RoomAction::RemoveConstructionSite(site_id) => {
             let site = room.site(*site_id).ok_or(ErrorCode::NotFound)?;
@@ -649,6 +662,43 @@ fn validate_room_action(
             Ok(())
         }
     }
+}
+
+fn validate_create_site(
+    room: &RoomState,
+    user: UserId,
+    pos: Pos,
+    structure_type: StructureType,
+    name: Option<&str>,
+) -> Result<(), ErrorCode> {
+    if room.sites.iter().filter(|s| s.owner == user).count()
+        >= overtick_types::constants::MAX_CONSTRUCTION_SITES
+    {
+        return Err(ErrorCode::Full);
+    }
+    if structure_type == StructureType::Spawn
+        && let Some(n) = name
+    {
+        if n.is_empty() || n.len() > 100 {
+            return Err(ErrorCode::InvalidArgs);
+        }
+        let dup_spawn = room.structures.iter().any(|s| {
+            s.owner == Some(user)
+                && matches!(&s.data, StructureData::Spawn { name: sn, .. } if sn == n)
+        });
+        let dup_site = room.sites.iter().any(|s| {
+            s.owner == user
+                && s.structure_type == StructureType::Spawn
+                && s.name.as_deref() == Some(n)
+        });
+        if dup_spawn || dup_site {
+            return Err(ErrorCode::InvalidTarget);
+        }
+    }
+    if !can_place_construction_site(room, user, pos, structure_type) {
+        return Err(ErrorCode::InvalidTarget);
+    }
+    Ok(())
 }
 
 fn validate_tower_action(
@@ -887,11 +937,11 @@ fn validate_harvest(
         return validate_harvest_mineral(room, user, creep, mineral);
     }
     if let Some(deposit) = room.deposit(target_id) {
-        if deposit.cooldown_time > time {
-            return Err(ErrorCode::Tired);
-        }
         if !creep.pos.is_near_to(deposit.pos) {
             return Err(ErrorCode::NotInRange);
+        }
+        if deposit.cooldown_time > time {
+            return Err(ErrorCode::Tired);
         }
         return Ok(());
     }
@@ -1006,11 +1056,11 @@ fn validate_sign_controller(
     target_id: ObjId,
 ) -> Result<(), ErrorCode> {
     let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
-    if target.structure_type() != StructureType::Controller {
-        return Err(ErrorCode::InvalidTarget);
-    }
     if !creep.pos.is_near_to(target.pos) {
         return Err(ErrorCode::NotInRange);
+    }
+    if target.structure_type() != StructureType::Controller {
+        return Err(ErrorCode::InvalidTarget);
     }
     Ok(())
 }
@@ -1037,10 +1087,13 @@ fn validate_attack(
     } else {
         return Err(ErrorCode::InvalidTarget);
     };
+    if range == 1 && has_fortify_effect(room, target_id, time, false) {
+        return Err(ErrorCode::InvalidTarget);
+    }
     if !creep.pos.in_range_to(target_pos, range) {
         return Err(ErrorCode::NotInRange);
     }
-    if has_fortify_effect(room, target_id, time, false) {
+    if range > 1 && has_fortify_effect(room, target_id, time, false) {
         return Err(ErrorCode::InvalidTarget);
     }
     Ok(())
@@ -1126,7 +1179,6 @@ fn validate_dismantle(
     if creep.active_parts(BodyPartType::Work) == 0 {
         return Err(ErrorCode::NoBodypart);
     }
-    check_safe_mode_blocked(room, time, user)?;
     let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if !target.structure_type().is_constructible() {
         return Err(ErrorCode::InvalidTarget);
@@ -1134,6 +1186,7 @@ fn validate_dismantle(
     if !creep.pos.is_near_to(target.pos) {
         return Err(ErrorCode::NotInRange);
     }
+    check_safe_mode_blocked(room, time, user)?;
     if has_fortify_effect(room, target_id, time, false) {
         return Err(ErrorCode::InvalidTarget);
     }
@@ -1233,7 +1286,7 @@ fn validate_drop(
     if held == 0 {
         return Err(ErrorCode::NotEnough);
     }
-    if let Some(req) = amount
+    if let Some(req) = amount.filter(|&a| a > 0)
         && req > held
     {
         return Err(ErrorCode::NotEnough);
@@ -1307,7 +1360,7 @@ fn check_transfer_quantities(held: u32, free: u32, amount: Option<u32>) -> Resul
     if free == 0 {
         return Err(ErrorCode::Full);
     }
-    let qty = amount.unwrap_or_else(|| held.min(free));
+    let qty = amount.filter(|&a| a > 0).unwrap_or_else(|| held.min(free));
     if held < qty {
         return Err(ErrorCode::NotEnough);
     }
@@ -1384,7 +1437,7 @@ fn check_withdraw_quantities(empty: u32, held: u32, amount: Option<u32>) -> Resu
     if empty == 0 {
         return Err(ErrorCode::Full);
     }
-    let qty = amount.unwrap_or_else(|| empty.min(held));
+    let qty = amount.filter(|&a| a > 0).unwrap_or_else(|| empty.min(held));
     if qty > empty {
         return Err(ErrorCode::Full);
     }

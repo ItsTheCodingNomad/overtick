@@ -565,7 +565,7 @@ fn spawn_keeper_lair_near(
     room.structures.push(Structure {
         id: id_gen.alloc(),
         pos,
-        owner: None,
+        owner: Some(overtick_types::UserId::SOURCE_KEEPER),
         hits: 0,
         hits_max: 0,
         store: Store::default(),

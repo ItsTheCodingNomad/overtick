@@ -189,7 +189,10 @@ pub(crate) fn exec_ranged_mass_attack(
     }
 
     let targets = collect_mass_attack_targets(room, time, attacker_pos, attacker_owner, base_power);
-    for (tid, tpos, is_creep, dmg) in targets {
+    for (tid, tpos, is_creep, is_rampart, dmg) in targets {
+        if !is_rampart && room.rampart_at(tpos).is_some() {
+            continue;
+        }
         apply_hit(
             room,
             id_gen,
@@ -214,28 +217,24 @@ fn collect_mass_attack_targets(
     origin: Pos,
     owner: UserId,
     base_power: u32,
-) -> Vec<(ObjId, Pos, bool, u32)> {
+) -> Vec<(ObjId, Pos, bool, bool, u32)> {
     let mut targets = Vec::new();
     for c in &room.creeps {
         if is_mass_attack_creep(room, time, origin, owner, c) {
             let dmg = mass_attack_damage(base_power, origin.range_to(c.pos));
-            targets.push((c.id, c.pos, true, dmg));
+            targets.push((c.id, c.pos, true, false, dmg));
         }
     }
     for pc in &room.power_creeps {
-        if pc.owner != owner
-            && pc.hits > 0
-            && origin.in_range_to(pc.pos, 3)
-            && room.rampart_at(pc.pos).is_none()
-        {
+        if pc.owner != owner && pc.hits > 0 && origin.in_range_to(pc.pos, 3) {
             let dmg = mass_attack_damage(base_power, origin.range_to(pc.pos));
-            targets.push((pc.id, pc.pos, true, dmg));
+            targets.push((pc.id, pc.pos, true, false, dmg));
         }
     }
     for s in &room.structures {
         if is_mass_attack_structure(room, time, origin, owner, s) {
             let dmg = mass_attack_damage(base_power, origin.range_to(s.pos));
-            targets.push((s.id, s.pos, false, dmg));
+            targets.push((s.id, s.pos, false, s.structure_type() == StructureType::Rampart, dmg));
         }
     }
     targets
@@ -262,7 +261,6 @@ fn is_mass_attack_creep(
         && !c.spawning
         && c.hits > 0
         && origin.in_range_to(c.pos, 3)
-        && room.rampart_at(c.pos).is_none()
         && !has_fortify_effect(room, c.id, time, true)
 }
 
@@ -275,11 +273,8 @@ fn is_mass_attack_structure(
 ) -> bool {
     let is_enemy =
         s.owner.is_some_and(|o| o != owner) || s.structure_type() == StructureType::PowerBank;
-    let unshielded =
-        s.structure_type() == StructureType::Rampart || room.rampart_at(s.pos).is_none();
     is_enemy
         && s.hits > 0
-        && unshielded
         && origin.in_range_to(s.pos, 3)
         && !has_fortify_effect(room, s.id, time, true)
 }
