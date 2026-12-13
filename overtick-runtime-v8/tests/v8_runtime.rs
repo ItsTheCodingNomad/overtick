@@ -640,3 +640,179 @@ fn js_prototypes_cost_matrix_lodash_constants_segments_and_console() {
     assert_eq!(r2.outcome, V8TickOutcome::Ok);
     assert_eq!(r2.logs, vec!["seg5=seg5-payload"]);
 }
+
+#[test]
+fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
+    let user = UserId(1);
+    let enemy = UserId(2);
+    let r0: RoomName = "W0N0".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(user, "p1");
+    world.register_user(enemy, "enemy");
+
+    let mut room = make_colony_room(r0, 100, user);
+    let mut c1 = Creep::new(
+        ObjId::from_u64(601),
+        "miner",
+        user,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
+    );
+    c1.body[0].boost = Some(ResourceType::UtriumOxide);
+    c1.store.add(ResourceType::Energy, 10);
+    room.creeps.push(c1);
+
+    let mut spawning_creep = Creep::new(
+        ObjId::from_u64(602),
+        "newborn",
+        user,
+        Pos::new(25, 20).unwrap(),
+        &[BodyPartType::Move],
+    );
+    spawning_creep.spawning = true;
+    room.creeps.push(spawning_creep);
+
+    // Neutral container + enemy extension + wall blocking direct path (10,10)->(12,10) + empty lab
+    room.structures.push(Structure {
+        id: ObjId::from_u64(610),
+        pos: Pos::new(15, 15).unwrap(),
+        owner: None,
+        hits: 250_000,
+        hits_max: 250_000,
+        store: Store::with_general_capacity(2000),
+        off: false,
+        data: StructureData::Container { next_decay_time: 5000 },
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(611),
+        pos: Pos::new(16, 15).unwrap(),
+        owner: Some(enemy),
+        hits: 1000,
+        hits_max: 1000,
+        store: Store::with_resource_capacity(ResourceType::Energy, 50),
+        off: false,
+        data: StructureData::Extension,
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(612),
+        pos: Pos::new(11, 10).unwrap(),
+        owner: None,
+        hits: 1,
+        hits_max: 300_000_000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::ConstructedWall,
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(613),
+        pos: Pos::new(17, 15).unwrap(),
+        owner: Some(user),
+        hits: 5000,
+        hits_max: 5000,
+        store: Store::with_resource_capacity(
+            ResourceType::Energy,
+            overtick_types::constants::LAB_ENERGY_CAPACITY,
+        ),
+        off: false,
+        data: StructureData::Lab { cooldown_time: 0 },
+    });
+    room.deposits.push(overtick_types::Deposit {
+        id: ObjId::from_u64(614),
+        pos: Pos::new(18, 15).unwrap(),
+        deposit_type: ResourceType::Mist,
+        harvested: 1000,
+        cooldown_time: 103,
+        decay_time: 50_000,
+    });
+    world.insert_room(room);
+
+    let src = r#"
+    const lodash = require('lodash');
+    module.exports.loop = function() {
+      const r = Game.rooms['W0N0'];
+      if (Game.time === 100) {
+        const c = Game.creeps['miner'];
+        const sp = Game.spawns['Spawn100'];
+        const lab = Game.getObjectById('000000000000000000000265');
+        const dep = r.find(FIND_DEPOSITS)[0];
+
+        // 1. Creep.body + Store Proxy
+        const bodyOk = c.body[0].type === WORK && c.body[0].boost === 'UO'
+          && c.getActiveBodyparts(WORK) === 1;
+        const storeOk = c.store[RESOURCE_ENERGY] === 10
+          && c.store[RESOURCE_HYDROGEN] === 0
+          && c.store.getUsedCapacity() === 10
+          && c.store.getFreeCapacity(RESOURCE_ENERGY) === 40
+          && sp.store.getUsedCapacity() === null
+          && sp.store.getUsedCapacity(RESOURCE_ENERGY) === 300
+          && lab.store.getFreeCapacity(RESOURCE_UTRIUM) === 3000;
+
+        // 2. Live Memory accessors
+        c.memory.role = 'miner';
+        r.memory.tag = 'base';
+        sp.memory.seq = 7;
+        const memOk = Memory.creeps['miner'].role === 'miner'
+          && Memory.rooms['W0N0'].tag === 'base'
+          && Memory.spawns['Spawn100'].seq === 7;
+
+        // 3. lodash callable chain + require('lodash')
+        const lodashOk = lodash === _
+          && _([{ k: 'a', v: 2 }, { k: 'b', v: 9 }, { k: 'a', v: 3 }])
+              .filter({ k: 'a' }).map('v').sum().value() === 5;
+
+        // 4. Room.find parity (exclude spawning creeps, exclude neutral from hostile structures, object filter)
+        const findOk = r.find(FIND_CREEPS).length === 1
+          && Object.keys(Game.creeps).length === 2
+          && r.find(FIND_HOSTILE_STRUCTURES).length === 1
+          && r.find(FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } }).length === 1;
+
+        // 5. moveTo(x, y) around obstacle + serializePath/deserializePath
+        const moveCode = c.moveTo(12, 10, { range: 0 });
+        const path = r.findPath(new RoomPosition(10, 10, 'W0N0'), new RoomPosition(12, 10, 'W0N0'));
+        const avoidsWall = path.length > 0 && !path.some(s => s.x === 11 && s.y === 10);
+        const rtPath = Room.deserializePath(Room.serializePath(path));
+        const serOk = rtPath.length === path.length && rtPath[0].direction === path[0].direction;
+
+        // 6. 8-sector getDirectionTo + PathFinder clamping + constants + Deposit + Market + GCL/CPU
+        const p0 = new RoomPosition(10, 10, 'W0N0');
+        const dirOk = p0.getDirectionTo(12, 11) === BOTTOM_RIGHT && p0.getDirectionTo(13, 11) === RIGHT;
+        PathFinder.use(true);
+        const pf = PathFinder.search(p0, { pos: new RoomPosition(12, 10, 'W0N0'), range: 0 }, {
+          plainCost: 1.9, swampCost: 999, heuristicWeight: 15, maxOps: 100
+        });
+        const pfClamped = PathFinder.search(p0, { pos: new RoomPosition(12, 10, 'W0N0'), range: 0 }, {
+          maxOps: 0
+        });
+        const miscOk = !pf.incomplete
+          && pfClamped.incomplete && pfClamped.ops <= 1
+          && OBSTACLE_OBJECT_TYPES.includes('creep')
+          && OBSTACLE_OBJECT_TYPES.includes('source')
+          && Game.market.calcTransactionCost(1000, 'W0N0', 'W1N0') === 33
+          && dep.cooldown === 3 && dep.lastCooldown === 4
+          && Game.gcl.level === 1 && Game.gcl.progressTotal === 1000000
+          && Game.cpu.bucket === 10000 && Room.Terrain === RoomTerrain;
+
+        console.log([bodyOk, storeOk, memOk, lodashOk, findOk, moveCode === OK, avoidsWall, serOk, dirOk, miscOk].join('|'));
+      } else {
+        console.log('ext=' + Memory.externalFlag);
+      }
+    };
+    "#;
+
+    let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
+    let r1 = bot.run_tick(&world, user).unwrap();
+    assert_eq!(r1.outcome, V8TickOutcome::Ok, "logs: {:?}", r1.logs);
+    assert_eq!(r1.logs, vec!["true|true|true|true|true|true|true|true|true|true"]);
+    assert_eq!(r1.accepted_intents, 1);
+
+    // Simulate external POST /api/user/memory update between ticks
+    world.time = 101;
+    let snap2 = overtick_engine::WorldSnapshot::for_user_with_memory(
+        &world,
+        user,
+        br#"{"creeps":{},"externalFlag":42}"#,
+    );
+    let r2 = bot.run_snapshot(&snap2).unwrap();
+    assert_eq!(r2.outcome, V8TickOutcome::Ok, "logs: {:?}", r2.logs);
+    assert_eq!(r2.logs, vec!["ext=42"]);
+}

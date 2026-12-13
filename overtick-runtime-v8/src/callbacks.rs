@@ -108,11 +108,7 @@ fn submit_validated_intent(
     intent: Intent,
 ) -> Result<(), ErrorCode> {
     let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
-    let limit = slot.config.cpu_limit;
     let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
-    if active.cpu_used() + INTENT_CPU_COST > limit {
-        return Err(ErrorCode::Busy);
-    }
     let room = active.snapshot.rooms.get(&room_name).ok_or(ErrorCode::NotFound)?;
     let user = active.snapshot.user;
     validate_intent_with_network(
@@ -125,6 +121,12 @@ fn submit_validated_intent(
     )?;
     if let Intent::Spawn { action: SpawnAction::SpawnCreep { ref name, .. }, .. } = intent {
         active.validation_ctx.record_spawn_name(user, name);
+    }
+    if matches!(
+        intent,
+        Intent::Controller { action: overtick_types::ControllerAction::ActivateSafeMode, .. }
+    ) {
+        active.validation_ctx.mark_safe_mode_active(user);
     }
     active.accepted_count += 1;
     active.accepted.entry(room_name).or_default().push((user, intent));
@@ -153,11 +155,7 @@ fn submit_validated_global_intent(
     intent: GlobalIntent,
 ) -> Result<(), ErrorCode> {
     let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
-    let limit = slot.config.cpu_limit;
     let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
-    if active.cpu_used() + INTENT_CPU_COST > limit {
-        return Err(ErrorCode::Busy);
-    }
     validate_global_intent_snapshot(&active.snapshot, &intent, &active.global_ctx)?;
     let user = active.snapshot.user;
     active.global_ctx.record(user, &intent);
@@ -195,22 +193,22 @@ struct JsGoal {
     x: u8,
     y: u8,
     #[serde(default)]
-    range: u32,
+    range: f64,
 }
 
 #[derive(Deserialize, Default)]
 struct JsSearchOpts {
     #[serde(rename = "plainCost")]
-    plain_cost: Option<u8>,
+    plain_cost: Option<f64>,
     #[serde(rename = "swampCost")]
-    swamp_cost: Option<u8>,
+    swamp_cost: Option<f64>,
     flee: Option<bool>,
     #[serde(rename = "maxOps")]
-    max_ops: Option<u32>,
+    max_ops: Option<f64>,
     #[serde(rename = "maxRooms")]
-    max_rooms: Option<usize>,
+    max_rooms: Option<f64>,
     #[serde(rename = "maxCost")]
-    max_cost: Option<u32>,
+    max_cost: Option<f64>,
     #[serde(rename = "heuristicWeight")]
     heuristic_weight: Option<f64>,
 }
@@ -269,18 +267,38 @@ fn run_pathfind_request(
         .goals
         .iter()
         .filter_map(|g| {
-            Pos::new(g.x, g.y).map(|pos| Goal { pos: WorldPos::new(g.room, pos), range: g.range })
+            let range = if g.range.is_finite() {
+                g.range.clamp(0.0, f64::from(u32::MAX)) as u32
+            } else {
+                0
+            };
+            Pos::new(g.x, g.y).map(|pos| Goal { pos: WorldPos::new(g.room, pos), range })
         })
         .collect();
     let defaults = SearchOpts::default();
+    let clamp_u8 = |v: Option<f64>, def: u8| -> u8 {
+        v.filter(|x| x.is_finite()).map_or(def, |x| x.trunc().clamp(1.0, 254.0) as u8)
+    };
+    let clamp_u32 = |v: Option<f64>, min: f64, def: u32| -> u32 {
+        v.filter(|x| x.is_finite())
+            .map_or(def, |x| x.trunc().clamp(min, f64::from(u32::MAX)) as u32)
+    };
     let opts = SearchOpts {
-        plain_cost: req.opts.plain_cost.unwrap_or(defaults.plain_cost),
-        swamp_cost: req.opts.swamp_cost.unwrap_or(defaults.swamp_cost),
+        plain_cost: clamp_u8(req.opts.plain_cost, defaults.plain_cost),
+        swamp_cost: clamp_u8(req.opts.swamp_cost, defaults.swamp_cost),
         flee: req.opts.flee.unwrap_or(defaults.flee),
-        max_ops: req.opts.max_ops.unwrap_or(defaults.max_ops),
-        max_rooms: req.opts.max_rooms.unwrap_or(defaults.max_rooms),
-        max_cost: req.opts.max_cost.unwrap_or(defaults.max_cost),
-        heuristic_weight: req.opts.heuristic_weight.unwrap_or(defaults.heuristic_weight),
+        max_ops: clamp_u32(req.opts.max_ops, 1.0, defaults.max_ops),
+        max_rooms: req
+            .opts
+            .max_rooms
+            .filter(|x| x.is_finite())
+            .map_or(defaults.max_rooms, |x| x.trunc().clamp(1.0, 64.0) as usize),
+        max_cost: clamp_u32(req.opts.max_cost, 0.0, defaults.max_cost),
+        heuristic_weight: req
+            .opts
+            .heuristic_weight
+            .filter(|x| x.is_finite())
+            .map_or(defaults.heuristic_weight, |x| x.clamp(1.0, 9.0)),
     };
     let Some(terrains) = scope
         .get_slot_mut::<V8HostSlot>()

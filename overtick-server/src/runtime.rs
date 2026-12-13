@@ -833,26 +833,63 @@ fn run_seated_bot(
     let snapshot = WorldSnapshot::for_user_with_memory(world, user, raw_memory);
     match seated {
         SeatedBot::Wasm(inst) => match inst.run_snapshot(&snapshot) {
-            Ok(res) => BotRunOutcome {
-                intents: res.intents,
-                globals: res.global_intents,
-                logs: res.logs,
-                updated_memory: res.updated_raw_memory,
+            Ok(mut res) => {
+                match res.outcome {
+                    overtick_runtime_wasm::TickOutcome::Ok => {}
+                    overtick_runtime_wasm::TickOutcome::OutOfFuel => {
+                        res.logs.push("RuntimeError: CPU/fuel limit exceeded".to_owned());
+                    }
+                    overtick_runtime_wasm::TickOutcome::EpochTimeout => {
+                        res.logs.push("RuntimeError: Script execution timed out".to_owned());
+                    }
+                    overtick_runtime_wasm::TickOutcome::Trapped(msg) => {
+                        res.logs.push(format!("RuntimeError: {msg}"));
+                    }
+                    overtick_runtime_wasm::TickOutcome::AllocFailed => {
+                        res.logs.push("RuntimeError: WASM allocation failed".to_owned());
+                    }
+                    overtick_runtime_wasm::TickOutcome::GuestError(code) => {
+                        res.logs.push(format!("RuntimeError: guest error {code}"));
+                    }
+                }
+                BotRunOutcome {
+                    intents: res.intents,
+                    globals: res.global_intents,
+                    logs: res.logs,
+                    updated_memory: res.updated_raw_memory,
+                    ..BotRunOutcome::default()
+                }
+            }
+            Err(e) => BotRunOutcome {
+                logs: vec![format!("RuntimeError: {e}")],
                 ..BotRunOutcome::default()
             },
-            Err(_) => BotRunOutcome::default(),
         },
         SeatedBot::V8(inst) => match inst.run_snapshot_full(&snapshot, console_cmds, foreign) {
-            Ok(res) => BotRunOutcome {
-                intents: res.intents,
-                globals: res.global_intents,
-                logs: res.logs,
-                updated_memory: res.updated_raw_memory,
-                updated_segments: res.updated_segments,
-                public_segments: res.public_segments,
-                foreign_request: res.active_foreign_segment,
+            Ok(mut res) => {
+                match res.outcome {
+                    overtick_runtime_v8::V8TickOutcome::Ok => {}
+                    overtick_runtime_v8::V8TickOutcome::TimedOut => {
+                        res.logs.push("RuntimeError: Script execution timed out".to_owned());
+                    }
+                    overtick_runtime_v8::V8TickOutcome::Exception(msg) => {
+                        res.logs.push(format!("RuntimeError: {msg}"));
+                    }
+                }
+                BotRunOutcome {
+                    intents: res.intents,
+                    globals: res.global_intents,
+                    logs: res.logs,
+                    updated_memory: res.updated_raw_memory,
+                    updated_segments: res.updated_segments,
+                    public_segments: res.public_segments,
+                    foreign_request: res.active_foreign_segment,
+                }
+            }
+            Err(e) => BotRunOutcome {
+                logs: vec![format!("RuntimeError: {e}")],
+                ..BotRunOutcome::default()
             },
-            Err(_) => BotRunOutcome::default(),
         },
         SeatedBot::Native(bot) => {
             let mut meter = UnlimitedMeter::default();
