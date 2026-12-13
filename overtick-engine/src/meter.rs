@@ -84,3 +84,32 @@ pub trait RuleMod: Send + Sync {
 pub struct NoopMod;
 
 impl RuleMod for NoopMod {}
+
+/// Composes an ordered slice of `RuleMod`s into a single `RuleMod`.
+pub struct ChainedMod<'a>(pub &'a [&'a dyn RuleMod]);
+
+impl std::fmt::Debug for ChainedMod<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ChainedMod").field(&self.0.len()).finish()
+    }
+}
+
+impl RuleMod for ChainedMod<'_> {
+    fn pre_room_tick(&self, room: &mut RoomState, time: u32) {
+        for m in self.0 {
+            m.pre_room_tick(room, time);
+        }
+    }
+
+    fn post_room_tick(&self, room: &mut RoomState, time: u32) {
+        for m in self.0 {
+            m.post_room_tick(room, time);
+        }
+    }
+
+    fn post_global_tick(&self, world: &mut World) {
+        for m in self.0 {
+            m.post_global_tick(world);
+        }
+    }
+}

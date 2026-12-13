@@ -4,14 +4,22 @@ pub mod director;
 pub mod meter;
 pub mod processor;
 pub mod runtime;
+pub mod screeps_json;
 pub mod state;
+pub mod stronghold;
 pub mod validate;
 pub mod worldgen;
 
 pub use director::{DirectorConfig, WorldDirectorMod};
-pub use meter::{CpuMeter, IntentBudgetMeter, NoopMod, RuleMod, UnlimitedMeter};
+pub use meter::{ChainedMod, CpuMeter, IntentBudgetMeter, NoopMod, RuleMod, UnlimitedMeter};
+pub use processor::structures::destroy_structure_in_room;
 pub use runtime::{Bot, IntentSink, SimRunner, SimTickStats, WorldSnapshot};
+pub use screeps_json::{LoadedScreepsWorld, load_screeps_world_json, load_screeps_world_str};
 pub use state::{CreepExit, Outbox, RoomState, TerminalTransfer, TickReport, UserState, World};
+pub use stronghold::{
+    STRONGHOLD_TEMPLATES, StrongholdTemplate, StrongholdTile, calc_reward_store, core_reward_store,
+    sector_deposit_type, spawn_stronghold, stronghold_template, stronghold_template_for_level,
+};
 pub use validate::{
     GlobalValidationCtx, IntentValidationCtx, validate_global_intent,
     validate_global_intent_snapshot, validate_intent, validate_intent_with_network,

@@ -166,6 +166,16 @@ impl ServerState {
         self.inner.world.read().map_or_default(|w| w.clone())
     }
 
+    /// Replaces the server's live world state from an external simulator driver
+    /// (e.g. a native `--watch` soak loop) and pushes incremental diffs to subscribed clients.
+    pub fn sync_world_snapshot(&self, snapshot: World) {
+        let time = snapshot.time;
+        if let Ok(mut world) = self.inner.world.write() {
+            *world = snapshot;
+        }
+        self.publish_observed_room_diffs(time);
+    }
+
     pub fn seat_native_bot(
         &self,
         user: UserId,

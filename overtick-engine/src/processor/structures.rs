@@ -15,6 +15,18 @@ use crate::{
     state::{RoomIdGen, RoomState},
 };
 
+/// Public helper for external harnesses/mods to destroy a structure using official
+/// ruin, controller-reset, and `ObjectDestroyed` event semantics.
+pub fn destroy_structure_in_room(
+    room: &mut RoomState,
+    target_id: ObjId,
+    time: u32,
+    emit_event: bool,
+) {
+    let mut id_gen = RoomIdGen::new(room.name, time);
+    destroy_structure(room, &mut id_gen, target_id, time, emit_event);
+}
+
 /// Official `structures/_destroy.js`: removes structure, clears spawning creep if spawn,
 /// and spawns a `Ruin` holding the structure's store. Only damage-driven destruction emits `ObjectDestroyed`.
 pub(crate) fn destroy_structure(
@@ -36,9 +48,11 @@ pub(crate) fn destroy_structure(
         room.creeps.retain(|c| !(c.owner == owner && c.name == sp.name && c.spawning));
     }
 
-    if stype == StructureType::InvaderCore {
-        reset_controller_after_core(room);
-    }
+    let ruin_store = if stype == StructureType::InvaderCore {
+        crate::stronghold::on_core_destroyed(room, &structure, time)
+    } else {
+        structure.store
+    };
 
     let decay = if stype == StructureType::PowerBank { RUIN_DECAY_POWER_BANK } else { RUIN_DECAY };
     let collapse_end = room
@@ -54,7 +68,7 @@ pub(crate) fn destroy_structure(
         structure_owner: structure.owner,
         destroy_time: time,
         decay_time: (time + decay).max(collapse_end),
-        store: structure.store,
+        store: ruin_store,
     });
 
     if emit_event {
@@ -72,12 +86,12 @@ pub(crate) fn tick_structures_decay(room: &mut RoomState, id_gen: &mut RoomIdGen
     tick_containers(room, id_gen, time);
     tick_portals(room, time);
     tick_power_banks(room, time);
-    tick_invader_cores(room, time);
+    tick_invader_cores(room, id_gen, time);
     tick_ruins(room, id_gen, time);
     tick_effects(room, time);
 }
 
-fn reset_controller_after_core(room: &mut RoomState) {
+pub(crate) fn reset_controller_after_core(room: &mut RoomState) {
     room.power_enabled = false;
     if let Some(ctrl) =
         room.structures.iter_mut().find(|s| s.structure_type() == StructureType::Controller)
@@ -99,7 +113,7 @@ fn reset_controller_after_core(room: &mut RoomState) {
     }
 }
 
-fn tick_invader_cores(room: &mut RoomState, time: u32) {
+fn tick_invader_cores(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
     let collapsed: Vec<(ObjId, bool)> = room
         .structures
         .iter()
@@ -119,6 +133,10 @@ fn tick_invader_cores(room: &mut RoomState, time: u32) {
             room.effects.remove(id);
         }
     }
+
+    crate::stronghold::maybe_deploy_core(room, id_gen, time);
+    crate::stronghold::tick_stronghold_spawning(room, id_gen, time);
+    crate::stronghold::tick_stronghold_refills(room, time);
 
     let active_core = room.structures.iter().find_map(|s| match s.data {
         StructureData::InvaderCore { deploy_time: None, .. } => {
@@ -316,6 +334,10 @@ fn sync_rampart_hits_max(
     rampart: &mut overtick_types::Structure,
     ctrl_info: Option<(Option<overtick_types::UserId>, u8)>,
 ) {
+    if rampart.owner == Some(UserId::INVADER) {
+        rampart.hits_max = RAMPART_HITS_MAX[8];
+        return;
+    }
     if let Some((ctrl_owner, level)) = ctrl_info {
         rampart.hits_max = if rampart.owner == ctrl_owner {
             RAMPART_HITS_MAX[usize::from(level.min(8))]

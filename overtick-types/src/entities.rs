@@ -43,6 +43,9 @@ pub struct Creep {
     pub spawning: bool,
     pub store: Store,
     pub say: Option<Say>,
+    /// Stronghold `InvaderCore` ID for Invader defenders spawned by a Stronghold.
+    #[serde(default)]
+    pub stronghold_id: Option<ObjId>,
 }
 
 impl Creep {
@@ -71,6 +74,7 @@ impl Creep {
             spawning: false,
             store: Store::with_general_capacity(carry_cap),
             say: None,
+            stronghold_id: None,
         }
     }
 
@@ -203,6 +207,12 @@ pub enum StructureData {
     InvaderCore {
         level: u8,
         deploy_time: Option<u32>,
+        #[serde(default)]
+        template_name: Option<SmolStr>,
+        #[serde(default)]
+        deposit_type: Option<ResourceType>,
+        #[serde(default)]
+        spawning: Option<SpawningCreep>,
     },
     PowerBank {
         decay_time: u32,

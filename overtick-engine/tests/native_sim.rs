@@ -311,7 +311,13 @@ fn invader_core_reserve_tower_defense_destroy_and_collapse() {
         hits_max: INVADER_CORE_HITS,
         store: Store::default(),
         off: false,
-        data: StructureData::InvaderCore { level: 1, deploy_time: None },
+        data: StructureData::InvaderCore {
+            level: 1,
+            deploy_time: None,
+            template_name: None,
+            deposit_type: None,
+            spawning: None,
+        },
     });
     room.effects.insert(
         core_id,
@@ -387,7 +393,13 @@ fn invader_core_reserve_tower_defense_destroy_and_collapse() {
         hits_max: INVADER_CORE_HITS,
         store: Store::default(),
         off: false,
-        data: StructureData::InvaderCore { level: 1, deploy_time: None },
+        data: StructureData::InvaderCore {
+            level: 1,
+            deploy_time: None,
+            template_name: None,
+            deposit_type: None,
+            spawning: None,
+        },
     });
     rm.effects.insert(
         core2_id,

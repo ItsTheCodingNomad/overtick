@@ -308,6 +308,9 @@ fn serialize_creep(c: &Creep, room_str: &str) -> Value {
     if let Some(age) = c.age_time {
         obj["ageTime"] = json!(age);
     }
+    if let Some(sh) = c.stronghold_id {
+        obj["strongholdId"] = json!(sh.to_string());
+    }
     obj
 }
 
@@ -372,7 +375,39 @@ fn attach_structure_fields(obj: &mut Value, data: &StructureData) {
         StructureData::TerminalNode { active } => {
             obj["active"] = json!(active);
         }
+        StructureData::InvaderCore { level, deploy_time, template_name, spawning, .. } => {
+            attach_invader_core_fields(
+                obj,
+                *level,
+                *deploy_time,
+                template_name.as_deref(),
+                spawning.as_ref(),
+            );
+        }
         _ => {}
+    }
+}
+
+fn attach_invader_core_fields(
+    obj: &mut Value,
+    level: u8,
+    deploy_time: Option<u32>,
+    template_name: Option<&str>,
+    spawning: Option<&overtick_types::SpawningCreep>,
+) {
+    obj["level"] = json!(level);
+    if let Some(dt) = deploy_time {
+        obj["deployTime"] = json!(dt);
+    }
+    if let Some(tpl) = template_name {
+        obj["templateName"] = json!(tpl);
+    }
+    if let Some(sp) = spawning {
+        obj["spawning"] = json!({
+            "name": sp.name,
+            "needTime": sp.need_time,
+            "spawnTime": sp.spawn_time,
+        });
     }
 }
 

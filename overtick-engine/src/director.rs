@@ -1,17 +1,16 @@
 use overtick_types::{
-    BodyPartType, Creep, Deposit, Effect, EffectId, Pos, ROOM_SIZE, ResourceType, RoomName, Store,
-    Structure, StructureData, StructureType, TileTerrain, UserId,
+    BodyPartType, Creep, Deposit, Pos, ROOM_SIZE, ResourceType, RoomName, Store, Structure,
+    StructureData, StructureType, TileTerrain, UserId,
     constants::{
-        DEPOSIT_DECAY_TIME, INVADER_CORE_HITS, POWER_BANK_CAPACITY_MAX, POWER_BANK_CAPACITY_MIN,
-        POWER_BANK_DECAY, POWER_BANK_HITS, RAMPART_DECAY_TIME, RAMPART_HITS_MAX,
-        STRONGHOLD_DECAY_TICKS, TOWER_CAPACITY, TOWER_HITS,
+        DEPOSIT_DECAY_TIME, POWER_BANK_CAPACITY_MAX, POWER_BANK_CAPACITY_MIN, POWER_BANK_DECAY,
+        POWER_BANK_HITS,
     },
 };
-use smallvec::SmallVec;
 
 use crate::{
     meter::RuleMod,
     state::World,
+    stronghold::{sector_deposit_type, spawn_stronghold},
     worldgen::{RoomKind, classify_room, mix64},
 };
 
@@ -139,12 +138,7 @@ fn spawn_highway_deposit(world: &mut World, seed: u64, time: u32) {
         return;
     };
     let id = world.alloc_global_id(time);
-    let deposit_type = match (rname.wx >= 0, rname.wy >= 0) {
-        (true, false) => ResourceType::Metal,
-        (false, false) => ResourceType::Silicon,
-        (true, true) => ResourceType::Biomass,
-        (false, true) => ResourceType::Mist,
-    };
+    let deposit_type = sector_deposit_type(rname);
     if let Some(room) = world.rooms.get_mut(&rname) {
         room.deposits.push(Deposit {
             id,
@@ -165,62 +159,8 @@ fn spawn_sk_stronghold(world: &mut World, seed: u64, time: u32) {
     }) else {
         return;
     };
-    let Some(pos) =
-        world.rooms.get(&rname).and_then(|r| find_open_interior_tile(r, seed ^ 0x3334, time))
-    else {
-        return;
-    };
     let level = 1 + (mix64(seed ^ u64::from(time)) % 3) as u8;
-    let collapse_end = time + STRONGHOLD_DECAY_TICKS;
-    let core_id = world.alloc_global_id(time);
-    let tower_id = world.alloc_global_id(time);
-    let rampart_id = world.alloc_global_id(time);
-    let tower_pos = Pos::new((pos.x() + 1).min(45), pos.y()).unwrap_or(pos);
-
-    if let Some(room) = world.rooms.get_mut(&rname) {
-        let collapse = Effect { id: EffectId::COLLAPSE_TIMER, level, end_time: collapse_end };
-        room.structures.push(Structure {
-            id: core_id,
-            pos,
-            owner: Some(UserId::INVADER),
-            hits: INVADER_CORE_HITS,
-            hits_max: INVADER_CORE_HITS,
-            store: Store::default(),
-            off: false,
-            data: StructureData::InvaderCore { level, deploy_time: None },
-        });
-        room.effects.insert(core_id, SmallVec::from_slice(&[collapse]));
-
-        let mut tstore = Store::with_resource_capacity(ResourceType::Energy, TOWER_CAPACITY);
-        tstore.add(ResourceType::Energy, TOWER_CAPACITY);
-        room.structures.push(Structure {
-            id: tower_id,
-            pos: tower_pos,
-            owner: Some(UserId::INVADER),
-            hits: TOWER_HITS,
-            hits_max: TOWER_HITS,
-            store: tstore,
-            off: false,
-            data: StructureData::Tower,
-        });
-        room.effects.insert(tower_id, SmallVec::from_slice(&[collapse]));
-
-        room.structures.push(Structure {
-            id: rampart_id,
-            pos,
-            owner: Some(UserId::INVADER),
-            hits: 100_000 * u32::from(level),
-            hits_max: RAMPART_HITS_MAX[8],
-            store: Store::default(),
-            off: false,
-            data: StructureData::Rampart {
-                is_public: false,
-                next_decay_time: time + RAMPART_DECAY_TIME,
-            },
-        });
-        room.effects.insert(rampart_id, SmallVec::from_slice(&[collapse]));
-        world.active_rooms.insert(rname);
-    }
+    let _ = spawn_stronghold(world, rname, level, None, seed ^ 0x3334);
 }
 
 fn spawn_normal_invader_raid(world: &mut World, seed: u64, time: u32) {

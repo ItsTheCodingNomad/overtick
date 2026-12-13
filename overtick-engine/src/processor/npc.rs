@@ -126,13 +126,17 @@ fn flee_direction(
     from.direction_to(first.pos)
 }
 
-/// Generates official Source Keeper (`UserId::SOURCE_KEEPER`) and Invader (`UserId::INVADER`)
-/// intents before room intent execution.
+/// Generates official Source Keeper (`UserId::SOURCE_KEEPER`), Invader (`UserId::INVADER`),
+/// and Stronghold intents before room intent execution.
 pub(crate) fn run_npc_pretick(room: &RoomState, table: &mut RoomIntentTable) {
     let npc_ids: Vec<(ObjId, UserId)> = room
         .creeps
         .iter()
-        .filter(|c| !c.spawning && matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
+        .filter(|c| {
+            !c.spawning
+                && c.stronghold_id.is_none()
+                && matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
+        })
         .map(|c| (c.id, c.owner))
         .collect();
 
@@ -146,38 +150,7 @@ pub(crate) fn run_npc_pretick(room: &RoomState, table: &mut RoomIntentTable) {
             run_invader(room, creep, table);
         }
     }
-    run_stronghold_towers(room, table);
-}
-
-fn run_stronghold_towers(room: &RoomState, table: &mut RoomIntentTable) {
-    let has_core = room
-        .structures
-        .iter()
-        .any(|s| matches!(s.data, StructureData::InvaderCore { deploy_time: None, .. }));
-    if !has_core {
-        return;
-    }
-    let hostiles: Vec<(ObjId, Pos)> = room
-        .creeps
-        .iter()
-        .filter(|c| !c.spawning && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
-        .map(|c| (c.id, c.pos))
-        .collect();
-    if hostiles.is_empty() {
-        return;
-    }
-    for tower in &room.structures {
-        if tower.structure_type() != StructureType::Tower
-            || tower.owner != Some(UserId::INVADER)
-            || tower.store.amount(overtick_types::ResourceType::Energy)
-                < overtick_types::constants::TOWER_ENERGY_COST
-        {
-            continue;
-        }
-        if let Some(&(tid, _)) = hostiles.iter().min_by_key(|&&(_, pos)| tower.pos.range_to(pos)) {
-            table.record_tower(tower.id, &overtick_types::TowerAction::Attack(tid));
-        }
-    }
+    crate::stronghold::run_stronghold_ai(room, table);
 }
 
 fn run_keeper(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
