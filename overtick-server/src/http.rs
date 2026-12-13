@@ -151,6 +151,11 @@ async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> im
     )
 }
 
+#[derive(Deserialize)]
+struct JsCodeUpload {
+    modules: std::collections::BTreeMap<String, String>,
+}
+
 async fn api_user_code(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -159,7 +164,14 @@ async fn api_user_code(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    match state.upload_user_wasm(uid, &body) {
+    let result = if body.starts_with(b"\0asm") {
+        state.upload_user_wasm(uid, &body)
+    } else {
+        serde_json::from_slice::<JsCodeUpload>(&body)
+            .map_err(|e| format!("expected raw .wasm or JSON {{ modules }}: {e}"))
+            .and_then(|req| state.upload_user_js(uid, &req.modules))
+    };
+    match result {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": state.time() }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }

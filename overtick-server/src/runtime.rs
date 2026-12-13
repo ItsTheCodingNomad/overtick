@@ -1,9 +1,13 @@
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, RwLock},
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use overtick_engine::{IntentSink, UnlimitedMeter, World, WorldSnapshot};
+use overtick_runtime_v8::{V8BotWorker, V8SandboxConfig};
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
 use overtick_types::{Intent, RoomName, UserId};
 use serde_json::Value;
@@ -17,6 +21,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub sandbox: SandboxConfig,
+    pub v8_sandbox: V8SandboxConfig,
     /// Save an atomic `redb` world snapshot every `snapshot_interval` ticks (`0` disables periodic saves).
     pub snapshot_interval: u32,
     pub welcome_text: String,
@@ -26,6 +31,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             sandbox: SandboxConfig::default(),
+            v8_sandbox: V8SandboxConfig::default(),
             snapshot_interval: 20,
             welcome_text: "Welcome to overtick Screeps server".to_owned(),
         }
@@ -34,6 +40,7 @@ impl Default for ServerConfig {
 
 pub enum SeatedBot {
     Wasm(Box<WasmBotInstance>),
+    V8(V8BotWorker),
     Native(Box<dyn overtick_engine::Bot + Send>),
 }
 
@@ -41,6 +48,7 @@ impl std::fmt::Debug for SeatedBot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Wasm(_) => f.write_str("SeatedBot::Wasm"),
+            Self::V8(_) => f.write_str("SeatedBot::V8"),
             Self::Native(_) => f.write_str("SeatedBot::Native"),
         }
     }
@@ -71,6 +79,8 @@ struct ServerInner {
     hub: Mutex<SubscriptionHub>,
     diffs: Mutex<RoomDiffTracker>,
     recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
+    dirty_rooms: Mutex<BTreeSet<RoomName>>,
+    persisted_once: AtomicBool,
     store: Option<Mutex<WorldStore>>,
 }
 
@@ -85,20 +95,16 @@ impl ServerState {
         let mut tokens = BTreeMap::new();
         let mut bots = BTreeMap::new();
 
+        let mut loaded_from_db = false;
         if let Some(ref db) = store {
             if let Some(saved) = db.load_world().map_err(|e| e.to_string())? {
                 world = saved;
+                loaded_from_db = true;
             }
             for (tok, uid) in db.load_tokens().map_err(|e| e.to_string())? {
                 tokens.insert(tok, uid);
             }
-            for (uid, wasm) in db.list_user_wasms().map_err(|e| e.to_string())? {
-                if let Ok(module) = wasm_engine.compile(&wasm)
-                    && let Ok(inst) = module.instantiate(config.sandbox)
-                {
-                    bots.insert(uid, SeatedBot::Wasm(Box::new(inst)));
-                }
-            }
+            reload_persisted_bots(db, &wasm_engine, &config, &mut bots)?;
         }
 
         Ok(Self {
@@ -111,6 +117,8 @@ impl ServerState {
                 hub: Mutex::new(SubscriptionHub::default()),
                 diffs: Mutex::new(RoomDiffTracker::default()),
                 recent_logs: Mutex::new(BTreeMap::new()),
+                dirty_rooms: Mutex::new(BTreeSet::new()),
+                persisted_once: AtomicBool::new(loaded_from_db),
                 store: store.map(Mutex::new),
             }),
         })
@@ -155,6 +163,27 @@ impl ServerState {
             && let Ok(db) = db_lock.lock()
         {
             db.save_user_wasm(user, wasm_bytes).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn upload_user_js(
+        &self,
+        user: UserId,
+        modules: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        if !modules.contains_key("main") {
+            return Err("JS modules bundle must contain a `main` module".to_owned());
+        }
+        let inst = V8BotWorker::spawn(modules.clone(), self.inner.config.v8_sandbox)
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut bots) = self.inner.bots.lock() {
+            bots.insert(user, SeatedBot::V8(inst));
+        }
+        if let Some(ref db_lock) = self.inner.store
+            && let Ok(db) = db_lock.lock()
+        {
+            db.save_user_js(user, modules).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -261,20 +290,38 @@ impl ServerState {
         };
         let world = self.world_clone();
         let db = db_lock.lock().map_err(|_| StorageError::Db("store lock poisoned".to_owned()))?;
-        db.save_world(&world)
+        let already_persisted = self.inner.persisted_once.load(Ordering::Relaxed);
+        if already_persisted {
+            let dirty = self
+                .inner
+                .dirty_rooms
+                .lock()
+                .map_or_else(|_| BTreeSet::new(), |mut d| std::mem::take(&mut *d));
+            db.save_world(&world, Some(&dirty))?;
+        } else {
+            db.save_world(&world, None)?;
+            self.inner.persisted_once.store(true, Ordering::Relaxed);
+            if let Ok(mut d) = self.inner.dirty_rooms.lock() {
+                d.clear();
+            }
+        }
+        Ok(())
     }
 
     /// Advances the simulation by one tick, runs all seated bots, pushes diffs ONLY for
     /// observed rooms, and persists periodic snapshots. Returns the new `world.time`.
     pub fn step_once(&self) -> u32 {
         let (combined, logs_by_user) = self.run_all_bots();
-        let new_time = {
+        let (new_time, active_snapshot) = {
             let Ok(mut world) = self.inner.world.write() else {
                 return 0;
             };
             world.step(&combined);
-            world.time
+            (world.time, world.active_rooms.clone())
         };
+        if let Ok(mut dirty) = self.inner.dirty_rooms.lock() {
+            dirty.extend(active_snapshot);
+        }
 
         self.publish_logs(logs_by_user);
         self.publish_observed_room_diffs(new_time);
@@ -356,6 +403,27 @@ impl ServerState {
     }
 }
 
+fn reload_persisted_bots(
+    db: &WorldStore,
+    wasm_engine: &WasmEngine,
+    config: &ServerConfig,
+    bots: &mut BTreeMap<UserId, SeatedBot>,
+) -> Result<(), String> {
+    for (uid, wasm) in db.list_user_wasms().map_err(|e| e.to_string())? {
+        if let Ok(module) = wasm_engine.compile(&wasm)
+            && let Ok(inst) = module.instantiate(config.sandbox)
+        {
+            bots.insert(uid, SeatedBot::Wasm(Box::new(inst)));
+        }
+    }
+    for (uid, modules) in db.list_user_js().map_err(|e| e.to_string())? {
+        if let Ok(inst) = V8BotWorker::spawn(modules, config.v8_sandbox) {
+            bots.insert(uid, SeatedBot::V8(inst));
+        }
+    }
+    Ok(())
+}
+
 fn run_seated_bot(
     world: &World,
     user: UserId,
@@ -364,6 +432,10 @@ fn run_seated_bot(
     let snapshot = WorldSnapshot::for_user(world, user);
     match seated {
         SeatedBot::Wasm(inst) => match inst.run_snapshot(&snapshot) {
+            Ok(res) => (res.intents, res.logs),
+            Err(_) => (BTreeMap::new(), Vec::new()),
+        },
+        SeatedBot::V8(inst) => match inst.run_snapshot(&snapshot) {
             Ok(res) => (res.intents, res.logs),
             Err(_) => (BTreeMap::new(), Vec::new()),
         },

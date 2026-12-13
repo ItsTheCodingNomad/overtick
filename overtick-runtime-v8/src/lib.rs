@@ -5,4 +5,4 @@ pub mod config;
 pub mod sandbox;
 
 pub use config::{V8Error, V8SandboxConfig, V8TickOutcome, V8TickResult};
-pub use sandbox::{V8BotInstance, init_v8_platform};
+pub use sandbox::{V8BotInstance, V8BotWorker, init_v8_platform};

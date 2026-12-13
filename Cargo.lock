@@ -1161,6 +1161,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "overtick-engine",
+ "overtick-runtime-v8",
  "overtick-runtime-wasm",
  "overtick-sdk",
  "overtick-types",

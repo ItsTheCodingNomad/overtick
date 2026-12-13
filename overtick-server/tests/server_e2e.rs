@@ -244,7 +244,45 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(terr["terrain"][0]["terrain"].as_str().unwrap().len(), 2500);
 
-    // 7. Flush ACID snapshot to redb, drop ServerState, reopen and verify bit-exact recovery + auto-reloaded Wasm bot!
+    // 7. Register a second player `bob` and upload a legacy JS bot via official JSON `{ modules }`
+    let (st, bob_auth) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/signin")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "username": "bob" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bob_token = bob_auth["token"].as_str().unwrap().to_owned();
+    let bob_uid = state.authenticate(&bob_token).unwrap();
+
+    let (st, js_up) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/code")
+            .header("x-token", &bob_token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "modules": {
+                        "main": "module.exports.loop = function() { console.log('bob tick ' + Game.time); };"
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(js_up["ok"], 1);
+    state.step_once();
+    assert!(state.recent_logs(bob_uid).iter().any(|l| l.starts_with("bob tick ")));
+
+    // 8. Flush dirty-room ACID snapshot to redb, drop ServerState, reopen and verify bit-exact recovery + auto-reloaded Wasm & V8 bots!
     state.flush_snapshot().unwrap();
     let saved_world = state.world_clone();
     drop(app);
@@ -255,11 +293,13 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
         ServerState::new(World::new(0), Some(reopened), ServerConfig::default()).unwrap();
     assert_eq!(recovered.world_clone(), saved_world);
     assert_eq!(recovered.authenticate(&token), Some(alice));
+    assert_eq!(recovered.authenticate(&bob_token), Some(bob_uid));
 
-    // Confirm auto-reloaded Wasm bot keeps advancing simulation seamlessly after restart!
+    // Confirm both auto-reloaded Wasm and V8 bots keep advancing cleanly after restart!
     let t_before = recovered.time();
     recovered.step_once();
     assert_eq!(recovered.time(), t_before + 1);
+    assert!(recovered.recent_logs(bob_uid).iter().any(|l| l == &format!("bob tick {t_before}")));
 
     let _ = std::fs::remove_file(&tmp_db);
 }

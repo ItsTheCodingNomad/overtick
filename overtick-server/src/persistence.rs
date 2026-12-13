@@ -1,14 +1,35 @@
-use std::{fmt, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::Path,
+};
 
 use overtick_engine::World;
-use overtick_types::UserId;
+use overtick_types::{RoomName, RoomState, UserId, UserState};
 use redb::{Database, Key, ReadableTable, TableDefinition, Value as RedbValue};
+use serde::{Deserialize, Serialize};
 
-const WORLD_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("world_state");
+const META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("world_meta");
+const ROOMS_TABLE: TableDefinition<'_, i32, &[u8]> = TableDefinition::new("world_rooms");
 const WASM_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_wasm");
+const JS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_js");
 const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_tokens");
 
-const WORLD_LATEST_KEY: &str = "latest";
+const META_KEY: &str = "latest";
+
+pub type JsModuleBundle = BTreeMap<String, String>;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorldMeta {
+    time: u32,
+    active_rooms: BTreeSet<RoomName>,
+    users: BTreeMap<UserId, UserState>,
+    observed_rooms: BTreeMap<UserId, BTreeSet<RoomName>>,
+}
+
+const fn pack_room_key(name: RoomName) -> i32 {
+    ((name.wx as i32) << 16) | (name.wy as u16 as i32)
+}
 
 #[derive(Debug)]
 pub enum StorageError {
@@ -27,7 +48,8 @@ impl fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
-/// ACID embedded `redb` store persisting atomic `World` snapshots, auth tokens, and user Wasm modules.
+/// ACID embedded `redb` store persisting per-room `World` snapshots (only rewriting dirty rooms),
+/// auth tokens, and user Wasm / JS bot bundles.
 pub struct WorldStore {
     db: Database,
 }
@@ -43,36 +65,78 @@ impl WorldStore {
         let db = Database::create(path).map_err(|e| StorageError::Db(e.to_string()))?;
         let tx = db.begin_write().map_err(|e| StorageError::Db(e.to_string()))?;
         {
-            let _ = tx.open_table(WORLD_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+            let _ = tx.open_table(META_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+            let _ = tx.open_table(ROOMS_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
             let _ = tx.open_table(WASM_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+            let _ = tx.open_table(JS_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
             let _ = tx.open_table(TOKEN_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
         }
         tx.commit().map_err(|e| StorageError::Db(e.to_string()))?;
         Ok(Self { db })
     }
 
-    pub fn save_world(&self, world: &World) -> Result<(), StorageError> {
-        let bytes = postcard::to_allocvec(world).map_err(|e| StorageError::Codec(e.to_string()))?;
+    /// Atomically persists world metadata plus only the specified `dirty_rooms`
+    /// (or all rooms when `dirty_rooms` is `None`).
+    pub fn save_world(
+        &self,
+        world: &World,
+        dirty_rooms: Option<&BTreeSet<RoomName>>,
+    ) -> Result<(), StorageError> {
+        let meta = WorldMeta {
+            time: world.time,
+            active_rooms: world.active_rooms.clone(),
+            users: world.users.clone(),
+            observed_rooms: world.observed_rooms.clone(),
+        };
+        let meta_bytes =
+            postcard::to_allocvec(&meta).map_err(|e| StorageError::Codec(e.to_string()))?;
+
+        let rooms_to_write: Vec<(i32, Vec<u8>)> = match dirty_rooms {
+            Some(dirty) => encode_selected_rooms(world, dirty.iter().copied())?,
+            None => encode_selected_rooms(world, world.rooms.keys().copied())?,
+        };
+
         let tx = self.db.begin_write().map_err(|e| StorageError::Db(e.to_string()))?;
         {
-            let mut tbl =
-                tx.open_table(WORLD_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
-            tbl.insert(WORLD_LATEST_KEY, bytes.as_slice())
+            let mut mtbl =
+                tx.open_table(META_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+            mtbl.insert(META_KEY, meta_bytes.as_slice())
                 .map_err(|e| StorageError::Db(e.to_string()))?;
+
+            let mut rtbl =
+                tx.open_table(ROOMS_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+            for (key, bytes) in &rooms_to_write {
+                rtbl.insert(*key, bytes.as_slice()).map_err(|e| StorageError::Db(e.to_string()))?;
+            }
         }
         tx.commit().map_err(|e| StorageError::Db(e.to_string()))
     }
 
     pub fn load_world(&self) -> Result<Option<World>, StorageError> {
         let tx = self.db.begin_read().map_err(|e| StorageError::Db(e.to_string()))?;
-        let tbl = tx.open_table(WORLD_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
-        let Some(guard) = tbl.get(WORLD_LATEST_KEY).map_err(|e| StorageError::Db(e.to_string()))?
-        else {
+        let mtbl = tx.open_table(META_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+        let Some(guard) = mtbl.get(META_KEY).map_err(|e| StorageError::Db(e.to_string()))? else {
             return Ok(None);
         };
-        let world = postcard::from_bytes::<World>(guard.value())
+        let meta = postcard::from_bytes::<WorldMeta>(guard.value())
             .map_err(|e| StorageError::Codec(e.to_string()))?;
-        Ok(Some(world))
+
+        let rtbl = tx.open_table(ROOMS_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+        let mut rooms = BTreeMap::new();
+        for entry in rtbl.iter().map_err(|e| StorageError::Db(e.to_string()))? {
+            let (_k, v) = entry.map_err(|e| StorageError::Db(e.to_string()))?;
+            let room = postcard::from_bytes::<RoomState>(v.value())
+                .map_err(|e| StorageError::Codec(e.to_string()))?;
+            rooms.insert(room.name, room);
+        }
+
+        Ok(Some(World {
+            time: meta.time,
+            rooms,
+            active_rooms: meta.active_rooms,
+            users: meta.users,
+            observed_rooms: meta.observed_rooms,
+        }))
     }
 
     fn put_entry<'k, 'v, K, V>(
@@ -113,11 +177,44 @@ impl WorldStore {
     }
 
     pub fn save_user_wasm(&self, user: UserId, wasm_bytes: &[u8]) -> Result<(), StorageError> {
-        self.put_entry(WASM_TABLE, user.0, wasm_bytes)
+        let tx = self.db.begin_write().map_err(|e| StorageError::Db(e.to_string()))?;
+        {
+            let mut wtbl =
+                tx.open_table(WASM_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+            wtbl.insert(user.0, wasm_bytes).map_err(|e| StorageError::Db(e.to_string()))?;
+            let mut jtbl = tx.open_table(JS_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+            let _ = jtbl.remove(user.0).map_err(|e| StorageError::Db(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| StorageError::Db(e.to_string()))
+    }
+
+    pub fn save_user_js(&self, user: UserId, modules: &JsModuleBundle) -> Result<(), StorageError> {
+        let encoded =
+            postcard::to_allocvec(modules).map_err(|e| StorageError::Codec(e.to_string()))?;
+        let tx = self.db.begin_write().map_err(|e| StorageError::Db(e.to_string()))?;
+        {
+            let mut jtbl = tx.open_table(JS_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+            jtbl.insert(user.0, encoded.as_slice()).map_err(|e| StorageError::Db(e.to_string()))?;
+            let mut wtbl =
+                tx.open_table(WASM_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+            let _ = wtbl.remove(user.0).map_err(|e| StorageError::Db(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| StorageError::Db(e.to_string()))
     }
 
     pub fn list_user_wasms(&self) -> Result<Vec<(UserId, Vec<u8>)>, StorageError> {
         self.scan_entries(WASM_TABLE, |k, v| (UserId(k), v.to_vec()))
+    }
+
+    pub fn list_user_js(&self) -> Result<Vec<(UserId, JsModuleBundle)>, StorageError> {
+        let raw = self.scan_entries(JS_TABLE, |k, v| (UserId(k), v.to_vec()))?;
+        let mut out = Vec::with_capacity(raw.len());
+        for (uid, bytes) in raw {
+            let mods = postcard::from_bytes::<BTreeMap<String, String>>(&bytes)
+                .map_err(|e| StorageError::Codec(e.to_string()))?;
+            out.push((uid, mods));
+        }
+        Ok(out)
     }
 
     pub fn save_token(&self, token: &str, user: UserId) -> Result<(), StorageError> {
@@ -127,4 +224,19 @@ impl WorldStore {
     pub fn load_tokens(&self) -> Result<Vec<(String, UserId)>, StorageError> {
         self.scan_entries(TOKEN_TABLE, |k, v| (k.to_owned(), UserId(v)))
     }
+}
+
+fn encode_selected_rooms(
+    world: &World,
+    names: impl Iterator<Item = RoomName>,
+) -> Result<Vec<(i32, Vec<u8>)>, StorageError> {
+    let mut out = Vec::new();
+    for name in names {
+        if let Some(room) = world.rooms.get(&name) {
+            let bytes =
+                postcard::to_allocvec(room).map_err(|e| StorageError::Codec(e.to_string()))?;
+            out.push((pack_room_key(name), bytes));
+        }
+    }
+    Ok(out)
 }

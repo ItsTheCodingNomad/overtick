@@ -1,12 +1,12 @@
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Condvar, Mutex, Once},
+    sync::{Arc, Condvar, Mutex, Once, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use overtick_engine::{Bot, IntentSink, World, WorldSnapshot};
-use overtick_types::UserId;
+use overtick_types::{RoomName, Terrain, TickSnapshot, UserId};
 
 use crate::{
     callbacks::{ActiveV8Tick, V8HostSlot, install_host_callbacks},
@@ -87,9 +87,17 @@ impl V8BotInstance {
 
     pub fn run_snapshot(&mut self, snapshot: &WorldSnapshot<'_>) -> Result<V8TickResult, V8Error> {
         let tick_snapshot = snapshot.to_tick_snapshot();
+        let terrains = snapshot.all_terrains();
+        self.run_owned_snapshot(tick_snapshot, terrains)
+    }
+
+    pub fn run_owned_snapshot(
+        &mut self,
+        tick_snapshot: TickSnapshot,
+        terrains: BTreeMap<RoomName, Terrain>,
+    ) -> Result<V8TickResult, V8Error> {
         let snapshot_json =
             serde_json::to_string(&tick_snapshot).map_err(|e| V8Error::Encode(e.to_string()))?;
-        let terrains = snapshot.all_terrains();
 
         if let Some(slot) = self.isolate.get_slot_mut::<V8HostSlot>() {
             slot.active = Some(ActiveV8Tick {
@@ -239,4 +247,88 @@ fn spawn_watchdog(isolate_handle: v8::IsolateHandle, timeout_ms: u64) -> Watchdo
         }
     });
     WatchdogGuard { state, handle: Some(handle) }
+}
+
+type TickReq =
+    (TickSnapshot, BTreeMap<RoomName, Terrain>, mpsc::SyncSender<Result<V8TickResult, V8Error>>);
+
+/// Thread-safe (`Send`) handle owning a `V8BotInstance` pinned to its own OS thread,
+/// avoiding cross-thread V8 isolate migration and keeping `#![forbid(unsafe_code)]`.
+pub struct V8BotWorker {
+    tx: Option<mpsc::SyncSender<TickReq>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for V8BotWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("V8BotWorker").finish_non_exhaustive()
+    }
+}
+
+impl V8BotWorker {
+    pub fn spawn(
+        modules: BTreeMap<String, String>,
+        config: V8SandboxConfig,
+    ) -> Result<Self, V8Error> {
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), V8Error>>(1);
+        let (req_tx, req_rx) = mpsc::sync_channel::<TickReq>(1);
+        let handle = thread::spawn(move || {
+            let mut inst = match V8BotInstance::new(&modules, config) {
+                Ok(i) => {
+                    let _ = init_tx.send(Ok(()));
+                    i
+                }
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            };
+            while let Ok((snap, terrains, reply)) = req_rx.recv() {
+                let _ = reply.send(inst.run_owned_snapshot(snap, terrains));
+            }
+        });
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self { tx: Some(req_tx), thread: Some(handle) }),
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(V8Error::Init("v8 worker exited during startup".to_owned()))
+            }
+        }
+    }
+
+    pub fn run_snapshot(&self, snapshot: &WorldSnapshot<'_>) -> Result<V8TickResult, V8Error> {
+        let Some(ref tx) = self.tx else {
+            return Err(V8Error::Runtime("v8 worker closed".to_owned()));
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send((snapshot.to_tick_snapshot(), snapshot.all_terrains(), reply_tx))
+            .map_err(|_| V8Error::Runtime("v8 worker channel closed".to_owned()))?;
+        reply_rx.recv().map_err(|_| V8Error::Runtime("v8 worker dropped response".to_owned()))?
+    }
+}
+
+impl Drop for V8BotWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Bot for V8BotWorker {
+    fn tick(&mut self, snapshot: &WorldSnapshot<'_>, sink: &mut IntentSink<'_>) {
+        let Ok(res) = self.run_snapshot(snapshot) else {
+            return;
+        };
+        for (room_name, list) in res.intents {
+            for (_user, intent) in list {
+                let _ = sink.submit(room_name, intent);
+            }
+        }
+    }
 }

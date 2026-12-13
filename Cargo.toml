@@ -24,6 +24,7 @@ overtick-pathfinder = { path = "overtick-pathfinder" }
 overtick-engine = { path = "overtick-engine" }
 overtick-sdk = { path = "overtick-sdk" }
 overtick-runtime-wasm = { path = "overtick-runtime-wasm" }
+overtick-runtime-v8 = { path = "overtick-runtime-v8" }
 overtick-server = { path = "overtick-server" }
 axum = { version = "0.8", features = ["ws"] }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }

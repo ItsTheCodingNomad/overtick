@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 axum.workspace = true
 overtick-engine.workspace = true
+overtick-runtime-v8.workspace = true
 overtick-runtime-wasm.workspace = true
 overtick-types.workspace = true
 postcard.workspace = true
