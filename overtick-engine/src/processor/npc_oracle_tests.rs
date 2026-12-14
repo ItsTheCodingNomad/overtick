@@ -1,5 +1,4 @@
 //! NPC pretick intents against official `@screeps/engine` (`oracle/npc_pretick.cjs`).
-//! The oracle's stub pathfinder walks straight lines, so scenarios keep paths straight.
 
 use std::{
     io::Write,
@@ -8,7 +7,8 @@ use std::{
 };
 
 use overtick_types::{
-    BodyPartType, Creep, ObjId, Pos, ResourceType, Structure, StructureData, Terrain, UserId,
+    BodyPartType, Creep, Direction, ObjId, Pos, ResourceType, Structure, StructureData, Terrain,
+    TileTerrain, UserId,
     constants::{INVADER_CORE_HITS, RAMPART_HITS_MAX, STRONGHOLD_RAMPART_HITS},
 };
 use simd_json::{OwnedValue as Value, json, prelude::*};
@@ -120,6 +120,29 @@ impl Scene {
         }));
     }
 
+    fn object(&mut self, id: u64) -> &mut Value {
+        let id = ObjId::from_u64(id).to_string();
+        self.objects.iter_mut().find(|o| o.get_str("_id") == Some(id.as_str())).unwrap()
+    }
+
+    fn remove_creep(&mut self, id: u64) {
+        let oid = ObjId::from_u64(id);
+        self.room.creeps.retain(|c| c.id != oid);
+        self.objects.retain(|o| o.get_str("_id") != Some(oid.to_string().as_str()));
+    }
+
+    fn move_creep(&mut self, id: u64, pos: Pos) {
+        let creep = self.room.creeps.iter_mut().find(|c| c.id == ObjId::from_u64(id)).unwrap();
+        creep.pos = pos;
+        let o = self.object(id);
+        o.insert("x", pos.x()).unwrap();
+        o.insert("y", pos.y()).unwrap();
+    }
+
+    fn wall(&mut self, pos: Pos) {
+        self.room.terrain.set(pos, TileTerrain::Wall);
+    }
+
     fn rust_intents(&self) -> RoomIntentTable {
         let mut table = RoomIntentTable::default();
         gather_npc_intents(&self.room, TIME, &mut table);
@@ -226,8 +249,8 @@ fn corridor_scene(ahead_last_move: Option<u32>) -> Scene {
 
 #[test]
 fn defender_walk_swaps_with_idle_creep_ahead() {
-    let right = overtick_types::Direction::Right;
-    let left = overtick_types::Direction::Left;
+    let right = Direction::Right;
+    let left = Direction::Left;
     for (last_move, swaps) in [(None, true), (Some(TIME - 1), false), (Some(TIME - 2), true)] {
         let s = corridor_scene(last_move);
         let table = s.assert_parity();
@@ -247,21 +270,39 @@ fn walk_and_swap_stamp_last_move() {
 }
 
 #[test]
+fn raider_paths_around_a_terrain_wall() {
+    let mut s = Scene::new();
+    s.creep(10, "raider", UserId::INVADER, p(10, 10), &[BodyPartType::Attack, BodyPartType::Move]);
+    s.creep(20, "behindWall", HOSTILE, p(15, 10), &[BodyPartType::Move]);
+    // Nearer by range but further by path: the raider must pick the other hostile.
+    s.creep(21, "open", HOSTILE, p(10, 18), &[BodyPartType::Move]);
+    for y in 0..=14 {
+        s.wall(p(13, y));
+    }
+    s.wall(p(10, 14));
+    s.wall(p(11, 14));
+    let table = s.assert_parity();
+    let raider = &table.creeps[&ObjId::from_u64(10)];
+    assert_eq!(raider.attack, Some(ObjId::from_u64(21)));
+    assert!(matches!(raider.mv, Some(MoveTarget::Dir(d)) if d != Direction::Bottom));
+}
+
+#[test]
 fn peacetime_fortifier_paths_around_creeps_on_the_default_matrix() {
     let mut s = corridor_scene(None);
-    s.room.creeps.retain(|c| c.owner != HOSTILE);
-    let table = s.rust_intents();
+    s.remove_creep(30);
+    let table = s.assert_parity();
     let mv = |id| table.creeps.get(&ObjId::from_u64(id)).and_then(|c| c.mv);
     // Without hostiles the creep ahead is an obstacle, so there is no swap.
-    assert!(matches!(mv(10), Some(MoveTarget::Dir(d)) if d != overtick_types::Direction::Right));
+    assert!(matches!(mv(10), Some(MoveTarget::Dir(d)) if d != Direction::Right));
     assert!(mv(11).is_none());
 }
 
 #[test]
 fn spawning_core_neighbour_flees_off_the_ramparts() {
     let mut s = corridor_scene(None);
-    s.room.creeps.retain(|c| c.id != ObjId::from_u64(10));
-    s.room.creeps[0].pos = p(26, 25);
+    s.remove_creep(10);
+    s.move_creep(11, p(26, 25));
     if let StructureData::InvaderCore { spawning, .. } = &mut s.room.structures[0].data {
         *spawning = Some(overtick_types::SpawningCreep {
             name: "defender0".into(),
@@ -270,8 +311,11 @@ fn spawning_core_neighbour_flees_off_the_ramparts() {
             directions: Default::default(),
         });
     }
+    s.object(CORE)
+        .insert("spawning", json!({"name": "defender0", "needTime": 10, "spawnTime": TIME + 5}))
+        .unwrap();
     s.rampart(200, p(26, 25), STRONGHOLD_RAMPART_HITS[4]);
-    let table = s.rust_intents();
+    let table = s.assert_parity();
     let fled = table.creeps.get(&ObjId::from_u64(11)).and_then(|c| c.mv);
     let away = |d| p(26, 25).step(d).is_some_and(|to| to.range_to(p(25, 25)) >= 2);
     assert!(matches!(fled, Some(MoveTarget::Dir(d)) if away(d)), "must flee the core: {fled:?}");

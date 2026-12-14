@@ -2506,6 +2506,13 @@ fn js_arguments_look_flags_exits_and_constants_match_official_engine_oracle() {
       t('siteAutoNameTaken', () => r.createConstructionSite(30, 33, STRUCTURE_SPAWN, 'Spawn3'));
       t('offExtensionActive', () => r.find(FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_EXTENSION } })[0].isActive());
       t('inactiveTerminalSend', () => Game.rooms.W0N1.terminal.send(RESOURCE_ENERGY, 100, 'W0N0'));
+      t('findPathAroundSpawn', () => r.findPath(new RoomPosition(23, 20, 'W0N0'), new RoomPosition(27, 20, 'W0N0')));
+      t('searchGoalsAroundSpawn', () => PathFinder.search(new RoomPosition(23, 20, 'W0N0'),
+        [{ pos: new RoomPosition(27, 20, 'W0N0'), range: 0 }, { pos: new RoomPosition(25, 24, 'W0N0'), range: 1 }],
+        { plainCost: 2, roomCallback: () => { const m = new PathFinder.CostMatrix(); m.set(25, 20, 255); return m; } }));
+      // The walled top edge leaves only the west exit, into a room with no terrain.
+      t('searchThroughMissingRoom', () => PathFinder.search(c.pos, { pos: new RoomPosition(20, 20, 'W0N1'), range: 1 }));
+      t('moveToPath', () => [c.moveTo(14, 4), Memory.creeps.miner._move.path]);
       Memory.creeps = { miner: 0 };
       t('falsyMemory', () => JSON.stringify(c.memory));
       t('lookAt', () => r.lookAt(10, 11).map(e => e.type + ':' + (e[e.type].id || e[e.type].name || e[e.type])).join());

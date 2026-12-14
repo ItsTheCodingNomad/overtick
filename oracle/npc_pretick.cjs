@@ -1,49 +1,29 @@
 'use strict';
 
-// Runs official NPC pretick AI (raid invaders, then the invader core) and prints the merged
-// intents per object, in official `processor.js` order and merge semantics.
+// Runs one official `processRoom` with no player intents and prints the invader pretick
+// intents (raid invaders, then the invader core) as processor.js merged them.
 const path = require('path');
-process.env.DRIVER_MODULE = path.resolve(__dirname, 'driver.cjs');
+process.env.DRIVER_MODULE = path.resolve(__dirname, 'real_driver.cjs');
 
-const _ = require('lodash');
-const driver = require('./driver.cjs');
+const { open, runRoom } = require('./real_driver.cjs')._oracle;
 
-const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/package.json')), 'src');
-const invaderPretick = require(path.join(engineSrc, 'processor/intents/creeps/invaders/pretick'));
-const corePretick = require(path.join(engineSrc, 'processor/intents/invader-core/pretick'));
-const fakeRuntime = require(path.join(engineSrc, 'processor/common/fake-runtime'));
-
-driver.pathFinder.make({ RoomPosition: fakeRuntime.RoomPosition });
-
-const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-const roomObjects = {};
-for (const obj of input.objects) {
-  roomObjects[obj._id] = obj;
-}
-driver._setActiveObjects(roomObjects);
-
-const scope = {
-  roomObjects,
-  roomTerrain: input.terrain,
-  bulk: driver.bulkObjectsWrite(),
-  gameTime: input.time,
-  roomController: _.find(roomObjects, { type: 'controller' }) || null,
-  eventLog: [],
-};
-
-const merged = {};
-const merge = (intents) => {
-  _.forEach(intents, (ii, objId) => {
-    merged[objId] = _.assign(ii, merged[objId] || {});
+async function run(input) {
+  const room = input.objects[0].room;
+  await open({
+    rooms: [{ room, terrain: input.terrain }],
+    objects: input.objects,
+    users: [...new Set(input.objects.map((o) => o.user).filter(Boolean))].map((_id) => ({ _id })),
   });
-};
-for (const obj of Object.values(roomObjects)) {
-  if (obj.type === 'creep' && obj.user === '2' && !obj.strongholdId && !obj.spawning) {
-    merge(invaderPretick(obj, scope));
-  }
+  // processRoom merges pretick intents into these very `objects` maps.
+  const invader = {};
+  await runRoom(room, input.time, { 2: invader });
+  return invader;
 }
-const core = _.findLast(Object.values(roomObjects), { type: 'invaderCore' });
-if (core && core.user) {
-  merge(corePretick(core, scope));
-}
-process.stdout.write(JSON.stringify(merged));
+
+run(JSON.parse(require('fs').readFileSync(0, 'utf8'))).then(
+  (out) => process.stdout.write(JSON.stringify(out), () => process.exit(0)),
+  (e) => {
+    console.error((e && e.stack) || e);
+    process.exit(1);
+  },
+);

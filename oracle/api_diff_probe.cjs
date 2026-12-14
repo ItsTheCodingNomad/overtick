@@ -2,13 +2,14 @@
 
 const fs = require('fs');
 const path = require('path');
-process.env.DRIVER_MODULE = path.resolve(__dirname, 'driver.cjs');
+process.env.DRIVER_MODULE = path.resolve(__dirname, 'real_driver.cjs');
 
 const _ = require('lodash');
 const engineRoot = path.dirname(require.resolve('@screeps/engine/package.json'));
 const engineSrc = path.join(engineRoot, 'src');
 const gameMod = require(path.join(engineSrc, 'game/game'));
 const utils = require(path.join(engineSrc, 'utils'));
+const { open } = require('./real_driver.cjs')._oracle;
 
 function terrainStringToUint8(terrainStr) {
   const arr = new Uint8Array(2500);
@@ -49,10 +50,11 @@ function runGetDiff(req) {
   return normalizeUndefinedToNull(raw);
 }
 
-function runGameApi(req) {
+async function runGameApi(req) {
   const roomName = req.roomName;
   const userId = req.userId;
   const allRooms = [{ name: roomName, terrain: req.terrain }, ...(req.extraRooms || [])];
+  await open({ rooms: allRooms.map((r) => ({ room: r.name, terrain: r.terrain })), objects: [], users: [] });
   const byRoom = (f) => Object.fromEntries(allRooms.map((r) => [r.name, f(r)]));
   const runtimeData = {
     time: req.time,
@@ -80,10 +82,7 @@ function runGameApi(req) {
     remove() {},
     cpu: 0,
   };
-  const globals = {
-    RoomVisual: function () {},
-    PathFinder: { search() { return { path: [], ops: 0, cost: 0, incomplete: false }; } },
-  };
+  const globals = { RoomVisual: function () {} };
   const memory = { get() { return '{}'; }, set() {} };
   const silentConsole = { log() {}, warn() {}, error() {} };
   const cache = gameMod.init(
@@ -109,5 +108,10 @@ function runGameApi(req) {
 }
 
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
-const output = input.mode === 'get_diff' ? runGetDiff(input) : runGameApi(input);
-process.stdout.write(JSON.stringify(output));
+Promise.resolve(input.mode === 'get_diff' ? runGetDiff(input) : runGameApi(input)).then(
+  (output) => process.stdout.write(JSON.stringify(output), () => process.exit(0)),
+  (e) => {
+    console.error((e && e.stack) || e);
+    process.exit(1);
+  },
+);
