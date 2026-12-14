@@ -1,29 +1,16 @@
 'use strict';
 
 const path = require('path');
-process.env.DRIVER_MODULE = path.resolve(__dirname, 'driver.cjs');
+process.env.DRIVER_MODULE = path.resolve(__dirname, 'real_driver.cjs');
 
 const _ = require('lodash');
-const driver = require('./driver.cjs');
+const driver = require('./real_driver.cjs');
 const C = driver.constants;
 
-const engineRoot = path.dirname(require.resolve('@screeps/engine/package.json'));
-const engineSrc = path.join(engineRoot, 'src');
+const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/package.json')), 'src');
+const { open, insert, find, roomObjects: loadRoomObjects, usersById, runRoom, runGlobal } = driver._oracle;
 
 const gameMod = require(path.join(engineSrc, 'game/game'));
-const movement = require(path.join(engineSrc, 'processor/intents/movement'));
-const pcIntents = require(path.join(engineSrc, 'processor/intents/power-creeps/intents'));
-const pcTick = require(path.join(engineSrc, 'processor/intents/power-creeps/tick'));
-const sourceTick = require(path.join(engineSrc, 'processor/intents/sources/tick'));
-const mineralTick = require(path.join(engineSrc, 'processor/intents/minerals/tick'));
-const storageTick = require(path.join(engineSrc, 'processor/intents/storages/tick'));
-const rampartTick = require(path.join(engineSrc, 'processor/intents/ramparts/tick'));
-const spawnIntents = require(path.join(engineSrc, 'processor/intents/spawns/intents'));
-const spawnTick = require(path.join(engineSrc, 'processor/intents/spawns/tick'));
-const creepIntents = require(path.join(engineSrc, 'processor/intents/creeps/intents'));
-const towerIntents = require(path.join(engineSrc, 'processor/intents/towers/intents'));
-const creepTick = require(path.join(engineSrc, 'processor/intents/creeps/tick'));
-const powerGlobalProcessor = require(path.join(engineSrc, 'processor/global-intents/power'));
 
 function terrainStringToUint8(terrainStr) {
   const arr = new Uint8Array(2500);
@@ -33,19 +20,19 @@ function terrainStringToUint8(terrainStr) {
   return arr;
 }
 
-function buildRuntime(userId, state) {
+function buildRuntime(userId, state, roomObjects, users, userPowerCreeps) {
   const userPcs = {};
-  for (const [id, pc] of Object.entries(state.userPowerCreeps)) {
+  for (const pc of userPowerCreeps) {
     if (pc.user === userId) {
-      userPcs[id] = _.cloneDeep(pc);
+      userPcs[pc._id] = pc;
     }
   }
   const runtimeData = {
     time: state.time,
-    user: state.users[userId] || { _id: userId, username: `u${userId}`, power: 0 },
-    users: state.users,
+    user: users[userId] || { _id: userId, username: `u${userId}`, power: 0 },
+    users,
     rooms: { [state.roomName]: { _id: state.roomName, status: 'normal' } },
-    roomObjects: _.cloneDeep(state.objects),
+    roomObjects: _.cloneDeep(roomObjects),
     roomTerrain: { [state.roomName]: state.terrain },
     staticTerrainData: { [state.roomName]: terrainStringToUint8(state.terrain) },
     flags: [],
@@ -181,160 +168,56 @@ function invokeRoomIntent(Game, intent) {
   }
 }
 
-function stepTick(state, tickSpec) {
+async function stepTick(state, tickSpec) {
   const gameTime = state.time;
   const roomIntents = tickSpec.roomIntents || [];
   const globalIntents = tickSpec.globalIntents || [];
+  const roomObjects = await loadRoomObjects(state.roomName);
+  const users = await usersById();
+  const userPowerCreeps = await find('users.power_creeps', {});
 
-  const usersSet = new Set();
-  for (const i of roomIntents) usersSet.add(i.user);
-  for (const i of globalIntents) usersSet.add(i.user);
-
-  const byUser = new Map();
   const roomCodes = new Array(roomIntents.length);
   const globalCodes = new Array(globalIntents.length);
-
-  for (const u of usersSet) {
-    const rt = buildRuntime(u, state);
-    byUser.set(u, rt);
-    for (let i = 0; i < roomIntents.length; i++) {
-      if (roomIntents[i].user === u) {
-        roomCodes[i] = invokeRoomIntent(rt.Game, roomIntents[i]);
-      }
-    }
-    for (let i = 0; i < globalIntents.length; i++) {
-      if (globalIntents[i].user === u) {
-        globalCodes[i] = invokeGlobalIntent(rt.Game, rt.globals, globalIntents[i]);
-      }
-    }
+  const intents = {};
+  const userGlobalIntents = [];
+  for (const u of new Set([...roomIntents, ...globalIntents].map((i) => i.user))) {
+    const rt = buildRuntime(u, state, roomObjects, users, userPowerCreeps);
+    roomIntents.forEach((intent, i) => {
+      if (intent.user === u) roomCodes[i] = invokeRoomIntent(rt.Game, intent);
+    });
+    globalIntents.forEach((intent, i) => {
+      if (intent.user === u) globalCodes[i] = invokeGlobalIntent(rt.Game, rt.globals, intent);
+    });
+    const { global, ...objects } = rt.recorded;
+    intents[u] = objects;
+    if (global) userGlobalIntents.push({ user: u, intents: global });
   }
 
-  // 1. Room processor phase
-  driver._setActiveObjects(state.objects);
-  const bulk = driver._createBulk(state.objects);
-  const eventLog = [];
-  let roomController = null;
-  for (const obj of Object.values(state.objects)) {
-    if (!obj) continue;
-    if (obj.type === 'controller') roomController = obj;
-    if (obj.type === 'powerCreep') {
-      obj._actionLog = obj.actionLog;
-      obj.actionLog = { spawned: null, attack: null, attacked: null, healed: null, power: null, say: null };
-    }
-    if (obj.type === 'tower') {
-      obj._actionLog = obj.actionLog;
-      obj.actionLog = { attack: null, heal: null, repair: null };
-    }
-    if (obj.type === 'creep') {
-      obj._actionLog = obj.actionLog;
-      obj._ticksToLive = obj.ageTime ? obj.ageTime - gameTime : undefined;
-      obj.actionLog = { attacked: null, healed: null };
-    }
-  }
-  const scope = {
-    roomObjects: state.objects,
-    roomTerrain: state.terrain,
-    bulk,
-    bulkUsers: driver._createBulk(state.users),
-    bulkUsersPowerCreeps: driver._createBulk(state.userPowerCreeps),
-    gameTime,
-    roomInfo: { _id: state.roomName },
-    users: state.users,
-    stats: driver.getRoomStatsUpdater(state.roomName),
-    energyAvailable: 300,
-    eventLog,
-    roomController,
-  };
-
-  movement.init(state.objects, state.terrain);
-  for (const [userId, { recorded }] of byUser.entries()) {
-    for (const [objectId, objectIntents] of Object.entries(recorded)) {
-      if (objectId === 'global' || objectId === 'room') continue;
-      const obj = state.objects[objectId];
-      if (!obj || (obj.user && obj.user !== userId)) continue;
-      if (obj.type === 'powerCreep') pcIntents(obj, objectIntents, scope);
-      if (obj.type === 'creep') creepIntents(obj, objectIntents, scope);
-      if (obj.type === 'spawn') spawnIntents(obj, objectIntents, scope);
-      if (obj.type === 'tower') towerIntents(obj, objectIntents, scope);
-    }
-  }
-  movement.check(
-    roomController && roomController.safeMode > gameTime ? roomController.user : false,
-  );
-  for (const obj of Object.values(state.objects)) {
-    if (!obj) continue;
-    if (obj.type === 'powerCreep') pcTick(obj, scope);
-    if (obj.type === 'source') sourceTick(obj, scope);
-    if (obj.type === 'mineral') mineralTick(obj, scope);
-    if (obj.type === 'creep') creepTick(obj, scope);
-    if (obj.type === 'spawn') spawnTick(obj, scope);
-    if (obj.type === 'storage') storageTick(obj, scope);
-    if (obj.type === 'rampart') rampartTick(obj, scope);
-  }
-  bulk.execute();
-
-  // 2. Global power phase
-  const globalUserIntents = [];
-  for (const [userId, { recorded }] of byUser.entries()) {
-    if (recorded.global) {
-      globalUserIntents.push({ user: userId, intents: recorded.global });
-    }
-  }
-  const bulkObjectsG = driver._createBulk(state.objects);
-  const bulkUsersG = driver._createBulk(state.users);
-  const bulkUsersPcG = driver._createBulk(state.userPowerCreeps);
-  const roomObjectsByType = _.groupBy(Object.values(state.objects), 'type');
-  powerGlobalProcessor({
-    userIntents: globalUserIntents,
-    usersById: state.users,
-    roomObjects: state.objects,
-    roomObjectsByType,
-    userPowerCreeps: Object.values(state.userPowerCreeps),
-    gameTime,
-    bulkObjects: bulkObjectsG,
-    bulkUsers: bulkUsersG,
-    bulkUsersPowerCreeps: bulkUsersPcG,
-    shardName: 'shard0',
-  });
-  bulkObjectsG.execute();
-  bulkUsersG.execute();
-  bulkUsersPcG.execute();
-
-  // Strip transient fields
-  for (const u of Object.values(state.users)) delete u._usedPowerLevels;
-  for (const obj of Object.values(state.objects)) {
-    if (!obj) continue;
-    for (const k of Object.keys(obj)) {
-      if (k.startsWith('_') && k !== '_id') delete obj[k];
-    }
-  }
+  const eventLog = await runRoom(state.roomName, gameTime, intents, roomObjects);
+  await insert('users.intents', userGlobalIntents);
+  await runGlobal(gameTime);
 
   state.time += 1;
   return { roomCodes, globalCodes, eventLog };
 }
 
-function run(input) {
-  driver._resetIdCounter(700000);
-  const objects = {};
-  for (const o of input.objects || []) objects[o._id] = _.cloneDeep(o);
-  const userPowerCreeps = {};
-  for (const pc of input.userPowerCreeps || []) userPowerCreeps[pc._id] = _.cloneDeep(pc);
-  const state = {
-    time: input.time,
-    roomName: input.roomName,
-    terrain: input.terrain,
-    users: _.cloneDeep(input.users || {}),
-    objects,
-    userPowerCreeps,
-  };
+async function run(input) {
+  const roomName = input.roomName;
+  await open({
+    rooms: [{ room: roomName, terrain: input.terrain }],
+    objects: (input.objects || []).map((o) => Object.assign({ room: roomName }, o)),
+    users: Object.entries(input.users || {}).map(([id, u]) => Object.assign({ _id: id }, u)),
+    collections: { 'users.power_creeps': input.userPowerCreeps || [] },
+  });
+  const state = { time: input.time, roomName, terrain: input.terrain };
   const ticks = [];
   for (const spec of input.ticks || []) {
-    ticks.push(stepTick(state, spec));
+    ticks.push(await stepTick(state, spec));
   }
   return {
     time: state.time,
-    objects: Object.values(state.objects).sort((a, b) => a._id.localeCompare(b._id)),
-    userPowerCreeps: Object.values(state.userPowerCreeps).sort((a, b) => a.name.localeCompare(b.name)),
+    objects: _.sortBy(await find('rooms.objects', { room: roomName }), '_id'),
+    userPowerCreeps: _.sortBy(await find('users.power_creeps', {}), 'name'),
     ticks,
   };
 }
@@ -345,7 +228,11 @@ process.stdin.on('data', (chunk) => {
   buf += chunk;
 });
 process.stdin.on('end', () => {
-  const input = JSON.parse(buf);
-  const result = run(input);
-  process.stdout.write(JSON.stringify(result));
+  run(JSON.parse(buf)).then(
+    (result) => process.stdout.write(JSON.stringify(result), () => process.exit(0)),
+    (e) => {
+      console.error((e && e.stack) || e);
+      process.exit(1);
+    },
+  );
 });
