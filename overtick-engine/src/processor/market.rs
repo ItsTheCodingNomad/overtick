@@ -50,9 +50,15 @@ pub(crate) fn process_global_market(
     }
 
     scratch.deals.sort_by_key(|d| {
-        world.orders.get(&d.order_id).map_or(u32::MAX, |o| match (d.target_room, o.room_name) {
-            (Some(tr), Some(or)) => tr.distance_to(or),
-            _ => 0,
+        world.orders.get(&d.order_id).map_or((2u8, u32::MAX), |o| {
+            if o.resource_type.is_intershard() {
+                (1u8, 0)
+            } else {
+                match (d.target_room, o.room_name) {
+                    (Some(tr), Some(or)) => (0u8, tr.distance_to(or)),
+                    _ => (0u8, u32::MAX),
+                }
+            }
         })
     });
 
@@ -85,6 +91,24 @@ fn bump_capped(counts: &mut BTreeMap<UserId, usize>, user: UserId) -> bool {
     }
     *entry += 1;
     true
+}
+
+fn queue_market_deal(
+    world: &World,
+    user: UserId,
+    order_id: ObjId,
+    amount: u32,
+    target_room: Option<RoomName>,
+    scratch: &mut MarketTickScratch,
+) {
+    let Some(order) = world.orders.get(&order_id) else {
+        return;
+    };
+    let valid_actor = order.resource_type.is_intershard()
+        || target_room.is_some_and(|r| room_terminal_owner(world, r) == Some(user));
+    if amount > 0 && !scratch.skipped_orders.contains(&order_id) && valid_actor {
+        scratch.deals.push(PendingDeal { user, order_id, amount, target_room });
+    }
 }
 
 fn dispatch_market_action(
@@ -141,22 +165,7 @@ fn dispatch_market_action(
             }
         }
         MarketAction::Deal { order_id, amount, target_room } => {
-            let Some(order) = world.orders.get(order_id) else {
-                return;
-            };
-            let valid_actor = if order.resource_type.is_intershard() {
-                true
-            } else {
-                target_room.is_some_and(|r| room_terminal_owner(world, r) == Some(user))
-            };
-            if *amount > 0 && !scratch.skipped_orders.contains(order_id) && valid_actor {
-                scratch.deals.push(PendingDeal {
-                    user,
-                    order_id: *order_id,
-                    amount: *amount,
-                    target_room: *target_room,
-                });
-            }
+            queue_market_deal(world, user, *order_id, *amount, *target_room, scratch);
         }
     }
 }
@@ -300,7 +309,7 @@ fn exec_intershard_deal(world: &mut World, time: u32, deal: &PendingDeal) {
         OrderType::Sell => (order.user, Some(deal.user)),
         OrderType::Buy => (Some(deal.user), order.user),
     };
-    let mut amount = deal.amount.min(order.remaining_amount);
+    let mut amount = deal.amount.min(order.amount).min(order.remaining_amount);
     if let Some(seller) = seller_user {
         let stock = world
             .users
@@ -312,11 +321,13 @@ fn exec_intershard_deal(world: &mut World, time: u32, deal: &PendingDeal) {
     if amount == 0 {
         return;
     }
-    let Some((amount, deal_cost)) =
-        clamp_by_buyer_credits(world, buyer_user, amount, order.price_milli)
-    else {
-        return;
-    };
+    let deal_cost = (u128::from(amount) * u128::from(order.price_milli)) as u64;
+    if let Some(buyer) = buyer_user {
+        let credits = world.users.get(&buyer).map_or(0, |u| u.credits_milli);
+        if credits < deal_cost {
+            return;
+        }
+    }
     if let Some(seller) = seller_user
         && let Some(u) = world.users.get_mut(&seller)
     {
@@ -335,19 +346,6 @@ fn exec_intershard_deal(world: &mut World, time: u32, deal: &PendingDeal) {
         order_mut.remaining_amount = order_mut.remaining_amount.saturating_sub(amount);
     }
     record_market_history(world, time, order.resource_type, amount, order.price_milli);
-    world.transactions.push(MarketTransaction {
-        time,
-        sender: seller_user,
-        recipient: buyer_user,
-        resource_type: order.resource_type,
-        amount,
-        from: None,
-        to: None,
-        order_id: Some(order.id),
-        order_type: Some(order.order_type),
-        order_price_milli: Some(order.price_milli),
-        description: None,
-    });
 }
 
 fn plan_deal(world: &World, time: u32, deal: &PendingDeal) -> Option<DealPlan> {
@@ -512,15 +510,22 @@ fn record_market_history(
     if let Some(entry) =
         world.market_history.iter_mut().find(|h| h.resource_type == resource_type && h.date == date)
     {
-        let old_vol = entry.volume;
-        let new_vol = old_vol.saturating_add(u64::from(amount));
-        let weighted = (u128::from(entry.avg_price_milli) * u128::from(old_vol)
-            + u128::from(price_milli) * u128::from(amount))
-            / u128::from(new_vol.max(1));
+        let old_vol = u128::from(entry.volume);
+        let amt = u128::from(amount);
+        let new_vol = old_vol.saturating_add(amt).max(1);
+        let old_avg = u128::from(entry.avg_price_milli);
+        let new_avg = (old_avg * old_vol + u128::from(price_milli) * amt) / new_vol;
+        let old_var = u128::from(entry.stddev_price_milli).saturating_pow(2);
+        let d_old = old_avg.abs_diff(new_avg);
+        let d_new = u128::from(price_milli).abs_diff(new_avg);
+        let m2 = old_var
+            .saturating_mul(old_vol)
+            .saturating_add(old_vol.saturating_mul(d_old.saturating_pow(2)))
+            .saturating_add(amt.saturating_mul(d_new.saturating_pow(2)));
         entry.transactions = entry.transactions.saturating_add(1);
-        entry.volume = new_vol;
-        entry.avg_price_milli = weighted as u64;
-        entry.stddev_price_milli = price_milli.abs_diff(entry.avg_price_milli);
+        entry.volume = new_vol as u64;
+        entry.avg_price_milli = new_avg as u64;
+        entry.stddev_price_milli = (m2 / new_vol).isqrt() as u64;
     } else {
         world.market_history.push(MarketHistoryEntry {
             resource_type,
@@ -530,11 +535,24 @@ fn record_market_history(
             avg_price_milli: price_milli,
             stddev_price_milli: 0,
         });
-        if world.market_history.len() > 2048 {
-            let excess = world.market_history.len() - 2048;
-            world.market_history.drain(..excess);
-        }
+        trim_resource_history(&mut world.market_history, resource_type);
     }
+}
+
+fn trim_resource_history(history: &mut Vec<MarketHistoryEntry>, resource: ResourceType) {
+    let count = history.iter().filter(|h| h.resource_type == resource).count();
+    if count <= 14 {
+        return;
+    }
+    let mut to_drop = count - 14;
+    history.retain(|h| {
+        if h.resource_type == resource && to_drop > 0 {
+            to_drop -= 1;
+            false
+        } else {
+            true
+        }
+    });
 }
 
 fn refresh_existing_orders(world: &mut World, time: u32, cancelled: &BTreeSet<ObjId>) {

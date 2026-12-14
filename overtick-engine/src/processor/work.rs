@@ -4,22 +4,19 @@ use overtick_types::{
     boosts::boost_multiplier,
     constants::{
         BUILD_POWER, CONTAINER_CAPACITY, CONTAINER_DECAY_TIME, CONTAINER_HITS, DISMANTLE_POWER,
-        EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS, LAB_HITS, LINK_CAPACITY, LINK_HITS, NUKER_COOLDOWN, NUKER_ENERGY_CAPACITY,
-        NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS, POWER_SPAWN_ENERGY_CAPACITY,
-        POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY, RAMPART_DECAY_TIME, RAMPART_HITS,
-        RAMPART_HITS_MAX, REPAIR_POWER, ROAD_DECAY_TIME, ROAD_HITS, SPAWN_ENERGY_CAPACITY,
-        SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS, TERMINAL_CAPACITY, TERMINAL_HITS,
-        TOWER_CAPACITY, TOWER_HITS, WALL_HITS, WALL_HITS_MAX,
+        EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS, LAB_HITS, LINK_CAPACITY,
+        LINK_HITS, NUKER_COOLDOWN, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS,
+        OBSERVER_HITS, POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY,
+        RAMPART_DECAY_TIME, RAMPART_HITS, RAMPART_HITS_MAX, REPAIR_POWER, ROAD_DECAY_TIME,
+        ROAD_HITS, SPAWN_ENERGY_CAPACITY, SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS,
+        TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_CAPACITY, TOWER_HITS, WALL_HITS, WALL_HITS_MAX,
     },
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    processor::{
-        combat::is_structure_fortified, harvest::create_dropped_resource,
-        structures::destroy_structure,
-    },
+    processor::{combat::is_structure_fortified, harvest::create_dropped_resource},
     state::{RoomIdGen, RoomState},
 };
 
@@ -240,9 +237,13 @@ fn initial_advanced_structure_spec(
             Store::default(),
             StructureData::Extractor { cooldown: 0 },
         ),
-        StructureType::Lab => {
-            (Some(owner), LAB_HITS, LAB_HITS, Store::for_empty_lab(), StructureData::Lab { cooldown_time: 0 })
-        }
+        StructureType::Lab => (
+            Some(owner),
+            LAB_HITS,
+            LAB_HITS,
+            Store::for_empty_lab(),
+            StructureData::Lab { cooldown_time: 0 },
+        ),
         StructureType::Terminal => (
             Some(owner),
             TERMINAL_HITS,
@@ -409,10 +410,14 @@ pub(crate) fn exec_dismantle(
     if is_structure_fortified(room, resolved_id, stype, time) {
         return;
     }
-    room.structures[s_idx].hits -= amount;
-    if room.structures[s_idx].hits == 0 {
-        destroy_structure(room, id_gen, resolved_id, time, true);
-    }
+    crate::processor::combat::apply_structure_damage_at(
+        room,
+        id_gen,
+        s_idx,
+        resolved_id,
+        amount,
+        time,
+    );
     room.events.push(RoomEvent {
         object_id: creep_id,
         kind: EventKind::Attack {

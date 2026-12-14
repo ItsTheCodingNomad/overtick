@@ -59,6 +59,35 @@ fn sync_structure_kind_off(room: &mut RoomState, ctrl_pos: Pos, stype: Structure
     }
 }
 
+fn dedup_spawn_directions(directions: Option<&[Direction]>) -> SmallVec<[Direction; 8]> {
+    let mut uniq = SmallVec::new();
+    if let Some(dirs) = directions {
+        for &d in dirs {
+            if !uniq.contains(&d) {
+                uniq.push(d);
+            }
+        }
+    }
+    uniq
+}
+
+fn find_ready_spawn(room: &RoomState, spawn_id: ObjId) -> Option<(usize, UserId, Pos)> {
+    let s_idx = room.structures.iter().position(|s| s.id == spawn_id)?;
+    let st = &room.structures[s_idx];
+    if st.off || !room.is_structure_active(st) {
+        return None;
+    }
+    let owner = st.owner?;
+    let owned_ctrl = room.controller().is_some_and(|c| {
+        c.owner == Some(owner)
+            && matches!(c.data, StructureData::Controller { level, .. } if level >= 1)
+    });
+    if !owned_ctrl || matches!(st.data, StructureData::Spawn { spawning: Some(_), .. }) {
+        return None;
+    }
+    Some((s_idx, owner, st.pos))
+}
+
 pub(crate) fn exec_spawn_create(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
@@ -70,28 +99,9 @@ pub(crate) fn exec_spawn_create(
     let SpawnAction::SpawnCreep { name, body, directions, energy_structures } = action else {
         return;
     };
-    let Some(s_idx) = room.structures.iter().position(|s| s.id == spawn_id) else {
+    let Some((s_idx, owner, spawn_pos)) = find_ready_spawn(room, spawn_id) else {
         return;
     };
-    if room.structures[s_idx].off || !room.is_structure_active(&room.structures[s_idx]) {
-        return;
-    }
-    let Some(owner) = room.structures[s_idx].owner else {
-        return;
-    };
-    if !room.controller().is_some_and(|c| {
-        c.owner == Some(owner)
-            && matches!(c.data, StructureData::Controller { level, .. } if level >= 1)
-    }) {
-        return;
-    }
-    let spawn_pos = room.structures[s_idx].pos;
-    let is_busy =
-        matches!(room.structures[s_idx].data, StructureData::Spawn { spawning: Some(_), .. });
-    if is_busy {
-        return;
-    }
-
     if directions.as_ref().is_some_and(SmallVec::is_empty) {
         return;
     }
@@ -108,14 +118,7 @@ pub(crate) fn exec_spawn_create(
         let ratio = PowerId::OperateSpawn.info().effect_for(effect.level);
         need_time = (f64::from(need_time) * ratio).ceil() as u32;
     }
-    let mut uniq_dirs: SmallVec<[Direction; 8]> = SmallVec::new();
-    if let Some(dirs) = directions {
-        for &d in dirs {
-            if !uniq_dirs.contains(&d) {
-                uniq_dirs.push(d);
-            }
-        }
-    }
+    let uniq_dirs = dedup_spawn_directions(directions.as_deref());
 
     if let StructureData::Spawn { spawning, .. } = &mut room.structures[s_idx].data {
         *spawning = Some(SpawningCreep {

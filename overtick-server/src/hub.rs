@@ -304,6 +304,10 @@ fn apply_private_says(frame: &mut Value, private_says: &BTreeMap<String, Value>)
         if entry.is_null() {
             continue;
         }
+        // If the public diff already cleared the entire `actionLog` to `null`, keep it `null`.
+        if say_val.is_null() && entry.get("actionLog").is_some_and(Value::is_null) {
+            continue;
+        }
         // Do not clobber a public `say` emitted on this tick when clearing a prior private `say`.
         if say_val.is_null()
             && entry
@@ -336,9 +340,7 @@ impl SubscriptionHub {
             return true;
         };
         list.retain(|sub| {
-            let overlay = sub
-                .user
-                .map_or_default(|uid| overlay_for_client(sub.client_id, uid));
+            let overlay = sub.user.map_or_default(|uid| overlay_for_client(sub.client_id, uid));
             if base_frame.is_none() && overlay.is_empty() {
                 return true;
             }
@@ -426,6 +428,15 @@ impl SubscriptionHub {
         broadcast_user_sub(&mut self.branch_subs, user, &msg);
     }
 
+    pub fn publish_new_message(&mut self, user: UserId, payload: &Value) {
+        if !self.message_subs.contains_key(&user) {
+            return;
+        }
+        let channel = format!("user:{}/newMessage", format_user_id(user));
+        let msg = json!([channel, payload]).encode();
+        broadcast_user_sub(&mut self.message_subs, user, &msg);
+    }
+
     pub fn unsubscribe_user_channels(&mut self, client_id: u64) {
         self.set_client_user(client_id, None);
         retain_non_empty_tuple(&mut self.map_visual_subs, client_id);
@@ -452,7 +463,7 @@ impl SubscriptionHub {
             } else {
                 resolve_json_path(&root, &sub.path)
                     .cloned()
-                    .unwrap_or(Value::Static(simd_json::StaticNode::Null))
+                    .unwrap_or_else(|| Value::from("Incorrect memory path"))
             };
             let msg = json!([&sub.channel, val]).encode();
             sub.tx.unbounded_send(msg).is_ok()

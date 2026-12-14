@@ -9,9 +9,9 @@ use overtick_types::{
     constants::{
         BODYPART_HITS, CARRY_CAPACITY, CONTAINER_CAPACITY, CONTAINER_HITS, CREEP_LIFE_TIME,
         EXTENSION_ENERGY_CAPACITY, EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
-        INVADER_CORE_HITS, LAB_ENERGY_CAPACITY, LAB_HITS, LINK_CAPACITY,
-        LINK_HITS, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS,
-        POWER_BANK_HITS, POWER_CREEP_LIFE_TIME, POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_HITS,
+        INVADER_CORE_HITS, LAB_ENERGY_CAPACITY, LAB_HITS, LINK_CAPACITY, LINK_HITS,
+        NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS, POWER_BANK_HITS,
+        POWER_CREEP_LIFE_TIME, POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_HITS,
         POWER_SPAWN_POWER_CAPACITY, RAMPART_HITS, RAMPART_HITS_MAX, ROAD_HITS,
         SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS,
         TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS, TOWER_CAPACITY, TOWER_HITS,
@@ -210,10 +210,21 @@ fn load_users_array(arr: &[Value], default_gcl: u64, world: &mut World, mapper: 
         let Some(u) = world.users.get_mut(&uid) else {
             continue;
         };
-        u.gcl = entry.get("gcl").and_then(Value::as_u64).unwrap_or(default_gcl);
-        u.power = entry.get("power").and_then(Value::as_u64).unwrap_or(0);
-        if let Some(money) = entry.get("money").and_then(Value::as_f64) {
+        u.gcl = entry.get("gcl").and_then(json_u64).unwrap_or(default_gcl);
+        u.power = entry.get("power").and_then(json_u64).unwrap_or(0);
+        if let Some(money) = entry.get("money").and_then(json_f64) {
             u.credits_milli = (money.max(0.0) * 1000.0).round() as u64;
+        }
+        if let Some(res_obj) = entry.get("resources").and_then(Value::as_object) {
+            for (k, v) in res_obj {
+                if let Ok(rt) =
+                    simd_json::serde::from_owned_value::<ResourceType>(Value::String(k.clone()))
+                    && let Some(amt) = json_u64(v)
+                    && amt > 0
+                {
+                    u.resources.insert(rt, amt as u32);
+                }
+            }
         }
     }
 }
@@ -270,13 +281,49 @@ fn parse_room(
     let mut has_terminal_nodes = false;
 
     if let Some(objs) = doc.get("objects").and_then(Value::as_array) {
+        let mut core_strongholds: BTreeMap<ObjId, ObjId> = BTreeMap::new();
         for obj in objs {
             if insert_room_object(&mut room, obj, time, world, mapper) {
                 has_terminal_nodes = true;
             }
+            record_core_stronghold_mapping(&room, obj, time, world, mapper, &mut core_strongholds);
         }
+        remap_stronghold_defenders(&mut room, &core_strongholds);
     }
     Ok((room, is_all_wall, has_terminal_nodes))
+}
+
+fn record_core_stronghold_mapping(
+    room: &RoomState,
+    obj: &Value,
+    time: u32,
+    world: &mut World,
+    mapper: &mut UserMapper,
+    map: &mut BTreeMap<ObjId, ObjId>,
+) {
+    if obj.get("type").and_then(Value::as_str) != Some("invaderCore") {
+        return;
+    }
+    let Some(sh) = obj.get("strongholdId").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if let Some(core_id) = room.structures.last().map(|s| s.id) {
+        let sh_key = mapper.map_obj_id(Some(&Value::String(sh.to_owned())), world, time);
+        map.insert(sh_key, core_id);
+    }
+}
+
+fn remap_stronghold_defenders(room: &mut RoomState, core_strongholds: &BTreeMap<ObjId, ObjId>) {
+    if core_strongholds.is_empty() {
+        return;
+    }
+    for c in &mut room.creeps {
+        if let Some(sh_id) = c.stronghold_id
+            && let Some(&core_id) = core_strongholds.get(&sh_id)
+        {
+            c.stronghold_id = Some(core_id);
+        }
+    }
 }
 
 fn parse_terrain(val: Option<&Value>, room_name: &str) -> Result<(Terrain, bool), WorldLoadError> {
@@ -422,9 +469,9 @@ fn parse_creep(
     let body = parse_body(obj.get("body"));
     let hits_max = obj
         .get("hitsMax")
-        .and_then(Value::as_u64)
+        .and_then(json_u64)
         .map_or((body.len() as u32) * u32::from(BODYPART_HITS), |v| v as u32);
-    let hits = obj.get("hits").and_then(Value::as_u64).map_or(hits_max, |v| v as u32);
+    let hits = obj.get("hits").and_then(json_u64).map_or(hits_max, |v| v as u32);
     let fatigue = obj.get("fatigue").and_then(Value::as_u64).unwrap_or(0) as u32;
     let spawning = obj.get("spawning").and_then(Value::as_bool).unwrap_or(false);
     let age_time =
@@ -504,15 +551,11 @@ fn parse_power_creep(
     let owner = mapper.optional_id(obj, "user")?;
     let name = obj.get("name").and_then(Value::as_str).unwrap_or("pc");
     let level = obj.get("level").and_then(json_u64).unwrap_or(0) as u8;
-    let hits_max = obj
-        .get("hitsMax")
-        .and_then(json_u64)
-        .map_or(1000 * (u32::from(level) + 1), |v| v as u32);
+    let hits_max =
+        obj.get("hitsMax").and_then(json_u64).map_or(1000 * (u32::from(level) + 1), |v| v as u32);
     let hits = obj.get("hits").and_then(json_u64).map_or(hits_max, |v| v as u32);
-    let age_time = obj
-        .get("ageTime")
-        .and_then(json_u64)
-        .map_or(time + POWER_CREEP_LIFE_TIME, |v| v as u32);
+    let age_time =
+        obj.get("ageTime").and_then(json_u64).map_or(time + POWER_CREEP_LIFE_TIME, |v| v as u32);
     let default_cap = 100 * (u32::from(level) + 1);
     let store = parse_store(obj, StoreCapacity::General(default_cap));
     let powers = parse_powers_map(obj.get("powers"));
@@ -609,7 +652,7 @@ fn parse_tombstone(
     mapper: &mut UserMapper,
 ) -> Option<Tombstone> {
     let creep_owner = mapper.optional_id(obj, "user")?;
-    let is_pc = obj.get("powerCreepId").is_some();
+    let is_pc = obj.get("powerCreepId").is_some_and(|v| !v.is_null());
     let creep_id = mapper.map_obj_id(
         if is_pc { obj.get("powerCreepId") } else { obj.get("creepId") },
         world,
@@ -868,7 +911,7 @@ fn parse_structure_data(
                 destination_room,
                 destination_pos,
                 decay_time: u32_opt("decayTime"),
-                unstable_time: u32_opt("unstableTime"),
+                unstable_time: u32_opt("unstableTime").or_else(|| u32_opt("unstableDate")),
             }
         }
         StructureType::TerminalNode => StructureData::TerminalNode {
@@ -933,6 +976,10 @@ fn json_u64(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f.round() as u64))
 }
 
+fn json_f64(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_u64().map(|n| n as f64)).or_else(|| v.as_i64().map(|n| n as f64))
+}
+
 fn parse_store_capacity(obj: &Value, default_cap: StoreCapacity) -> StoreCapacity {
     if let Some(per) = obj.get("storeCapacityResource").and_then(Value::as_object) {
         let mut entries: Vec<_> = per.iter().collect();
@@ -960,36 +1007,43 @@ fn parse_store_capacity(obj: &Value, default_cap: StoreCapacity) -> StoreCapacit
     }
 }
 
-fn parse_store(obj: &Value, default_cap: StoreCapacity) -> Store {
-    let mut store = Store::with_capacities(parse_store_capacity(obj, default_cap));
-    let is_lab = obj.get("type").and_then(Value::as_str) == Some("lab");
+fn populate_store_entries(store: &mut Store, map: &simd_json::owned::Object, is_lab: bool) -> bool {
     let mut has_mineral = false;
-    if let Some(map) = obj.get("store").and_then(Value::as_object) {
-        let mut entries: Vec<_> = map.iter().collect();
-        entries.sort_by_key(|(a, _)| *a);
-        for (k, v) in entries {
-            if let Ok(res) =
-                simd_json::serde::from_owned_value::<ResourceType>(Value::String(k.clone()))
-                && let Some(amt) = json_u64(v)
-                && amt > 0
-            {
-                if is_lab && res != ResourceType::Energy {
-                    has_mineral = true;
-                    store.bind_lab_mineral(res);
-                }
-                store.add_unchecked(res, amt as u32);
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_by_key(|(a, _)| *a);
+    for (k, v) in entries {
+        if let Ok(res) =
+            simd_json::serde::from_owned_value::<ResourceType>(Value::String(k.clone()))
+            && let Some(amt) = json_u64(v)
+            && amt > 0
+        {
+            if is_lab && res != ResourceType::Energy {
+                has_mineral = true;
+                store.bind_lab_mineral(res);
             }
+            store.add_unchecked(res, amt as u32);
         }
     }
+    has_mineral
+}
+
+fn parse_store(obj: &Value, default_cap: StoreCapacity) -> Store {
+    let mut store = Store::with_capacities(parse_store_capacity(obj, default_cap));
+    let obj_type = obj.get("type").and_then(Value::as_str);
+    let is_lab = obj_type == Some("lab");
+    let has_mineral = obj
+        .get("store")
+        .and_then(Value::as_object)
+        .is_some_and(|map| populate_store_entries(&mut store, map, is_lab));
     if is_lab && !has_mineral {
         store.unbind_lab_mineral();
     }
-    if obj.get("type").and_then(Value::as_str) == Some("powerBank")
+    if obj_type == Some("powerBank")
         && store.amount(ResourceType::Power) == 0
         && let Some(pwr) = obj.get("power").and_then(json_u64)
         && pwr > 0
     {
-        store.set_resource_capacity(ResourceType::Power, pwr as u32);
+        store = Store::with_resource_capacity(ResourceType::Power, pwr as u32);
         store.add_unchecked(ResourceType::Power, pwr as u32);
     }
     store
@@ -1016,7 +1070,7 @@ fn load_market_orders(root: &Value, time: u32, world: &mut World, mapper: &mut U
             Some("sell") => OrderType::Sell,
             _ => OrderType::Buy,
         };
-        let price = doc.get("price").and_then(Value::as_f64).unwrap_or(0.0);
+        let price = doc.get("price").and_then(json_f64).unwrap_or(0.0);
         let price_milli = (price.max(0.0) * 1000.0).round() as u64;
         let amount = doc.get("amount").and_then(json_u64).unwrap_or(0) as u32;
         let remaining_amount =
@@ -1046,16 +1100,9 @@ fn load_market_orders(root: &Value, time: u32, world: &mut World, mapper: &mut U
     }
 }
 
-fn load_power_creep_accounts(
-    root: &Value,
-    time: u32,
-    world: &mut World,
-    mapper: &mut UserMapper,
-) {
-    let Some(arr) = root
-        .get("userPowerCreeps")
-        .or_else(|| root.get("powerCreeps"))
-        .and_then(Value::as_array)
+fn load_power_creep_accounts(root: &Value, time: u32, world: &mut World, mapper: &mut UserMapper) {
+    let Some(arr) =
+        root.get("userPowerCreeps").or_else(|| root.get("powerCreeps")).and_then(Value::as_array)
     else {
         return;
     };
@@ -1074,9 +1121,17 @@ fn load_power_creep_accounts(
             .get("storeCapacity")
             .and_then(json_u64)
             .map_or(100 * (u32::from(level) + 1), |v| v as u32);
-        let room = doc.get("room").and_then(Value::as_str).and_then(|s| s.parse::<RoomName>().ok());
-        let spawn_cooldown_time = doc.get("spawnCooldownTime").and_then(json_u64).map(|v| v as u32);
-        let delete_time = doc.get("deleteTime").and_then(json_u64).map(|v| v as u32);
+        let room = doc
+            .get("room")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<RoomName>().ok())
+            .or_else(|| world.power_creeps.get(&id).and_then(|existing| existing.room));
+        let spawn_cooldown_time = doc
+            .get("spawnCooldownTime")
+            .and_then(json_u64)
+            .map(|v| v.min(u64::from(u32::MAX)) as u32);
+        let delete_time =
+            doc.get("deleteTime").and_then(json_u64).map(|v| v.min(u64::from(u32::MAX)) as u32);
         let powers = parse_powers_map(doc.get("powers"));
         world.power_creeps.insert(
             id,
@@ -1097,6 +1152,27 @@ fn load_power_creep_accounts(
     }
 }
 
+fn load_serialized_room_flags(world: &mut World, owner: UserId, room: RoomName, data_str: &str) {
+    for entry in data_str.split('|').filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = entry.split('~').collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let name = parts[0].replace("$VLINE$", "|").replace("$TILDE$", "~");
+        let c1 = parts[1].parse::<u8>().ok().and_then(Color::from_u8).unwrap_or(Color::White);
+        let c2 = parts[2].parse::<u8>().ok().and_then(Color::from_u8).unwrap_or(c1);
+        let (Ok(x), Ok(y)) = (parts[3].parse::<u8>(), parts[4].parse::<u8>()) else {
+            continue;
+        };
+        if let Some(pos) = Pos::new(x, y) {
+            world.flags.insert(
+                (owner, name.clone().into()),
+                Flag { name: name.into(), owner, room, pos, color: c1, secondary_color: c2 },
+            );
+        }
+    }
+}
+
 fn load_flags(root: &Value, world: &mut World, mapper: &mut UserMapper) {
     let Some(arr) = root.get("flags").and_then(Value::as_array) else {
         return;
@@ -1111,31 +1187,7 @@ fn load_flags(root: &Value, world: &mut World, mapper: &mut UserMapper) {
             continue;
         };
         if let Some(data_str) = doc.get("data").and_then(Value::as_str) {
-            for entry in data_str.split('|').filter(|s| !s.is_empty()) {
-                let parts: Vec<&str> = entry.split('~').collect();
-                if parts.len() < 5 {
-                    continue;
-                }
-                let name = parts[0].replace("$VLINE$", "|").replace("$TILDE$", "~");
-                let c1 = parts[1].parse::<u8>().ok().and_then(Color::from_u8).unwrap_or(Color::White);
-                let c2 = parts[2].parse::<u8>().ok().and_then(Color::from_u8).unwrap_or(c1);
-                let (Ok(x), Ok(y)) = (parts[3].parse::<u8>(), parts[4].parse::<u8>()) else {
-                    continue;
-                };
-                if let Some(pos) = Pos::new(x, y) {
-                    world.flags.insert(
-                        (owner, name.clone().into()),
-                        Flag {
-                            name: name.into(),
-                            owner,
-                            room,
-                            pos,
-                            color: c1,
-                            secondary_color: c2,
-                        },
-                    );
-                }
-            }
+            load_serialized_room_flags(world, owner, room, data_str);
         } else if let (Some(name), Some(pos)) =
             (doc.get("name").and_then(Value::as_str), parse_pos(doc))
         {

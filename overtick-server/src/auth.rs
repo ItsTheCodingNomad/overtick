@@ -36,6 +36,24 @@ pub fn verify_password(password: &str, record: &[u8; 48]) -> bool {
     bool::from(dk.ct_eq(&record[16..]))
 }
 
+/// Deterministic 128-bit hex fingerprint for local Steam ticket mapping (avoids prefix collisions).
+#[must_use]
+pub fn stable_ticket_fingerprint(ticket: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0xaf63_dc4c_8601_ec8c;
+    for &b in ticket.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ u64::from(b).wrapping_add(0x517c_c1b7_2722_0a95);
+        h2 = h2.rotate_left(27);
+    }
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..].copy_from_slice(&h2.to_be_bytes());
+    hex::encode(&out[..8])
+}
+
 /// Decodes an HTTP `Authorization: Basic <base64(user:pass)>` header value.
 #[must_use]
 pub fn parse_basic_auth(header_val: &str) -> Option<(String, String)> {

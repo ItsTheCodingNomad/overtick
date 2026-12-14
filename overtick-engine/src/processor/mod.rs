@@ -73,7 +73,9 @@ use crate::{
             exec_spawn_set_directions, sync_spawn_and_extension_active, tick_spawns,
             try_born_orphaned_creep,
         },
-        structures::{run_invader_core_intents, tick_ruins, tick_structures_decay, tick_tombstones},
+        structures::{
+            run_invader_core_intents, tick_ruins, tick_structures_decay, tick_tombstones,
+        },
         terminal_nodes::{
             maybe_respawn_terminal_node, rebuild_terminal_network, tick_terminal_nodes,
         },
@@ -149,7 +151,9 @@ pub(crate) fn step_world(
             );
             advance_global_names(
                 &room,
+                time,
                 &room_intents,
+                &room_site_counts,
                 &mut running_creep_names,
                 &mut running_spawn_names,
             );
@@ -222,8 +226,48 @@ fn next_unique_flag_name(world: &World, user: UserId) -> smol_str::SmolStr {
     }
 }
 
-fn process_global_flags(world: &mut World, intents: &[(UserId, GlobalIntent)]) {
+fn apply_global_flag_action(world: &mut World, user: UserId, action: &overtick_types::FlagAction) {
     use overtick_types::{Flag, FlagAction, constants::FLAGS_LIMIT};
+    match action {
+        FlagAction::Create { room, pos, name, color, secondary_color } => {
+            let count = world.flags.keys().filter(|(u, _)| *u == user).count();
+            if count >= FLAGS_LIMIT {
+                return;
+            }
+            let flag_name = name.clone().unwrap_or_else(|| next_unique_flag_name(world, user));
+            if world.flags.contains_key(&(user, flag_name.clone())) {
+                return;
+            }
+            world.flags.insert(
+                (user, flag_name.clone()),
+                Flag {
+                    name: flag_name,
+                    owner: user,
+                    room: *room,
+                    pos: *pos,
+                    color: *color,
+                    secondary_color: *secondary_color,
+                },
+            );
+        }
+        FlagAction::Remove { .. } => {}
+        FlagAction::SetPosition { name, room, pos } => {
+            if let Some(flag) = world.flags.get_mut(&(user, name.clone())) {
+                flag.room = *room;
+                flag.pos = *pos;
+            }
+        }
+        FlagAction::SetColor { name, color, secondary_color } => {
+            if let Some(flag) = world.flags.get_mut(&(user, name.clone())) {
+                flag.color = *color;
+                flag.secondary_color = *secondary_color;
+            }
+        }
+    }
+}
+
+fn process_global_flags(world: &mut World, intents: &[(UserId, GlobalIntent)]) {
+    use overtick_types::FlagAction;
     // Official `room/intents.js:12-21` runs all `removeFlag` before `createFlag`.
     for (user, intent) in intents {
         if let GlobalIntent::Flag(FlagAction::Remove { name }) = intent {
@@ -231,45 +275,8 @@ fn process_global_flags(world: &mut World, intents: &[(UserId, GlobalIntent)]) {
         }
     }
     for (user, intent) in intents {
-        let GlobalIntent::Flag(action) = intent else {
-            continue;
-        };
-        match action {
-            FlagAction::Create { room, pos, name, color, secondary_color } => {
-                let count = world.flags.keys().filter(|(u, _)| u == user).count();
-                if count >= FLAGS_LIMIT {
-                    continue;
-                }
-                let flag_name =
-                    name.clone().unwrap_or_else(|| next_unique_flag_name(world, *user));
-                if world.flags.contains_key(&(*user, flag_name.clone())) {
-                    continue;
-                }
-                world.flags.insert(
-                    (*user, flag_name.clone()),
-                    Flag {
-                        name: flag_name,
-                        owner: *user,
-                        room: *room,
-                        pos: *pos,
-                        color: *color,
-                        secondary_color: *secondary_color,
-                    },
-                );
-            }
-            FlagAction::Remove { .. } => {}
-            FlagAction::SetPosition { name, room, pos } => {
-                if let Some(flag) = world.flags.get_mut(&(*user, name.clone())) {
-                    flag.room = *room;
-                    flag.pos = *pos;
-                }
-            }
-            FlagAction::SetColor { name, color, secondary_color } => {
-                if let Some(flag) = world.flags.get_mut(&(*user, name.clone())) {
-                    flag.color = *color;
-                    flag.secondary_color = *secondary_color;
-                }
-            }
+        if let GlobalIntent::Flag(action) = intent {
+            apply_global_flag_action(world, *user, action);
         }
     }
 }
@@ -536,7 +543,9 @@ fn collect_controller_wakes(s: &Structure, time: u32, schedule: &mut impl FnMut(
         schedule(time + 1);
     }
     for &t in [safe_mode, safe_mode_cooldown, upgrade_blocked].into_iter().flatten() {
-        schedule(t.saturating_sub(1));
+        if t > time {
+            schedule(t.saturating_sub(1));
+        }
     }
 }
 
@@ -634,7 +643,7 @@ fn deliver_terminal_send(world: &mut World, time: u32, send: &crate::state::Term
             order_id: None,
             order_type: None,
             order_price_milli: None,
-            description: send.description.clone(),
+            description: send.description.as_deref().map(|d| d.replace('<', "&lt;").into()),
         });
     }
 }
@@ -849,6 +858,7 @@ fn process_room_with_context(
 
     let (codes, mut table) = collect_intents(room, time, intents, terminal_network, limits);
     pretick_nukes(room, time, &mut table);
+    crate::stronghold::maybe_deploy_core(room, &mut exec.id_gen, time);
     run_npc_pretick(room, time, &mut table);
     if let Some(core) =
         room.structures.iter().find(|s| s.structure_type() == StructureType::InvaderCore)
@@ -870,6 +880,7 @@ fn process_room_with_context(
         &table,
         &limits.gcl_capped_users,
         limits.is_novice,
+        limits.is_protected_area,
     );
 
     let safe_mode_owner = room.safe_mode_owner(time);
@@ -1049,49 +1060,71 @@ fn advance_global_claim_slots(
 
 fn advance_global_names(
     room: &RoomState,
+    time: u32,
     room_intents: &[(UserId, Intent)],
+    site_counts: &BTreeMap<UserId, usize>,
     creep_names: &mut BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>>,
     spawn_names: &mut BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>>,
 ) {
+    let has_named = room_intents.iter().any(|(_, i)| {
+        matches!(
+            i,
+            Intent::Spawn { action: overtick_types::SpawnAction::SpawnCreep { .. }, .. }
+                | Intent::Room(RoomAction::CreateConstructionSite {
+                    structure_type: StructureType::Spawn,
+                    ..
+                })
+        )
+    });
+    if !has_named {
+        return;
+    }
+    let mut ctx = IntentValidationCtx::with_world_limits(
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+        site_counts.clone(),
+    )
+    .with_existing_names(creep_names, spawn_names);
     for (user, intent) in room_intents {
-        match intent {
-            Intent::Spawn { action: overtick_types::SpawnAction::SpawnCreep { name, .. }, .. }
-                if !name.is_empty() =>
-            {
-                creep_names.entry(*user).or_default().insert(name.clone());
-            }
-            Intent::Room(RoomAction::CreateConstructionSite {
-                structure_type: StructureType::Spawn,
-                name: Some(name),
-                ..
-            }) => {
-                spawn_names.entry(*user).or_default().insert(name.clone());
-            }
-            Intent::Room(RoomAction::CreateConstructionSite {
-                structure_type: StructureType::Spawn,
-                name: None,
-                ..
-            }) => {
-                let mut idx = 1u32;
-                let set = spawn_names.entry(*user).or_default();
-                loop {
-                    let cand = smol_str::SmolStr::from(format!("Spawn{idx}"));
-                    let in_room = room.structures.iter().any(|s| {
-                        s.owner == Some(*user)
-                            && matches!(&s.data, StructureData::Spawn { name, .. } if *name == cand)
-                    }) || room.sites.iter().any(|s| {
-                        s.owner == *user
-                            && s.structure_type == StructureType::Spawn
-                            && s.name.as_ref() == Some(&cand)
-                    });
-                    if !in_room && set.insert(cand) {
-                        break;
-                    }
-                    idx += 1;
-                }
-            }
-            _ => {}
+        record_validated_global_name(room, time, *user, intent, &mut ctx, creep_names, spawn_names);
+    }
+}
+
+fn record_validated_global_name(
+    room: &RoomState,
+    time: u32,
+    user: UserId,
+    intent: &Intent,
+    ctx: &mut IntentValidationCtx,
+    creep_names: &mut BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>>,
+    spawn_names: &mut BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>>,
+) {
+    match intent {
+        Intent::Spawn { action: overtick_types::SpawnAction::SpawnCreep { name, .. }, .. }
+            if !name.is_empty()
+                && validate_intent_with_network(room, time, user, intent, ctx, None).is_ok() =>
+        {
+            ctx.record_accepted_intent(room, user, intent);
+            creep_names.entry(user).or_default().insert(name.clone());
         }
+        Intent::Room(RoomAction::CreateConstructionSite {
+            structure_type: StructureType::Spawn,
+            name: Some(name),
+            ..
+        }) if validate_intent_with_network(room, time, user, intent, ctx, None).is_ok() => {
+            ctx.record_accepted_intent(room, user, intent);
+            spawn_names.entry(user).or_default().insert(name.clone());
+        }
+        Intent::Room(RoomAction::CreateConstructionSite {
+            structure_type: StructureType::Spawn,
+            name: None,
+            ..
+        }) if validate_intent_with_network(room, time, user, intent, ctx, None).is_ok() => {
+            let chosen = ctx.next_unique_spawn_name(room, user);
+            ctx.record_accepted_intent(room, user, intent);
+            spawn_names.entry(user).or_default().insert(chosen);
+        }
+        _ => {}
     }
 }
 
@@ -1324,6 +1357,7 @@ fn pre_tick_withdraw_held(room: &RoomState, target_id: ObjId, resource: Resource
     0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_intents_in_user_order(
     room: &mut RoomState,
     exec: &mut RoomExecCtx,
@@ -1332,6 +1366,7 @@ fn execute_intents_in_user_order(
     table: &RoomIntentTable,
     gcl_capped_users: &std::collections::BTreeSet<UserId>,
     is_novice: bool,
+    is_protected_area: bool,
 ) {
     for &user in &table.user_order {
         let Some(entries) = table.user_dispatch.get(&user) else {
@@ -1346,6 +1381,7 @@ fn execute_intents_in_user_order(
                 table,
                 gcl_capped_users,
                 is_novice,
+                is_protected_area,
                 entry,
             );
         }
@@ -1361,6 +1397,7 @@ fn dispatch_actor_intent(
     table: &RoomIntentTable,
     gcl_capped_users: &std::collections::BTreeSet<UserId>,
     is_novice: bool,
+    is_protected_area: bool,
     entry: DispatchEntry,
 ) {
     match entry {
@@ -1395,7 +1432,16 @@ fn dispatch_actor_intent(
             }
         }
         DispatchEntry::Room(user) => execute_user_room_intents(room, exec, time, table, user),
-        other => dispatch_structure_intent(room, exec, outbox, time, table, is_novice, other),
+        other => dispatch_structure_intent(
+            room,
+            exec,
+            outbox,
+            time,
+            table,
+            is_novice,
+            is_protected_area,
+            other,
+        ),
     }
 }
 
@@ -1546,7 +1592,7 @@ fn exec_creep_controller(
     gcl_capped_users: &std::collections::BTreeSet<UserId>,
 ) {
     if let Some(target) = set.claim_controller {
-        exec_claim_controller(room, creep_id, target, gcl_capped_users);
+        exec_claim_controller(room, &mut exec.ctrl_state, creep_id, target, gcl_capped_users);
     }
     if let Some(target) = set.upgrade_controller {
         exec_upgrade_controller(room, &mut exec.ctrl_state, time, creep_id, target);
@@ -1594,6 +1640,7 @@ fn execute_single_spawn_intents(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_structure_intent(
     room: &mut RoomState,
     exec: &mut RoomExecCtx,
@@ -1601,6 +1648,7 @@ fn dispatch_structure_intent(
     time: u32,
     table: &RoomIntentTable,
     is_novice: bool,
+    is_protected_area: bool,
     entry: DispatchEntry,
 ) {
     match entry {
@@ -1623,7 +1671,9 @@ fn dispatch_structure_intent(
                 exec_rampart_set_public(room, id, is_public);
             }
         }
-        other => dispatch_endgame_structure_intent(room, outbox, time, table, other),
+        other => {
+            dispatch_endgame_structure_intent(room, outbox, time, table, is_protected_area, other)
+        }
     }
 }
 
@@ -1632,6 +1682,7 @@ fn dispatch_endgame_structure_intent(
     outbox: &mut Outbox,
     time: u32,
     table: &RoomIntentTable,
+    is_protected_area: bool,
     entry: DispatchEntry,
 ) {
     match entry {
@@ -1661,7 +1712,15 @@ fn dispatch_endgame_structure_intent(
         }
         DispatchEntry::Nuker(id) => {
             if let Some(&(target_room, target_pos)) = table.nuke_launches.get(&id) {
-                exec_launch_nuke(room, outbox, time, id, target_room, target_pos);
+                exec_launch_nuke(
+                    room,
+                    outbox,
+                    time,
+                    id,
+                    target_room,
+                    target_pos,
+                    is_protected_area,
+                );
             }
         }
         DispatchEntry::Factory(id) => {
@@ -1709,7 +1768,7 @@ fn execute_single_controller_intents(
         return;
     };
     if set.unclaim {
-        exec_controller_unclaim(room, time, actor, is_novice);
+        exec_controller_unclaim(room, &mut exec.ctrl_state, time, actor, is_novice);
     }
     if set.activate_safe_mode {
         exec_controller_activate_safe_mode(room, &mut exec.ctrl_state, time, actor);

@@ -367,7 +367,9 @@ fn restock_npc_side(
     let existing = world
         .orders
         .values()
-        .filter(|o| o.user.is_none() && o.room_name == Some(room_name) && o.order_type == order_type)
+        .filter(|o| {
+            o.user.is_none() && o.room_name == Some(room_name) && o.order_type == order_type
+        })
         .count();
     if existing >= MAX_NPC_ORDERS_PER_SIDE || catalog.is_empty() {
         return 0;
@@ -409,6 +411,7 @@ fn trigger_harvest_invader_raids(world: &mut World, threshold: u32, seed: u64, t
         .filter_map(|(&rname, room)| {
             let kind = classify_room(rname);
             if kind == RoomKind::Highway
+                || world.room_status_of(rname).status != overtick_types::RoomStatusKind::Normal
                 || room.safe_mode_owner(time).is_some()
                 || room.creeps.iter().any(|c| c.owner == UserId::INVADER)
             {
@@ -605,8 +608,8 @@ fn pick_exit_cluster(room: &overtick_types::RoomState, count: usize, seed: u64) 
         ] {
             if let (Some(pos), Some(border)) = (Pos::new(x, y), Pos::new(bx, by))
                 && room.terrain.get(border) != TileTerrain::Wall
-                && room.terrain.get(pos) != TileTerrain::Wall
-                && !room.creeps.iter().any(|c| c.pos == pos)
+                && is_invader_spawn_tile_free(room, pos)
+                && !exits.contains(&pos)
             {
                 exits.push(pos);
             }
@@ -625,6 +628,16 @@ fn pick_exit_cluster(room: &overtick_types::RoomState, count: usize, seed: u64) 
         }
     }
     chosen
+}
+
+fn is_invader_spawn_tile_free(room: &overtick_types::RoomState, pos: Pos) -> bool {
+    room.terrain.get(pos) != TileTerrain::Wall
+        && !room.creeps.iter().any(|c| c.pos == pos)
+        && !room.power_creeps.iter().any(|p| p.pos == pos)
+        && !room.sources.iter().any(|s| s.pos == pos)
+        && !room.minerals.iter().any(|m| m.pos == pos)
+        && !room.deposits.iter().any(|d| d.pos == pos)
+        && !room.structures.iter().any(|s| s.pos == pos && s.structure_type().is_obstacle())
 }
 
 #[cfg(test)]

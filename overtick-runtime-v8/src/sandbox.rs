@@ -40,6 +40,7 @@ pub struct V8BotInstance {
     modules: BTreeMap<String, JsModule>,
     config: V8SandboxConfig,
     cpu_bucket: f64,
+    inter_shard_memory: Option<String>,
     segments: BTreeMap<u8, String>,
     active_segments: Vec<u8>,
     last_result: Option<V8TickResult>,
@@ -80,6 +81,7 @@ impl V8BotInstance {
             modules: modules.clone(),
             config,
             cpu_bucket: 10_000.0,
+            inter_shard_memory: None,
             segments: BTreeMap::new(),
             active_segments: Vec::new(),
             last_result: None,
@@ -189,6 +191,8 @@ impl V8BotInstance {
                 snapshot: tick_snapshot,
                 raw_memory,
                 updated_raw_memory: None,
+                inter_shard_memory: self.inter_shard_memory.clone(),
+                updated_inter_shard_memory: None,
                 segments: active_segs,
                 updated_segments: BTreeMap::new(),
                 active_segments: None,
@@ -209,6 +213,7 @@ impl V8BotInstance {
                 cpu_limit_exceeded: false,
                 logs: Vec::new(),
                 console_results: Vec::new(),
+                console_error: None,
                 visuals: BTreeMap::new(),
                 map_visual: None,
                 start: Instant::now(),
@@ -216,7 +221,8 @@ impl V8BotInstance {
         }
 
         let watchdog = spawn_watchdog(state.isolate.thread_safe_handle(), self.config.timeout_ms);
-        let raw_outcome = invoke_js_tick(state, self.config.cpu_limit, &snapshot_json, &console_json);
+        let raw_outcome =
+            invoke_js_tick(state, self.config.cpu_limit, &snapshot_json, &console_json);
         watchdog.cancel();
         let halt_active = state
             .isolate
@@ -264,9 +270,11 @@ impl V8BotInstance {
                     global_intents: Vec::new(),
                     logs: Vec::new(),
                     console_results: Vec::new(),
+                    console_error: None,
                     visuals: BTreeMap::new(),
                     map_visual: None,
                     updated_raw_memory: None,
+                    updated_inter_shard_memory: None,
                     updated_segments: BTreeMap::new(),
                     active_segments: None,
                     public_segments: None,
@@ -276,15 +284,43 @@ impl V8BotInstance {
                 false,
             );
         };
+        let effective_outcome =
+            if active.cpu_limit_exceeded { V8TickOutcome::TimedOut } else { outcome };
+        let halt = active.halt_requested;
+        if effective_outcome == V8TickOutcome::TimedOut {
+            let res = V8TickResult {
+                outcome: effective_outcome,
+                cpu_used: active.cpu_used(),
+                cpu_bucket: self.cpu_bucket,
+                accepted_intents: 0,
+                intents: BTreeMap::new(),
+                global_intents: Vec::new(),
+                logs: active.logs,
+                console_results: active.console_results,
+                console_error: active.console_error,
+                visuals: BTreeMap::new(),
+                map_visual: None,
+                updated_raw_memory: None,
+                updated_inter_shard_memory: None,
+                updated_segments: BTreeMap::new(),
+                active_segments: None,
+                public_segments: None,
+                default_public_segment: None,
+                active_foreign_segment: None,
+            };
+            return (res, halt);
+        }
         for (&id, val) in &active.updated_segments {
             self.segments.insert(id, val.clone());
         }
         if let Some(ref next_active) = active.active_segments {
             self.active_segments = next_active.clone();
         }
-        let halt = active.halt_requested;
+        if let Some(ref next_ism) = active.updated_inter_shard_memory {
+            self.inter_shard_memory = next_ism.clone();
+        }
         let res = V8TickResult {
-            outcome,
+            outcome: effective_outcome,
             cpu_used: active.cpu_used(),
             cpu_bucket: self.cpu_bucket,
             accepted_intents: active.accepted_count,
@@ -292,9 +328,11 @@ impl V8BotInstance {
             global_intents: active.global_accepted,
             logs: active.logs,
             console_results: active.console_results,
+            console_error: active.console_error,
             visuals: active.visuals,
             map_visual: active.map_visual,
             updated_raw_memory: active.updated_raw_memory,
+            updated_inter_shard_memory: active.updated_inter_shard_memory,
             updated_segments: active.updated_segments,
             active_segments: active.active_segments,
             public_segments: active.public_segments,
@@ -394,6 +432,9 @@ impl Bot for V8BotInstance {
 }
 
 fn forward_v8_result(res: V8TickResult, sink: &mut IntentSink<'_>) {
+    if res.outcome == V8TickOutcome::TimedOut {
+        return;
+    }
     if let Some(mem) = res.updated_raw_memory {
         let _ = sink.set_raw_memory(mem);
     }

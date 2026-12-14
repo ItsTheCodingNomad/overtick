@@ -1605,8 +1605,11 @@ fn js_audit_v8_parity_memory_isactive_proto_spawn_pathfinder_and_visuals() {
         "#;
         let mut raw_bot =
             V8BotInstance::from_main_js(raw_bot_src, V8SandboxConfig::default()).unwrap();
-        let snap_raw =
-            overtick_engine::WorldSnapshot::for_user_with_memory(&world, user, b"NON_JSON_RAW_DATA");
+        let snap_raw = overtick_engine::WorldSnapshot::for_user_with_memory(
+            &world,
+            user,
+            b"NON_JSON_RAW_DATA",
+        );
         let raw_res = raw_bot.run_snapshot(&snap_raw).unwrap();
         assert_eq!(raw_res.outcome, V8TickOutcome::Ok);
         assert_eq!(raw_res.logs, vec!["raw=NON_JSON_RAW_DATA|parsed=true"]);
@@ -1723,4 +1726,130 @@ fn js_audit_v8_parity_memory_isactive_proto_spawn_pathfinder_and_visuals() {
         assert!(halt_res.logs.is_empty(), "halt must stop before unreachable log");
         assert!(halt_res.updated_raw_memory.is_none(), "halt must skip Memory writeback");
     }
+}
+
+#[test]
+fn js_deep_audit_criticals_and_highs_parity() {
+    use overtick_types::StructureType;
+    let user = UserId(1);
+    let home: RoomName = "W0N0".parse().unwrap();
+    let hidden: RoomName = "E0N0".parse().unwrap();
+    let mut world = World::new(200);
+    world.register_user(user, "auditor");
+    world.insert_room(make_colony_room(home, 200, user));
+    let mut hidden_room = RoomState::empty(hidden, Terrain::plain());
+    let hidden_site_id = ObjId::from_u64(777);
+    hidden_room.sites.push(overtick_types::ConstructionSite {
+        id: hidden_site_id,
+        pos: Pos::new(15, 15).unwrap(),
+        owner: user,
+        structure_type: StructureType::Road,
+        progress: 0,
+        progress_total: 300,
+        name: None,
+    });
+    world.insert_room(hidden_room);
+
+    // C1, C2, C3, H13, H14, H18, H19, H20, H23
+    let src = r#"
+    module.exports.loop = function() {
+      const room = Game.rooms.W0N0;
+      const spawn = Object.values(Game.spawns)[0];
+
+      // C1: for..in Store must NOT yield 'toString'
+      const storeKeys = [];
+      for (const k in spawn.store) storeKeys.push(k);
+      const c1Ok = !storeKeys.includes('toString') && storeKeys.includes(RESOURCE_ENERGY);
+
+      // C2: RoomPosition prototype getters are enumerable (matching official rooms.js:903-956)
+      const p1 = new RoomPosition(5, 5, 'W0N0');
+      p1.tag = 'mine';
+      const posKeys = [];
+      for (const k in p1) posKeys.push(k);
+      const pj = p1.toJSON();
+      const c2Ok = posKeys.includes('x') && posKeys.includes('y') && posKeys.includes('roomName')
+        && pj.x === 5 && pj.y === 5 && pj.roomName === 'W0N0' && pj.tag === 'mine';
+
+      // C3: JSON.stringify(room) and JSON.stringify(spawn) do not throw circular structure errors
+      let c3Ok = false;
+      try {
+        const rs = JSON.stringify(room);
+        const ss = JSON.stringify(spawn);
+        c3Ok = rs.includes('"W0N0"') && ss.includes(spawn.name);
+      } catch (_) {}
+
+      // H13: ConstructionSite.remove() succeeds in non-visible room
+      const blindSite = Object.values(Game.constructionSites).find((s) => s.pos.roomName === 'E0N0');
+      const h13Ok = !!blindSite && blindSite.remove() === OK;
+
+      // H14: RoomPosition.lookFor(LOOK_TERRAIN) works without room vision
+      const h14Ok = new RoomPosition(10, 10, 'E0N0').lookFor(LOOK_TERRAIN)[0] === 'plain';
+
+      // H18: RawMemory.set(nonString) throws
+      let h18Ok = false;
+      try { RawMemory.set(undefined); } catch (_) { h18Ok = true; }
+
+      // H19: non-numeric key on RawMemory.segments does not discard valid segment 3
+      RawMemory.segments.junk = 'ignore';
+      RawMemory.segments[3] = 'saved-ok';
+
+      // H20: InterShardMemory setLocal persists across Game.cpu.halt()
+      if (Game.time === 200) {
+        InterShardMemory.setLocal('persist-me');
+      }
+      const h20Val = InterShardMemory.getLocal();
+
+      // H23: RoomVisual.export() returns undefined when empty and trailing \n when non-empty
+      const emptyExp = room.visual.export();
+      room.visual.circle(1, 2);
+      const nonEmptyExp = room.visual.export();
+      const h23Ok = emptyExp === undefined && typeof nonEmptyExp === 'string' && nonEmptyExp.endsWith('\n');
+
+      console.log(JSON.stringify({ c1Ok, c2Ok, c3Ok, h13Ok, h14Ok, h18Ok, h20Val, h23Ok }));
+    };
+    "#;
+    let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
+    let r1 = bot.run_tick(&world, user).unwrap();
+    assert_eq!(r1.outcome, V8TickOutcome::Ok);
+    assert_eq!(r1.updated_segments.get(&3).map(String::as_str), Some("saved-ok"));
+    assert!(r1.intents.get(&hidden).is_some_and(|v| !v.is_empty()));
+    let mut log_bytes = r1.logs[0].as_bytes().to_vec();
+    let parsed = simd_json::to_owned_value(&mut log_bytes).unwrap();
+    assert_eq!(
+        parsed,
+        simd_json::json!({
+            "c1Ok": true,
+            "c2Ok": true,
+            "c3Ok": true,
+            "h13Ok": true,
+            "h14Ok": true,
+            "h18Ok": true,
+            "h20Val": "persist-me",
+            "h23Ok": true,
+        })
+    );
+
+    // H12: Timed-out tick discards previously submitted intents & memory updates
+    let timeout_src = r#"
+    module.exports.loop = function() {
+      Object.values(Game.spawns)[0].spawnCreep([MOVE], 'ShouldNotCommit');
+      RawMemory.set('{"bad":true}');
+      while (true) {}
+    };
+    "#;
+    let cfg = V8SandboxConfig { timeout_ms: 40, ..V8SandboxConfig::default() };
+    let mut tbot = V8BotInstance::from_main_js(timeout_src, cfg).unwrap();
+    let tr = tbot.run_tick(&world, user).unwrap();
+    assert_eq!(tr.outcome, V8TickOutcome::TimedOut);
+    assert!(tr.intents.is_empty(), "timed-out tick must discard submitted intents");
+    assert!(tr.updated_raw_memory.is_none(), "timed-out tick must discard RawMemory");
+
+    // H15: top-level main without module.exports.loop re-executes every tick
+    let script_src = r#"console.log('tick:' + Game.time);"#;
+    let mut sbot = V8BotInstance::from_main_js(script_src, V8SandboxConfig::default()).unwrap();
+    let s1 = sbot.run_tick(&world, user).unwrap();
+    world.time = 201;
+    let s2 = sbot.run_tick(&world, user).unwrap();
+    assert_eq!(s1.logs, vec!["tick:200"]);
+    assert_eq!(s2.logs, vec!["tick:201"]);
 }

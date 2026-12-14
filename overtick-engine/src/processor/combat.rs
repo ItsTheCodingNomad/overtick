@@ -373,6 +373,46 @@ fn resolve_attack_target(
     Some((target_id, pos, is_creep, attack_back))
 }
 
+pub(crate) fn apply_structure_damage_at(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    idx: usize,
+    target_id: ObjId,
+    damage: u32,
+    time: u32,
+) {
+    let is_timed_wall = matches!(
+        room.structures[idx].data,
+        overtick_types::StructureData::ConstructedWall { decay_time: Some(_), .. }
+    );
+    let is_player_newbie_wall = is_timed_wall && room.structures[idx].owner.is_some();
+    room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
+    if is_timed_wall {
+        if is_player_newbie_wall {
+            clear_newbie_walls(room);
+        }
+    } else if room.structures[idx].hits == 0 {
+        destroy_structure(room, id_gen, target_id, time, true);
+    }
+}
+
+fn damage_structure_target(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    target_id: ObjId,
+    damage: u32,
+    time: u32,
+) -> Option<bool> {
+    let idx = room.structures.iter().position(|s| s.id == target_id)?;
+    let stype = room.structures[idx].structure_type();
+    if room.structures[idx].hits == 0 || is_structure_fortified(room, target_id, stype, time) {
+        return None;
+    }
+    let is_power_bank = stype == StructureType::PowerBank;
+    apply_structure_damage_at(room, id_gen, idx, target_id, damage, time);
+    Some(is_power_bank)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_hit(
     room: &mut RoomState,
@@ -389,27 +429,14 @@ fn apply_hit(
     attack_type: AttackType,
     target_attack_back: u32,
 ) {
-    let mut is_power_bank = false;
-    if target_is_creep {
+    let is_power_bank = if target_is_creep {
         ledger.add_damage(target_id, damage);
-    } else if let Some(idx) = room.structures.iter().position(|s| s.id == target_id) {
-        let stype = room.structures[idx].structure_type();
-        if room.structures[idx].hits == 0 || is_structure_fortified(room, target_id, stype, time) {
-            return;
-        }
-        is_power_bank = stype == StructureType::PowerBank;
-        let is_player_newbie_wall = matches!(
-            room.structures[idx].data,
-            overtick_types::StructureData::ConstructedWall { decay_time: Some(_), .. }
-        ) && room.structures[idx].owner.is_some();
-        room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
-        if room.structures[idx].hits == 0 {
-            destroy_structure(room, id_gen, target_id, time, true);
-        }
-        if is_player_newbie_wall {
-            clear_newbie_walls(room);
-        }
-    }
+        false
+    } else if let Some(pb) = damage_structure_target(room, id_gen, target_id, damage, time) {
+        pb
+    } else {
+        return;
+    };
 
     let attacker_in_safe_mode =
         room.safe_mode_owner(time).is_some_and(|owner| owner == attacker_owner);
@@ -539,17 +566,7 @@ pub(crate) fn apply_ranged_structure_hit(
             return;
         }
         is_power_bank = stype == StructureType::PowerBank;
-        let is_player_newbie_wall = matches!(
-            room.structures[idx].data,
-            overtick_types::StructureData::ConstructedWall { decay_time: Some(_), .. }
-        ) && room.structures[idx].owner.is_some();
-        room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
-        if room.structures[idx].hits == 0 {
-            destroy_structure(room, id_gen, target_id, time, true);
-        }
-        if is_player_newbie_wall {
-            clear_newbie_walls(room);
-        }
+        apply_structure_damage_at(room, id_gen, idx, target_id, damage, time);
     }
     if is_power_bank
         && !attacker_owner

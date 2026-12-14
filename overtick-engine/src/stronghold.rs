@@ -436,12 +436,13 @@ pub fn spawn_stronghold(
     let Some(room) = world.rooms.get_mut(&room_name) else {
         return Err(StrongholdError::RoomNotFound(room_name));
     };
+    let initial_hits = if deploy_time.is_some() { 0 } else { INVADER_CORE_HITS };
     room.structures.push(Structure {
         id: core_id,
         pos: center,
         owner: Some(UserId::INVADER),
-        hits: INVADER_CORE_HITS,
-        hits_max: INVADER_CORE_HITS,
+        hits: initial_hits,
+        hits_max: initial_hits,
         store: Store::default(),
         off: false,
         data: StructureData::InvaderCore {
@@ -650,7 +651,7 @@ fn clear_tile_for_stronghold(room: &mut RoomState, id_gen: &mut RoomIdGen, pos: 
         .map(|s| s.id)
         .collect();
     for id in to_destroy {
-        destroy_structure(room, id_gen, id, time, true);
+        destroy_structure(room, id_gen, id, time, false);
     }
 }
 
@@ -1038,12 +1039,13 @@ pub(crate) fn run_stronghold_ai(room: &RoomState, time: u32, table: &mut RoomInt
         })
         .collect();
 
-    run_fortifiers(room, level, &defenders, &ramparts, table);
+    let has_hostiles = !hostiles.is_empty();
+    run_fortifiers(room, level, &defenders, &ramparts, has_hostiles, table);
     let busy_tower =
         if level >= 4 { run_towers_maintenance(room, &defenders, &ramparts, table) } else { None };
     if hostiles.is_empty() {
         if level >= 4 && core_spawning {
-            clear_spawning_core_exit(room, core_pos, &defenders, &ramparts, table);
+            clear_spawning_core_exit(room, core_pos, &defenders, &ramparts, false, table);
         }
         return;
     }
@@ -1063,6 +1065,7 @@ pub(crate) fn run_stronghold_ai(room: &RoomState, time: u32, table: &mut RoomInt
         level >= 4 && core_spawning,
         &defenders,
         &ramparts,
+        &hostiles,
         target_id,
         target_pos,
         table,
@@ -1192,6 +1195,7 @@ fn run_stronghold_defenders(
     core_spawning: bool,
     defenders: &[&Creep],
     ramparts: &[&Structure],
+    hostiles: &[(ObjId, Pos)],
     target_id: ObjId,
     target_pos: Pos,
     table: &mut RoomIntentTable,
@@ -1203,6 +1207,7 @@ fn run_stronghold_defenders(
             core_pos,
             core_spawning,
             def,
+            hostiles,
             target_id,
             target_pos,
             &safe_cm,
@@ -1217,6 +1222,7 @@ fn run_single_stronghold_defender(
     core_pos: Pos,
     core_spawning: bool,
     def: &Creep,
+    hostiles: &[(ObjId, Pos)],
     target_id: ObjId,
     target_pos: Pos,
     safe_cm: &CostMatrix,
@@ -1228,7 +1234,20 @@ fn run_single_stronghold_defender(
         return;
     }
     let dist = def.pos.range_to(target_pos);
-    record_defender_attacks(def.id, target_id, dist, has_melee, has_ranged, table);
+    let melee_target = if has_melee && dist > 1 {
+        hostiles.iter().copied().find(|&(_, hp)| def.pos.range_to(hp) <= 1).map(|(id, _)| id)
+    } else {
+        None
+    };
+    record_defender_attacks(
+        def.id,
+        melee_target.unwrap_or(target_id),
+        dist,
+        melee_target.is_some(),
+        has_melee,
+        has_ranged,
+        table,
+    );
     let desired_range = if has_melee { 1 } else { 3 };
     let move_dir = if dist > desired_range {
         step_inside_ramparts(room, def.pos, target_pos, u32::from(desired_range), safe_cm)
@@ -1246,11 +1265,12 @@ fn record_defender_attacks(
     def_id: ObjId,
     target_id: ObjId,
     dist: u8,
+    has_adjacent_override: bool,
     has_melee: bool,
     has_ranged: bool,
     table: &mut RoomIntentTable,
 ) {
-    if has_melee && dist <= 1 {
+    if has_melee && (dist <= 1 || has_adjacent_override) {
         table.record_creep(UserId::INVADER, def_id, &CreepAction::Attack(target_id), false);
     }
     if has_ranged && dist <= 3 {
@@ -1268,9 +1288,10 @@ fn clear_spawning_core_exit(
     core_pos: Pos,
     defenders: &[&Creep],
     ramparts: &[&Structure],
+    has_hostiles: bool,
     table: &mut RoomIntentTable,
 ) {
-    let safe_cm = build_safe_rampart_matrix(room, ramparts);
+    let safe_cm = build_defender_matrix(room, ramparts, has_hostiles);
     for &def in defenders {
         if def.pos.range_to(core_pos) == 1
             && let Some(dir) = step_away_from_core(room, def.pos, core_pos, &safe_cm)
@@ -1325,6 +1346,7 @@ fn run_fortifiers(
     level: u8,
     defenders: &[&Creep],
     ramparts: &[&Structure],
+    has_hostiles: bool,
     table: &mut RoomIntentTable,
 ) {
     let repair_ramparts: Vec<&Structure> = ramparts
@@ -1335,7 +1357,7 @@ fn run_fortifiers(
     let Some(&repair_target) = repair_ramparts.first() else {
         return;
     };
-    let safe_cm = build_safe_rampart_matrix(room, ramparts);
+    let safe_cm = build_defender_matrix(room, ramparts, has_hostiles);
     for &def in defenders {
         if def.active_parts(BodyPartType::Work) == 0 || def.store.amount(ResourceType::Energy) == 0
         {
@@ -1368,8 +1390,7 @@ impl TerrainProvider for SingleTerrain<'_> {
     }
 }
 
-fn build_safe_rampart_matrix(room: &RoomState, ramparts: &[&Structure]) -> CostMatrix {
-    let mut cm = CostMatrix::new();
+fn fill_impassable_outside_ramparts(cm: &mut CostMatrix, ramparts: &[&Structure]) {
     for y in 0..50u8 {
         for x in 0..50u8 {
             if let Some(p) = Pos::new(x, y) {
@@ -1380,12 +1401,37 @@ fn build_safe_rampart_matrix(room: &RoomState, ramparts: &[&Structure]) -> CostM
     for r in ramparts {
         cm.set(r.pos, 1);
     }
+}
+
+fn build_defender_matrix(
+    room: &RoomState,
+    ramparts: &[&Structure],
+    restrict_to_ramparts: bool,
+) -> CostMatrix {
+    let mut cm = CostMatrix::new();
+    if restrict_to_ramparts {
+        fill_impassable_outside_ramparts(&mut cm, ramparts);
+    }
     for s in &room.structures {
         if s.structure_type().is_obstacle() {
             cm.set(s.pos, CostMatrix::IMPASSABLE);
         }
     }
+    for pos in room
+        .power_creeps
+        .iter()
+        .map(|pc| pc.pos)
+        .chain(room.sources.iter().map(|s| s.pos))
+        .chain(room.minerals.iter().map(|m| m.pos))
+        .chain(room.deposits.iter().map(|d| d.pos))
+    {
+        cm.set(pos, CostMatrix::IMPASSABLE);
+    }
     cm
+}
+
+fn build_safe_rampart_matrix(room: &RoomState, ramparts: &[&Structure]) -> CostMatrix {
+    build_defender_matrix(room, ramparts, true)
 }
 
 fn step_inside_ramparts(
@@ -1433,6 +1479,14 @@ pub fn spawn_satellite_core(world: &mut World, room_name: RoomName, seed: u64) -
             spawning: None,
         },
     });
+    room.effects.insert(
+        id,
+        SmallVec::from_slice(&[Effect {
+            id: EffectId::COLLAPSE_TIMER,
+            level: 0,
+            end_time: time + STRONGHOLD_DECAY_TICKS,
+        }]),
+    );
     world.active_rooms.insert(room_name);
     Some(id)
 }
@@ -1524,15 +1578,15 @@ fn find_satellite_core_pos(room: &RoomState, ctrl_pos: Pos, seed: u64) -> Option
 pub(crate) fn on_core_destroyed(room: &mut RoomState, core: &Structure, time: u32) -> Store {
     reset_controller_after_core(room);
     if let StructureData::InvaderCore {
-        level,
+        deploy_time: None,
         template_name: Some(ref tpl_name),
         deposit_type: Some(dep),
         ..
     } = core.data
-        && stronghold_template(tpl_name).is_some()
+        && let Some(tpl) = stronghold_template(tpl_name)
     {
         let seed = mix64(core.id.raw() as u64 ^ u64::from(time));
-        return core_reward_store(dep, level, seed);
+        return core_reward_store(dep, tpl.reward_level, seed);
     }
     core.store.clone()
 }

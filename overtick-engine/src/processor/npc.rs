@@ -184,7 +184,10 @@ fn npc_move_step(
     }
     let goal = Goal { pos: WorldPos::new(room.name, target), range };
     let mut path = npc_search_path(room, user, from, &[goal], opts);
-    if range == 0 && path.last().copied().unwrap_or(from).range_to(target) == 1 {
+    let target_blocked = !opts.ignore_creeps
+        && (room.creeps.iter().any(|c| c.pos == target)
+            || room.power_creeps.iter().any(|p| p.pos == target));
+    if range == 0 && !target_blocked && path.last().copied().unwrap_or(from).range_to(target) == 1 {
         path.push(target);
     }
     let first = *path.first()?;

@@ -240,6 +240,7 @@ pub(crate) fn exec_attack_controller(
 
 pub(crate) fn exec_claim_controller(
     room: &mut RoomState,
+    ctrl_state: &mut ControllerTickState,
     creep_id: ObjId,
     target_id: ObjId,
     gcl_capped_users: &std::collections::BTreeSet<overtick_types::UserId>,
@@ -278,6 +279,7 @@ pub(crate) fn exec_claim_controller(
     *progress = 0;
     *downgrade_time = None;
     *reservation = None;
+    ctrl_state.downgrade_time_signed = None;
     room.structures[s_idx].owner = Some(creep_owner);
 }
 
@@ -356,6 +358,7 @@ pub(crate) fn exec_sign_controller(
 
 pub(crate) fn exec_controller_unclaim(
     room: &mut RoomState,
+    ctrl_state: &mut ControllerTickState,
     time: u32,
     target_id: ObjId,
     is_novice: bool,
@@ -387,6 +390,7 @@ pub(crate) fn exec_controller_unclaim(
     *safe_mode = None;
     *safe_mode_available = 0;
     *safe_mode_cooldown = if is_novice { None } else { Some(time + SAFE_MODE_COOLDOWN) };
+    ctrl_state.downgrade_time_signed = None;
     room.structures[s_idx].owner = None;
     room.power_enabled = false;
 }
@@ -424,7 +428,7 @@ pub(crate) fn exec_controller_activate_safe_mode(
     let min_dt = time
         + (CONTROLLER_DOWNGRADE[usize::from(level.min(8))] / 2)
             .saturating_sub(CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD);
-    if downgrade_time.is_some_and(|dt| dt < min_dt) {
+    if downgrade_time.is_none_or(|dt| dt < min_dt) {
         return;
     }
     ctrl_state.safe_mode_activated = true;

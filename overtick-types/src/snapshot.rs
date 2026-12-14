@@ -197,10 +197,7 @@ impl RoomState {
             return true;
         };
         let stype = structure.structure_type();
-        if matches!(
-            stype,
-            StructureType::Controller | StructureType::InvaderCore | StructureType::KeeperLair
-        ) {
+        if !stype.is_constructible() {
             return true;
         }
         let Some((ctrl_pos, level)) = self.owned_controller_level(owner) else {

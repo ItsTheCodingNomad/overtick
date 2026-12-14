@@ -23,6 +23,16 @@ pub fn power_level(power: u64) -> u32 {
         .floor() as u32
 }
 
+/// Cumulative power required to reach `level` (`level^2 * 1000`).
+#[must_use]
+pub fn needed_gpl(level: u32) -> u64 {
+    if level == 0 {
+        return 0;
+    }
+    (f64::from(level).powf(f64::from(POWER_LEVEL_POW)) * f64::from(POWER_LEVEL_MULTIPLY)).ceil()
+        as u64
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PowerClass {

@@ -83,26 +83,10 @@ pub enum MarketAction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlagAction {
-    Create {
-        room: RoomName,
-        pos: Pos,
-        name: Option<SmolStr>,
-        color: Color,
-        secondary_color: Color,
-    },
-    Remove {
-        name: SmolStr,
-    },
-    SetPosition {
-        name: SmolStr,
-        room: RoomName,
-        pos: Pos,
-    },
-    SetColor {
-        name: SmolStr,
-        color: Color,
-        secondary_color: Color,
-    },
+    Create { room: RoomName, pos: Pos, name: Option<SmolStr>, color: Color, secondary_color: Color },
+    Remove { name: SmolStr },
+    SetPosition { name: SmolStr, room: RoomName, pos: Pos },
+    SetColor { name: SmolStr, color: Color, secondary_color: Color },
 }
 
 /// Global-scope player intent processed once per world tick after room ticks.

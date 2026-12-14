@@ -200,6 +200,22 @@ impl RoomName {
         if dx > dy { dx } else { dy }
     }
 
+    /// Official `calcRoomsDistance(r1, r2, true)` with wrap-around across a `world_size` world.
+    #[must_use]
+    pub const fn distance_to_continuous(self, other: Self, world_size: u32) -> u32 {
+        let mut dx = self.wx.abs_diff(other.wx) as u32;
+        let mut dy = self.wy.abs_diff(other.wy) as u32;
+        if world_size > 0 {
+            if dx <= world_size && world_size - dx < dx {
+                dx = world_size - dx;
+            }
+            if dy <= world_size && world_size - dy < dy {
+                dy = world_size - dy;
+            }
+        }
+        if dx > dy { dx } else { dy }
+    }
+
     /// Maps a room-edge tile to its matching entry tile in the adjacent room.
     #[must_use]
     pub fn exit_transition(self, pos: Pos) -> Option<(Self, Pos)> {

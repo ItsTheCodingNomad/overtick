@@ -536,7 +536,9 @@ fn diff_terminal_network_connectivity_send_deal_and_bridge_destruction() {
         let rust_orders_for_r4: Vec<String> = world
             .orders
             .values()
-            .filter(|o| o.active && o.room_name.is_none_or(|rn| world.has_terminal_connection(r4, rn)))
+            .filter(|o| {
+                o.active && o.room_name.is_none_or(|rn| world.has_terminal_connection(r4, rn))
+            })
             .map(|o| o.id.to_string())
             .collect();
         let oracle_orders_for_r4: Vec<String> = oracle["ticks"][idx]["ordersFor"][0]

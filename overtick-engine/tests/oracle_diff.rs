@@ -195,9 +195,10 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             StructureData::Extension => {
                 obj.insert("store", store_to_json(&st.store)).unwrap();
                 let cap = match st.store.capacity_mode() {
-                    overtick_types::StoreCapacity::PerResource(caps) => {
-                        caps.iter().find(|&&(r, _)| r == ResourceType::Energy).map_or(50, |&(_, c)| c)
-                    }
+                    overtick_types::StoreCapacity::PerResource(caps) => caps
+                        .iter()
+                        .find(|&&(r, _)| r == ResourceType::Energy)
+                        .map_or(50, |&(_, c)| c),
                     _ => st.store.capacity_for(ResourceType::Energy).unwrap_or(0),
                 };
                 obj.insert("storeCapacityResource", json!({ "energy": cap })).unwrap();

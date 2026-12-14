@@ -1,10 +1,14 @@
 use std::io::{Read as _, Write as _};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
+use flate2::{
+    Compression,
+    read::{MultiGzDecoder, ZlibDecoder},
+    write::{GzEncoder, ZlibEncoder},
+};
 use overtick_types::constants::RAW_MEMORY_MAX_BYTES;
 
-/// Compresses `input` into official Screeps `"gz:<base64(gzip)>"` wire format (RFC 1952).
+/// Compresses `input` into official Screeps HTTP `"gz:<base64(gzip)>"` format (RFC 1952).
 #[must_use]
 pub fn encode_gz_base64(input: &[u8]) -> String {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
@@ -13,14 +17,29 @@ pub fn encode_gz_base64(input: &[u8]) -> String {
     format!("gz:{}", STANDARD.encode(&gz))
 }
 
-/// Decodes official Screeps `"gz:<base64(gzip)>"` payload back to raw bytes, bounded by `RAW_MEMORY_MAX_BYTES`.
+/// Compresses `input` into official Screeps SockJS `"gz:<base64(zlib)>"` format (RFC 1950).
+#[must_use]
+pub fn encode_zlib_base64(input: &[u8]) -> String {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    let _ = enc.write_all(input);
+    let zl = enc.finish().unwrap_or_default();
+    format!("gz:{}", STANDARD.encode(&zl))
+}
+
+/// Decodes official Screeps `"gz:<base64>"` payload (RFC 1952 gzip or RFC 1950 zlib), bounded by `RAW_MEMORY_MAX_BYTES`.
 #[must_use]
 pub fn decode_gz_base64(encoded: &str) -> Option<Vec<u8>> {
     let b64 = encoded.strip_prefix("gz:")?;
-    let gz = STANDARD.decode(b64.trim()).ok()?;
+    let raw = STANDARD.decode(b64.trim()).ok()?;
     let limit = (RAW_MEMORY_MAX_BYTES as u64).saturating_add(1);
     let mut out = Vec::new();
-    MultiGzDecoder::new(gz.as_slice()).take(limit).read_to_end(&mut out).ok()?;
+    if MultiGzDecoder::new(raw.as_slice()).take(limit).read_to_end(&mut out).is_ok()
+        && out.len() <= RAW_MEMORY_MAX_BYTES
+    {
+        return Some(out);
+    }
+    out.clear();
+    ZlibDecoder::new(raw.as_slice()).take(limit).read_to_end(&mut out).ok()?;
     (out.len() <= RAW_MEMORY_MAX_BYTES).then_some(out)
 }
 

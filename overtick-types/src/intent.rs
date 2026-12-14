@@ -83,12 +83,31 @@ pub enum RoomAction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Intent {
-    Creep { actor: ObjId, action: CreepAction },
-    Spawn { actor: ObjId, action: SpawnAction },
-    Tower { actor: ObjId, action: TowerAction },
-    Lab { actor: ObjId, action: LabAction },
-    Controller { actor: ObjId, action: ControllerAction },
-    LinkTransfer { actor: ObjId, target: ObjId, amount: Option<u32> },
+    Creep {
+        actor: ObjId,
+        action: CreepAction,
+    },
+    Spawn {
+        actor: ObjId,
+        action: SpawnAction,
+    },
+    Tower {
+        actor: ObjId,
+        action: TowerAction,
+    },
+    Lab {
+        actor: ObjId,
+        action: LabAction,
+    },
+    Controller {
+        actor: ObjId,
+        action: ControllerAction,
+    },
+    LinkTransfer {
+        actor: ObjId,
+        target: ObjId,
+        amount: Option<u32>,
+    },
     TerminalSend {
         actor: ObjId,
         resource: ResourceType,
@@ -97,12 +116,30 @@ pub enum Intent {
         #[serde(default)]
         description: Option<SmolStr>,
     },
-    ObserveRoom { actor: ObjId, target_room: RoomName },
-    ProcessPower { actor: ObjId },
-    LaunchNuke { actor: ObjId, target_room: RoomName, target_pos: Pos },
-    FactoryProduce { actor: ObjId, resource: ResourceType },
-    SetPublic { actor: ObjId, is_public: bool },
-    PowerCreep { actor: ObjId, action: PowerCreepAction },
+    ObserveRoom {
+        actor: ObjId,
+        target_room: RoomName,
+    },
+    ProcessPower {
+        actor: ObjId,
+    },
+    LaunchNuke {
+        actor: ObjId,
+        target_room: RoomName,
+        target_pos: Pos,
+    },
+    FactoryProduce {
+        actor: ObjId,
+        resource: ResourceType,
+    },
+    SetPublic {
+        actor: ObjId,
+        is_public: bool,
+    },
+    PowerCreep {
+        actor: ObjId,
+        action: PowerCreepAction,
+    },
     Room(RoomAction),
 }
 
@@ -176,6 +213,27 @@ pub enum EventKind {
         resource_type: ResourceType,
         amount: u32,
     },
+}
+
+impl EventKind {
+    /// Official `@screeps/common` numeric `EVENT_*` identifier (`1..=12`).
+    #[must_use]
+    pub const fn event_id(&self) -> u8 {
+        match self {
+            Self::Attack { .. } => 1,
+            Self::ObjectDestroyed { .. } => 2,
+            Self::AttackController => 3,
+            Self::Build { .. } => 4,
+            Self::Harvest { .. } => 5,
+            Self::Heal { .. } => 6,
+            Self::Repair { .. } => 7,
+            Self::ReserveController { .. } => 8,
+            Self::UpgradeController { .. } => 9,
+            Self::Exit { .. } => 10,
+            Self::Power { .. } => 11,
+            Self::Transfer { .. } => 12,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

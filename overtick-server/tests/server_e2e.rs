@@ -723,13 +723,13 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(ms["stats"]["E5N5"]["status"], "novice");
+    assert_eq!(ms["stats"]["E5N5"]["status"], "normal");
     assert!(ms["stats"]["E5N5"]["novice"].as_u64().is_some_and(|ts| ts > 1_000_000_000_000));
-    assert_eq!(ms["stats"]["E6N6"]["status"], "closed");
+    assert_eq!(ms["stats"]["E6N6"]["status"], "out of borders");
 
     // 3. place-spawn rejects closed room and occupied tile (controller at 20,20)
     let (uid, token) = state.register_or_signin("tester").unwrap();
-    let (st_closed, _) = http_call(
+    let (st_closed, body_closed) = http_call(
         app.clone(),
         Request::builder()
             .method("POST")
@@ -740,9 +740,10 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
             .unwrap(),
     )
     .await;
-    assert_eq!(st_closed, StatusCode::BAD_REQUEST);
+    assert_eq!(st_closed, StatusCode::OK);
+    assert!(body_closed["error"].as_str().is_some());
 
-    let (st_occ, _) = http_call(
+    let (st_occ, body_occ) = http_call(
         app.clone(),
         Request::builder()
             .method("POST")
@@ -753,7 +754,8 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
             .unwrap(),
     )
     .await;
-    assert_eq!(st_occ, StatusCode::BAD_REQUEST);
+    assert_eq!(st_occ, StatusCode::OK);
+    assert!(body_occ["error"].as_str().is_some());
 
     // 4. Memory path POST & GET
     let (st, _) = http_call(
@@ -959,7 +961,7 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let (st_del_active, _) = http_call(
+    let (st_del_active, body_del_active) = http_call(
         app.clone(),
         Request::builder()
             .method("POST")
@@ -970,7 +972,8 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
             .unwrap(),
     )
     .await;
-    assert_eq!(st_del_active, StatusCode::BAD_REQUEST);
+    assert_eq!(st_del_active, StatusCode::OK);
+    assert!(body_del_active["error"].as_str().is_some());
     let (st, _) = http_call(
         app.clone(),
         Request::builder()
@@ -1170,7 +1173,7 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     let mem_ch = format!("user:{:024x}/memory/stats.ticks", alice.0);
     let init_val =
         state.subscribe_memory(cid_alice, alice, "stats.ticks".to_owned(), mem_ch.clone(), mem_tx);
-    assert!(init_val.is_null());
+    assert_eq!(init_val.as_str(), Some("Incorrect memory path"));
 
     // Upload Alice & Bob bots drawing distinct visuals + Alice mutating Memory.stats.ticks
     let mut a_mods = std::collections::BTreeMap::new();
@@ -1429,8 +1432,7 @@ async fn phase1_and_phase3_isolation_persistence_and_extra_routes() {
 async fn audit_server_auth_endpoints_memory_null_atomic_reg_and_ui_intents() {
     use overtick_types::{ControllerSign, RoomStatusInfo, RoomStatusKind};
 
-    let tmp_dir = std::env::temp_dir()
-        .join(format!("overtick-audit-e2e-{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!("overtick-audit-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let db_path = tmp_dir.join("world.redb");
@@ -1464,10 +1466,9 @@ async fn audit_server_auth_endpoints_memory_null_atomic_reg_and_ui_intents() {
         },
     });
     world.insert_room(room);
-    world.room_status.insert(
-        r0,
-        RoomStatusInfo { status: RoomStatusKind::Respawn, end_time: Some(500) },
-    );
+    world
+        .room_status
+        .insert(r0, RoomStatusInfo { status: RoomStatusKind::Respawn, end_time: Some(500) });
 
     let store = WorldStore::open(&db_path).unwrap();
     let state = ServerState::new(world, Some(store), ServerConfig::default()).unwrap();
@@ -1538,7 +1539,8 @@ async fn audit_server_auth_endpoints_memory_null_atomic_reg_and_ui_intents() {
     )
     .await;
     assert_eq!(st_rs_hit, StatusCode::OK);
-    assert!(rs_hit["room"]["timestamp"].as_u64().is_some_and(|t| t > 1_000_000_000_000));
+    assert_eq!(rs_hit["room"]["status"], "normal");
+    assert!(rs_hit["room"]["respawnArea"].as_u64().is_some_and(|t| t > 1_000_000_000_000));
 
     let (st_ms, ms) = http_call(
         app.clone(),
@@ -1676,7 +1678,215 @@ async fn audit_server_auth_endpoints_memory_null_atomic_reg_and_ui_intents() {
     let store2 = WorldStore::open(&db_path).unwrap();
     let state2 = ServerState::new(World::new(1), Some(store2), ServerConfig::default()).unwrap();
     let recovered_uid = state2.authenticate(&tok).expect("token must survive crash");
-    assert!(state2.world_clone().users.contains_key(&recovered_uid), "UserState must survive crash");
+    assert!(
+        state2.world_clone().users.contains_key(&recovered_uid),
+        "UserState must survive crash"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[compio::test]
+async fn audit_place_spawn_safety_steam_auth_history_messages_and_room_ui_intents() {
+    let mut world = World::new(20);
+    let r0: RoomName = "E0N0".parse().unwrap();
+    let mut room = RoomState::empty(r0, Terrain::plain());
+    room.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(20, 20).unwrap(),
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 0,
+            progress: 0,
+            downgrade_time: None,
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            reservation: None,
+            upgrade_blocked: None,
+            sign: None,
+        },
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(2, 2).unwrap(),
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::ConstructedWall { decay_time: Some(500), newbie_wall: true },
+    });
+    let bystander = UserId(10);
+    world.register_user(bystander, "bystander");
+    room.creeps.push(overtick_types::Creep::new(
+        ObjId::from_u64(3),
+        "remote_miner",
+        bystander,
+        Pos::new(10, 10).unwrap(),
+        &[overtick_types::BodyPartType::Move],
+    ));
+    world.insert_room(room);
+
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let app = build_router(state.clone());
+
+    // C5: Register password-protected steam_victim and verify steam-ticket cannot take it over
+    let (st_reg, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/register/submit")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "username": "steam_victim", "password": "strongpassword" }).encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_reg, StatusCode::OK);
+    let (st_takeover, takeover_body) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/steam-ticket")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "steamid": "victim" }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_takeover, StatusCode::OK);
+    assert!(takeover_body["error"].as_str().is_some(), "must reject password takeover");
+
+    // C4: place-spawn on occupied tile (controller at 20,20) must NOT wipe bystander's creep or newbieWall
+    let (_, tok) = state.register_or_signin("spawner").unwrap();
+    let (st_bad, body_bad) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/place-spawn")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "room": "E0N0", "name": "S1", "x": 20, "y": 20 }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::OK);
+    assert!(body_bad["error"].as_str().is_some());
+    let snap = state.world_clone();
+    assert_eq!(snap.rooms[&r0].creeps.len(), 1, "failed place-spawn must not wipe room creeps");
+
+    // Valid place-spawn must still preserve newbieWall!
+    let (st_ok, body_ok) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/place-spawn")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "room": "E0N0", "name": "S1", "x": 25, "y": 25 }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+    assert_eq!(body_ok["ok"], 1);
+    assert!(
+        state.world_clone().rooms[&r0]
+            .structures
+            .iter()
+            .any(|s| matches!(s.data, StructureData::ConstructedWall { newbie_wall: true, .. })),
+        "place-spawn must preserve newbieWall"
+    );
+
+    // H28: /room-history, /api/register/set-username, /api/user/badge-svg, /api/user/messages/*
+    state.step_once();
+    let (st_hist, hist_body) = http_call(
+        app.clone(),
+        Request::builder().uri("/room-history/E0N0/20.json").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st_hist, StatusCode::OK);
+    assert_eq!(hist_body["room"], "E0N0");
+    assert_eq!(hist_body["base"], 20);
+
+    let (st_rename, rename_body) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/register/set-username")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "username": "renamed_hero" }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_rename, StatusCode::OK);
+    assert_eq!(rename_body["ok"], 1);
+
+    let (st_msg, msg_body) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/messages/send")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "respondent": format!("u{}", bystander.0), "text": "hi!" }).encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_msg, StatusCode::OK);
+    assert_eq!(msg_body["ok"], 1);
+    assert_eq!(state.unread_message_count(bystander), 1);
+
+    // H30: add-object-intent with _id: "room" for removeConstructionSite
+    let _ = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/add-object-intent")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "room": "E0N0",
+                    "_id": "room",
+                    "name": "createConstructionSite",
+                    "intent": { "x": 26, "y": 25, "structureType": "road" }
+                })
+                .encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    state.step_once();
+    let site_id = state.world_clone().rooms[&r0].sites[0].id.to_string();
+    let (st_rm, rm_body) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/add-object-intent")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "room": "E0N0",
+                    "_id": "room",
+                    "name": "removeConstructionSite",
+                    "intent": { "id": site_id }
+                })
+                .encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_rm, StatusCode::OK);
+    assert_eq!(rm_body["ok"], 1);
+    state.step_once();
+    assert!(state.world_clone().rooms[&r0].sites.is_empty());
 }

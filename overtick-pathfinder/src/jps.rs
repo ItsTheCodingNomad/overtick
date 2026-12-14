@@ -103,14 +103,15 @@ fn y_border_neighbors(pos: WPos, dy: i32, exit_dir: i32) -> ([WPos; 3], usize) {
 }
 
 /// Official `pf.cc` border-tile expansion: only moves through or away from the exit are legal.
-pub(crate) fn border_neighbors(pos: WPos, dx: i32, dy: i32) -> ([WPos; 3], usize) {
+/// Returns `Some` for any border tile (even when 0 neighbors are legal) and `None` for interior tiles.
+pub(crate) fn border_neighbors(pos: WPos, dx: i32, dy: i32) -> Option<([WPos; 3], usize)> {
     match pos.x % 50 {
-        0 => x_border_neighbors(pos, dx, -1),
-        49 => x_border_neighbors(pos, dx, 1),
+        0 => Some(x_border_neighbors(pos, dx, -1)),
+        49 => Some(x_border_neighbors(pos, dx, 1)),
         _ => match pos.y % 50 {
-            0 => y_border_neighbors(pos, dy, -1),
-            49 => y_border_neighbors(pos, dy, 1),
-            _ => ([WPos::NULL; 3], 0),
+            0 => Some(y_border_neighbors(pos, dy, -1)),
+            49 => Some(y_border_neighbors(pos, dy, 1)),
+            _ => None,
         },
     }
 }

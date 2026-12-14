@@ -175,7 +175,6 @@ pub(crate) fn run_invader_core_intents(
 
     invader_core_controller_action(room, ctrl_state, core_id, core_owner, is_spawning, time);
     if is_deploying {
-        crate::stronghold::maybe_deploy_core(room, id_gen, time);
         return;
     }
     crate::stronghold::tick_stronghold_refills(room, time);
@@ -443,13 +442,8 @@ fn tick_ramparts(room: &mut RoomState, time: u32) {
     }
 }
 
-fn tick_extensions_terminals_factories_walls(room: &mut RoomState, time: u32) {
-    let ctrl_info = room.controller().map(|c| match c.data {
-        StructureData::Controller { level, .. } => (c.owner, level),
-        _ => (c.owner, 0),
-    });
+fn prune_expired_timed_walls(room: &mut RoomState, time: u32, unowned_room: bool) {
     let mut expired_walls = Vec::new();
-    let unowned_room = ctrl_info.is_none_or(|(owner, _)| owner.is_none());
     room.structures.retain(|s| match s.data {
         StructureData::ConstructedWall { decay_time: Some(dt), .. }
             if time >= dt.saturating_sub(1) || (s.owner.is_some() && unowned_room) =>
@@ -462,6 +456,14 @@ fn tick_extensions_terminals_factories_walls(room: &mut RoomState, time: u32) {
     for id in expired_walls {
         room.effects.remove(&id);
     }
+}
+
+fn tick_extensions_terminals_factories_walls(room: &mut RoomState, time: u32) {
+    let ctrl_info = room.controller().map(|c| match c.data {
+        StructureData::Controller { level, .. } => (c.owner, level),
+        _ => (c.owner, 0),
+    });
+    prune_expired_timed_walls(room, time, ctrl_info.is_none_or(|(owner, _)| owner.is_none()));
 
     let Some((ctrl_owner, level)) = ctrl_info else {
         return;

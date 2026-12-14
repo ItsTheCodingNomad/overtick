@@ -187,8 +187,10 @@ impl WasmBotInstance {
         let fuel_consumed = fuel_budget.saturating_sub(remaining_fuel);
         let cpu_used = config.fuel_to_cpu(fuel_consumed);
 
+        let discarded = matches!(outcome, TickOutcome::OutOfFuel | TickOutcome::EpochTimeout);
         let (intents, global_intents, accepted_intents, logs, updated_raw_memory) =
             match self.store.data_mut().active.take() {
+                Some(active) if discarded => (BTreeMap::new(), Vec::new(), 0, active.logs, None),
                 Some(active) => (
                     active.accepted,
                     active.global_accepted,
@@ -377,33 +379,40 @@ fn validate_and_record_intent(
     envelope: IntentEnvelope,
 ) -> Result<(), ErrorCode> {
     let active = state.active.as_mut().ok_or(ErrorCode::Busy)?;
-    let room = active.snapshot.rooms.get(&envelope.room).ok_or(ErrorCode::NotFound)?;
     let user = active.snapshot.user;
-    validate_intent_with_network(
-        room,
-        active.snapshot.time,
-        user,
-        &envelope.intent,
-        &active.validation_ctx,
-        active.snapshot.terminal_network.as_ref(),
-    )?;
-    active.validation_ctx.record_accepted_intent(room, user, &envelope.intent);
-    if matches!(
-        envelope.intent,
-        Intent::Controller { action: overtick_types::ControllerAction::ActivateSafeMode, .. }
-    ) {
-        for list in active.accepted.values_mut() {
-            list.retain(|(u, prev)| {
-                !(*u == user
-                    && matches!(
-                        prev,
-                        Intent::Controller {
-                            action: overtick_types::ControllerAction::ActivateSafeMode,
-                            ..
-                        }
-                    ))
-            });
+    if let Some(room) = active.snapshot.rooms.get(&envelope.room) {
+        validate_intent_with_network(
+            room,
+            active.snapshot.time,
+            user,
+            &envelope.intent,
+            &active.validation_ctx,
+            active.snapshot.terminal_network.as_ref(),
+        )?;
+        active.validation_ctx.record_accepted_intent(room, user, &envelope.intent);
+        if matches!(
+            envelope.intent,
+            Intent::Controller { action: overtick_types::ControllerAction::ActivateSafeMode, .. }
+        ) {
+            for list in active.accepted.values_mut() {
+                list.retain(|(u, prev)| {
+                    !(*u == user
+                        && matches!(
+                            prev,
+                            Intent::Controller {
+                                action: overtick_types::ControllerAction::ActivateSafeMode,
+                                ..
+                            }
+                        ))
+                });
+            }
         }
+    } else if !matches!(
+        envelope.intent,
+        Intent::Room(overtick_types::RoomAction::RemoveConstructionSite(site_id))
+            if active.snapshot.my_construction_sites.iter().any(|(r, s)| *r == envelope.room && s.id == site_id && s.owner == user)
+    ) {
+        return Err(ErrorCode::NotFound);
     }
     active.accepted_count += 1;
     active.accepted.entry(envelope.room).or_default().push((user, envelope.intent));

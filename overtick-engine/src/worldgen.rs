@@ -44,12 +44,8 @@ impl SectorConfig {
         let sy = u16::from(sectors_y.max(1));
         let width = sx * 10 + 1;
         let height = sy * 10 + 1;
-        let origin_wx = if sx >= 2 { -i16::try_from((sx / 2) * 10).unwrap_or(10) } else { 0 };
-        let origin_wy = if sy >= 2 {
-            -i16::try_from((sy / 2) * 10).unwrap_or(10)
-        } else {
-            -i16::try_from(height).unwrap_or(11)
-        };
+        let origin_wx = 0;
+        let origin_wy = -i16::try_from(height).unwrap_or(11);
         Self {
             seed,
             origin_wx,

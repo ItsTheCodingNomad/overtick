@@ -336,6 +336,27 @@ fn die_power_creep(world: &mut World, time: u32, id: ObjId, killed_by_nuke: bool
     }
 }
 
+fn record_pc_move_target(
+    room: &RoomState,
+    planner: &mut MovementPlanner,
+    actor: ObjId,
+    mv: Option<MoveTarget>,
+) {
+    match mv {
+        Some(MoveTarget::Dir(dir)) => planner.record_power_creep_move(room, actor, dir),
+        Some(MoveTarget::Creep(tid)) => {
+            if let Some(pc_pos) = room.power_creep(actor).map(|p| p.pos)
+                && let Some(tpos) = room.creep(tid).map(|c| c.pos)
+                && pc_pos.is_near_to(tpos)
+                && let Some(dir) = pc_pos.direction_to(tpos)
+            {
+                planner.record_power_creep_move(room, actor, dir);
+            }
+        }
+        None => {}
+    }
+}
+
 /// Official `power-creeps/intents.js` order:
 /// `move -> usePower -> withdraw -> transfer -> say -> drop -> pickup -> enableRoom -> renew`.
 pub(crate) fn execute_single_pc_intents(
@@ -347,22 +368,7 @@ pub(crate) fn execute_single_pc_intents(
     actor: ObjId,
     set: &PowerCreepIntentSet,
 ) {
-    match set.mv {
-        Some(MoveTarget::Dir(dir)) => planner.record_power_creep_move(room, actor, dir),
-        Some(MoveTarget::Creep(tid)) => {
-            if let Some(pc_pos) = room.power_creep(actor).map(|p| p.pos)
-                && let Some(tpos) = room
-                    .creep(tid)
-                    .map(|c| c.pos)
-                    .or_else(|| room.power_creep(tid).map(|p| p.pos))
-                && pc_pos.is_near_to(tpos)
-                && let Some(dir) = pc_pos.direction_to(tpos)
-            {
-                planner.record_power_creep_move(room, actor, dir);
-            }
-        }
-        None => {}
-    }
+    record_pc_move_target(room, planner, actor, set.mv);
     if let Some((power, target)) = set.use_power {
         exec_use_power(room, id_gen, pending_structures, time, actor, power, target);
     }

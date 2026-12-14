@@ -241,7 +241,8 @@ impl<'a> IntentSink<'a> {
     }
 
     pub fn set_raw_memory(&mut self, bytes: Vec<u8>) -> Result<(), ErrorCode> {
-        if bytes.len() > RAW_MEMORY_MAX_BYTES {
+        let len = std::str::from_utf8(&bytes).map_or(bytes.len(), |s| s.encode_utf16().count());
+        if len > RAW_MEMORY_MAX_BYTES {
             return Err(ErrorCode::InvalidArgs);
         }
         self.updated_raw_memory = Some(bytes);
@@ -256,37 +257,55 @@ impl<'a> IntentSink<'a> {
         if self.meter.is_exhausted() {
             return Err(ErrorCode::Busy);
         }
-        let room = self.snapshot.room(room_name).ok_or(ErrorCode::NotFound)?;
         let user = self.snapshot.user_id();
-        validate_intent_with_network(
-            room,
-            self.snapshot.time(),
-            user,
-            &intent,
-            &self.ctx,
-            self.snapshot.world.terminal_network.as_ref(),
-        )?;
-        self.ctx.record_accepted_intent(room, user, &intent);
-        if matches!(
-            intent,
-            Intent::Controller { action: overtick_types::ControllerAction::ActivateSafeMode, .. }
-        ) {
-            for list in self.accepted.values_mut() {
-                list.retain(|(u, prev)| {
-                    !(*u == user
-                        && matches!(
-                            prev,
-                            Intent::Controller {
-                                action: overtick_types::ControllerAction::ActivateSafeMode,
-                                ..
-                            }
-                        ))
-                });
+        if let Some(room) = self.snapshot.room(room_name) {
+            validate_intent_with_network(
+                room,
+                self.snapshot.time(),
+                user,
+                &intent,
+                &self.ctx,
+                self.snapshot.world.terminal_network.as_ref(),
+            )?;
+            self.ctx.record_accepted_intent(room, user, &intent);
+            if matches!(
+                intent,
+                Intent::Controller {
+                    action: overtick_types::ControllerAction::ActivateSafeMode,
+                    ..
+                }
+            ) {
+                for list in self.accepted.values_mut() {
+                    list.retain(|(u, prev)| {
+                        !(*u == user
+                            && matches!(
+                                prev,
+                                Intent::Controller {
+                                    action: overtick_types::ControllerAction::ActivateSafeMode,
+                                    ..
+                                }
+                            ))
+                    });
+                }
             }
+        } else if !self.can_remove_blind_site(room_name, user, &intent) {
+            return Err(ErrorCode::NotFound);
         }
         self.meter.charge_intent();
         self.accepted.entry(room_name).or_default().push((user, intent));
         Ok(())
+    }
+
+    fn can_remove_blind_site(&self, room_name: RoomName, user: UserId, intent: &Intent) -> bool {
+        let Intent::Room(overtick_types::RoomAction::RemoveConstructionSite(site_id)) = intent
+        else {
+            return false;
+        };
+        self.snapshot
+            .world
+            .rooms
+            .get(&room_name)
+            .is_some_and(|r| r.sites.iter().any(|s| s.id == *site_id && s.owner == user))
     }
 
     pub fn submit_global(&mut self, intent: GlobalIntent) -> Result<(), ErrorCode> {

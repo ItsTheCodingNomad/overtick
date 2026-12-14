@@ -62,6 +62,7 @@ pub(crate) fn exec_process_power(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_launch_nuke(
     room: &mut RoomState,
     outbox: &mut Outbox,
@@ -69,7 +70,11 @@ pub(crate) fn exec_launch_nuke(
     actor: ObjId,
     target_room: RoomName,
     target_pos: Pos,
+    is_protected_area: bool,
 ) {
+    if is_protected_area {
+        return;
+    }
     let Some(idx) = room.structures.iter().position(|s| s.id == actor) else {
         return;
     };
@@ -274,7 +279,17 @@ fn damage_structure_by_nuke(room: &mut RoomState, nuke_id: ObjId, target_id: Obj
         return;
     }
     let stype = room.structures[idx].structure_type();
-    if room.structures[idx].hits <= damage {
+    let is_timed_wall = matches!(
+        room.structures[idx].data,
+        StructureData::ConstructedWall { decay_time: Some(_), .. }
+    );
+    let is_player_newbie_wall = is_timed_wall && room.structures[idx].owner.is_some();
+    if is_timed_wall {
+        room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
+        if is_player_newbie_wall {
+            crate::processor::structures::clear_newbie_walls(room);
+        }
+    } else if room.structures[idx].hits <= damage {
         room.structures.remove(idx);
         room.effects.remove(&target_id);
         if stype == StructureType::InvaderCore {
