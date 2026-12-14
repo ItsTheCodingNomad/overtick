@@ -10,6 +10,7 @@ const Module = require('module');
 const EventEmitter = require('events');
 const q = require('q');
 const loki = require('lokijs');
+const _ = require('lodash');
 const common = require('@screeps/common');
 
 const storageConfig = common.configManager.config.storage || {};
@@ -28,7 +29,18 @@ const bulk = require('@screeps/driver/lib/bulk.js');
 const pathFinderFactory = require('@screeps/driver/lib/path-finder.js');
 const nativePathFinder = require('@screeps/driver/native/build/Release/native.node');
 
-const COLLECTIONS = ['rooms.objects', 'rooms.flags', 'rooms', 'users', 'users.power_creeps'];
+const COLLECTIONS = [
+  'rooms.objects',
+  'rooms.flags',
+  'rooms',
+  'users',
+  'users.power_creeps',
+  'users.intents',
+  'users.money',
+  'users.resources',
+  'market.orders',
+  'transactions',
+];
 
 function dbCall(fn, ...args) {
   return q.Promise((resolve, reject) =>
@@ -54,6 +66,7 @@ for (const name of COLLECTIONS) {
 }
 
 const saved = { eventLog: [], roomInfo: null };
+const world = { gameTime: 0, terrain: {}, terminalConnectivity: null };
 
 const driver = {
   constants: require('@screeps/common/lib/constants'),
@@ -66,6 +79,11 @@ const driver = {
   bulkRoomsWrite: () => bulk('rooms'),
   bulkUsersWrite: () => bulk('users'),
   bulkUsersPowerCreeps: () => bulk('users.power_creeps'),
+  bulkTransactionsWrite: () => bulk('transactions'),
+  bulkUsersMoney: () => bulk('users.money'),
+  bulkUsersResources: () => bulk('users.resources'),
+  bulkMarketOrders: () => bulk('market.orders'),
+  bulkMarketIntershardOrders: () => bulk('market.orders'),
   getRoomStatsUpdater: () => ({ inc() {}, merge() {} }),
   mapViewSave: () => q.when(),
   saveRoomEventLog(roomId, eventLog) {
@@ -82,6 +100,32 @@ const driver = {
   addRoomToUser: (roomId, user, b) => b.addToSet(user, 'rooms', roomId),
   removeRoomFromUser: (roomId, user, b) => b.pull(user, 'rooms', roomId),
   history: { saveTick: () => q.when(), upload: () => q.when() },
+  // Mirrors driver `getInterRoom`; engine 4.4 also expects the terminal connectivity grid.
+  getInterRoom: async () => {
+    const [creeps, rooms, objects, orders, userPowerCreeps, userIntents] = await Promise.all([
+      find('rooms.objects', { $and: [{ type: { $in: ['creep', 'powerCreep'] } }, { interRoom: { $ne: null } }] }),
+      find('rooms', { status: 'normal' }),
+      find('rooms.objects', { type: { $in: ['terminal', 'powerSpawn', 'powerCreep'] } }),
+      find('market.orders', {}),
+      find('users.power_creeps', {}),
+      find('users.intents', {}),
+    ]);
+    const ids = new Set([...orders, ...userPowerCreeps, ...userIntents].map((i) => i.user));
+    const users = (await find('users', {})).filter((u) => ids.has(u._id));
+    const accessibleRooms = Object.fromEntries(rooms.map((r) => [r._id, r]));
+    return [
+      world.gameTime,
+      creeps,
+      accessibleRooms,
+      objects,
+      { orders, users, userPowerCreeps, userIntents, shardName: '' },
+      world.terminalConnectivity,
+    ];
+  },
+  clearGlobalIntents: async () => {
+    const intents = await find('users.intents', {});
+    await dbCall('dbBulk', 'users.intents', intents.map((i) => ({ op: 'remove', id: i._id })));
+  },
   // processor.js starts its queue loop on load; the oracle drives `processRoom` itself.
   connect: () => new Promise(() => {}),
   queue: {},
@@ -104,12 +148,21 @@ function loadProcessRoom() {
   return m.exports.processRoom;
 }
 
-async function open({ rooms, objects, users, idStart = 100000 }) {
+async function insert(collection, docs) {
+  await dbCall('dbBulk', collection, docs.map((data) => ({ op: 'insert', data })));
+}
+
+// `rooms`: [{ room, terrain, status? }] where terrain is the 2500-char official string.
+async function open({ rooms, objects, users, collections = {}, terminalConnectivity = null, idStart = 100000 }) {
   nextId = idStart;
+  world.terminalConnectivity = terminalConnectivity;
   await storageConfig.loadDb();
   for (const name of COLLECTIONS) await dbCall('dbBulk', name, []);
-  await dbCall('dbBulk', 'rooms.objects', objects.map((data) => ({ op: 'insert', data })));
-  await dbCall('dbBulk', 'users', users.map((data) => ({ op: 'insert', data })));
+  await insert('rooms', rooms.map((r) => ({ _id: r.room, status: r.status || 'normal' })));
+  await insert('rooms.objects', objects);
+  await insert('users', users);
+  for (const [name, docs] of Object.entries(collections)) await insert(name, docs);
+  world.terrain = Object.fromEntries(rooms.map((r) => [r.room, r.terrain]));
   pathFinderFactory.init(nativePathFinder, rooms);
 }
 
@@ -117,5 +170,46 @@ async function find(collection, query) {
   return (await dbCall('dbRequest', collection, 'find', [query])).map(stripStored);
 }
 
+// MMO's MongoDB returns objects in ObjectId (creation) order; loki's index reorders them on
+// every update, which would leak into tie-breaks such as spawn energy draw order.
+async function roomObjects(roomName) {
+  const out = {};
+  for (const o of _.sortBy(await find('rooms.objects', { room: roomName }), '_id')) out[o._id] = o;
+  return out;
+}
+
+async function usersById() {
+  return Object.fromEntries((await find('users', {})).map((u) => [u._id, u]));
+}
+
+let processRoom = null;
+
+// One official room tick; `intents` is `{ [userId]: { [objectId]: {...} } }`.
+async function runRoom(roomName, gameTime, intents, objects = null) {
+  processRoom = processRoom || loadProcessRoom();
+  world.gameTime = gameTime;
+  saved.eventLog = [];
+  const users = {};
+  for (const [user, objs] of Object.entries(intents)) users[user] = { objects: objs };
+  await processRoom(roomName, {
+    intents: { users },
+    roomObjects: objects || (await roomObjects(roomName)),
+    users: await usersById(),
+    roomTerrain: { [roomName]: { terrain: world.terrain[roomName] } },
+    gameTime,
+    roomInfo: { _id: roomName, status: 'normal' },
+    flags: [],
+  });
+  return saved.eventLog;
+}
+
+let runGlobalIntents = null;
+
+async function runGlobal(gameTime) {
+  runGlobalIntents = runGlobalIntents || require('@screeps/engine/src/processor/global.js');
+  world.gameTime = gameTime;
+  await runGlobalIntents();
+}
+
 module.exports = driver;
-driver._oracle = { open, find, loadProcessRoom, saved };
+driver._oracle = { open, insert, find, roomObjects, usersById, runRoom, runGlobal, loadProcessRoom, saved };

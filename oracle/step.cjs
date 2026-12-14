@@ -8,8 +8,7 @@ const driver = require('./real_driver.cjs');
 const C = driver.constants;
 
 const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/package.json')), 'src');
-const { open, find, loadProcessRoom, saved } = driver._oracle;
-const processRoom = loadProcessRoom();
+const { open, find, roomObjects: loadRoomObjects, usersById, runRoom } = driver._oracle;
 
 const gameMod = require(path.join(engineSrc, 'game/game'));
 
@@ -210,13 +209,8 @@ function invokeIntent(Game, globals, roomName, intent) {
 async function stepTick(state, tickIntents) {
   const { roomName, roomTerrain } = state;
   const gameTime = state.time;
-  const roomObjects = {};
-  // MMO's MongoDB returns objects in ObjectId (creation) order; loki's index reorders them on
-  // every update, which would leak into tie-breaks such as spawn energy draw order.
-  const stored = await find('rooms.objects', { room: roomName });
-  for (const o of _.sortBy(stored, '_id')) roomObjects[o._id] = o;
-  const users = {};
-  for (const u of await find('users', {})) users[u._id] = u;
+  const roomObjects = await loadRoomObjects(roomName);
+  const users = await usersById();
 
   // 1. Validate intents per user through the official game API.
   const intentsByUser = new Map();
@@ -228,28 +222,18 @@ async function stepTick(state, tickIntents) {
     intentsByUser.get(user).push({ idx: i, intent: tickIntents[i] });
   }
   const codes = new Array(tickIntents.length);
-  const intents = { users: {} };
+  const intents = {};
   for (const [user, list] of intentsByUser.entries()) {
     const rt = buildRuntimeForUser(user, roomName, roomObjects, roomTerrain, users, gameTime);
     for (const { idx, intent } of list) {
       codes[idx] = invokeIntent(rt.Game, rt.globals, roomName, intent);
     }
-    intents.users[user] = { objects: rt.recorded };
+    intents[user] = rt.recorded;
   }
 
-  // 2. Run the official room processor.
-  saved.eventLog = [];
-  await processRoom(roomName, {
-    intents,
-    roomObjects,
-    users,
-    roomTerrain: { [roomName]: { terrain: roomTerrain } },
-    gameTime,
-    roomInfo: { _id: roomName, status: 'normal' },
-    flags: [],
-  });
+  const eventLog = await runRoom(roomName, gameTime, intents, roomObjects);
   state.time += 1;
-  return { codes, eventLog: saved.eventLog };
+  return { codes, eventLog };
 }
 
 function cleanObject(obj) {
