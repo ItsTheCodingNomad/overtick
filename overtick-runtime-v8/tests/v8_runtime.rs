@@ -1993,15 +1993,13 @@ fn v8_p1_memory_reassign_halt_isactive_terrain_nan_and_cancel_order() {
       const lair = r.find(FIND_STRUCTURES, { filter: s => s.structureType === STRUCTURE_KEEPER_LAIR })[0];
       const core = r.find(FIND_STRUCTURES, { filter: s => s.structureType === STRUCTURE_INVADER_CORE })[0];
       const terrain = r.getTerrain();
-      const commoditiesKeys = Object.keys(COMMODITIES);
-      const sortedCommodities = [...commoditiesKeys].sort();
 
       console.log(JSON.stringify({
         lairActive: lair.isActive(),
         coreActive: core.isActive(),
         nanTerrain: terrain.get(NaN, 0),
         undefTerrain: terrain.get(undefined, 0),
-        deterministicKeys: JSON.stringify(commoditiesKeys) === JSON.stringify(sortedCommodities),
+        commodityKeys: Object.keys(COMMODITIES).slice(0, 3).join(),
       }));
     };
     "#;
@@ -2019,7 +2017,10 @@ fn v8_p1_memory_reassign_halt_isactive_terrain_nan_and_cancel_order() {
     assert_eq!(val["coreActive"], true);
     assert_eq!(val["nanTerrain"], 0);
     assert_eq!(val["undefTerrain"], 0);
-    assert_eq!(val["deterministicKeys"], true);
+    assert_eq!(
+        val["commodityKeys"], "utrium_bar,U,lemergium_bar",
+        "constants.js declaration order"
+    );
 
     // Game.cpu.halt() discards pre-halt intents & memory
     let halt_src = r#"
@@ -2319,4 +2320,260 @@ fn targets_in_other_visible_rooms_return_not_in_range() {
     let res = run_js(&world, user, src);
     let nir = ErrorCode::NotInRange.as_i8();
     assert_eq!(res.logs[0], format!("[{nir},{nir},{nir}]"));
+}
+
+/// Runs `probe_fn` in the V8 shim and in official `@screeps/engine` on the same Screeps-format
+/// scenario (`rooms[].objects` with `_id`, `users[]` with `_id`), returning both reports.
+fn v8_and_oracle_reports(
+    scenario: &simd_json::OwnedValue,
+    user: &str,
+    probe_fn: &str,
+) -> (simd_json::OwnedValue, simd_json::OwnedValue) {
+    use std::{io::Write, process::Stdio};
+
+    use simd_json::{json, prelude::*};
+
+    let loaded = overtick_engine::load_screeps_world_json(scenario).unwrap();
+    let v8_src = format!(
+        "module.exports.loop = function() {{ console.log(JSON.stringify(({probe_fn})())); }};"
+    );
+    let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
+    let mut bot = V8BotInstance::from_main_js(&v8_src, config).unwrap();
+    let res = bot.run_tick(&loaded.world, loaded.user_ids[user]).unwrap();
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "v8 logs: {:?}", res.logs);
+    let mut v8_bytes = res.logs[0].clone().into_bytes();
+    let v8_report = simd_json::to_owned_value(&mut v8_bytes).unwrap();
+
+    let rooms = scenario["rooms"].as_array().unwrap();
+    let mut objects = simd_json::owned::Object::new();
+    for room in rooms {
+        for obj in room["objects"].as_array().unwrap() {
+            let mut obj = obj.clone();
+            obj.insert("room", room["name"].clone()).unwrap();
+            objects.insert(obj["_id"].as_str().unwrap().to_owned(), obj);
+        }
+    }
+    let users: simd_json::owned::Object = scenario["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| (u["_id"].as_str().unwrap().to_owned(), u.clone()))
+        .collect();
+    let extra_rooms: Vec<_> = rooms[1..]
+        .iter()
+        .map(|r| json!({ "name": r["name"].clone(), "terrain": r["terrain"].clone() }))
+        .collect();
+    let req = json!({
+        "mode": "game_api",
+        "time": scenario["time"].clone(),
+        "roomName": rooms[0]["name"].clone(),
+        "terrain": rooms[0]["terrain"].clone(),
+        "extraRooms": extra_rooms,
+        "userId": user,
+        "users": users,
+        "roomObjects": objects,
+        "flags": scenario["flags"].clone(),
+        "probeFn": probe_fn,
+    })
+    .encode();
+    let probe_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("oracle/api_diff_probe.cjs");
+    let mut child = Command::new("node")
+        .arg(probe_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn node oracle probe");
+    child.stdin.take().unwrap().write_all(req.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "oracle stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let mut oracle_bytes = out.stdout;
+    (v8_report, simd_json::to_owned_value(&mut oracle_bytes).unwrap())
+}
+
+#[test]
+fn js_arguments_look_flags_exits_and_constants_match_official_engine_oracle() {
+    use simd_json::json;
+
+    // Swamp-only left edge and walled top edge: neither is an exit for the driver map grid.
+    let terrain: String = (0..2500)
+        .map(|i| match (i % 50, i / 50) {
+            (_, 0) => '1',
+            (0, _) => '2',
+            _ => '0',
+        })
+        .collect();
+    let creep = |id: &str, name: &str, user: &str, x: u32, y: u32| {
+        json!({
+            "_id": id, "type": "creep", "x": x, "y": y, "user": user, "name": name,
+            "hits": 300, "hitsMax": 300, "fatigue": 0, "spawning": false, "ageTime": 1500,
+            "store": { "energy": 10 }, "storeCapacity": 50,
+            "body": [
+                { "type": "work", "hits": 100 },
+                { "type": "carry", "hits": 100 },
+                { "type": "move", "hits": 100 }
+            ]
+        })
+    };
+    let spawn = |id: &str, name: &str, user: &str, x: u32| {
+        json!({
+            "_id": id, "type": "spawn", "x": x, "y": 20, "user": user, "name": name,
+            "hits": 5000, "hitsMax": 5000,
+            "store": { "energy": 300 }, "storeCapacityResource": { "energy": 300 }
+        })
+    };
+    let scenario = json!({
+        "time": 100,
+        "users": [
+            { "_id": "u1", "username": "p1", "gcl": 2_500_000, "power": 0 },
+            { "_id": "u2", "username": "enemy", "gcl": 0, "power": 0 }
+        ],
+        "rooms": [{
+            "name": "W0N0",
+            "terrain": terrain,
+            "objects": [
+                spawn("000000000000000000000101", "Spawn100", "u1", 25),
+                {
+                    "_id": "000000000000000000000103", "type": "controller", "x": 29, "y": 25,
+                    "user": "u1", "level": 8, "progress": 0, "downgradeTime": 200000,
+                    "safeModeAvailable": 1
+                },
+                creep("000000000000000000000105", "miner", "u1", 10, 10),
+                {
+                    "_id": "00000000000000000000010c", "type": "extension", "x": 30, "y": 20,
+                    "user": "u1", "off": true, "hits": 1000, "hitsMax": 1000,
+                    "store": {}, "storeCapacityResource": { "energy": 200 }
+                },
+                creep("000000000000000000000106", "foe", "u2", 11, 11),
+                {
+                    "_id": "000000000000000000000107", "type": "energy", "x": 10, "y": 11,
+                    "resourceType": "energy", "energy": 50
+                },
+                {
+                    "_id": "000000000000000000000108", "type": "energy", "x": 10, "y": 11,
+                    "resourceType": "H", "H": 20
+                }
+            ]
+        }, {
+            "name": "W0N1",
+            "terrain": terrain,
+            "objects": [
+                spawn("000000000000000000000102", "Spawn1", "u2", 40),
+                {
+                    "_id": "000000000000000000000104", "type": "constructionSite", "x": 40,
+                    "y": 30, "user": "u2", "structureType": "spawn", "name": "Spawn2",
+                    "progress": 0, "progressTotal": 15000
+                },
+                creep("000000000000000000000109", "scout", "u1", 20, 20),
+                {
+                    "_id": "00000000000000000000010a", "type": "controller", "x": 29, "y": 25,
+                    "user": "u1", "level": 5, "progress": 0, "downgradeTime": 200000,
+                    "safeModeAvailable": 0
+                },
+                {
+                    "_id": "00000000000000000000010b", "type": "terminal", "x": 30, "y": 30,
+                    "user": "u1", "hits": 3000, "hitsMax": 3000, "store": { "energy": 5000 },
+                    "storeCapacity": 300000
+                }
+            ]
+        }],
+        "flags": [{ "user": "u1", "room": "W0N0", "data": "Home~1~2~10~11" }]
+    });
+
+    let probe_fn = r#"function() {
+      const out = {};
+      const t = (k, f) => { try { out[k] = f(); } catch (e) { out[k] = 'THROW ' + e.message; } };
+      const r = Game.rooms.W0N0;
+      const c = Game.creeps.miner;
+      const sp = Game.spawns.Spawn100;
+      const foe = r.find(FIND_HOSTILE_CREEPS)[0];
+      t('repairPlainObject', () => c.repair({ id: sp.id }));
+      t('transferSerialized', () => c.transfer(JSON.parse(JSON.stringify(sp)), RESOURCE_ENERGY));
+      t('sitePlainXY', () => r.createConstructionSite({ x: 1, y: 1 }, STRUCTURE_ROAD));
+      t('flagPlainXY', () => r.createFlag({ x: 1, y: 1 }));
+      t('rangePlainXY', () => String(c.pos.getRangeTo({ x: 1, y: 1 })));
+      t('foeTransferBadResource', () => foe.transfer(sp, 'nope'));
+      t('foeMoveBadDir', () => foe.move('nope'));
+      t('posOutsideWorld', () => String(new RoomPosition(1, 1, 'E200N1')));
+      t('posFraction', () => String(new RoomPosition(1.7, '2', 'W0N0')));
+      t('posNaN', () => String(new RoomPosition(NaN, 2, 'W0N0')));
+      t('posBadRoomSetter', () => { const p = new RoomPosition(1, 1, 'W0N0'); p.roomName = 'X'; });
+      t('spawnZeroName', () => sp.spawnCreep([MOVE], 0));
+      t('spawnScalarOpts', () => sp.spawnCreep([MOVE], 'abc', 5));
+      t('siteHostileSpawnName', () => r.createConstructionSite(30, 30, STRUCTURE_SPAWN, 'Spawn1'));
+      t('siteHostileSiteName', () => r.createConstructionSite(30, 31, STRUCTURE_SPAWN, 'Spawn2'));
+      t('siteAutoName', () => r.createConstructionSite(30, 32, STRUCTURE_SPAWN));
+      t('siteAutoNameTaken', () => r.createConstructionSite(30, 33, STRUCTURE_SPAWN, 'Spawn3'));
+      t('offExtensionActive', () => r.find(FIND_MY_STRUCTURES, { filter: { structureType: STRUCTURE_EXTENSION } })[0].isActive());
+      t('inactiveTerminalSend', () => Game.rooms.W0N1.terminal.send(RESOURCE_ENERGY, 100, 'W0N0'));
+      Memory.creeps = { miner: 0 };
+      t('falsyMemory', () => JSON.stringify(c.memory));
+      t('lookAt', () => r.lookAt(10, 11).map(e => e.type + ':' + (e[e.type].id || e[e.type].name || e[e.type])).join());
+      t('lookAtAreaArray', () => r.lookAtArea(9, 9, 11, 11, true).map(e => e.type).join());
+      t('lookOutOfBounds', () => r.lookAt(50, 1));
+      t('newFlag', () => r.createFlag(5, 5, 'Fresh'));
+      t('newFlagVisible', () => [r.find(FIND_FLAGS).length, r.lookForAt(LOOK_FLAGS, 5, 5).length, !!Game.flags.Fresh]);
+      t('exits', () => Game.map.describeExits('W0N0'));
+      t('routeToMissingRoom', () => Game.map.findRoute('W0N0', 'E0N0'));
+      t('routeBeyondMissingRoom', () => Game.map.findRoute('W0N0', 'E1N0'));
+      t('exitToSelf', () => Game.map.findExit('W0N0', 'W0N0'));
+      t('constantOrder', () => [
+        Object.keys(BODYPART_COST).join(),
+        Object.keys(BOOSTS).join(),
+        Object.keys(REACTIONS.H).join(),
+        Object.keys(REACTION_TIME).slice(0, 4).join(),
+        Object.keys(CONTROLLER_STRUCTURES).slice(0, 4).join(),
+        Object.keys(POWER_INFO[PWR_SHIELD]).join(),
+      ]);
+      return out;
+    }"#;
+    let (v8_report, oracle_report) = v8_and_oracle_reports(&scenario, "u1", probe_fn);
+    assert_eq!(v8_report, oracle_report, "V8 shim.js diverged from official @screeps/engine");
+}
+
+#[test]
+fn pathfinder_coercion_move_visual_and_flag_notify_billing_follow_official() {
+    let (mut world, user) = runtime_parity_world(1);
+    let room: RoomName = "W0N0".parse().unwrap();
+    world.flags.insert(
+        (user, "Home".into()),
+        overtick_types::Flag {
+            name: "Home".into(),
+            owner: user,
+            room,
+            pos: Pos::new(5, 5).unwrap(),
+            color: overtick_types::Color::White,
+            secondary_color: overtick_types::Color::White,
+        },
+    );
+    let src = r#"
+    module.exports.loop = function() {
+      const c = Game.creeps.mover;
+      const goal = { pos: new RoomPosition(20, 10, 'W0N0'), range: 0 };
+      // driver path-finder.js: `(maxCost | 0) || 0xffffffff` turns 0xffffffff into -1, clamped to 1.
+      const wrapped = PathFinder.search(c.pos, goal, { maxCost: 0xffffffff });
+      const coerced = PathFinder.search(c.pos, goal, { plainCost: '3', maxOps: '5000' });
+      const cpu = (f) => { const t = Game.cpu.getUsed(); f(); return Game.cpu.getUsed() - t; };
+      const notifyCpu = cpu(() => Game.notify('hi'));
+      const setPositionCpu = cpu(() => Game.flags.Home.setPosition(6, 6));
+      c.moveTo(20, 10, { visualizePathStyle: {} });
+      const firstStep = Room.deserializePath(Memory.creeps.mover._move.path)[0];
+      console.log(JSON.stringify({
+        wrappedIncomplete: wrapped.incomplete,
+        coercedCost: coerced.cost,
+        notifyBilled: notifyCpu >= 0.2 && notifyCpu < 0.4,
+        setPositionBilledTwice: setPositionCpu >= 0.4 && setPositionCpu < 0.6,
+        visualStartsAtFirstStep:
+          JSON.stringify(JSON.parse(c.room.visual.export()).points[0]) === JSON.stringify([firstStep.x, firstStep.y]),
+      }));
+    };
+    "#;
+    let res = run_js(&world, user, src);
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "{:?}", res.logs);
+    assert_eq!(
+        res.logs,
+        vec![
+            r#"{"wrappedIncomplete":true,"coercedCost":30,"notifyBilled":true,"setPositionBilledTwice":true,"visualStartsAtFirstStep":true}"#
+        ]
+    );
 }

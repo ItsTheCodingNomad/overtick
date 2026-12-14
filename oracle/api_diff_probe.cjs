@@ -27,6 +27,23 @@ function normalizeUndefinedToNull(val) {
   return out;
 }
 
+// Port of driver runtime/mapgrid.js `_buildGridData`: plain edge tiles per side.
+function buildGridData(rooms) {
+  const sides = { t: [0, 0, 1, 0], r: [49, 0, 0, 1], b: [0, 49, 1, 0], l: [0, 0, 0, 1] };
+  const gridData = {};
+  for (const room of rooms) {
+    const data = {};
+    for (const [side, [sx, sy, dx, dy]] of Object.entries(sides)) {
+      let exits = 0;
+      for (let i = 0; i < 50; i++) if (room.terrain[(sy + dy * i) * 50 + sx + dx * i] === '0') exits++;
+      if (exits > 0) data[side] = exits;
+    }
+    const [x, y] = utils.roomNameToXY(room.name);
+    gridData[`${x},${y}`] = data;
+  }
+  return gridData;
+}
+
 function runGetDiff(req) {
   const raw = utils.getDiff(req.prev, req.next);
   return normalizeUndefinedToNull(raw);
@@ -45,7 +62,8 @@ function runGameApi(req) {
     roomObjects: _.cloneDeep(req.roomObjects),
     roomTerrain: byRoom((r) => r.terrain),
     staticTerrainData: byRoom((r) => terrainStringToUint8(r.terrain)),
-    flags: [],
+    flags: req.flags || [],
+    mapGrid: { gridData: buildGridData(allRooms) },
     accessibleRooms: JSON.stringify(allRooms.map((r) => r.name)),
     roomStatusData: { novice: {}, respawn: {} },
     transactions: { incoming: [], outgoing: [] },

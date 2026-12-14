@@ -88,9 +88,103 @@ const ALL_STRUCTURES: [StructureType; 22] = [
     StructureType::TerminalNode,
 ];
 
-/// Exports single-source Screeps rule tables from `overtick-types` into V8 global constants
-/// with deterministic sorted object keys (preventing random `halfbrown::HashMap` key order
-/// for tables with >32 entries like `COMMODITIES` and `REACTION_TIME`).
+/// Key orders of the official `constants.js` literals; values still come from `overtick-types`.
+const BODYPART_COST_ORDER: [BodyPartType; 8] = [
+    BodyPartType::Move,
+    BodyPartType::Work,
+    BodyPartType::Attack,
+    BodyPartType::Carry,
+    BodyPartType::Heal,
+    BodyPartType::RangedAttack,
+    BodyPartType::Tough,
+    BodyPartType::Claim,
+];
+
+const CONTROLLER_STRUCTURES_ORDER: [StructureType; 16] = [
+    StructureType::Spawn,
+    StructureType::Extension,
+    StructureType::Link,
+    StructureType::Road,
+    StructureType::ConstructedWall,
+    StructureType::Rampart,
+    StructureType::Storage,
+    StructureType::Tower,
+    StructureType::Observer,
+    StructureType::PowerSpawn,
+    StructureType::Extractor,
+    StructureType::Terminal,
+    StructureType::Lab,
+    StructureType::Container,
+    StructureType::Nuker,
+    StructureType::Factory,
+];
+
+const REACTIONS_ORDER: &[(&str, &[&str])] = &[
+    ("H", &["O", "L", "K", "U", "Z", "G"]),
+    ("O", &["H", "L", "K", "U", "Z", "G"]),
+    ("Z", &["K", "H", "O"]),
+    ("L", &["U", "H", "O"]),
+    ("K", &["Z", "H", "O"]),
+    ("G", &["H", "O"]),
+    ("U", &["L", "H", "O"]),
+    ("OH", &["UH", "UO", "ZH", "ZO", "KH", "KO", "LH", "LO", "GH", "GO"]),
+    ("X", &["UH2O", "UHO2", "LH2O", "LHO2", "KH2O", "KHO2", "ZH2O", "ZHO2", "GH2O", "GHO2"]),
+    ("ZK", &["UL"]),
+    ("UL", &["ZK"]),
+    ("LH", &["OH"]),
+    ("ZH", &["OH"]),
+    ("GH", &["OH"]),
+    ("KH", &["OH"]),
+    ("UH", &["OH"]),
+    ("LO", &["OH"]),
+    ("ZO", &["OH"]),
+    ("KO", &["OH"]),
+    ("UO", &["OH"]),
+    ("GO", &["OH"]),
+    ("LH2O", &["X"]),
+    ("KH2O", &["X"]),
+    ("ZH2O", &["X"]),
+    ("UH2O", &["X"]),
+    ("GH2O", &["X"]),
+    ("LHO2", &["X"]),
+    ("UHO2", &["X"]),
+    ("KHO2", &["X"]),
+    ("ZHO2", &["X"]),
+    ("GHO2", &["X"]),
+];
+
+const REACTION_TIME_ORDER: &[&str] = &[
+    "OH", "ZK", "UL", "G", "UH", "UH2O", "XUH2O", "UO", "UHO2", "XUHO2", "KH", "KH2O", "XKH2O",
+    "KO", "KHO2", "XKHO2", "LH", "LH2O", "XLH2O", "LO", "LHO2", "XLHO2", "ZH", "ZH2O", "XZH2O",
+    "ZO", "ZHO2", "XZHO2", "GH", "GH2O", "XGH2O", "GO", "GHO2", "XGHO2",
+];
+
+fn power_info_field_order(id: u16) -> &'static [&'static str] {
+    match id {
+        1 => &["className", "level", "cooldown", "effect"],
+        6 => &["className", "level", "cooldown", "range", "ops", "effect"],
+        7 | 15 => &["className", "level", "cooldown", "duration", "range", "ops"],
+        9 | 11 | 17 => &["className", "level", "cooldown", "range", "ops", "duration"],
+        12 => &["className", "level", "effect", "duration", "cooldown", "energy"],
+        13 | 14 => &["className", "level", "cooldown", "duration", "range", "effect", "period"],
+        16 | 18 | 19 => &["className", "level", "cooldown", "range", "duration", "ops", "effect"],
+        _ => &[
+            "className",
+            "level",
+            "cooldown",
+            "duration",
+            "range",
+            "ops",
+            "effect",
+            "period",
+            "energy",
+        ],
+    }
+}
+
+/// Exports single-source Screeps rule tables from `overtick-types` into V8 global constants.
+/// Plain globals are emitted with sorted keys (deterministic despite `halfbrown::HashMap`);
+/// [`Ordered`] tables keep official declaration order.
 #[must_use]
 pub(crate) fn screeps_constants_json() -> String {
     let mut map = Map::new();
@@ -100,6 +194,14 @@ pub(crate) fn screeps_constants_json() -> String {
     insert_world_and_npc_constants(&mut map);
     let mut out = String::with_capacity(64 * 1024);
     encode_deterministic_json(&Value::from(map), &mut out);
+    out.pop();
+    for (name, table) in ordered_tables() {
+        out.push(',');
+        out.push_str(&Value::String(name.to_owned()).encode());
+        out.push(':');
+        table.encode(&mut out);
+    }
+    out.push('}');
     out
 }
 
@@ -135,18 +237,46 @@ fn encode_deterministic_json(val: &Value, out: &mut String) {
     }
 }
 
-fn insert_core_tables(map: &mut Map) {
-    let mut body_cost = Map::new();
-    for p in ALL_BODY_PARTS {
-        body_cost.insert(p.screeps_name().to_owned(), json!(p.cost()));
+/// A JSON object in insertion order: bots observe `constants.js` declaration order through
+/// `for…in` and `_.findKey` (e.g. which boost or commodity comes first).
+#[derive(Default)]
+struct Ordered(Vec<(String, Node)>);
+
+enum Node {
+    Leaf(Value),
+    Obj(Ordered),
+}
+
+impl Ordered {
+    fn leaf(&mut self, key: impl Into<String>, val: impl Into<Value>) {
+        self.0.push((key.into(), Node::Leaf(val.into())));
     }
-    let (construction_cost, ctrl_structs, obstacles) = build_structure_tables();
+
+    fn obj(&mut self, key: impl Into<String>, val: Self) {
+        self.0.push((key.into(), Node::Obj(val)));
+    }
+
+    fn encode(&self, out: &mut String) {
+        out.push('{');
+        for (i, (k, v)) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&Value::String(k.clone()).encode());
+            out.push(':');
+            match v {
+                Node::Leaf(val) => encode_deterministic_json(val, out),
+                Node::Obj(obj) => obj.encode(out),
+            }
+        }
+        out.push('}');
+    }
+}
+
+fn insert_core_tables(map: &mut Map) {
     let body_all: Vec<Value> =
         ALL_BODY_PARTS.iter().map(|p| Value::String(p.screeps_name().to_owned())).collect();
-    map.insert("BODYPART_COST".to_owned(), Value::from(body_cost));
     map.insert("BODYPARTS_ALL".to_owned(), Value::from(body_all));
-    map.insert("CONSTRUCTION_COST".to_owned(), Value::from(construction_cost));
-    map.insert("CONTROLLER_STRUCTURES".to_owned(), Value::from(ctrl_structs));
     map.insert("CONTROLLER_LEVELS".to_owned(), Value::from(nonzero_index_map(&CONTROLLER_LEVELS)));
     map.insert(
         "CONTROLLER_DOWNGRADE".to_owned(),
@@ -157,15 +287,35 @@ fn insert_core_tables(map: &mut Map) {
         "EXTENSION_ENERGY_CAPACITY".to_owned(),
         Value::from(full_index_map(&EXTENSION_ENERGY_CAPACITY)),
     );
-    map.insert("OBSTACLE_OBJECT_TYPES".to_owned(), Value::from(obstacles));
-    map.insert("POWER_INFO".to_owned(), Value::from(build_power_info()));
-    map.insert("COMMODITIES".to_owned(), Value::from(build_commodities()));
-    let (reactions, reaction_times) = build_reactions();
-    map.insert("REACTIONS".to_owned(), Value::from(reactions));
-    map.insert("REACTION_TIME".to_owned(), Value::from(reaction_times));
-    map.insert("BOOSTS".to_owned(), Value::from(build_boosts()));
+    map.insert("OBSTACLE_OBJECT_TYPES".to_owned(), Value::from(obstacle_object_types()));
     insert_event_constants(map);
     insert_enum_constants(map);
+}
+
+fn ordered_tables() -> Vec<(&'static str, Ordered)> {
+    let mut body_cost = Ordered::default();
+    for p in BODYPART_COST_ORDER {
+        body_cost.leaf(p.screeps_name(), p.cost());
+    }
+    let mut construction_cost = Ordered::default();
+    for s in ALL_STRUCTURES.into_iter().filter(|s| s.is_constructible()) {
+        construction_cost.leaf(s.screeps_name(), s.construction_cost());
+    }
+    let mut min_amount = Ordered::default();
+    for m in ["H", "O", "L", "K", "Z", "U", "X"] {
+        min_amount.leaf(m, MINERAL_MIN_AMOUNT_VALUE);
+    }
+    vec![
+        ("BODYPART_COST", body_cost),
+        ("CONSTRUCTION_COST", construction_cost),
+        ("CONTROLLER_STRUCTURES", build_controller_structures()),
+        ("MINERAL_MIN_AMOUNT", min_amount),
+        ("POWER_INFO", build_power_info()),
+        ("COMMODITIES", build_commodities()),
+        ("REACTIONS", build_reactions()),
+        ("REACTION_TIME", build_reaction_times()),
+        ("BOOSTS", build_boosts()),
+    ]
 }
 
 fn insert_creep_and_combat_constants(map: &mut Map) {
@@ -370,15 +520,6 @@ fn insert_world_misc_constants(map: &mut Map) {
         "MINERAL_DENSITY_PROBABILITY".to_owned(),
         Value::from(slice_f64_index_map(&MINERAL_DENSITY_PROBABILITY, 1)),
     );
-    map.insert(
-        "MINERAL_MIN_AMOUNT".to_owned(),
-        json!({
-            "H": MINERAL_MIN_AMOUNT_VALUE, "O": MINERAL_MIN_AMOUNT_VALUE,
-            "L": MINERAL_MIN_AMOUNT_VALUE, "K": MINERAL_MIN_AMOUNT_VALUE,
-            "Z": MINERAL_MIN_AMOUNT_VALUE, "U": MINERAL_MIN_AMOUNT_VALUE,
-            "X": MINERAL_MIN_AMOUNT_VALUE,
-        }),
-    );
     map.insert("NUKE_DAMAGE".to_owned(), json!({"0": NUKE_DAMAGE_CENTER, "2": NUKE_DAMAGE_SPLASH}));
     map.insert("RUIN_DECAY_STRUCTURES".to_owned(), json!({"powerBank": RUIN_DECAY_POWER_BANK}));
     map.insert(
@@ -395,11 +536,9 @@ fn insert_world_misc_constants(map: &mut Map) {
     );
 }
 
-fn build_structure_tables() -> (Map, Map, Vec<Value>) {
-    let mut construction_cost = Map::new();
-    let mut ctrl_structs = Map::new();
-    // Official `@screeps/common` order and membership (standard 20 obstacle object types).
-    let obstacles: Vec<Value> = [
+/// Official `@screeps/common` order and membership (standard 20 obstacle object types).
+fn obstacle_object_types() -> Vec<Value> {
+    [
         "spawn",
         "creep",
         "powerCreep",
@@ -423,13 +562,12 @@ fn build_structure_tables() -> (Map, Map, Vec<Value>) {
     ]
     .into_iter()
     .map(|s| Value::String(s.to_owned()))
-    .collect();
-    for s in ALL_STRUCTURES {
-        if !s.is_constructible() {
-            continue;
-        }
-        let name = s.screeps_name().to_owned();
-        construction_cost.insert(name.clone(), json!(s.construction_cost()));
+    .collect()
+}
+
+fn build_controller_structures() -> Ordered {
+    let mut table = Ordered::default();
+    for s in CONTROLLER_STRUCTURES_ORDER {
         let start_rcl = match s {
             StructureType::Spawn
             | StructureType::Extension
@@ -437,140 +575,175 @@ fn build_structure_tables() -> (Map, Map, Vec<Value>) {
             | StructureType::Container => 0u8,
             _ => 1u8,
         };
-        let mut by_rcl = Map::new();
+        let mut by_rcl = Ordered::default();
         for rcl in start_rcl..=8u8 {
-            by_rcl.insert(rcl.to_string(), json!(controller_structures(s, rcl)));
+            by_rcl.leaf(rcl.to_string(), controller_structures(s, rcl));
         }
-        ctrl_structs.insert(name, Value::from(by_rcl));
+        table.obj(s.screeps_name(), by_rcl);
     }
-    (construction_cost, ctrl_structs, obstacles)
+    table
 }
 
-fn build_power_info() -> Map {
-    let mut power_info = Map::new();
+fn build_power_info() -> Ordered {
+    let mut table = Ordered::default();
     for info in &POWER_INFO {
-        let mut entry = json!({
-            "className": info.class.screeps_name(),
-            "level": info.level,
-            "cooldown": info.cooldown,
-        });
-        insert_scalar_or_u32_array(&mut entry, "ops", &info.ops);
-        insert_scalar_or_u32_array(&mut entry, "duration", &info.duration);
+        let mut fields = Map::new();
+        fields.insert("className".to_owned(), json!(info.class.screeps_name()));
+        fields.insert("level".to_owned(), json!(info.level));
+        fields.insert("cooldown".to_owned(), json!(info.cooldown));
+        insert_scalar_or_u32_array(&mut fields, "ops", &info.ops);
+        insert_scalar_or_u32_array(&mut fields, "duration", &info.duration);
         if info.effect.iter().any(|&v| v != 0.0) {
-            let _ = entry.insert("effect", json!(info.effect));
+            fields.insert("effect".to_owned(), json!(info.effect));
         }
         if let Some(r) = info.range {
-            let _ = entry.insert("range", r);
+            fields.insert("range".to_owned(), json!(r));
         }
         if info.period > 0 {
-            let _ = entry.insert("period", info.period);
+            fields.insert("period".to_owned(), json!(info.period));
         }
         if info.energy > 0 {
-            let _ = entry.insert("energy", info.energy);
+            fields.insert("energy".to_owned(), json!(info.energy));
         }
-        power_info.insert(info.id.as_u16().to_string(), entry);
+        let mut entry = Ordered::default();
+        for &key in power_info_field_order(info.id.as_u16()) {
+            if let Some(v) = fields.remove(key) {
+                entry.leaf(key, v);
+            }
+        }
+        table.obj(info.id.as_u16().to_string(), entry);
     }
-    power_info
+    table
 }
 
-fn insert_scalar_or_u32_array(entry: &mut Value, key: &str, vals: &[u32; 5]) {
+fn insert_scalar_or_u32_array(entry: &mut Map, key: &str, vals: &[u32; 5]) {
     if vals.iter().all(|&v| v == 0) {
         return;
     }
-    if vals.iter().all(|&v| v == vals[0]) {
-        let _ = entry.insert(key, vals[0]);
-    } else {
-        let _ = entry.insert(key, json!(vals));
-    }
+    let val = if vals.iter().all(|&v| v == vals[0]) { json!(vals[0]) } else { json!(vals) };
+    entry.insert(key.to_owned(), val);
 }
 
-fn build_commodities() -> Map {
-    let mut commodities = Map::new();
+fn build_commodities() -> Ordered {
+    let mut table = Ordered::default();
     for recipe in COMMODITIES {
-        let key = res_str(recipe.resource);
-        let mut comps = Map::new();
-        for &(c, amt) in recipe.components {
-            comps.insert(res_str(c), json!(amt));
-        }
-        let mut entry = json!({
-            "amount": recipe.amount,
-            "cooldown": recipe.cooldown,
-            "components": comps,
-        });
+        let mut entry = Ordered::default();
         if let Some(lvl) = recipe.level {
-            let _ = entry.insert("level", lvl);
+            entry.leaf("level", lvl);
         }
-        commodities.insert(key, entry);
-    }
-    commodities
-}
-
-fn build_reactions() -> (Map, Map) {
-    let mut reactions = Map::new();
-    let mut times = Map::new();
-    for &(a, b, prod) in REACTIONS {
-        let (ka, kb, kp) = (res_str(a), res_str(b), res_str(prod));
-        insert_nested_str(&mut reactions, &ka, &kb, &kp);
-        insert_nested_str(&mut reactions, &kb, &ka, &kp);
-        if let Some(t) = reaction_time(prod) {
-            times.insert(kp, json!(t));
+        entry.leaf("amount", recipe.amount);
+        entry.leaf("cooldown", recipe.cooldown);
+        let mut comps = Ordered::default();
+        for &(c, amt) in recipe.components {
+            comps.leaf(res_str(c), amt);
         }
+        entry.obj("components", comps);
+        table.obj(res_str(recipe.resource), entry);
     }
-    (reactions, times)
+    table
 }
 
-fn insert_nested_str(root: &mut Map, k1: &str, k2: &str, val: &str) {
-    if !root.get(k1).is_some_and(Value::is_object) {
-        root.insert(k1.to_owned(), Value::object());
-    }
-    if let Some(sub) = root.get_mut(k1) {
-        let _ = sub.insert(k2, val);
-    }
+fn reaction_product(a: &str, b: &str) -> Option<String> {
+    REACTIONS.iter().find_map(|&(x, y, prod)| {
+        let (x, y) = (res_str(x), res_str(y));
+        ((x == a && y == b) || (x == b && y == a)).then(|| res_str(prod))
+    })
 }
 
-fn build_boosts() -> Map {
-    let mut boosts = Map::new();
-    for part in ALL_BODY_PARTS {
-        let mut by_min = Map::new();
-        for &(_, _, mineral) in REACTIONS {
-            if can_boost_part(part, mineral) {
-                let effects = part_boost_effects(part, mineral);
-                if !effects.is_empty() {
-                    by_min.insert(res_str(mineral), Value::from(effects));
-                }
+fn build_reactions() -> Ordered {
+    let mut table = Ordered::default();
+    for &(reagent, partners) in REACTIONS_ORDER {
+        let mut row = Ordered::default();
+        for &partner in partners {
+            if let Some(prod) = reaction_product(reagent, partner) {
+                row.leaf(partner, prod);
             }
         }
-        if !by_min.is_empty() {
-            boosts.insert(part.screeps_name().to_owned(), Value::from(by_min));
-        }
+        table.obj(reagent, row);
     }
-    boosts
+    table
 }
 
-fn part_boost_effects(part: BodyPartType, mineral: ResourceType) -> Map {
-    const ACTIONS: &[(BoostAction, &str)] = &[
-        (BoostAction::Harvest, "harvest"),
-        (BoostAction::Build, "build"),
-        (BoostAction::Repair, "repair"),
-        (BoostAction::Dismantle, "dismantle"),
-        (BoostAction::UpgradeController, "upgradeController"),
-        (BoostAction::Attack, "attack"),
-        (BoostAction::RangedAttack, "rangedAttack"),
-        (BoostAction::RangedMassAttack, "rangedMassAttack"),
-        (BoostAction::Heal, "heal"),
-        (BoostAction::RangedHeal, "rangedHeal"),
-        (BoostAction::Capacity, "capacity"),
-        (BoostAction::Fatigue, "fatigue"),
-    ];
-    let mut effects = Map::new();
+fn build_reaction_times() -> Ordered {
+    let mut table = Ordered::default();
+    for &name in REACTION_TIME_ORDER {
+        let time = REACTIONS
+            .iter()
+            .find(|&&(_, _, prod)| res_str(prod) == name)
+            .and_then(|&(_, _, prod)| reaction_time(prod));
+        if let Some(t) = time {
+            table.leaf(name, t);
+        }
+    }
+    table
+}
+
+/// Parts by their first boosted action, minerals by action then tier: the grouping of the
+/// official literal.
+fn build_boosts() -> Ordered {
+    let mut groups: Vec<(BodyPartType, Vec<ResourceType>)> = Vec::new();
+    for &(act, _) in BOOST_ACTIONS {
+        for part in ALL_BODY_PARTS {
+            let boosted = REACTIONS
+                .iter()
+                .map(|&(_, _, m)| m)
+                .filter(|&m| can_boost_part(part, m) && boost_multiplier(part, Some(m), act) > 1.0);
+            add_boost_group(&mut groups, part, boosted);
+        }
+    }
+    let tough =
+        REACTIONS.iter().map(|&(_, _, m)| m).filter(|&m| can_boost_part(BodyPartType::Tough, m));
+    add_boost_group(&mut groups, BodyPartType::Tough, tough);
+    let mut table = Ordered::default();
+    for (part, minerals) in groups {
+        let mut by_mineral = Ordered::default();
+        for m in minerals {
+            by_mineral.obj(res_str(m), part_boost_effects(part, m));
+        }
+        table.obj(part.screeps_name(), by_mineral);
+    }
+    table
+}
+
+fn add_boost_group(
+    groups: &mut Vec<(BodyPartType, Vec<ResourceType>)>,
+    part: BodyPartType,
+    minerals: impl Iterator<Item = ResourceType>,
+) {
+    for m in minerals {
+        match groups.iter_mut().find(|(p, _)| *p == part) {
+            Some((_, list)) if !list.contains(&m) => list.push(m),
+            Some(_) => {}
+            None => groups.push((part, vec![m])),
+        }
+    }
+}
+
+const BOOST_ACTIONS: &[(BoostAction, &str)] = &[
+    (BoostAction::Harvest, "harvest"),
+    (BoostAction::Build, "build"),
+    (BoostAction::Repair, "repair"),
+    (BoostAction::Dismantle, "dismantle"),
+    (BoostAction::UpgradeController, "upgradeController"),
+    (BoostAction::Attack, "attack"),
+    (BoostAction::RangedAttack, "rangedAttack"),
+    (BoostAction::RangedMassAttack, "rangedMassAttack"),
+    (BoostAction::Heal, "heal"),
+    (BoostAction::RangedHeal, "rangedHeal"),
+    (BoostAction::Capacity, "capacity"),
+    (BoostAction::Fatigue, "fatigue"),
+];
+
+fn part_boost_effects(part: BodyPartType, mineral: ResourceType) -> Ordered {
+    let mut effects = Ordered::default();
     if part == BodyPartType::Tough {
-        effects.insert("damage".to_owned(), json!(tough_damage_ratio(part, Some(mineral))));
+        effects.leaf("damage", tough_damage_ratio(part, Some(mineral)));
         return effects;
     }
-    for &(act, name) in ACTIONS {
+    for &(act, name) in BOOST_ACTIONS {
         let mult = boost_multiplier(part, Some(mineral), act);
         if mult > 1.0 {
-            effects.insert(name.to_owned(), json!(mult));
+            effects.leaf(name, mult);
         }
     }
     effects

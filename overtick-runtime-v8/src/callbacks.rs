@@ -121,6 +121,7 @@ pub(crate) fn install_host_callbacks(
     bind_fn(scope, global, "__overtick_submit_intent", cb_submit_intent);
     bind_fn(scope, global, "__overtick_submit_global_intent", cb_submit_global_intent);
     bind_fn(scope, global, "__overtick_cancel_order", cb_cancel_order);
+    bind_fn(scope, global, "__overtick_charge_intent", cb_charge_intent);
     bind_fn(scope, global, "__overtick_has_terminal_connection", cb_has_terminal_connection);
     bind_fn(scope, global, "__overtick_get_room_terrain", cb_get_room_terrain);
     bind_fn(scope, global, "__overtick_room_exists", cb_room_exists);
@@ -187,12 +188,21 @@ fn cb_submit_intent(
 fn submit_validated_intent(
     scope: &mut v8::PinScope<'_, '_>,
     room_name: RoomName,
-    intent: Intent,
+    mut intent: Intent,
 ) -> Result<(), ErrorCode> {
     let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
     let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
     let user = active.snapshot.user;
     if let Some(room) = active.snapshot.rooms.get(&room_name) {
+        // Official names spawn sites in the runtime, against every visible spawn and site.
+        if let Intent::Room(RoomAction::CreateConstructionSite {
+            structure_type: overtick_types::StructureType::Spawn,
+            name: name @ None,
+            ..
+        }) = &mut intent
+        {
+            *name = Some(active.validation_ctx.next_unique_spawn_name(room, user));
+        }
         validate_visible_intent(
             room,
             &active.snapshot.rooms,
@@ -243,6 +253,18 @@ fn is_owned_blind_site_removal(
         Intent::Room(RoomAction::RemoveConstructionSite(site_id))
             if snapshot.my_construction_sites.iter().any(|(r, s)| *r == room_name && s.id == *site_id && s.owner == user)
     )
+}
+
+/// Bills an official `intents.push` that has no engine intent (`Game.notify`, the second
+/// `pushByName` of `Flag.setPosition`/`setColor`).
+fn cb_charge_intent(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
+        active.intent_cpu.charge(None);
+    }
 }
 
 fn cb_cancel_order(
@@ -816,8 +838,7 @@ fn cb_describe_exits(
             return None;
         }
         let terrain = active.terrains.get(&rname)?;
-        let exits =
-            compute_room_exits(rname, terrain, &active.terrains, &active.snapshot.room_status);
+        let exits = compute_room_exits(rname, terrain);
         simd_json::to_string(&exits).ok()
     });
     match exits_json.and_then(|s| v8::String::new(scope, &s)) {
@@ -826,17 +847,14 @@ fn cb_describe_exits(
     }
 }
 
-fn compute_room_exits(
-    room: RoomName,
-    terrain: &Terrain,
-    all: &BTreeMap<RoomName, Terrain>,
-    statuses: &BTreeMap<RoomName, overtick_types::RoomStatusInfo>,
-) -> BTreeMap<&'static str, String> {
+/// Like driver mapgrid.js, only the room's own edge decides: the neighbour may be closed or absent.
+fn compute_room_exits(room: RoomName, terrain: &Terrain) -> BTreeMap<&'static str, String> {
     let mut out = BTreeMap::new();
+    // Driver mapgrid.js counts only plain edge tiles as exits; swamp ones do not link rooms.
     let has_open_edge = |fixed: u8, horizontal: bool| {
         (0..ROOM_SIZE).any(|i| {
             let pos = if horizontal { Pos::new(i, fixed) } else { Pos::new(fixed, i) };
-            pos.is_some_and(|p| terrain.get(p) != TileTerrain::Wall)
+            pos.is_some_and(|p| terrain.get(p) == TileTerrain::Plain)
         })
     };
     let candidates = [
@@ -847,8 +865,6 @@ fn compute_room_exits(
     ];
     for (dir_key, neighbor_opt, fixed, horiz) in candidates {
         if let Some(neighbor) = neighbor_opt
-            && all.contains_key(&neighbor)
-            && statuses.get(&neighbor).is_none_or(|s| s.status != RoomStatusKind::Closed)
             && has_open_edge(fixed, horiz)
         {
             out.insert(dir_key, neighbor.to_string());

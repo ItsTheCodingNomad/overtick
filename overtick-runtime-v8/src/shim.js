@@ -1,6 +1,7 @@
 'use strict';
 
 const _JSON_parse = JSON.parse;
+const lodash = globalThis._;
 
 // Official Screeps/Node alias: bots store isolate caches on `global.*`
 globalThis.global = globalThis;
@@ -154,8 +155,52 @@ const STRUCT_TO_ENUM = {
   factory: 'factory',
 };
 
+// Targets named by the intent being built; checked once the result is known.
+let pendingTargets = [];
+
 function submitIntent(roomName, intentObj) {
-  return __overtick_submit_intent(roomName, JSON.stringify(intentObj));
+  const targets = pendingTargets;
+  pendingTargets = [];
+  const code = __overtick_submit_intent(roomName, JSON.stringify(intentObj));
+  if (code === ERR_INVALID_TARGET) targets.forEach(assertTargetObject);
+  return code;
+}
+
+function isObject(v) {
+  return v !== null && (typeof v === 'object' || typeof v === 'function');
+}
+
+// engine game.js `register.assertTargetObject`.
+function assertTargetObject(obj) {
+  if (obj && lodash.isPlainObject(obj) && typeof obj.id === 'string' && obj.id.length === 24) {
+    throw new Error("It seems you're trying to use a serialized game object stored in Memory which is not allowed. Please use `Game.getObjectById` to retrieve a live object reference instead.");
+  }
+}
+
+// engine utils.js `fetchXYArguments`: positions must be live `RoomPosition`s.
+function fetchXYArguments(first, second) {
+  let x;
+  let y;
+  let roomName;
+  if (typeof second !== 'number') {
+    if (!isObject(first)) return [undefined, undefined, undefined];
+    if (first instanceof RoomPosition) {
+      x = first.x;
+      y = first.y;
+      roomName = first.roomName;
+    }
+    if (first.pos && first.pos instanceof RoomPosition) {
+      x = first.pos.x;
+      y = first.pos.y;
+      roomName = first.pos.roomName;
+    }
+  } else {
+    x = first;
+    y = second;
+  }
+  if (Number.isNaN(x)) x = undefined;
+  if (Number.isNaN(y)) y = undefined;
+  return [x, y, roomName];
 }
 
 function encodePos(x, y) {
@@ -165,17 +210,6 @@ function encodePos(x, y) {
     return null;
   }
   return yi * 50 + xi;
-}
-
-function resolveXY(first, second, defaultRoom) {
-  if (typeof first === 'number' && typeof second === 'number') {
-    return { x: first, y: second, roomName: defaultRoom };
-  }
-  const p = first && first.pos ? first.pos : first;
-  if (p && typeof p.x === 'number' && typeof p.y === 'number') {
-    return { x: p.x, y: p.y, roomName: p.roomName || defaultRoom };
-  }
-  return null;
 }
 
 function getOfficialDirection(dx, dy) {
@@ -190,33 +224,28 @@ function getOfficialDirection(dx, dy) {
   return undefined;
 }
 
-function definePrototypeMemory(proto, bucket, keyProp, enforceOwner) {
+// engine `memory` accessors: a missing or falsy entry is replaced with `{}`.
+function definePrototypeMemory(proto, bucket, label, enforceOwner) {
+  const memoryBucket = () => {
+    const mem = globalThis.Memory;
+    if (mem[bucket] === undefined || mem[bucket] === 'undefined') mem[bucket] = {};
+    return isObject(mem[bucket]) ? mem[bucket] : undefined;
+  };
   Object.defineProperty(proto, 'memory', {
     enumerable: false,
     configurable: true,
     get() {
       if (enforceOwner && !this.my) return undefined;
-      const mem = globalThis.Memory;
-      if (!mem || typeof mem !== 'object') return undefined;
-      if (mem[bucket] === undefined) mem[bucket] = {};
-      if (!mem[bucket] || typeof mem[bucket] !== 'object') return undefined;
-      const key = this[keyProp];
-      if (mem[bucket][key] === undefined) mem[bucket][key] = {};
-      return mem[bucket][key];
+      const b = memoryBucket();
+      if (!b) return undefined;
+      b[this.name] = b[this.name] || {};
+      return b[this.name];
     },
     set(val) {
-      if (enforceOwner && !this.my) {
-        throw new Error(`Could not set memory of non-owned ${bucket}`);
-      }
-      const mem = globalThis.Memory;
-      if (!mem || typeof mem !== 'object') {
-        throw new Error(`Could not set memory of ${bucket}`);
-      }
-      if (mem[bucket] === undefined) mem[bucket] = {};
-      if (!mem[bucket] || typeof mem[bucket] !== 'object') {
-        throw new Error(`Could not set memory of ${bucket}`);
-      }
-      mem[bucket][this[keyProp]] = val;
+      if (enforceOwner && !this.my) throw new Error(`Could not set other player's ${label} memory`);
+      const b = memoryBucket();
+      if (!b) throw new Error(`Could not set ${label} memory`);
+      b[this.name] = val;
     },
   });
 }
@@ -315,27 +344,26 @@ function buildDefaultCostMatrix(roomName, opts) {
   return cm.clone();
 }
 
+// engine rooms.js `RoomPosition`: only NaN and out-of-range values throw; the rest go through ToInt32.
 function validateCoord(v, label) {
-  const n = Number(v);
-  if (!Number.isFinite(n) || n < 0 || n > 49) {
-    throw new Error(label);
-  }
-  return n | 0;
+  if (v < 0 || v > 49 || v !== v) throw new Error(label);
+  return v | 0;
 }
 
+// The packed position spans W127..E128 and N127..S128.
 function validateRoomName(rn, label) {
   const s = String(rn);
-  if (s !== 'sim' && !parseRoomXY(s)) {
-    throw new Error(label);
-  }
+  const m = /^([WE])(\d+)([NS])(\d+)$/.exec(s);
+  const inWorld = m && Number(m[2]) <= (m[1] === 'W' ? 127 : 128) && Number(m[4]) <= (m[3] === 'N' ? 127 : 128);
+  if (s !== 'sim' && !inWorld) throw new Error(label);
   return s;
 }
 
 class RoomPosition {
   constructor(x, y, roomName) {
+    const rn = validateRoomName(roomName, 'Invalid arguments in RoomPosition constructor');
     const xi = validateCoord(x, 'Invalid arguments in RoomPosition constructor');
     const yi = validateCoord(y, 'Invalid arguments in RoomPosition constructor');
-    const rn = validateRoomName(roomName, 'Invalid arguments in RoomPosition constructor');
     Object.defineProperty(this, '_x', { value: xi, writable: true, enumerable: false, configurable: true });
     Object.defineProperty(this, '_y', { value: yi, writable: true, enumerable: false, configurable: true });
     Object.defineProperty(this, '_roomName', { value: rn, writable: true, enumerable: false, configurable: true });
@@ -347,39 +375,44 @@ class RoomPosition {
     return `[room ${this.roomName} pos ${this.x},${this.y}]`;
   }
   getRangeTo(first, second) {
-    const p = resolveXY(first, second, this.roomName);
-    if (!p || p.roomName !== this.roomName) return Infinity;
-    return Math.max(Math.abs(this.x - p.x), Math.abs(this.y - p.y));
+    const [x, y, roomName] = fetchXYArguments(first, second);
+    if (roomName && roomName !== this.roomName) return Infinity;
+    return Math.max(Math.abs(this.x - x), Math.abs(this.y - y));
   }
   inRangeTo(first, second, third) {
-    const isXY = typeof first === 'number' && typeof second === 'number';
-    const range = isXY ? third : second;
-    if (!isXY) {
-      const raw = first && first.pos ? first.pos : first;
-      if (!raw || typeof raw.x !== 'number' || typeof raw.y !== 'number' || raw.roomName !== this.roomName) {
-        return false;
-      }
-      return Math.max(Math.abs(this.x - raw.x), Math.abs(this.y - raw.y)) <= range;
+    let x = first;
+    let y = second;
+    let range = third;
+    let roomName = this.roomName;
+    if (third === undefined) {
+      const pos = first.pos ? first.pos : first;
+      x = pos.x;
+      y = pos.y;
+      roomName = pos.roomName;
+      range = second;
     }
-    return Math.max(Math.abs(this.x - first), Math.abs(this.y - second)) <= range;
+    return Math.abs(x - this.x) <= range && Math.abs(y - this.y) <= range && roomName === this.roomName;
   }
   isNearTo(first, second) {
-    return this.getRangeTo(first, second) <= 1;
+    const [x, y, roomName] = fetchXYArguments(first, second);
+    return Math.abs(x - this.x) <= 1 && Math.abs(y - this.y) <= 1 && (!roomName || roomName === this.roomName);
   }
   isEqualTo(first, second) {
-    const p = resolveXY(first, second, this.roomName);
-    return !!p && this.x === p.x && this.y === p.y && this.roomName === p.roomName;
+    if (first instanceof RoomPosition) {
+      return first.x === this.x && first.y === this.y && first.roomName === this.roomName;
+    }
+    const [x, y, roomName] = fetchXYArguments(first, second);
+    return x == this.x && y == this.y && (!roomName || roomName === this.roomName);
   }
   getDirectionTo(first, second) {
-    const p = resolveXY(first, second, this.roomName);
-    if (!p) return undefined;
-    if (p.roomName === this.roomName) {
-      return getOfficialDirection(p.x - this.x, p.y - this.y);
+    const [x, y, roomName] = fetchXYArguments(first, second);
+    if (!roomName || roomName === this.roomName) {
+      return getOfficialDirection(x - this.x, y - this.y);
     }
     const a = parseRoomXY(this.roomName);
-    const b = parseRoomXY(p.roomName);
+    const b = parseRoomXY(roomName);
     if (!a || !b) return undefined;
-    return getOfficialDirection(b[0] * 50 + p.x - (a[0] * 50 + this.x), b[1] * 50 + p.y - (a[1] * 50 + this.y));
+    return getOfficialDirection(b[0] * 50 + x - (a[0] * 50 + this.x), b[1] * 50 + y - (a[1] * 50 + this.y));
   }
   _requireRoom() {
     const room = globalThis.Game && globalThis.Game.rooms && globalThis.Game.rooms[this.roomName];
@@ -442,11 +475,11 @@ class RoomPosition {
     return list.filter((o) => this.inRangeTo(o, range));
   }
   findPathTo(first, second, third) {
+    const [x, y, roomName] = fetchXYArguments(first, second);
+    let opts = isObject(second) ? lodash.clone(second) : third;
+    opts = opts || {};
     const room = this._requireRoom();
-    const isXY = typeof first === 'number' && typeof second === 'number';
-    const target = isXY ? new RoomPosition(first, second, this.roomName) : first;
-    const opts = isXY ? third : second;
-    return room.findPath(this, target, opts);
+    return room.findPath(this, new RoomPosition(x, y, roomName || this.roomName), opts);
   }
   look() {
     return this._requireRoom().lookAt(this);
@@ -462,40 +495,7 @@ class RoomPosition {
     return this._requireRoom().createConstructionSite(this.x, this.y, structureType, name);
   }
   createFlag(name, color, secondaryColor) {
-    this._requireRoom();
-    const encoded = encodePos(this.x, this.y);
-    if (encoded === null) return ERR_INVALID_ARGS;
-    const c = color || COLOR_WHITE;
-    const ce = COLOR_TO_ENUM[c];
-    const sce = COLOR_TO_ENUM[secondaryColor || c];
-    if (!ce || !sce) {
-      // Bad colors have no intent; official reports the flag cap first.
-      return Object.keys(globalThis.Game.flags).length >= FLAGS_LIMIT ? ERR_FULL : ERR_INVALID_ARGS;
-    }
-    let flagName = name ? String(name) : '';
-    if (!flagName) {
-      let n = 1;
-      while (globalThis.Game && globalThis.Game.flags && globalThis.Game.flags[`Flag${n}`]) n++;
-      flagName = `Flag${n}`;
-    }
-    const code = submitGlobalIntent({
-      Flag: {
-        Create: {
-          room: this.roomName,
-          pos: encoded,
-          name: flagName,
-          color: ce,
-          secondary_color: sce,
-        },
-      },
-    });
-    if (code === OK && globalThis.Game && globalThis.Game.flags) {
-      globalThis.Game.flags[flagName] = wrapFlag(
-        { name: flagName, room: this.roomName, pos: encoded, color: ce, secondary_color: sce },
-        globalThis.Game.rooms,
-      );
-    }
-    return code === OK ? flagName : code;
+    return this._requireRoom().createFlag(this, name, color, secondaryColor);
   }
 }
 Object.defineProperties(RoomPosition.prototype, {
@@ -513,7 +513,7 @@ Object.defineProperties(RoomPosition.prototype, {
   },
   roomName: {
     get() { return this._roomName; },
-    set(v) { this._roomName = validateRoomName(v, 'Invalid room name'); },
+    set(v) { this._roomName = validateRoomName(v, 'Invalid roomName'); },
     enumerable: true,
     configurable: true,
   },
@@ -622,13 +622,9 @@ class CostMatrix {
   }
 }
 
-function coercePfInt(val, def, max) {
-  if (val === undefined || val === null) return def;
-  const n = Number(val);
-  if (!Number.isFinite(n)) return def;
-  const t = Math.trunc(n);
-  if (t === 0) return def;
-  return Math.min(max, Math.max(1, t));
+// Driver path-finder.js option coercion: `|0` wraps values past 2^31 negative, then clamps up to 1.
+function coercePfInt(val, def) {
+  return Math.max(1, (val | 0) || def);
 }
 
 // Driver path-finder.js `toWorldPosition`: the native world spans W127..E127.
@@ -655,21 +651,17 @@ globalThis.PathFinder = {
       return Object.assign(pathFinderWorldPos(g.pos), { range: Math.max(0, g.range | 0) });
     });
     const originPos = pathFinderWorldPos(origin);
-    const cleanOpts = {};
-    let roomCb;
-    if (opts && typeof opts === 'object') {
-      if (typeof opts.roomCallback === 'function') roomCb = opts.roomCallback;
-      cleanOpts.plainCost = coercePfInt(opts.plainCost, 1, 254);
-      cleanOpts.swampCost = coercePfInt(opts.swampCost, 5, 254);
-      if (opts.flee !== undefined) cleanOpts.flee = !!opts.flee;
-      cleanOpts.maxOps = coercePfInt(opts.maxOps, 2000, 0xffffffff);
-      cleanOpts.maxRooms = coercePfInt(opts.maxRooms, 16, 64);
-      cleanOpts.maxCost = coercePfInt(opts.maxCost, 0xffffffff, 0xffffffff);
-      const hw = Number(opts.heuristicWeight);
-      if (!Number.isNaN(hw) && hw !== 0) {
-        cleanOpts.heuristicWeight = Math.min(9.0, Math.max(1.0, hw));
-      }
-    }
+    const o = opts || {};
+    const cleanOpts = {
+      plainCost: Math.min(254, coercePfInt(o.plainCost, 1)),
+      swampCost: Math.min(254, coercePfInt(o.swampCost, 5)),
+      flee: !!o.flee,
+      maxOps: coercePfInt(o.maxOps, 2000),
+      maxRooms: Math.min(64, coercePfInt(o.maxRooms, 16)),
+      maxCost: coercePfInt(o.maxCost, 0xffffffff),
+      heuristicWeight: Math.min(9, Math.max(1, o.heuristicWeight || 1.2)),
+    };
+    const roomCb = typeof o.roomCallback === 'function' ? o.roomCallback : undefined;
     const req = {
       origin: originPos,
       goals: goalList,
@@ -703,137 +695,70 @@ function actorMoveByPath(actor, path) {
   return actor.move(step.direction || actor.pos.getDirectionTo(step.x, step.y));
 }
 
-function drawMoveVisual(actor, pathSteps, style) {
-  if (!style || !actor.room || !actor.room.visual || !pathSteps.length) return;
-  const merged = Object.assign(
-    { fill: 'transparent', stroke: '#fff', lineStyle: 'dashed', strokeWidth: 0.15, opacity: 0.1 },
-    style,
-  );
-  const pts = [[actor.pos.x, actor.pos.y]];
-  for (const p of pathSteps) {
-    if (p.roomName && p.roomName !== actor.pos.roomName) break;
-    pts.push([p.x, p.y]);
-  }
-  if (pts.length > 1) actor.room.visual.poly(pts, merged);
-}
-
+// engine creeps.js `moveTo`: path search through `findPathTo`, reused from `memory._move`.
 function actorMoveTo(actor, firstArg, secondArg, thirdArg) {
+  let visualized = false;
   if (!actor.my) return ERR_NOT_OWNER;
   if (actor.spawning) return ERR_BUSY;
-  const isXY = typeof firstArg === 'number' && typeof secondArg === 'number';
-  const opts = isXY ? thirdArg : secondArg;
-  if (actor.fatigue > 0 && !(opts && opts.visualizePathStyle)) return ERR_TIRED;
+  const opts = (isObject(firstArg) ? lodash.clone(secondArg) : thirdArg) || {};
+  if (actor.fatigue > 0 && !opts.visualizePathStyle) return ERR_TIRED;
   if (actor instanceof Creep && actor.getActiveBodyparts(MOVE) === 0) return ERR_NO_BODYPART;
-  const targetPos = isXY
-    ? new RoomPosition(firstArg, secondArg, actor.pos.roomName)
-    : firstArg && firstArg.pos
-      ? firstArg.pos
-      : firstArg;
-  if (!targetPos || typeof targetPos.x !== 'number' || typeof targetPos.y !== 'number') {
+  const [x, y, rn] = fetchXYArguments(firstArg, secondArg);
+  const roomName = rn || actor.pos.roomName;
+  if (x === undefined || y === undefined) {
+    assertTargetObject(firstArg);
     return ERR_INVALID_TARGET;
   }
-  const destRoom = targetPos.roomName || actor.pos.roomName;
-  const dest = new RoomPosition(targetPos.x, targetPos.y, destRoom);
-  if (dest.x === actor.pos.x && dest.y === actor.pos.y && dest.roomName === actor.pos.roomName) {
-    return OK;
+  const targetPos = new RoomPosition(x, y, roomName);
+  if (opts.reusePath === undefined) opts.reusePath = 5;
+  if (opts.serializeMemory === undefined) opts.serializeMemory = true;
+  if (opts.visualizePathStyle) {
+    lodash.defaults(opts.visualizePathStyle, { fill: 'transparent', stroke: '#fff', lineStyle: 'dashed', strokeWidth: 0.15, opacity: 0.1 });
   }
-  const range = opts && opts.range !== undefined ? Math.max(0, Number(opts.range) || 0) : 0;
+  if (x == actor.pos.x && y == actor.pos.y && roomName == actor.pos.roomName) return OK;
 
-  const reuse = opts && opts.reusePath !== undefined ? Number(opts.reusePath) : 5;
-  const serializeMem = !(opts && opts.serializeMemory === false);
-  const mem = reuse > 0 && actor.my && actor.memory && typeof actor.memory === 'object' ? actor.memory : null;
-  let visualized = false;
+  const mem = opts.reusePath && isObject(actor.memory) ? actor.memory : null;
   if (mem && mem._move) {
     const mv = mem._move;
-    const expired = globalThis.Game.time > mv.time + reuse || mv.room !== actor.pos.roomName;
-    if (expired) {
+    if (globalThis.Game.time > mv.time + parseInt(opts.reusePath, 10) || mv.room != actor.pos.roomName) {
       delete mem._move;
-    } else if (mv.dest && mv.dest.x === dest.x && mv.dest.y === dest.y && mv.dest.room === dest.roomName) {
-      const steps = typeof mv.path === 'string'
-        ? Room.deserializePath(mv.path)
-        : Array.isArray(mv.path)
-          ? mv.path.slice()
-          : [];
-      const curIdx = steps.findIndex((s) => s.x === actor.pos.x && s.y === actor.pos.y);
-      if (curIdx !== -1) {
-        steps.splice(0, curIdx + 1);
-        mv.path = serializeMem ? Room.serializePath(steps) : steps;
+    } else if (mv.dest.room == roomName && mv.dest.x == x && mv.dest.y == y) {
+      const path = typeof mv.path === 'string' ? Room.deserializePath(mv.path) : mv.path;
+      const idx = lodash.findIndex(path, { x: actor.pos.x, y: actor.pos.y });
+      if (idx !== -1) {
+        path.splice(0, idx + 1);
+        mv.path = opts.serializeMemory ? Room.serializePath(path) : path;
       }
-      if (steps.length === 0) {
-        return actor.pos.isNearTo(dest) ? OK : ERR_NO_PATH;
-      }
-      if (opts && opts.visualizePathStyle) {
-        drawMoveVisual(actor, steps, opts.visualizePathStyle);
+      if (path.length === 0) return actor.pos.isNearTo(targetPos) ? OK : ERR_NO_PATH;
+      if (opts.visualizePathStyle) {
+        actor.room.visual.poly(path, opts.visualizePathStyle);
         visualized = true;
       }
-      if (actorMoveByPath(actor, steps) === OK) return OK;
+      if (actor.moveByPath(path) === OK) return OK;
     }
   }
-  if (opts && opts.noPathFinding) return ERR_NOT_FOUND;
+  if (opts.noPathFinding) return ERR_NOT_FOUND;
 
-  const searchOpts = {
-    plainCost: (opts && opts.plainCost) || (opts && opts.ignoreRoads ? 1 : 2),
-    swampCost: (opts && opts.swampCost) || (opts && opts.ignoreRoads ? 5 : 10),
-    maxOps:
-      opts && opts.maxOps !== undefined
-        ? opts.maxOps
-        : destRoom !== actor.pos.roomName && (!opts || opts.maxRooms !== 1)
-          ? 20000
-          : 2000,
-    maxRooms: opts && opts.maxRooms !== undefined ? opts.maxRooms : 16,
-    roomCallback: (rn) => {
-      let cm = buildDefaultCostMatrix(rn, opts);
-      if (opts && typeof opts.costCallback === 'function') {
-        const ret = opts.costCallback(rn, cm);
-        if (ret instanceof CostMatrix) cm = ret;
-      }
-      return cm;
-    },
-  };
-  const searchRange = Math.max(1, range);
-  const res = globalThis.PathFinder.search(actor.pos, { pos: dest, range: searchRange }, searchOpts);
-  if (
-    !range
-    && ((res.path.length
-      && res.path[res.path.length - 1].isNearTo(dest)
-      && !res.path[res.path.length - 1].isEqualTo(dest))
-      || (!res.path.length && actor.pos.isNearTo(dest)))
-  ) {
-    res.path.push(dest);
-  }
-  const localSteps = [];
-  let prevX = actor.pos.x;
-  let prevY = actor.pos.y;
-  for (const p of res.path) {
-    if (p.roomName !== actor.pos.roomName) break;
-    const dx = p.x - prevX;
-    const dy = p.y - prevY;
-    const direction = new RoomPosition(prevX, prevY, actor.pos.roomName).getDirectionTo(p.x, p.y);
-    localSteps.push({ x: p.x, y: p.y, dx, dy, direction });
-    prevX = p.x;
-    prevY = p.y;
-  }
+  const path = actor.pos.findPathTo(targetPos, opts);
   if (mem) {
     mem._move = {
-      dest: { x: dest.x, y: dest.y, room: dest.roomName },
+      dest: { x, y, room: roomName },
       time: globalThis.Game.time,
-      path: serializeMem ? Room.serializePath(localSteps) : localSteps,
+      path: opts.serializeMemory ? Room.serializePath(path) : lodash.clone(path),
       room: actor.pos.roomName,
     };
   }
-  if (!localSteps.length) return ERR_NO_PATH;
-  if (opts && opts.visualizePathStyle && !visualized) {
-    drawMoveVisual(actor, localSteps, opts.visualizePathStyle);
-  }
-  if (actor.fatigue > 0) return ERR_TIRED;
-  return actor.move(localSteps[0].direction);
+  if (path.length === 0) return ERR_NO_PATH;
+  if (opts.visualizePathStyle && !visualized) actor.room.visual.poly(path, opts.visualizePathStyle);
+  return actor.move(path[0].direction);
 }
 
 // A missing target resolves to an id no object has, so the Rust validator
 // reports ERR_INVALID_TARGET at its official position after earlier checks.
 const MISSING_TARGET_ID = '0';
 function targetId(t) {
-  return t && t.id ? String(t.id) : MISSING_TARGET_ID;
+  pendingTargets.push(t);
+  return t instanceof RoomObject && t.id ? String(t.id) : MISSING_TARGET_ID;
 }
 
 function creepAct(creep, action) {
@@ -846,7 +771,7 @@ function checkCreepActor(c) {
   return OK;
 }
 
-definePrototypeMemory(Creep.prototype, 'creeps', 'name', true);
+definePrototypeMemory(Creep.prototype, 'creeps', 'creep', true);
 Object.assign(Creep.prototype, {
   getActiveBodyparts(type) {
     let n = 0;
@@ -933,9 +858,6 @@ Object.assign(Structure.prototype, {
     let allowed = table[ctrl.level] || 0;
     if (allowed === 0) return false;
     if (table[8] === 1) return allowed !== 0;
-    if (this.structureType === STRUCTURE_SPAWN || this.structureType === STRUCTURE_EXTENSION) {
-      return !this._off;
-    }
     const myDist = Math.max(Math.abs(this.pos.x - ctrl.pos.x), Math.abs(this.pos.y - ctrl.pos.y));
     const structs = (this.room._data && this.room._data.structures) || [];
     let foundSelf = false;
@@ -992,17 +914,13 @@ Spawning.prototype.setDirections = function (directions) {
 };
 StructureSpawn.Spawning = Spawning;
 
-definePrototypeMemory(StructureSpawn.prototype, 'spawns', 'name', true);
+definePrototypeMemory(StructureSpawn.prototype, 'spawns', 'spawn', true);
 Object.assign(StructureSpawn.prototype, {
   toString() { return `[spawn ${this.name}]`; },
   spawnCreep(body, name, opts) {
-    if (opts !== undefined && (typeof opts !== 'object' || opts === null)) {
-      return ERR_INVALID_ARGS;
-    }
-    if (typeof name === 'number') name = String(name);
-    if (typeof name !== 'string' || !name || name.length > 100) {
-      return ERR_INVALID_ARGS;
-    }
+    if (!name || (opts !== undefined && !isObject(opts))) return ERR_INVALID_ARGS;
+    name = name.toString();
+    if (name.length > 100) return ERR_INVALID_ARGS;
     if (globalThis.Game.creeps[name]) {
       return ERR_NAME_EXISTS;
     }
@@ -1022,7 +940,7 @@ Object.assign(StructureSpawn.prototype, {
     }
     if (!this.my) return ERR_NOT_OWNER;
     if (this.spawning) return ERR_BUSY;
-    if (!this.isActive()) return ERR_RCL_NOT_ENOUGH;
+    if (this._off) return ERR_RCL_NOT_ENOUGH;
     if (!Array.isArray(body) || !body.length || body.length > 50) {
       return ERR_INVALID_ARGS;
     }
@@ -1107,7 +1025,7 @@ Object.assign(StructureSpawn.prototype, {
       cost += globalThis.BODYPART_COST[m] || 0;
     }
     if (this.room.energyAvailable < cost) return ERR_NOT_ENOUGH_ENERGY;
-    if (!this.isActive()) return ERR_RCL_NOT_ENOUGH;
+    if (this._off) return ERR_RCL_NOT_ENOUGH;
     if (name) {
       const s = String(name);
       if (globalThis.Game.creeps[s]) return ERR_NAME_EXISTS;
@@ -1161,6 +1079,8 @@ Object.assign(StructureRampart.prototype, {
 Object.assign(StructureTerminal.prototype, {
   send(resource, amount, targetRoom, description) {
     if (!this.my) return ERR_NOT_OWNER;
+    // Official checks RCL before the room and resource arguments the intent must parse.
+    if (!this.isActive()) return ERR_RCL_NOT_ENOUGH;
     // A truthy non-string description becomes an over-long one so Rust rejects it
     // with ERR_INVALID_ARGS after the energy checks, as official does.
     const desc = !description ? null : typeof description === 'string' ? description : 'x'.repeat(101);
@@ -1184,7 +1104,7 @@ Object.assign(StructurePowerSpawn.prototype, {
 Object.assign(StructureNuker.prototype, {
   launchNuke(pos) {
     if (!this.my) return ERR_NOT_OWNER;
-    if (!pos) return ERR_INVALID_ARGS;
+    if (!(pos instanceof RoomPosition)) return ERR_INVALID_ARGS;
     const encoded = encodePos(pos.x, pos.y);
     if (encoded === null) return ERR_INVALID_ARGS;
     return submitIntent(this.room.name, { LaunchNuke: { actor: this.id, target_room: pos.roomName, target_pos: encoded } });
@@ -1240,29 +1160,27 @@ Object.defineProperty(Store.prototype, 'toString', {
   configurable: true,
   enumerable: false,
 });
-definePrototypeMemory(Flag.prototype, 'flags', 'name', false);
+definePrototypeMemory(Flag.prototype, 'flags', 'flag', false);
 Object.assign(Flag.prototype, {
   toString() { return `[flag ${this.name}]`; },
   remove() { return submitGlobalIntent({ Flag: { Remove: { name: this.name } } }); },
+  // Official pushes removeFlag + createFlag, so both methods bill two intents.
   setPosition(first, second) {
-    if (first === null || first === undefined) return ERR_INVALID_TARGET;
-    let p;
-    if (typeof first === 'object') {
-      p = first.pos || first;
-    } else {
-      if (encodePos(first, second) === null) return ERR_INVALID_TARGET;
-      p = new RoomPosition(first, second, this.pos.roomName);
-    }
-    if (!p || !p.roomName) return ERR_INVALID_TARGET;
-    const encoded = encodePos(p.x, p.y);
+    const [x, y, roomName] = fetchXYArguments(first, second);
+    if (x === undefined || y === undefined) return ERR_INVALID_TARGET;
+    const encoded = encodePos(x, y);
     if (encoded === null) return ERR_INVALID_TARGET;
-    return submitGlobalIntent({ Flag: { SetPosition: { name: this.name, room: p.roomName, pos: encoded } } });
+    const code = submitGlobalIntent({ Flag: { SetPosition: { name: this.name, room: roomName || this.pos.roomName, pos: encoded } } });
+    if (code === OK) __overtick_charge_intent();
+    return code;
   },
   setColor(c, sc) {
-    const ce = COLOR_TO_ENUM[c];
-    const sce = COLOR_TO_ENUM[sc || c];
-    if (!ce || !sce) return ERR_INVALID_ARGS;
-    return submitGlobalIntent({ Flag: { SetColor: { name: this.name, color: ce, secondary_color: sce } } });
+    if (!COLORS_ALL.includes(c)) return ERR_INVALID_ARGS;
+    const secondary = sc || c;
+    if (!COLORS_ALL.includes(secondary)) return ERR_INVALID_ARGS;
+    const code = submitGlobalIntent({ Flag: { SetColor: { name: this.name, color: COLOR_TO_ENUM[c], secondary_color: COLOR_TO_ENUM[secondary] } } });
+    if (code === OK) __overtick_charge_intent();
+    return code;
   },
 });
 
@@ -1794,18 +1712,103 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
       minerals,
       deposits,
       nukes,
+      flags: [],
+      lookGrids: Object.create(null),
       events: hydrateEventLog(raw.events),
     },
   });
   return room;
 }
 
-const VALID_LOOK_TYPES = new Set([
-  'creep', 'resource', 'source', 'mineral', 'deposit', 'structure', 'flag',
-  'constructionSite', 'terrain', 'tombstone', 'powerCreep', 'ruin', 'nuke', 'energy',
-]);
+// engine rooms.js look registers; a plain object so `type in` matches official.
+const LOOK_LISTS = {
+  creep: 'creeps',
+  energy: 'resources',
+  resource: 'resources',
+  source: 'sources',
+  mineral: 'minerals',
+  deposit: 'deposits',
+  structure: 'structures',
+  flag: 'flags',
+  constructionSite: 'sites',
+  tombstone: 'tombstones',
+  ruin: 'ruins',
+  nuke: 'nukes',
+  powerCreep: 'powerCreeps',
+};
+const LOOK_ORDER = [
+  'creep', 'energy', 'resource', 'source', 'mineral', 'deposit', 'structure', 'flag',
+  'constructionSite', 'terrain', 'nuke', 'tombstone', 'ruin', 'powerCreep',
+];
 
-definePrototypeMemory(Room.prototype, 'rooms', 'name', false);
+function lookList(room, type) {
+  return room._data[LOOK_LISTS[type]] || [];
+}
+
+function lookGrid(room, type) {
+  const cache = room._data.lookGrids;
+  if (!(type in cache)) {
+    const grid = [];
+    for (const o of lookList(room, type)) {
+      const i = o.pos.x * 50 + o.pos.y;
+      (grid[i] || (grid[i] = [])).push(o);
+    }
+    cache[type] = grid;
+  }
+  return cache[type];
+}
+
+// engine rooms.js `_lookSpatialRegister`, including its unchecked terrain index.
+function lookSpatialAt(room, type, x, y, outArray, withCoords) {
+  if (type === 'terrain') {
+    if (!room._data.terrainBits) room._data.terrainBits = room.getTerrain().getRawBuffer();
+    const code = room._data.terrainBits[y * 50 + x];
+    const terrain = code & TERRAIN_MASK_WALL ? 'wall' : code & TERRAIN_MASK_SWAMP ? 'swamp' : 'plain';
+    if (!outArray) return [terrain];
+    const item = { type: 'terrain', terrain };
+    if (withCoords) Object.assign(item, { x, y });
+    outArray.push(item);
+    return undefined;
+  }
+  if (x < 0 || y < 0 || x > 49 || y > 49) throw new Error('look coords are out of bounds');
+  const found = lookGrid(room, type)[x * 50 + y];
+  if (!found) return [];
+  if (!outArray) return found.slice();
+  for (const o of found) {
+    const item = { type, [type]: o };
+    if (withCoords) Object.assign(item, { x, y });
+    outArray.push(item);
+  }
+  return undefined;
+}
+
+// engine rooms.js `_lookAreaMixedRegister`: few objects are scanned directly, else tile by tile.
+function lookAreaMixed(room, type, top, left, bottom, right, withType, asArray, result) {
+  const objects = type in LOOK_LISTS ? lookList(room, type) : undefined;
+  if (type != 'terrain' && objects.length < (bottom - top + 1) * (right - left + 1)) {
+    for (const obj of objects) {
+      const { x, y, roomName } = obj.pos;
+      if (roomName !== room.name || y < top || y > bottom || x < left || x > right) continue;
+      if (asArray) {
+        result.push(withType ? { x, y, type, [type]: obj } : { x, y, [type]: obj });
+      } else if (withType) {
+        result[y][x].push({ type, [type]: obj });
+      } else {
+        (result[y][x] = result[y][x] || []).push(obj);
+      }
+    }
+    return;
+  }
+  for (let y = top; y <= bottom; y++) {
+    for (let x = left; x <= right; x++) {
+      if (asArray) lookSpatialAt(room, type, x, y, result, true);
+      else if (result[y][x]) lookSpatialAt(room, type, x, y, result[y][x]);
+      else result[y][x] = lookSpatialAt(room, type, x, y);
+    }
+  }
+}
+
+definePrototypeMemory(Room.prototype, 'rooms', 'room', false);
 Object.assign(Room.prototype, {
   toString() { return `[room ${this.name}]`; },
   toJSON() {
@@ -1835,7 +1838,7 @@ Object.assign(Room.prototype, {
     return x >= 0 && x <= 49 && y >= 0 && y <= 49 ? new RoomPosition(x, y, this.name) : null;
   },
   findExitTo(room) {
-    return globalThis.Game.map.findExit(this.name, room && room.name ? room.name : room);
+    return globalThis.Game.map.findExit(this.name, room);
   },
   find(type, opts) {
     const d = this._data || {};
@@ -1870,163 +1873,118 @@ Object.assign(Room.prototype, {
     else if (type === FIND_MINERALS) list = (d.minerals || []).slice();
     else if (type === FIND_DEPOSITS) list = (d.deposits || []).slice();
     else if (type === FIND_NUKES) list = (d.nukes || []).slice();
-    else if (type === FIND_FLAGS) list = Object.values(globalThis.Game.flags || {}).filter((f) => f.pos.roomName === roomName);
+    else if (type === FIND_FLAGS) list = (d.flags || []).slice();
     if (opts && opts.filter) return globalThis._.filter(list, opts.filter);
     return list;
   },
   lookAt(first, second) {
-    if (first === null || first === undefined) {
-      throw new Error('Invalid arguments in Room.lookAt');
-    }
-    let x;
-    let y;
-    if (typeof first === 'object') {
-      const p = first.pos || first;
-      x = p.x;
-      y = p.y;
-    } else {
-      x = first;
-      y = second;
-    }
-    if (typeof x !== 'number' || typeof y !== 'number' || x < 0 || x > 49 || y < 0 || y > 49) {
-      throw new Error('Invalid coordinates in Room.lookAt');
-    }
-    const d = this._data || {};
-    const out = [];
-    const at = (o) => o.pos.x === x && o.pos.y === y;
-    for (const c of d.creeps || []) if (at(c)) out.push({ type: LOOK_CREEPS, creep: c });
-    for (const p of d.powerCreeps || []) if (at(p)) out.push({ type: LOOK_POWER_CREEPS, powerCreep: p });
-    for (const s of d.structures || []) if (at(s)) out.push({ type: LOOK_STRUCTURES, structure: s });
-    for (const s of d.sources || []) if (at(s)) out.push({ type: LOOK_SOURCES, source: s });
-    for (const m of d.minerals || []) if (at(m)) out.push({ type: LOOK_MINERALS, mineral: m });
-    for (const dp of d.deposits || []) if (at(dp)) out.push({ type: LOOK_DEPOSITS, deposit: dp });
-    for (const r of d.resources || []) {
-      if (at(r)) {
-        out.push({ type: LOOK_RESOURCES, resource: r });
-        out.push({ type: LOOK_ENERGY, energy: r });
-      }
-    }
-    for (const si of d.sites || []) if (at(si)) out.push({ type: LOOK_CONSTRUCTION_SITES, constructionSite: si });
-    for (const t of d.tombstones || []) if (at(t)) out.push({ type: LOOK_TOMBSTONES, tombstone: t });
-    for (const r of d.ruins || []) if (at(r)) out.push({ type: LOOK_RUINS, ruin: r });
-    for (const n of d.nukes || []) if (at(n)) out.push({ type: LOOK_NUKES, nuke: n });
-    for (const f of Object.values(globalThis.Game.flags || {})) {
-      if (f.pos.roomName === this.name && at(f)) out.push({ type: LOOK_FLAGS, flag: f });
-    }
-    const tVal = this.getTerrain().get(x, y);
-    out.push({ type: LOOK_TERRAIN, terrain: tVal === 1 ? 'wall' : tVal === 2 ? 'swamp' : 'plain' });
-    return out;
+    const [x, y] = fetchXYArguments(first, second);
+    const result = [];
+    for (const type of LOOK_ORDER) lookSpatialAt(this, type, x, y, result);
+    return result;
   },
   lookForAt(type, first, second) {
-    if (!VALID_LOOK_TYPES.has(type)) return ERR_INVALID_ARGS;
-    return this.lookAt(first, second).filter((e) => e.type === type).map((e) => e[type]);
+    const [x, y] = fetchXYArguments(first, second);
+    if (type != 'terrain' && !(type in LOOK_LISTS)) return ERR_INVALID_ARGS;
+    return lookSpatialAt(this, type, x, y);
   },
   lookAtArea(top, left, bottom, right, asArray) {
-    if (asArray) {
-      const arr = [];
+    const result = asArray ? [] : {};
+    if (!asArray) {
       for (let y = top; y <= bottom; y++) {
-        for (let x = left; x <= right; x++) {
-          for (const item of this.lookAt(x, y)) arr.push(Object.assign({ x, y }, item));
-        }
+        result[y] = {};
+        for (let x = left; x <= right; x++) result[y][x] = [];
       }
-      return arr;
     }
-    const grid = {};
-    for (let y = top; y <= bottom; y++) {
-      grid[y] = {};
-      for (let x = left; x <= right; x++) grid[y][x] = this.lookAt(x, y);
-    }
-    return grid;
+    for (const type of LOOK_ORDER) lookAreaMixed(this, type, top, left, bottom, right, true, asArray, result);
+    return result;
   },
   lookForAtArea(type, top, left, bottom, right, asArray) {
-    if (!VALID_LOOK_TYPES.has(type)) return ERR_INVALID_ARGS;
-    if (asArray) {
-      const arr = [];
-      for (let y = top; y <= bottom; y++) {
-        for (let x = left; x <= right; x++) {
-          for (const v of this.lookForAt(type, x, y)) arr.push({ type, x, y, [type]: v });
-        }
-      }
-      return arr;
+    const result = asArray ? [] : {};
+    if (!asArray) {
+      for (let y = top; y <= bottom; y++) result[y] = {};
     }
-    const grid = {};
-    for (let y = top; y <= bottom; y++) {
-      grid[y] = {};
-      for (let x = left; x <= right; x++) {
-        const found = this.lookForAt(type, x, y);
-        if (found.length) grid[y][x] = found;
-      }
-    }
-    return grid;
+    lookAreaMixed(this, type, top, left, bottom, right, false, asArray, result);
+    return result;
   },
   findPath(fromPos, toPos, opts) {
-    const fp = fromPos.pos || fromPos;
-    const tp = toPos.pos || toPos;
-    if (fp.roomName !== this.name || fp.isEqualTo(tp)) return opts && opts.serialize ? '' : [];
-    const range = opts && opts.range !== undefined ? opts.range : 0;
-    const maxRooms = opts && opts.maxRooms !== undefined ? opts.maxRooms : 16;
+    opts = opts || {};
+    if (fromPos.roomName != this.name || fromPos.isEqualTo(toPos)) return opts.serialize ? '' : [];
+    if (opts.maxOps === undefined && (opts.maxRooms === undefined || opts.maxRooms > 1) && fromPos.roomName != toPos.roomName) {
+      opts.maxOps = 20000;
+    }
     const searchOpts = {
-      plainCost: (opts && opts.plainCost) || (opts && opts.ignoreRoads ? 1 : 2),
-      swampCost: (opts && opts.swampCost) || (opts && opts.ignoreRoads ? 5 : 10),
-      maxOps:
-        opts && opts.maxOps !== undefined
-          ? opts.maxOps
-          : fp.roomName !== tp.roomName && maxRooms !== 1
-            ? 20000
-            : 2000,
-      maxRooms,
       roomCallback: (rn) => {
         let cm = buildDefaultCostMatrix(rn, opts);
-        if (opts && typeof opts.costCallback === 'function') {
+        if (typeof opts.costCallback === 'function') {
           const ret = opts.costCallback(rn, cm);
           if (ret instanceof CostMatrix) cm = ret;
         }
         return cm;
       },
+      maxOps: opts.maxOps,
+      maxRooms: opts.maxRooms,
     };
-    const res = globalThis.PathFinder.search(fp, { pos: tp, range: Math.max(1, range) }, searchOpts);
-    if (!range && ((res.path.length && res.path[res.path.length - 1].isNearTo(tp) && !res.path[res.path.length - 1].isEqualTo(tp)) || (!res.path.length && fp.isNearTo(tp)))) {
-      res.path.push(tp);
+    if (!opts.ignoreRoads) {
+      searchOpts.plainCost = 2;
+      searchOpts.swampCost = 10;
     }
+    if (opts.plainCost) searchOpts.plainCost = opts.plainCost;
+    if (opts.swampCost) searchOpts.swampCost = opts.swampCost;
+    const ret = globalThis.PathFinder.search(fromPos, { range: Math.max(1, opts.range || 0), pos: toPos }, searchOpts);
+    const last = ret.path[ret.path.length - 1];
+    if (!opts.range && (last ? last.isNearTo(toPos) && !last.isEqualTo(toPos) : fromPos.isNearTo(toPos))) {
+      ret.path.push(toPos);
+    }
+    let curX = fromPos.x;
+    let curY = fromPos.y;
     const out = [];
-    let prev = fp;
-    for (const step of res.path) {
-      if (step.roomName !== this.name) break;
-      out.push({
-        x: step.x,
-        y: step.y,
-        dx: step.x - prev.x,
-        dy: step.y - prev.y,
-        direction: prev.getDirectionTo(step),
-      });
-      prev = step;
+    for (const pos of ret.path) {
+      if (pos.roomName != this.name) break;
+      out.push({ x: pos.x, y: pos.y, dx: pos.x - curX, dy: pos.y - curY, direction: getOfficialDirection(pos.x - curX, pos.y - curY) });
+      curX = pos.x;
+      curY = pos.y;
     }
-    return opts && opts.serialize ? Room.serializePath(out) : out;
+    return opts.serialize ? Room.serializePath(out) : out;
   },
   createFlag(first, second, name, color, secondaryColor) {
-    if (first && typeof first === 'object') {
-      const p = first.pos || first;
-      if (encodePos(p.x, p.y) === null) return ERR_INVALID_ARGS;
-      return new RoomPosition(p.x, p.y, this.name).createFlag(second, name, color);
+    const [x, y] = fetchXYArguments(first, second);
+    if (x === undefined || y === undefined || x < 0 || x > 49 || y < 0 || y > 49) return ERR_INVALID_ARGS;
+    if (isObject(first)) {
+      secondaryColor = color;
+      color = name;
+      name = second;
     }
-    if (encodePos(first, second) === null) return ERR_INVALID_ARGS;
-    return new RoomPosition(first, second, this.name).createFlag(name, color, secondaryColor);
+    const c = color || COLOR_WHITE;
+    const sc = secondaryColor || c;
+    if (!COLORS_ALL.includes(c) || !COLORS_ALL.includes(sc)) {
+      // Bad colors have no intent; official reports the flag cap first.
+      return lodash.size(globalThis.Game.flags) >= FLAGS_LIMIT ? ERR_FULL : ERR_INVALID_ARGS;
+    }
+    let flagName = name ? String(name) : '';
+    if (!flagName) {
+      let n = 1;
+      while (globalThis.Game.flags[`Flag${n}`]) n++;
+      flagName = `Flag${n}`;
+    }
+    const flag = { name: flagName, room: this.name, pos: encodePos(x, y), color: COLOR_TO_ENUM[c], secondary_color: COLOR_TO_ENUM[sc] };
+    const code = submitGlobalIntent({ Flag: { Create: flag } });
+    if (code !== OK) return code;
+    globalThis.Game.flags[flagName] = wrapFlag(flag, globalThis.Game.rooms);
+    return flagName;
   },
-  createConstructionSite(first, second, third, fourth) {
-    const isPos = first && typeof first === 'object';
-    const x = isPos ? (first.pos ? first.pos.x : first.x) : first;
-    const y = isPos ? (first.pos ? first.pos.y : first.y) : second;
-    const structureType = isPos ? second : third;
-    const name = isPos ? third : fourth;
-    const st = STRUCT_TO_ENUM[structureType];
-    const encoded = encodePos(x, y);
-    if (!st || encoded === null) return ERR_INVALID_ARGS;
+  createConstructionSite(first, second, structureType, name) {
+    const [x, y] = fetchXYArguments(first, second);
+    if (x === undefined || y === undefined || x < 0 || x > 49 || y < 0 || y > 49) return ERR_INVALID_ARGS;
+    // Official shuffle: with a position, the type is read from the third argument when given.
+    if (typeof second === 'string' && structureType === undefined) structureType = second;
+    if (!Object.hasOwn(STRUCT_TO_ENUM, structureType)) return ERR_INVALID_ARGS;
     return submitIntent(this.name, {
       Room: {
         CreateConstructionSite: {
-          pos: encoded,
-          structure_type: st,
-          name: name === undefined || name === null ? null : String(name),
+          pos: encodePos(x, y),
+          structure_type: STRUCT_TO_ENUM[structureType],
+          name: structureType === STRUCTURE_SPAWN && typeof name === 'string' ? name : null,
         },
       },
     });
@@ -2385,7 +2343,7 @@ function hydratePowerMap(rawPowers) {
   return out;
 }
 
-definePrototypeMemory(PowerCreep.prototype, 'powerCreeps', 'name', true);
+definePrototypeMemory(PowerCreep.prototype, 'powerCreeps', 'creep', true);
 Object.assign(PowerCreep.prototype, {
   toString() { return `[powerCreep ${this.name}]`; },
   notifyWhenAttacked(enabled) {
@@ -2505,6 +2463,7 @@ Object.assign(PowerCreep.prototype, {
     return submitGlobalIntent({ PowerCreep: cancel ? { CancelDelete: { id: this.id } } : { Delete: { id: this.id } } });
   },
   rename(name) {
+    if (this.room) return ERR_BUSY;
     if (!this.my) return ERR_NOT_OWNER;
     if (typeof name !== 'string' || !name) return ERR_INVALID_ARGS;
     return submitGlobalIntent({ PowerCreep: { Rename: { id: this.id, name } } });
@@ -2560,68 +2519,146 @@ function wrapFlag(raw, rooms) {
   const secondaryColor = ENUM_TO_COLOR[raw.secondary_color] || color;
   const pos = posFromPacked(raw.pos, raw.room);
   return Object.assign(Object.create(Flag.prototype), {
+    room: rooms[raw.room],
+    pos,
     name: raw.name,
     color,
     secondaryColor,
-    pos,
-    room: rooms[raw.room],
   });
 }
 
+// engine utils.js room coordinate helpers (loose `parseInt` parsing, as official).
+function roomNameToXY(name) {
+  let xx = parseInt(name.substr(1), 10);
+  const verticalPos = xx >= 100 ? 4 : xx >= 10 ? 3 : 2;
+  let yy = parseInt(name.substr(verticalPos + 1), 10);
+  const horizontalDir = name.charAt(0);
+  const verticalDir = name.charAt(verticalPos);
+  if (horizontalDir === 'W' || horizontalDir === 'w') xx = -xx - 1;
+  if (verticalDir === 'N' || verticalDir === 'n') yy = -yy - 1;
+  return [xx, yy];
+}
+
+function roomNameFromXY(x, y) {
+  return (x < 0 ? `W${-x - 1}` : `E${x}`) + (y < 0 ? `N${-y - 1}` : `S${y}`);
+}
+
+// engine path-utils.js `Heap`: its `<=`/`>=` tie rules decide between equal-cost routes.
+class RouteHeap {
+  constructor(size) {
+    this.priorities = new Float64Array(size + 1);
+    this.heap = new Uint16Array(size + 1);
+    this.size = 0;
+  }
+  pop() {
+    const { heap, priorities } = this;
+    heap[1] = heap[this.size];
+    this.size -= 1;
+    let vv = 1;
+    for (;;) {
+      const uu = vv;
+      if ((uu << 1) + 1 <= this.size) {
+        if (priorities[heap[uu]] >= priorities[heap[uu << 1]]) vv = uu << 1;
+        if (priorities[heap[vv]] >= priorities[heap[(uu << 1) + 1]]) vv = (uu << 1) + 1;
+      } else if (uu << 1 <= this.size) {
+        if (priorities[heap[uu]] >= priorities[heap[uu << 1]]) vv = uu << 1;
+      }
+      if (uu === vv) return;
+      [heap[uu], heap[vv]] = [heap[vv], heap[uu]];
+    }
+  }
+  push(index, priority) {
+    this.priorities[index] = priority;
+    this.size += 1;
+    this.heap[this.size] = index;
+    this.bubbleUp(this.size);
+  }
+  update(index, priority) {
+    for (let ii = this.size; ii > 0; --ii) {
+      if (this.heap[ii] === index) {
+        this.priorities[index] = priority;
+        this.bubbleUp(ii);
+        return;
+      }
+    }
+  }
+  bubbleUp(start) {
+    const { heap, priorities } = this;
+    let ii = start;
+    while (ii !== 1 && priorities[heap[ii]] <= priorities[heap[ii >>> 1]]) {
+      [heap[ii], heap[ii >>> 1]] = [heap[ii >>> 1], heap[ii]];
+      ii >>>= 1;
+    }
+  }
+}
+
+const ROUTE_GRID = 30;
+const ROUTE_OPEN = 1;
+const ROUTE_CLOSED = 2;
+
+// engine map.js `findRoute`: A* over a 60x60 room window anchored at the origin.
 function findRoomRoute(fromRoom, toRoom, opts) {
-  const start = fromRoom && fromRoom.name ? String(fromRoom.name) : String(fromRoom);
-  const goal = toRoom && toRoom.name ? String(toRoom.name) : String(toRoom);
-  const startXY = parseRoomXY(start);
-  const goalXY = parseRoomXY(goal);
-  if (!startXY || !goalXY) return ERR_NO_PATH;
-  if (start === goal) return [];
-  const dist = Object.create(null);
-  const fScore = Object.create(null);
-  const prev = Object.create(null);
-  const visited = Object.create(null);
-  const h = (rn) => {
-    const xy = parseRoomXY(rn);
-    return xy ? Math.abs(xy[0] - goalXY[0]) + Math.abs(xy[1] - goalXY[1]) : 0;
+  if (isObject(fromRoom)) fromRoom = fromRoom.name;
+  if (isObject(toRoom)) toRoom = toRoom.name;
+  if (fromRoom == toRoom) return [];
+  if (!/(W|E)\d+(N|S)\d+$/.test(fromRoom) || !/(W|E)\d+(N|S)\d+$/.test(toRoom)) return ERR_NO_PATH;
+  const [fromX, fromY] = roomNameToXY(fromRoom);
+  const [toX, toY] = roomNameToXY(toRoom);
+  if (fromX == toX && fromY == toY) return [];
+  const originX = fromX + ROUTE_GRID;
+  const originY = fromY + ROUTE_GRID;
+  const side = ROUTE_GRID * 2;
+  const xyToIndex = (xx, yy) => {
+    const ox = originX - xx;
+    const oy = originY - yy;
+    return ox < 0 || ox >= side || oy < 0 || oy >= side ? undefined : ox * side + oy;
   };
-  dist[start] = 0;
-  fScore[start] = h(start);
-  const open = [start];
-  while (open.length) {
-    let bestIdx = 0;
-    for (let i = 1; i < open.length; i++) {
-      if (fScore[open[i]] < fScore[open[bestIdx]]) bestIdx = i;
-    }
-    const cur = open.splice(bestIdx, 1)[0];
-    if (visited[cur]) continue;
-    visited[cur] = true;
-    if (cur === goal) {
-      const path = [];
-      let node = goal;
-      while (prev[node]) {
-        path.push({ exit: prev[node].exit, room: node });
-        node = prev[node].from;
+  const indexToXY = (index) => [originX - Math.floor(index / side), originY - (index % side)];
+  const heuristic = (xx, yy) => Math.abs(xx - toX) + Math.abs(yy - toY);
+  const heap = new RouteHeap(side * side);
+  const state = new Uint8Array(side * side);
+  const parents = new Uint16Array(side * side);
+  const routeCallback = (opts && opts.routeCallback) || (() => 1);
+  const fromIndex = xyToIndex(fromX, fromY);
+  heap.push(fromIndex, heuristic(fromX, fromY));
+  while (heap.size) {
+    let index = heap.heap[1];
+    const fcost = heap.priorities[index];
+    heap.pop();
+    state[index] = ROUTE_CLOSED;
+    const [xx, yy] = indexToXY(index);
+    const hcost = heuristic(xx, yy);
+    const gcost = fcost - hcost;
+    if (hcost === 0) {
+      const route = [];
+      while (index !== fromIndex) {
+        const [cx, cy] = indexToXY(index);
+        index = parents[index];
+        const [nx, ny] = indexToXY(index);
+        const exit = nx < cx ? FIND_EXIT_RIGHT : nx > cx ? FIND_EXIT_LEFT : ny < cy ? FIND_EXIT_BOTTOM : FIND_EXIT_TOP;
+        route.push({ exit, room: roomNameFromXY(cx, cy) });
       }
-      return path.reverse();
+      return route.reverse();
     }
-    const exits = globalThis.Game.map.describeExits(cur);
-    if (!exits) continue;
-    for (const [dirStr, next] of Object.entries(exits)) {
-      if (visited[next]) continue;
-      const nxy = parseRoomXY(next);
-      if (!nxy || Math.abs(nxy[0] - startXY[0]) > 30 || Math.abs(nxy[1] - startXY[1]) > 30) continue;
-      let weight = 1;
-      if (opts && typeof opts.routeCallback === 'function') {
-        const w = opts.routeCallback(next, cur);
-        const num = Number(w);
-        if (num === Infinity) continue;
-        weight = num || 1;
-      }
-      const nd = dist[cur] + weight;
-      if (dist[next] === undefined || nd < dist[next]) {
-        dist[next] = nd;
-        fScore[next] = nd + h(next);
-        prev[next] = { from: cur, exit: Number(dirStr) };
-        open.push(next);
+    const fromRoomName = roomNameFromXY(xx, yy);
+    const exits = globalThis.Game.map.describeExits(fromRoomName);
+    for (const dir in exits) {
+      const roomName = exits[dir];
+      const [nx, ny] = roomNameToXY(roomName);
+      const neighborIndex = xyToIndex(nx, ny);
+      if (neighborIndex === undefined || state[neighborIndex] === ROUTE_CLOSED) continue;
+      const cost = Number(routeCallback(roomName, fromRoomName)) || 1;
+      if (cost === Infinity) continue;
+      const ncost = gcost + heuristic(nx, ny) + cost;
+      if (state[neighborIndex] === ROUTE_OPEN) {
+        if (heap.priorities[neighborIndex] > ncost) {
+          heap.update(neighborIndex, ncost);
+          parents[neighborIndex] = index;
+        }
+      } else {
+        heap.push(neighborIndex, ncost);
+        state[neighborIndex] = ROUTE_OPEN;
+        parents[neighborIndex] = index;
       }
     }
   }
@@ -2883,6 +2920,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
     notify() {
       if (notifyCount >= 20) return ERR_FULL;
       notifyCount++;
+      __overtick_charge_intent();
       return OK;
     },
     map: {
@@ -2907,12 +2945,9 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
       },
       findRoute: (fromRoom, toRoom, opts) => findRoomRoute(fromRoom, toRoom, opts),
       findExit(fromRoom, toRoom, opts) {
-        const s = fromRoom && fromRoom.name ? String(fromRoom.name) : String(fromRoom);
-        const g = toRoom && toRoom.name ? String(toRoom.name) : String(toRoom);
-        if (s === g) return ERR_INVALID_ARGS;
-        const route = findRoomRoute(s, g, opts);
+        const route = findRoomRoute(fromRoom, toRoom, opts);
         if (!Array.isArray(route)) return route;
-        return route.length ? route[0].exit : ERR_NO_PATH;
+        return route.length ? route[0].exit : ERR_INVALID_ARGS;
       },
       getRoomLinearDistance: (r1, r2, continuous) => {
         const a = parseRoomXY(r1);
@@ -2979,6 +3014,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
   }
   for (const f of snap.flags || []) {
     flags[f.name] = wrapFlag(f, rooms);
+    if (rooms[f.room]) rooms[f.room]._data.flags.push(flags[f.name]);
   }
   for (const acc of snap.power_creeps || []) {
     const spawned = objById[acc.id];

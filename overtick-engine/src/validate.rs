@@ -151,6 +151,10 @@ impl IntentValidationCtx {
                 ctx.created_spawn_names.push((site.owner, name.to_string()));
             }
         }
+        // Official rooms.js rejects names of any visible spawn or spawn site, hostile ones included.
+        let visible: Vec<_> =
+            ctx.created_spawn_names.iter().map(|(_, n)| (snapshot.user, n.clone())).collect();
+        ctx.created_spawn_names.extend(visible);
         let claimed = ctx.claimed_room_counts.get(&snapshot.user).copied().unwrap_or(0);
         let gcl = snapshot.user_state.as_ref().map_or(0, |u| u.gcl);
         let max_rooms = overtick_types::constants::gcl_level(gcl);
