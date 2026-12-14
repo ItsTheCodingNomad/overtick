@@ -25,11 +25,10 @@ pub(crate) struct CombatLedger {
 impl CombatLedger {
     pub(crate) fn record_start_ttl(&mut self, room: &RoomState, time: u32) {
         for creep in &room.creeps {
+            // Official `_ticksToLive` of a creep with no `ageTime` yet is `NaN`: its corpse
+            // returns nothing, as with 0.
             if let Some(age) = creep.age_time {
                 self.start_ttl.insert(creep.id, age.saturating_sub(time));
-            } else if !creep.spawning {
-                let parts: Vec<BodyPartType> = creep.body.iter().map(|p| p.kind).collect();
-                self.start_ttl.insert(creep.id, creep_life_time(&parts));
             }
         }
     }
@@ -565,6 +564,10 @@ pub(crate) fn apply_ranged_structure_hit(
     damage: u32,
     attack_type: AttackType,
 ) {
+    // Official `_damage` skips objects inserted this tick, like a rampart a tower's shot passes to.
+    if id_gen.allocated_this_tick(target_id) {
+        return;
+    }
     let mut is_power_bank = false;
     if target_is_creep {
         ledger.add_damage(target_id, damage);
@@ -628,7 +631,7 @@ pub(crate) fn kill_creep_with_rate(
         };
 
     let decay = tombstone_decay_time(creep.body.len());
-    let ttl_now = creep.age_time.map(|a| a.saturating_sub(time));
+    let ttl_now = creep.age_time.map(|a| a.cast_signed() - time.cast_signed());
     let creep_saying = creep.say.as_ref().and_then(|s| s.is_public.then(|| s.message.clone()));
     room.tombstones.push(Tombstone {
         id: id_gen.alloc(),

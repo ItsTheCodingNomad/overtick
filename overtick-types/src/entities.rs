@@ -388,9 +388,10 @@ pub struct Tombstone {
     pub creep_name: SmolStr,
     pub creep_owner: UserId,
     pub creep_body: Vec<BodyPartType>,
-    /// `None` for a creep killed before it was born: official writes `NaN` there.
+    /// `None` for a creep killed before it was born: official writes `NaN` there. Negative for
+    /// a creep renewed the tick it was born, whose official `ageTime` restarts from 0.
     #[serde(default)]
-    pub creep_ticks_to_live: Option<u32>,
+    pub creep_ticks_to_live: Option<i32>,
     #[serde(default)]
     pub creep_saying: Option<SmolStr>,
     #[serde(default)]

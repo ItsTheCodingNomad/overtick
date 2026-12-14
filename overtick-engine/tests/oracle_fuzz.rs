@@ -877,7 +877,7 @@ impl RoomKind {
     }
 }
 
-fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
+fn gen_room(rng: Rng) -> RoomState {
     let mut rng = rng;
     let terrain = gen_terrain(&mut rng);
     let mut free = Vec::new();
@@ -1229,8 +1229,7 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         room.power_creeps.push(pc);
     }
     room.power_enabled = g.rng.chance(60);
-    let targets = room_ids(&room);
-    (room, targets)
+    room
 }
 
 fn room_ids(room: &RoomState) -> Vec<ObjId> {
@@ -1545,79 +1544,110 @@ fn step(rng: &mut Rng, room: &RoomState, from: Pos) -> Direction {
 }
 
 fn gen_case(seed: u64) -> Case {
-    let (room, targets) = gen_room(Rng(seed));
+    let room = gen_room(Rng(seed));
     let mut rng = Rng(seed ^ 0x5151_5151);
+    // Each tick is drawn against overtick's room as it then stands, so what the run creates
+    // (piles, tombstones, ruins, newborn creeps, new structures) acts and is acted on.
+    let known = room_ids(&room);
+    let mut world = world_of(&room, START);
+    let mut ticks = Vec::new();
+    for tick in 0..rng.range(1, 8) as usize {
+        let now = world.rooms[&room.name].clone();
+        let batch = gen_tick(&mut rng, &now, tick);
+        step_room(&mut world, room.name, &batch);
+        let named = |id| if known.contains(&id) { id } else { late_ref(&now, id).unwrap_or(id) };
+        ticks.push(map_ids(&batch, named));
+    }
+    Case { room, ticks }
+}
+
+/// What a creep next to `pos` most likely does with what lies there: picks up a pile, empties
+/// a tombstone or ruin, repairs a worn structure.
+fn gather(rng: &mut Rng, room: &RoomState, pos: Pos) -> Option<CreepAction> {
+    let resource = if rng.chance(75) { ResourceType::Energy } else { rng.pick(&MINERALS) };
+    let amount = rng.chance(30).then(|| rng.range(1, 60));
+    let pile = room.resources.iter().find(|r| r.pos.is_near_to(pos));
+    let grave = room
+        .tombstones
+        .iter()
+        .map(|t| (t.id, t.pos))
+        .chain(room.ruins.iter().map(|r| (r.id, r.pos)));
+    let grave = grave.filter(|(_, p)| p.is_near_to(pos)).map(|(id, _)| id).next();
+    let worn = room.structures.iter().find(|s| s.hits < s.hits_max && s.pos.in_range_to(pos, 3));
+    match rng.below(3) {
+        0 => pile.map(|p| CreepAction::Pickup(p.id)),
+        1 => grave.map(|target| CreepAction::Withdraw { target, resource, amount }),
+        _ => worn.map(|s| CreepAction::Repair(s.id)),
+    }
+}
+
+fn gen_tick(rng: &mut Rng, room: &RoomState, tick: usize) -> Vec<(UserId, Intent)> {
+    let targets = room_ids(room);
     let labs: Vec<ObjId> = room
         .structures
         .iter()
         .filter(|s| matches!(s.data, StructureData::Lab { .. }))
         .map(|s| s.id)
         .collect();
-    let mut ticks = Vec::new();
-    for tick in 0..rng.range(1, 8) as usize {
-        let mut batch = Vec::new();
-        let mut steps = Vec::new();
-        // NPCs act only through the processor's pretick AI.
-        for c in room.creeps.iter().filter(|c| matches!(c.owner, U1 | U2)) {
-            if rng.chance(60) {
-                let dir = step(&mut rng, &room, c.pos);
-                steps.extend(c.pos.step(dir));
-                batch
-                    .push((c.owner, Intent::Creep { actor: c.id, action: CreepAction::Move(dir) }));
-            }
-            for _ in 0..rng.range(0, 2) {
-                let target = rng.pick(&targets);
-                let mut action = creep_action(&mut rng, target);
-                if let Some(&(id, _)) = harvestable(&room).iter().find(|(_, p)| p.is_near_to(c.pos))
-                    && rng.chance(50)
-                {
-                    action = CreepAction::Harvest(id);
-                } else if let Some(site) = room.sites.iter().find(|s| s.pos.in_range_to(c.pos, 3))
-                    && rng.chance(50)
-                {
-                    action = CreepAction::Build(site.id);
-                } else if let Some(road) = room.structures.iter().find(|s| {
-                    s.structure_type() == StructureType::Road && s.pos.in_range_to(c.pos, 3)
-                }) && rng.chance(30)
-                {
-                    action = CreepAction::Repair(road.id);
-                }
-                batch.push((c.owner, Intent::Creep { actor: c.id, action }));
-            }
+    let mut batch = Vec::new();
+    let mut steps = Vec::new();
+    // NPCs act only through the processor's pretick AI.
+    for c in room.creeps.iter().filter(|c| matches!(c.owner, U1 | U2)) {
+        if rng.chance(60) {
+            let dir = step(rng, room, c.pos);
+            steps.extend(c.pos.step(dir));
+            batch.push((c.owner, Intent::Creep { actor: c.id, action: CreepAction::Move(dir) }));
         }
-        for pc in &room.power_creeps {
-            if rng.chance(50) {
-                let dir = step(&mut rng, &room, pc.pos);
-                batch.push((
-                    pc.owner,
-                    Intent::PowerCreep { actor: pc.id, action: PowerCreepAction::Move(dir) },
-                ));
-            }
-            let action = power_creep_action(&mut rng, pc, &targets);
-            batch.push((pc.owner, Intent::PowerCreep { actor: pc.id, action }));
-        }
-        for s in room.structures.iter().filter(|s| matches!(s.owner, None | Some(U1 | U2))) {
-            if rng.chance(50)
-                && let Some(intent) = structure_intent(&mut rng, s, &room, &targets, &labs, tick)
+        for _ in 0..rng.range(0, 2) {
+            let target = rng.pick(&targets);
+            let mut action = creep_action(rng, target);
+            if let Some(&(id, _)) = harvestable(room).iter().find(|(_, p)| p.is_near_to(c.pos))
+                && rng.chance(50)
             {
-                batch.push((s.owner.unwrap_or(U1), intent));
-            }
-        }
-        if rng.chance(30) {
-            let user = if rng.chance(80) { U1 } else { U2 };
-            let mut action = room_action(&mut rng, &room);
-            // A site placed where a creep steps the same tick is trampled before it has an `_id`.
-            if let RoomAction::CreateConstructionSite { pos, .. } = &mut action
-                && !steps.is_empty()
-                && rng.chance(30)
+                action = CreepAction::Harvest(id);
+            } else if let Some(site) = room.sites.iter().find(|s| s.pos.in_range_to(c.pos, 3))
+                && rng.chance(50)
             {
-                *pos = rng.pick(&steps);
+                action = CreepAction::Build(site.id);
+            } else if rng.chance(40)
+                && let Some(chosen) = gather(rng, room, c.pos)
+            {
+                action = chosen;
             }
-            batch.push((user, Intent::Room(action)));
+            batch.push((c.owner, Intent::Creep { actor: c.id, action }));
         }
-        ticks.push(batch);
     }
-    Case { room, ticks }
+    for pc in &room.power_creeps {
+        if rng.chance(50) {
+            let dir = step(rng, room, pc.pos);
+            batch.push((
+                pc.owner,
+                Intent::PowerCreep { actor: pc.id, action: PowerCreepAction::Move(dir) },
+            ));
+        }
+        let action = power_creep_action(rng, pc, &targets);
+        batch.push((pc.owner, Intent::PowerCreep { actor: pc.id, action }));
+    }
+    for s in room.structures.iter().filter(|s| matches!(s.owner, None | Some(U1 | U2))) {
+        if rng.chance(50)
+            && let Some(intent) = structure_intent(rng, s, room, &targets, &labs, tick)
+        {
+            batch.push((s.owner.unwrap_or(U1), intent));
+        }
+    }
+    if rng.chance(30) {
+        let user = if rng.chance(80) { U1 } else { U2 };
+        let mut action = room_action(rng, room);
+        // A site placed where a creep steps the same tick is trampled before it has an `_id`.
+        if let RoomAction::CreateConstructionSite { pos, .. } = &mut action
+            && !steps.is_empty()
+            && rng.chance(30)
+        {
+            *pos = rng.pick(&steps);
+        }
+        batch.push((user, Intent::Room(action)));
+    }
+    batch
 }
 
 thread_local! {

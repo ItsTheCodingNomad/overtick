@@ -1178,7 +1178,7 @@ pub(crate) fn assert_parity(
 /// `None` when overtick and the official engine agree on codes, events and full state.
 /// A one-room world, so the global phase (power creep deaths, nuke landings) runs as in
 /// the official `global.js` the oracle also runs.
-fn world_of(room: &RoomState, start_time: u32) -> World {
+pub(crate) fn world_of(room: &RoomState, start_time: u32) -> World {
     let mut world = World::new(start_time);
     for (user, name) in [(U1, "alice"), (U2, "bob")] {
         world.register_user(user, name);
@@ -1226,8 +1226,7 @@ pub(crate) fn parity_diff(
     let mut odd_hit_backs: BTreeMap<String, u64> = BTreeMap::new();
 
     for (tick_idx, batch) in tick_intents.iter().enumerate() {
-        let batch = as_runtime_sees(&world.rooms[&name], batch);
-        let report = world.step(&BTreeMap::from([(name, batch)]));
+        let report = step_room(&mut world, name, batch);
         let room = &world.rooms[&name];
 
         let rust_codes: Vec<i64> = report
@@ -1313,6 +1312,109 @@ pub(crate) fn parity_diff(
         }
     }
     (!diffs.is_empty()).then(|| format!("full state diverged:\n{}", diffs.join("\n")))
+}
+
+/// Runs one tick of `name` on overtick as the oracle runs it.
+pub(crate) fn step_room(
+    world: &mut World,
+    name: RoomName,
+    batch: &[(UserId, Intent)],
+) -> overtick_engine::TickReport {
+    let room = &world.rooms[&name];
+    let batch = as_runtime_sees(room, &map_ids(batch, |id| resolve_late_ref(room, id)));
+    world.step(&BTreeMap::from([(name, batch)]))
+}
+
+/// Each engine numbers what a run creates its own way, so an intent names such an object as the
+/// newest of a kind on a tile, which each side resolves before the tick (`oracle/step.cjs`
+/// mirrors this).
+const LATE_TAG: u128 = 0x1a7e;
+const LATE_KINDS: [LateKind; 6] = [
+    LateKind::Creep,
+    LateKind::Tombstone,
+    LateKind::Ruin,
+    LateKind::Pile,
+    LateKind::Structure,
+    LateKind::Site,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LateKind {
+    Creep = 1,
+    Tombstone,
+    Ruin,
+    Pile,
+    /// Anything that can be built: what a site or a stronghold leaves behind.
+    Structure,
+    Site,
+}
+
+fn late_objects(room: &RoomState, kind: LateKind) -> Vec<(ObjId, Pos)> {
+    match kind {
+        LateKind::Creep => room.creeps.iter().map(|o| (o.id, o.pos)).collect(),
+        LateKind::Tombstone => room.tombstones.iter().map(|o| (o.id, o.pos)).collect(),
+        LateKind::Ruin => room.ruins.iter().map(|o| (o.id, o.pos)).collect(),
+        LateKind::Pile => room.resources.iter().map(|o| (o.id, o.pos)).collect(),
+        LateKind::Structure => room
+            .structures
+            .iter()
+            .filter(|o| o.structure_type().is_constructible())
+            .map(|o| (o.id, o.pos))
+            .collect(),
+        LateKind::Site => room.sites.iter().map(|o| (o.id, o.pos)).collect(),
+    }
+}
+
+/// How an intent names `id`, an object of `room` created during the run.
+pub(crate) fn late_ref(room: &RoomState, id: ObjId) -> Option<ObjId> {
+    LATE_KINDS.iter().find_map(|&kind| {
+        let (_, pos) = late_objects(room, kind).into_iter().find(|(o, _)| *o == id)?;
+        let tile = u128::from(pos.x()) << 8 | u128::from(pos.y());
+        Some(ObjId::from_u128(LATE_TAG << 80 | (kind as u128) << 16 | tile))
+    })
+}
+
+/// Ids grow with creation on both sides, so the newest is the largest.
+fn resolve_late_ref(room: &RoomState, id: ObjId) -> ObjId {
+    let raw = id.raw();
+    let kind = LATE_KINDS.iter().find(|&&k| k as u128 == (raw >> 16) & 0xff);
+    let pos = Pos::new((raw >> 8) as u8, raw as u8);
+    match (raw >> 80 == LATE_TAG, kind, pos) {
+        (true, Some(&kind), Some(pos)) => late_objects(room, kind)
+            .into_iter()
+            .filter(|(_, p)| *p == pos)
+            .map(|(o, _)| o)
+            .max()
+            .unwrap_or(id),
+        _ => id,
+    }
+}
+
+/// Rewrites every object id in `batch`.
+pub(crate) fn map_ids(
+    batch: &[(UserId, Intent)],
+    f: impl Fn(ObjId) -> ObjId,
+) -> Vec<(UserId, Intent)> {
+    fn walk(v: &mut Value, f: &dyn Fn(ObjId) -> ObjId) {
+        match v {
+            Value::String(s) if s.len() == 24 => {
+                if let Ok(id) = s.parse::<ObjId>() {
+                    *s = f(id).to_string();
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|i| walk(i, f)),
+            Value::Object(fields) => fields.values_mut().for_each(|i| walk(i, f)),
+            _ => {}
+        }
+    }
+    batch
+        .iter()
+        .map(|(user, intent)| {
+            let mut v = simd_json::serde::to_owned_value(intent).unwrap();
+            walk(&mut v, &f);
+            (*user, simd_json::serde::from_owned_value(v).unwrap())
+        })
+        .collect()
 }
 
 /// `usePower` takes `Game.getObjectById(id)`, so a target that no longer exists reaches the

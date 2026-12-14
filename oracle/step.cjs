@@ -95,12 +95,37 @@ function buildRuntimeForUser(userId, roomName, roomObjects, roomTerrain, users, 
   return { Game: cache.globals.Game, recorded, globals: cache.globals };
 }
 
+// Mirrors the late references of `overtick-engine/tests/oracle/mod.rs`: the newest object of a
+// kind on a tile, for what the run created.
+const LATE_KINDS = {
+  1: (o) => o.type === 'creep',
+  2: (o) => o.type === 'tombstone',
+  3: (o) => o.type === 'ruin',
+  4: (o) => o.type === 'energy',
+  5: (o) => !!C.CONSTRUCTION_COST[o.type],
+  6: (o) => o.type === 'constructionSite',
+};
+
+function resolveLateRefs(value, roomObjects) {
+  if (typeof value === 'string' && value.length === 24 && value.startsWith('1a7e')) {
+    const kind = LATE_KINDS[parseInt(value.slice(18, 20), 16)];
+    const x = parseInt(value.slice(20, 22), 16), y = parseInt(value.slice(22, 24), 16);
+    const ids = Object.values(roomObjects).filter((o) => kind && kind(o) && o.x === x && o.y === y).map((o) => o._id);
+    return ids.length ? ids.sort().pop() : value;
+  }
+  if (Array.isArray(value)) return value.map((v) => resolveLateRefs(v, roomObjects));
+  if (value && typeof value === 'object') return _.mapValues(value, (v) => resolveLateRefs(v, roomObjects));
+  return value;
+}
+
 async function stepTick(state, tickIntents) {
   const { roomName, roomTerrain } = state;
   const gameTime = state.time;
   const roomObjects = await loadRoomObjects(roomName);
   const users = await usersById();
   const powerCreeps = await find('users.power_creeps', {});
+
+  tickIntents = resolveLateRefs(tickIntents, roomObjects);
 
   // 1. Validate intents per user through the official game API.
   const intentsByUser = new Map();

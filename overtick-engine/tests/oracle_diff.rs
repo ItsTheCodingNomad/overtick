@@ -1039,6 +1039,95 @@ fn diff_structures_built_this_tick_first_tick_the_next() {
     assert_parity(&room, 1000, &ticks);
 }
 
+#[test]
+fn diff_renewing_a_creep_hatched_in_one_tick_ages_it_out() {
+    // Ordered and hatched in the same tick, the creep first gets an `ageTime` in its tick after
+    // next; renewed before that, it counts from 0, dies in its own tick and returns nothing.
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 8, None));
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+    store.add(ResourceType::Energy, 300);
+    let spawn = ObjId::from_u64(3);
+    let spawn_pos = Pos::new(25, 25).unwrap();
+    room.structures.push(Structure {
+        id: spawn,
+        pos: spawn_pos,
+        owner: Some(U1),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store,
+        off: false,
+        data: StructureData::Spawn { name: "Spawn1".into(), spawning: None },
+    });
+    let operated = Effect { id: EffectId::PWR_OPERATE_SPAWN, level: 5, end_time: 1010 };
+    room.effects.insert(spawn, SmallVec::from_slice(&[operated]));
+    let order = SpawnAction::SpawnCreep {
+        name: "baby".into(),
+        body: vec![BodyPartType::Tough],
+        directions: Some(SmallVec::from_slice(&[Direction::Top])),
+        energy_structures: None,
+    };
+    let mut world = world_of(&room, 1000);
+    step_room(
+        &mut world,
+        room.name,
+        &[(U1, Intent::Spawn { actor: spawn, action: order.clone() })],
+    );
+    step_room(&mut world, room.name, &[]);
+    let baby = world.rooms[&room.name].creeps[0].id;
+    let baby = late_ref(&world.rooms[&room.name], baby).unwrap();
+    let renew = Intent::Spawn { actor: spawn, action: SpawnAction::RenewCreep(baby) };
+    let ticks = [
+        vec![(U1, Intent::Spawn { actor: spawn, action: order })],
+        vec![],
+        vec![(U1, renew)],
+        vec![],
+    ];
+    assert_parity(&room, 1000, &ticks);
+}
+
+#[test]
+fn diff_tower_shot_passing_to_a_rampart_built_this_tick_is_lost() {
+    // The creep walks onto its rampart site and finishes it; the tower's shot at the creep
+    // passes to the new rampart, which has no `_id` yet, so only the energy is spent.
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(19, 23).unwrap(), Some(U1), 8, None));
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, TOWER_CAPACITY);
+    store.add(ResourceType::Energy, 158);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(9),
+        pos: Pos::new(18, 25).unwrap(),
+        owner: Some(U1),
+        hits: TOWER_HITS,
+        hits_max: TOWER_HITS,
+        store,
+        off: false,
+        data: StructureData::Tower,
+    });
+    let site = Pos::new(26, 29).unwrap();
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(0x21),
+        pos: site,
+        owner: U2,
+        structure_type: StructureType::Rampart,
+        progress: 0,
+        progress_total: 1,
+        name: None,
+    });
+    let body = [BodyPartType::Move, BodyPartType::Work, BodyPartType::Carry];
+    let mut c = Creep::new(ObjId::from_u64(0x24), "c0", U2, Pos::new(26, 30).unwrap(), &body);
+    c.age_time = Some(1500);
+    c.store.add_unchecked(ResourceType::Energy, 27);
+    room.creeps.push(c);
+    let creep = ObjId::from_u64(0x24);
+    let walk = (U2, Intent::Creep { actor: creep, action: CreepAction::Move(Direction::Top) });
+    let build =
+        (U2, Intent::Creep { actor: creep, action: CreepAction::Build(ObjId::from_u64(0x21)) });
+    let shot =
+        (U1, Intent::Tower { actor: ObjId::from_u64(9), action: TowerAction::Attack(creep) });
+    assert_parity(&room, 1000, &[vec![walk], vec![build, shot]]);
+}
+
 /// A stranger's creep tramples a site onto a small pile at its foot.
 fn trample_onto_a_pile(pile: u64, creep: u64) -> RoomState {
     let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
@@ -3641,8 +3730,7 @@ fn diff_invader_fortification_breach_and_fresh_age_time() {
     // Verify:
     // 1. Invader walled off from a player creep falls through Pass 1 (incomplete) -> Pass 2
     //    (ignore_fortifications) and attacks/dismantles the blocking wall/rampart.
-    // 2. Fresh Invader with `age_time: None` starts its TTL clock on tick 1 and drops full
-    //    corpse resources if killed on tick 1, matching official `@screeps/engine`.
+    // 2. Fresh Invader with `age_time: None` starts its TTL clock on tick 1.
     let mut terrain = Terrain::plain();
     for x in 20..=26u8 {
         for y in 20..=26u8 {
