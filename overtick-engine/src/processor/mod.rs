@@ -49,8 +49,8 @@ use crate::{
             exec_factory_produce, exec_launch_nuke, exec_process_power, pretick_nukes, tick_nukes,
         },
         harvest::{
-            create_dropped_resource, exec_drop, exec_harvest, tick_deposits,
-            tick_dropped_resources, tick_minerals_and_extractors, tick_sources,
+            create_dropped_resource, decay_piles_before, exec_drop, exec_harvest, piles_due,
+            tick_deposits, tick_minerals_and_extractors, tick_sources,
         },
         intents::{CreepIntentSet, DispatchEntry, MoveTarget, RoomIntentTable},
         labs::{
@@ -81,7 +81,9 @@ use crate::{
         },
         work::{exec_build, exec_dismantle, exec_repair},
     },
-    state::{CreepExit, Outbox, PowerCreepExit, RoomIdGen, RoomState, TickReport, World},
+    state::{
+        CreepExit, Outbox, PowerCreepExit, RoomIdGen, RoomState, TickReport, World, creation_order,
+    },
     validate::{
         GlobalValidationCtx, IntentValidationCtx, validate_global_intent,
         validate_intent_with_network,
@@ -768,6 +770,7 @@ struct RoomExecCtx {
     expired_keepers: Vec<ObjId>,
     pending_structures: Vec<Structure>,
     built: Vec<ObjId>,
+    piles_due: Vec<(crate::state::CreationKey, ObjId)>,
     pending_exits: Vec<(ObjId, RoomName, Pos)>,
     pending_pc_exits: Vec<(ObjId, RoomName, Pos)>,
     core_just_deployed: Option<ObjId>,
@@ -843,6 +846,7 @@ fn process_room_with_context(
         expired_keepers: Vec::new(),
         pending_structures: Vec::new(),
         built: Vec::new(),
+        piles_due: Vec::new(),
         pending_exits: Vec::new(),
         pending_pc_exits: Vec::new(),
         core_just_deployed: None,
@@ -894,7 +898,15 @@ fn process_room_with_context(
     // structures (spawns included) predate a nuke, which flies 50 000 ticks, and it predates
     // every live creep.
     tick_controller(room, &exec.ctrl_state, time, limits.is_novice);
-    tick_dropped_resources(room);
+    // Piles are dropped by creeps, so most tick among or after them, in their own creation slot.
+    exec.piles_due = piles_due(room, &exec.id_gen);
+    let oldest_mover = room
+        .creeps
+        .iter()
+        .map(|c| c.id)
+        .chain(room.power_creeps.iter().map(|c| c.id))
+        .min_by_key(|&id| creation_order(id));
+    decay_piles_before(room, &mut exec.piles_due, oldest_mover);
     tick_sources(room, time);
     tick_deposits(room, &exec.deposit_cooldowns, time);
     tick_minerals_and_extractors(room, &exec.extractor_cooldowns, time);
@@ -917,15 +929,8 @@ fn process_room_with_context(
     tick_nukes(room, &mut outbox, &exec.id_gen, time, limits.is_protected_area);
     tick_ruins(room, &mut exec.id_gen, time);
     tick_creeps(room, &mut exec, time);
-    tick_power_creeps(
-        room,
-        &mut exec.id_gen,
-        &exec.planner,
-        &exec.ledger,
-        &outbox.nuked_power_creeps,
-        time,
-        &mut exec.pending_pc_exits,
-    );
+    tick_power_creeps(room, &mut exec, &outbox.nuked_power_creeps, time);
+    decay_piles_before(room, &mut exec.piles_due, None);
     exec.fatigue.commit(room);
     tick_links(room);
     tick_tombstones(room, &mut exec.id_gen, time);
@@ -1834,6 +1839,7 @@ fn execute_user_room_intents(
 fn tick_creeps(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32) {
     let creep_ids: Vec<_> = room.creeps.iter().map(|c| c.id).collect();
     for (i, &creep_id) in creep_ids.iter().enumerate() {
+        decay_piles_before(room, &mut exec.piles_due, Some(creep_id));
         tick_single_creep(room, exec, time, creep_id, &creep_ids[..i]);
     }
 }

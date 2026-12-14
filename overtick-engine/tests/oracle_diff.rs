@@ -1039,6 +1039,82 @@ fn diff_structures_built_this_tick_first_tick_the_next() {
     assert_parity(&room, 1000, &ticks);
 }
 
+/// A stranger's creep tramples a site onto a small pile at its foot.
+fn trample_onto_a_pile(pile: u64, creep: u64) -> RoomState {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    let tile = Pos::new(25, 20).unwrap();
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(5),
+        pos: tile,
+        owner: U1,
+        structure_type: StructureType::Container,
+        progress: 2024,
+        progress_total: 5000,
+        name: None,
+    });
+    room.resources.push(DroppedResource {
+        id: ObjId::from_u64(pile),
+        pos: tile,
+        resource_type: ResourceType::Energy,
+        amount: 37,
+    });
+    let mut c = Creep::new(
+        ObjId::from_u64(creep),
+        "t",
+        U2,
+        Pos::new(25, 21).unwrap(),
+        &[BodyPartType::Move],
+    );
+    c.age_time = Some(1500);
+    room.creeps.push(c);
+    room
+}
+
+#[test]
+fn diff_piles_decay_in_creation_order_after_what_older_creeps_add() {
+    let step = (
+        U2,
+        Intent::Creep { actor: ObjId::from_u64(20), action: CreepAction::Move(Direction::Top) },
+    );
+    // A pile newer than the creep decays with the 1012 trampled into it; an older one before.
+    assert_parity(&trample_onto_a_pile(30, 20), 1000, &[vec![step.clone()]]);
+    let step = (
+        U2,
+        Intent::Creep { actor: ObjId::from_u64(30), action: CreepAction::Move(Direction::Top) },
+    );
+    assert_parity(&trample_onto_a_pile(20, 30), 1000, &[vec![step]]);
+    // A pile dropped by this tick's intents decays first, before an older creep swapping onto
+    // the tile adds to it.
+    let mut room = trample_onto_a_pile(30, 20);
+    room.resources.clear();
+    let mut dropper = Creep::new(
+        ObjId::from_u64(40),
+        "d",
+        U1,
+        Pos::new(25, 20).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Move],
+    );
+    dropper.age_time = Some(1500);
+    dropper.store.add_unchecked(ResourceType::Energy, 2);
+    room.creeps.push(dropper);
+    let step = (
+        U2,
+        Intent::Creep { actor: ObjId::from_u64(20), action: CreepAction::Move(Direction::Top) },
+    );
+    let drop = (
+        U1,
+        Intent::Creep {
+            actor: ObjId::from_u64(40),
+            action: CreepAction::Drop { resource: ResourceType::Energy, amount: Some(2) },
+        },
+    );
+    let away = (
+        U1,
+        Intent::Creep { actor: ObjId::from_u64(40), action: CreepAction::Move(Direction::Bottom) },
+    );
+    assert_parity(&room, 1000, &[vec![step, drop, away]]);
+}
+
 #[test]
 fn diff_mass_attack_spares_a_creep_older_than_the_rampart_it_breaks() {
     let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
@@ -5993,16 +6069,15 @@ fn diff_structures_deployed_this_tick_take_no_damage() {
     assert_parity(&room, 1000, &[vec![rma.clone()], vec![rma]]);
 }
 
-#[test]
-fn diff_deploy_wrecks_a_container_before_the_creep_on_it_dies() {
+/// A creep with energy on a container in the way of a deploying stronghold.
+fn deploy_over_a_container(container: u64, creep: u64) -> RoomState {
     let center = Pos::new(25, 25).unwrap();
     let mut room = deploying_room(1, center, 1001);
     let tile = stronghold_tiles(center, 1, StructureType::Tower)[0];
     let mut store = Store::with_general_capacity(CONTAINER_CAPACITY);
     store.add_unchecked(ResourceType::Energy, 1900);
-    // Built before the creep came, so official wrecks it first (docs/DIVERGENCES.md).
     room.structures.push(Structure {
-        id: ObjId::from_u64(15),
+        id: ObjId::from_u64(container),
         pos: tile,
         owner: None,
         hits: CONTAINER_HITS,
@@ -6012,11 +6087,19 @@ fn diff_deploy_wrecks_a_container_before_the_creep_on_it_dies() {
         data: StructureData::Container { next_decay_time: 1500 },
     });
     let body = [BodyPartType::Claim, BodyPartType::Carry, BodyPartType::Move];
-    let mut c = Creep::new(ObjId::from_u64(20), "p", U1, tile, &body);
+    let mut c = Creep::new(ObjId::from_u64(creep), "p", U1, tile, &body);
     c.age_time = Some(1500);
     c.store.add_unchecked(ResourceType::Energy, 40);
     room.creeps.push(c);
-    assert_parity(&room, 1000, &[vec![]]);
+    room
+}
+
+#[test]
+fn diff_deploy_clears_a_tile_in_creation_order() {
+    // An older container is wrecked before the creep dies; a newer one catches what it drops
+    // first, and its ruin keeps that.
+    assert_parity(&deploy_over_a_container(15, 20), 1000, &[vec![]]);
+    assert_parity(&deploy_over_a_container(20, 15), 1000, &[vec![]]);
 }
 
 #[test]

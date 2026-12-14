@@ -86,10 +86,12 @@ impl RoomIdGen {
     }
 }
 
+pub(crate) type CreationKey = (u32, u32, u128);
+
 /// Sorts objects as official `_id`s do, by creation: ids from [`RoomIdGen`] and
 /// [`World::alloc_global_id`] by their tick and sequence; imported official ids, whose high bits
 /// are a timestamp no room coordinate reaches, come first in their own order.
-pub(crate) fn creation_order(id: ObjId) -> (u32, u32, u128) {
+pub(crate) fn creation_order(id: ObjId) -> CreationKey {
     let raw = id.raw();
     let high = (raw >> 64) as u32;
     let room_x = (high >> 16) as u16 as i16;

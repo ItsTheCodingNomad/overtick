@@ -492,8 +492,8 @@ fn gen_roads(g: &mut Gen, room: &mut RoomState, mut walls: Vec<Pos>) -> Vec<Pos>
         } else {
             g.rng.range(1, hits_max)
         };
-        let next_decay_time = if g.rng.chance(20) {
-            START + g.rng.range(0, 3)
+        let next_decay_time = if g.rng.chance(30) {
+            START + g.rng.range(0, 12)
         } else {
             START + g.rng.range(1, ROAD_DECAY_TIME)
         };
@@ -889,10 +889,7 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             }
         }
     }
-    let walls: Vec<Pos> = ARENA
-        .flat_map(|x| ARENA.map(move |y| Pos::new(x, y).unwrap()))
-        .filter(|&p| terrain.get(p) == TileTerrain::Wall)
-        .collect();
+    let walls = wall_tiles(&terrain);
     let mut g = Gen { rng, free, next_id: 0 };
     let owned = g.rng.chance(60);
     let kind = match g.rng.below(100) {
@@ -1171,7 +1168,12 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             .collect();
         let bastion = bastions.iter().position(|&(_, o, public)| public || o == Some(owner));
         let site = room.sites.iter().filter(|s| s.owner == owner).map(|s| s.pos).next();
-        if !labs.is_empty() && g.rng.chance(40) {
+        let foreign = room.sites.iter().filter(|s| s.owner != owner).map(|s| s.pos).next();
+        if let Some(foreign) = foreign
+            && g.rng.chance(30)
+        {
+            c.pos = g.tile_near(foreign, 1);
+        } else if !labs.is_empty() && g.rng.chance(40) {
             let lab = g.rng.pick(&labs);
             c.pos = g.tile_near(lab, 1);
         } else if let Some(b) = bastion
@@ -1452,6 +1454,13 @@ fn links(room: &RoomState) -> Vec<ObjId> {
 }
 
 /// `remove()` exists only on sites and `destroy()` only on structures, so targets match.
+fn wall_tiles(terrain: &Terrain) -> Vec<Pos> {
+    ARENA
+        .flat_map(|x| ARENA.map(move |y| Pos::new(x, y).unwrap()))
+        .filter(|&p| terrain.get(p) == TileTerrain::Wall)
+        .collect()
+}
+
 fn room_action(rng: &mut Rng, room: &RoomState) -> RoomAction {
     match rng.below(3) {
         0 => {
@@ -1465,9 +1474,15 @@ fn room_action(rng: &mut Rng, room: &RoomState) -> RoomAction {
                 .chain(room.sites.iter().map(|s| s.pos))
                 .chain(room.creeps.iter().map(|c| c.pos))
                 .collect();
-            let pos = match taken.is_empty() || rng.chance(50) {
-                true => Pos::new(x, y).unwrap(),
-                false => rng.pick(&taken),
+            let walls = wall_tiles(&room.terrain);
+            let pos = match rng.below(10) {
+                0 => {
+                    let edge = rng.pick(&[0, 1, 2, 47, 48, 49]);
+                    if rng.chance(50) { Pos::new(edge, y) } else { Pos::new(x, edge) }.unwrap()
+                }
+                1 if !walls.is_empty() => rng.pick(&walls),
+                2..6 if !taken.is_empty() => rng.pick(&taken),
+                _ => Pos::new(x, y).unwrap(),
             };
             let structure_type = rng.pick(&[
                 StructureType::Road,
@@ -1514,6 +1529,21 @@ fn power_creep_action(rng: &mut Rng, pc: &PowerCreep, targets: &[ObjId]) -> Powe
     }
 }
 
+/// Mostly onto a road or a site next door (wearing the road, trampling or bumping the site),
+/// else anywhere. Directions come from where the mover started, so later ticks drift.
+fn step(rng: &mut Rng, room: &RoomState, from: Pos) -> Direction {
+    let roads = room.structures.iter().filter(|s| s.structure_type() == StructureType::Road);
+    let marks: Vec<Pos> = roads
+        .map(|s| s.pos)
+        .chain(room.sites.iter().map(|s| s.pos))
+        .filter(|p| p.is_near_to(from) && *p != from)
+        .collect();
+    match marks.is_empty() || rng.chance(40) {
+        true => rng.pick(&Direction::ALL),
+        false => from.direction_to(rng.pick(&marks)).unwrap_or(Direction::Top),
+    }
+}
+
 fn gen_case(seed: u64) -> Case {
     let (room, targets) = gen_room(Rng(seed));
     let mut rng = Rng(seed ^ 0x5151_5151);
@@ -1526,10 +1556,12 @@ fn gen_case(seed: u64) -> Case {
     let mut ticks = Vec::new();
     for tick in 0..rng.range(1, 8) as usize {
         let mut batch = Vec::new();
+        let mut steps = Vec::new();
         // NPCs act only through the processor's pretick AI.
         for c in room.creeps.iter().filter(|c| matches!(c.owner, U1 | U2)) {
             if rng.chance(60) {
-                let dir = rng.pick(&Direction::ALL);
+                let dir = step(&mut rng, &room, c.pos);
+                steps.extend(c.pos.step(dir));
                 batch
                     .push((c.owner, Intent::Creep { actor: c.id, action: CreepAction::Move(dir) }));
             }
@@ -1555,7 +1587,7 @@ fn gen_case(seed: u64) -> Case {
         }
         for pc in &room.power_creeps {
             if rng.chance(50) {
-                let dir = rng.pick(&Direction::ALL);
+                let dir = step(&mut rng, &room, pc.pos);
                 batch.push((
                     pc.owner,
                     Intent::PowerCreep { actor: pc.id, action: PowerCreepAction::Move(dir) },
@@ -1572,7 +1604,16 @@ fn gen_case(seed: u64) -> Case {
             }
         }
         if rng.chance(30) {
-            batch.push((U1, Intent::Room(room_action(&mut rng, &room))));
+            let user = if rng.chance(80) { U1 } else { U2 };
+            let mut action = room_action(&mut rng, &room);
+            // A site placed where a creep steps the same tick is trampled before it has an `_id`.
+            if let RoomAction::CreateConstructionSite { pos, .. } = &mut action
+                && !steps.is_empty()
+                && rng.chance(30)
+            {
+                *pos = rng.pick(&steps);
+            }
+            batch.push((user, Intent::Room(action)));
         }
         ticks.push(batch);
     }

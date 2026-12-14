@@ -27,7 +27,7 @@ use crate::{
         spawn::{Standing, try_born_orphaned_creep},
         structures::{destroy_structure, reset_controller_after_core},
     },
-    state::{RoomIdGen, RoomState, World},
+    state::{RoomIdGen, RoomState, World, creation_order},
     worldgen::{RoomKind, SplitMix64, classify_room, mix64},
 };
 
@@ -700,10 +700,17 @@ fn deploy_stronghold_structures(
     }
 }
 
+enum Cleared {
+    Structure,
+    Creep,
+    PowerCreep,
+    Site,
+}
+
 fn clear_tile_for_stronghold(room: &mut RoomState, id_gen: &mut RoomIdGen, pos: Pos, time: u32) {
-    // Official clears in object order: a container older than the creep on it is wrecked before
-    // the creep could fill it as it dies (docs/DIVERGENCES.md §2).
-    let to_destroy: Vec<ObjId> = room
+    // Official clears in creation order: a creep dying on a container newer than itself fills it
+    // first, and the container's ruin then keeps what it held.
+    let mut doomed: Vec<(ObjId, Cleared)> = room
         .structures
         .iter()
         .filter(|s| {
@@ -711,41 +718,59 @@ fn clear_tile_for_stronghold(room: &mut RoomState, id_gen: &mut RoomIdGen, pos: 
                 && s.owner != Some(UserId::INVADER)
                 && s.structure_type().is_constructible()
         })
-        .map(|s| s.id)
+        .map(|s| (s.id, Cleared::Structure))
+        .chain(
+            room.creeps
+                .iter()
+                .filter(|c| c.pos == pos && c.stronghold_id.is_none())
+                .map(|c| (c.id, Cleared::Creep)),
+        )
+        .chain(
+            room.power_creeps.iter().filter(|c| c.pos == pos).map(|c| (c.id, Cleared::PowerCreep)),
+        )
+        .chain(room.sites.iter().filter(|c| c.pos == pos).map(|c| (c.id, Cleared::Site)))
         .collect();
-    for id in to_destroy {
-        destroy_structure(room, id_gen, id, time, false);
+    doomed.sort_by_key(|(id, _)| creation_order(*id));
+    for (id, kind) in doomed {
+        clear_object(room, id_gen, pos, time, id, kind);
     }
-    let mut i = 0;
-    while i < room.creeps.len() {
-        if room.creeps[i].pos == pos && room.creeps[i].stronghold_id.is_none() {
-            let creep = room.creeps.remove(i);
-            let ttl = creep.age_time.map_or(0, |a| a.saturating_sub(time));
-            crate::processor::combat::kill_creep(room, id_gen, creep, ttl, time);
-        } else {
-            i += 1;
-        }
-    }
-    for pc in &mut room.power_creeps {
-        if pc.pos == pos {
-            pc.hits = 0;
-        }
-    }
-    let mut s_idx = 0;
-    while s_idx < room.sites.len() {
-        if room.sites[s_idx].pos == pos {
-            let site = room.sites.remove(s_idx);
-            if site.progress > 1 {
-                crate::processor::harvest::create_dropped_resource(
-                    room,
-                    id_gen,
-                    pos,
-                    ResourceType::Energy,
-                    site.progress / 2,
-                );
+}
+
+fn clear_object(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    pos: Pos,
+    time: u32,
+    id: ObjId,
+    kind: Cleared,
+) {
+    match kind {
+        Cleared::Structure => destroy_structure(room, id_gen, id, time, false),
+        Cleared::Creep => {
+            if let Some(i) = room.creeps.iter().position(|c| c.id == id) {
+                let creep = room.creeps.remove(i);
+                let ttl = creep.age_time.map_or(0, |a| a.saturating_sub(time));
+                crate::processor::combat::kill_creep(room, id_gen, creep, ttl, time);
             }
-        } else {
-            s_idx += 1;
+        }
+        Cleared::PowerCreep => {
+            if let Some(pc) = room.power_creeps.iter_mut().find(|c| c.id == id) {
+                pc.hits = 0;
+            }
+        }
+        Cleared::Site => {
+            if let Some(i) = room.sites.iter().position(|c| c.id == id) {
+                let site = room.sites.remove(i);
+                if site.progress > 1 {
+                    crate::processor::harvest::create_dropped_resource(
+                        room,
+                        id_gen,
+                        pos,
+                        ResourceType::Energy,
+                        site.progress / 2,
+                    );
+                }
+            }
         }
     }
 }

@@ -9,7 +9,7 @@ use overtick_types::{
     },
 };
 
-use crate::state::{RoomIdGen, RoomState};
+use crate::state::{CreationKey, RoomIdGen, RoomState, creation_order};
 
 /// The container catching what lands on `pos`.
 pub(crate) fn container_at(
@@ -401,10 +401,45 @@ pub(crate) fn tick_sources(room: &mut RoomState, time: u32) {
     }
 }
 
-pub(crate) fn tick_dropped_resources(room: &mut RoomState) {
-    room.resources.retain_mut(|res| {
-        let decay = res.amount.div_ceil(ENERGY_DECAY);
-        res.amount = res.amount.saturating_sub(decay);
-        res.amount > 0
-    });
+/// The piles due to decay this tick with their slots in the object loop, newest first, so the
+/// oldest pops off the end.
+pub(crate) fn piles_due(room: &RoomState, id_gen: &RoomIdGen) -> Vec<(CreationKey, ObjId)> {
+    let mut due: Vec<_> = room
+        .resources
+        .iter()
+        .map(|r| {
+            // A pile dropped by this tick's intents is keyed by the bulk insert counter, and
+            // official's object loop walks integer keys first.
+            let slot = if id_gen.allocated_this_tick(r.id) {
+                CreationKey::default()
+            } else {
+                creation_order(r.id)
+            };
+            (slot, r.id)
+        })
+        .collect();
+    due.sort_by_key(|&(slot, _)| std::cmp::Reverse(slot));
+    due
+}
+
+/// Decays the piles in `due` that tick before `before` (all of them for `None`): official ticks
+/// each pile in its own slot, after anything older dropped into it that tick.
+pub(crate) fn decay_piles_before(
+    room: &mut RoomState,
+    due: &mut Vec<(CreationKey, ObjId)>,
+    before: Option<ObjId>,
+) {
+    while let Some(&(slot, id)) = due.last() {
+        if before.is_some_and(|b| slot >= creation_order(b)) {
+            break;
+        }
+        due.pop();
+        if let Some(i) = room.resources.iter().position(|r| r.id == id) {
+            let res = &mut room.resources[i];
+            res.amount -= res.amount.div_ceil(ENERGY_DECAY);
+            if res.amount == 0 {
+                room.resources.remove(i);
+            }
+        }
+    }
 }

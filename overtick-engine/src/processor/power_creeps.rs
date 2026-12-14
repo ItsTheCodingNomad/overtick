@@ -13,9 +13,8 @@ use smol_str::SmolStr;
 
 use crate::{
     processor::{
-        combat::CombatLedger,
         controller::truncate_utf16,
-        harvest::create_dropped_resource,
+        harvest::{create_dropped_resource, decay_piles_before},
         intents::{MoveTarget, PowerCreepIntentSet},
         logistics::{take_from_target, transfer_into_target},
         movement::{MovementPlanner, execute_power_creep_move},
@@ -407,24 +406,22 @@ pub(crate) fn execute_single_pc_intents(
     }
 }
 
-pub(crate) fn tick_power_creeps(
+pub(super) fn tick_power_creeps(
     room: &mut RoomState,
-    id_gen: &mut RoomIdGen,
-    planner: &MovementPlanner,
-    ledger: &CombatLedger,
+    exec: &mut super::RoomExecCtx,
     nuked_pcs: &[ObjId],
     time: u32,
-    pending_pc_exits: &mut Vec<(ObjId, RoomName, Pos)>,
 ) {
     for i in 0..room.power_creeps.len() {
-        execute_power_creep_move(room, id_gen, planner, time, i);
+        decay_piles_before(room, &mut exec.piles_due, Some(room.power_creeps[i].id));
+        execute_power_creep_move(room, &mut exec.id_gen, &exec.planner, time, i);
 
         let pc_id = room.power_creeps[i].id;
         if nuked_pcs.contains(&pc_id) {
             room.power_creeps[i].hits = 0;
         } else {
-            let dmg = ledger.damage.get(&pc_id).copied().unwrap_or(0.0);
-            let heal = ledger.heal.get(&pc_id).copied().unwrap_or(0);
+            let dmg = exec.ledger.damage.get(&pc_id).copied().unwrap_or(0.0);
+            let heal = exec.ledger.heal.get(&pc_id).copied().unwrap_or(0);
             let hits = (f64::from(room.power_creeps[i].hits) - dmg + f64::from(heal))
                 .clamp(0.0, f64::from(room.power_creeps[i].hits_max))
                 .floor() as u32;
@@ -440,12 +437,12 @@ pub(crate) fn tick_power_creeps(
                 kind: EventKind::Exit { room: dest_room, pos: dest_pos },
             });
             if !dying {
-                pending_pc_exits.push((pc_id, dest_room, dest_pos));
+                exec.pending_pc_exits.push((pc_id, dest_room, dest_pos));
             }
         } else if let Some((dest_room, dest_pos)) = pc_portal_exit(room, room.power_creeps[i].pos)
             && !dying
         {
-            pending_pc_exits.push((pc_id, dest_room, dest_pos));
+            exec.pending_pc_exits.push((pc_id, dest_room, dest_pos));
         }
     }
 }
