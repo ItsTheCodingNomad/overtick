@@ -13,11 +13,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use oracle::*;
 use overtick_engine::{stronghold_population, stronghold_template_for_level};
 use overtick_types::{
-    SpawningCreep,
+    COMMODITIES, CommodityRecipe, SpawningCreep,
+    boosts::REACTIONS,
     constants::{
-        EXTENSION_HITS, INVADER_CORE_HITS, NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY,
-        NUKER_GHODIUM_CAPACITY, NUKER_HITS, POWER_BANK_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS,
-        RAMPART_HITS_MAX, ROAD_HITS, STRONGHOLD_RAMPART_HITS, TOWER_ENERGY_COST, WALL_HITS_MAX,
+        EXTENSION_HITS, INVADER_CORE_HITS, LAB_ENERGY_CAPACITY, LAB_MINERAL_CAPACITY,
+        NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, POWER_BANK_HITS,
+        POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_HITS_MAX, ROAD_HITS, STRONGHOLD_RAMPART_HITS,
+        TOWER_ENERGY_COST, WALL_HITS_MAX,
     },
 };
 
@@ -82,6 +84,17 @@ impl Gen {
 
     fn tile(&mut self) -> Pos {
         let i = self.rng.below(self.free.len() as u64) as usize;
+        self.free.swap_remove(i)
+    }
+
+    /// A free tile within `range` of `center`, or anywhere if none is left there.
+    fn tile_near(&mut self, center: Pos, range: u8) -> Pos {
+        let near: Vec<usize> =
+            (0..self.free.len()).filter(|&i| self.free[i].in_range_to(center, range)).collect();
+        if near.is_empty() {
+            return self.tile();
+        }
+        let i = near[self.rng.below(near.len() as u64) as usize];
         self.free.swap_remove(i)
     }
 }
@@ -404,6 +417,70 @@ fn plain_structure(
     Structure { id, pos, owner, hits, hits_max, store: Store::default(), off: false, data }
 }
 
+/// Up to four labs within reaction range of the first, stocked around one reaction: its two
+/// reagents, its product (for `reverseReaction`) and a boost.
+fn gen_labs(g: &mut Gen) -> Vec<Structure> {
+    let (a, b, product) = g.rng.pick(REACTIONS);
+    let mut out = Vec::new();
+    let mut center = None;
+    for i in 0..g.rng.range(0, 4) {
+        let pos = match center {
+            Some(c) => g.tile_near(c, 2),
+            None => *center.insert(g.tile()),
+        };
+        let mineral = match i {
+            0 => a,
+            1 => b,
+            2 => product,
+            _ => {
+                let part = g.rng.pick(&PARTS);
+                boost_for(&mut g.rng, part).unwrap_or(product)
+            }
+        };
+        let amount = if g.rng.chance(70) {
+            5 * g.rng.range(0, LAB_MINERAL_CAPACITY / 5)
+        } else {
+            g.rng.range(0, LAB_MINERAL_CAPACITY)
+        };
+        let stock = (amount > 0 && g.rng.chance(85)).then_some((mineral, amount));
+        let (id, energy) = (g.raw_id(), g.rng.range(0, LAB_ENERGY_CAPACITY));
+        let mut lab = make_lab(id, pos, U1, energy, stock);
+        if g.rng.chance(30) {
+            lab.data = StructureData::Lab { cooldown_time: START + g.rng.range(0, 3) };
+        }
+        out.push(lab);
+    }
+    out
+}
+
+/// A factory of level 0..=5, stocked for one recipe, maybe operated.
+fn gen_factory(g: &mut Gen, room: &mut RoomState) {
+    let level = if g.rng.chance(50) { 0 } else { g.rng.range(1, 5) as u8 };
+    let cooldown_time = if g.rng.chance(70) { 0 } else { START + g.rng.range(0, 3) };
+    let (id, pos) = (g.id(), g.tile());
+    let data = StructureData::Factory { level, cooldown_time };
+    let mut s = plain_structure(id, pos, Some(U1), FACTORY_HITS, FACTORY_HITS, data);
+    s.store = Store::with_general_capacity(FACTORY_CAPACITY);
+    let fits: Vec<&CommodityRecipe> =
+        COMMODITIES.iter().filter(|r| r.level.is_none_or(|l| l == level)).collect();
+    let recipe =
+        if g.rng.chance(80) { *g.rng.pick_ref(&fits) } else { g.rng.pick_ref(COMMODITIES) };
+    for &(res, amount) in recipe.components {
+        let have =
+            if g.rng.chance(75) { amount * g.rng.range(1, 2) } else { g.rng.range(0, amount) };
+        s.store.add_unchecked(res, have);
+    }
+    if g.rng.chance(30) {
+        s.store.add_unchecked(ResourceType::Energy, g.rng.range(0, 1000));
+    }
+    room.structures.push(s);
+    if level > 0 && g.rng.chance(70) {
+        let end_time = START + g.rng.range(1, 1000);
+        let effect = Effect { id: EffectId::PWR_OPERATE_FACTORY, level, end_time };
+        room.effects.insert(id, SmallVec::from_elem(effect, 1));
+    }
+}
+
 fn gen_structures(g: &mut Gen, level: u8) -> Vec<Structure> {
     let mut out = Vec::new();
     let n = |g: &mut Gen, max: u32| g.rng.range(0, max);
@@ -424,11 +501,7 @@ fn gen_structures(g: &mut Gen, level: u8) -> Vec<Structure> {
             (g.raw_id(), g.tile(), g.rng.range(0, 800), g.rng.range(0, 2) as u16);
         out.push(make_link(id, pos, U1, e, cd));
     }
-    for _ in 0..n(g, 3) {
-        let (id, pos, e) = (g.raw_id(), g.tile(), g.rng.range(0, 2000));
-        let mineral = g.rng.chance(70).then(|| (g.rng.pick(&MINERALS), g.rng.range(1, 3000)));
-        out.push(make_lab(id, pos, U1, e, mineral));
-    }
+    out.extend(gen_labs(g));
     if g.rng.chance(50) {
         let (id, pos) = (g.id(), g.tile());
         let mut s = plain_structure(
@@ -550,13 +623,16 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         s.store.add_unchecked(ResourceType::Power, g.rng.range(0, POWER_SPAWN_POWER_CAPACITY));
         room.structures.push(s);
     }
-    if owned && g.rng.chance(30) {
-        let (id, pos) = (g.id(), g.tile());
-        let data = StructureData::Factory { level: 0, cooldown_time: 0 };
-        let mut s = plain_structure(id, pos, Some(U1), FACTORY_HITS, FACTORY_HITS, data);
-        s.store = Store::with_general_capacity(FACTORY_CAPACITY);
-        s.store.add_unchecked(ResourceType::Energy, g.rng.range(0, 1000));
-        room.structures.push(s);
+    if owned && g.rng.chance(40) {
+        gen_factory(&mut g, &mut room);
+    }
+    for s in &room.structures {
+        if matches!(s.data, StructureData::Lab { .. }) && g.rng.chance(20) {
+            let level = g.rng.range(1, 5) as u8;
+            let end_time = START + g.rng.range(1, 1000);
+            let effect = Effect { id: EffectId::PWR_OPERATE_LAB, level, end_time };
+            room.effects.insert(s.id, SmallVec::from_elem(effect, 1));
+        }
     }
     if owned && level >= 4 && g.rng.chance(50) {
         let (id, pos) = (g.id(), g.tile());
@@ -669,7 +745,17 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
     gen_stronghold_defenders(&mut g, &mut room);
     for i in 0..g.rng.range(2, 7) as usize {
         let owner = if g.rng.chance(60) { U1 } else { U2 };
-        let c = gen_creep(&mut g, i, owner);
+        let mut c = gen_creep(&mut g, i, owner);
+        let labs: Vec<Pos> = room
+            .structures
+            .iter()
+            .filter(|s| matches!(s.data, StructureData::Lab { .. }))
+            .map(|s| s.pos)
+            .collect();
+        if !labs.is_empty() && g.rng.chance(40) {
+            let lab = g.rng.pick(&labs);
+            c.pos = g.tile_near(lab, 1);
+        }
         room.creeps.push(c);
     }
     for _ in 0..g.rng.range(0, 2) {
@@ -765,12 +851,19 @@ fn creep_action(rng: &mut Rng, target: ObjId) -> CreepAction {
 fn structure_intent(
     rng: &mut Rng,
     s: &Structure,
+    room: &RoomState,
     targets: &[ObjId],
     labs: &[ObjId],
     tick: usize,
 ) -> Option<Intent> {
     let actor = s.id;
-    let target = rng.pick(targets);
+    let mut target = rng.pick(targets);
+    // Labs boost and unboost only creeps next to them.
+    let adjacent: Vec<ObjId> =
+        room.creeps.iter().filter(|c| c.pos.is_near_to(s.pos)).map(|c| c.id).collect();
+    if matches!(s.data, StructureData::Lab { .. }) && !adjacent.is_empty() && rng.chance(70) {
+        target = rng.pick(&adjacent);
+    }
     Some(match &s.data {
         StructureData::Spawn { .. } if rng.chance(40) => {
             let len = rng.range(1, 4) as usize;
@@ -817,9 +910,29 @@ fn structure_intent(
             target_room: rng.pick(&["W1N1", "W2N1", "W20N1"]).parse().unwrap(),
             target_pos: Pos::new(rng.range(18, 31) as u8, rng.range(18, 31) as u8).unwrap(),
         },
-        StructureData::Lab { .. } if labs.len() >= 3 && rng.chance(50) => {
-            let (lab1, lab2) = (rng.pick(labs), rng.pick(labs));
-            Intent::Lab { actor, action: LabAction::RunReaction { lab1, lab2 } }
+        StructureData::Lab { .. } if labs.len() >= 2 && rng.chance(60) => {
+            // `labs[0]` and `labs[1]` hold the reagents of the product in `labs[2]`.
+            let (lab1, lab2) =
+                if rng.chance(60) { (labs[0], labs[1]) } else { (rng.pick(labs), rng.pick(labs)) };
+            let action = if rng.chance(70) {
+                LabAction::RunReaction { lab1, lab2 }
+            } else {
+                LabAction::ReverseReaction { lab1, lab2 }
+            };
+            Intent::Lab { actor, action }
+        }
+        StructureData::Lab { .. } if rng.chance(30) => {
+            Intent::Lab { actor, action: LabAction::UnboostCreep(target) }
+        }
+        StructureData::Factory { .. } => {
+            let stocked = COMMODITIES
+                .iter()
+                .find(|r| r.components.iter().all(|&(res, amount)| s.store.amount(res) >= amount));
+            let recipe = match stocked {
+                Some(r) if rng.chance(80) => r,
+                _ => rng.pick_ref(COMMODITIES),
+            };
+            Intent::FactoryProduce { actor, resource: recipe.resource }
         }
         StructureData::Lab { .. } => Intent::Lab {
             actor,
@@ -920,7 +1033,7 @@ fn gen_case(seed: u64) -> Case {
         }
         for s in room.structures.iter().filter(|s| matches!(s.owner, None | Some(U1 | U2))) {
             if rng.chance(50)
-                && let Some(intent) = structure_intent(&mut rng, s, &targets, &labs, tick)
+                && let Some(intent) = structure_intent(&mut rng, s, &room, &targets, &labs, tick)
             {
                 batch.push((s.owner.unwrap_or(U1), intent));
             }
