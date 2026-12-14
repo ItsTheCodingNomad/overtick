@@ -462,9 +462,9 @@ fn settle_deal_credits(world: &mut World, plan: &DealPlan) {
 }
 
 fn commit_deal(world: &mut World, time: u32, plan: &DealPlan) {
-    if plan.seller_user.is_some()
-        && let Some(seller) = find_room_terminal_mut(world, plan.seller_room)
-    {
+    // Official `executeTransfer` debits an unowned seller terminal too, but never credits an
+    // unowned buyer one.
+    if let Some(seller) = find_room_terminal_mut(world, plan.seller_room) {
         seller.store.remove(plan.resource, plan.amount);
     }
     if plan.buyer_user.is_some()
@@ -594,6 +594,10 @@ fn refresh_existing_orders(world: &mut World, time: u32, cancelled: &BTreeSet<Ob
             continue;
         }
         let (new_active, new_amount) = compute_order_availability(world, owner, order);
+        // Official refresh leaves an inactive sell order with nothing to sell untouched.
+        if order.order_type == OrderType::Sell && !order.active && !new_active {
+            continue;
+        }
         if let Some(order_mut) = world.orders.get_mut(&id) {
             order_mut.active = new_active;
             order_mut.amount = new_amount;

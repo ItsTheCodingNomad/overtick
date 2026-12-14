@@ -11,7 +11,7 @@ const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/packag
 // overtick replaces each `Math.random()` roll with a fixed or seeded one (docs/DIVERGENCES.md);
 // a stronghold's collapse window is the official one at the midpoint roll.
 Math.random = () => 0.5;
-// Terminal nodes are opt-in in overtick (docs/DIVERGENCES.md §5); terminal_node_step.cjs covers them.
+// Terminal nodes are opt-in in overtick (docs/DIVERGENCES.md §5); world_step.cjs covers them.
 driver.terminalNodes.findNodePosition = () => null;
 
 const { open, find, roomObjects: loadRoomObjects, usersById, runRoom, runGlobal } = driver._oracle;

@@ -1,5 +1,6 @@
 //! Shared oracle harness: exports overtick rooms and intents to the official engine
-//! (`oracle/step.cjs`) and compares codes, events and full object state.
+//! (`oracle/step.cjs` for one room, `oracle/world_step.cjs` for several rooms and the market)
+//! and compares codes, events and full object state.
 #![allow(dead_code, unused_imports)]
 
 pub(crate) use std::{
@@ -16,10 +17,11 @@ pub(crate) use overtick_engine::{
 pub(crate) use overtick_types::{
     BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, Deposit,
     DestroyedObjectType, Direction, DroppedResource, Effect, EffectId, ErrorCode, EventKind,
-    Intent, KEEPER_REUSE_PATH, LabAction, Mineral, NPC_REUSE_PATH, NpcMoveMemory, Nuke, ObjId, Pos,
-    PowerClass, PowerCreep, PowerCreepAccount, PowerCreepAction, PowerId, PowerState, Reservation,
-    ResourceType, RoomAction, RoomEvent, RoomName, Ruin, Source, SpawnAction, Store, Structure,
-    StructureData, StructureType, Terrain, TileTerrain, Tombstone, TowerAction, UserId,
+    GlobalIntent, Intent, KEEPER_REUSE_PATH, LabAction, MarketAction, MarketOrder, Mineral,
+    NPC_REUSE_PATH, NpcMoveMemory, Nuke, ObjId, OrderType, Pos, PowerClass, PowerCreep,
+    PowerCreepAccount, PowerCreepAction, PowerId, PowerState, Reservation, ResourceType,
+    RoomAction, RoomEvent, RoomName, Ruin, Source, SpawnAction, Store, Structure, StructureData,
+    StructureType, Terrain, TileTerrain, Tombstone, TowerAction, UserId,
     constants::{
         CONTAINER_CAPACITY, CONTAINER_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
         LAB_ENERGY_CAPACITY, LAB_HITS, LAB_MINERAL_CAPACITY, LINK_CAPACITY, LINK_HITS,
@@ -256,7 +258,8 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 };
                 obj.insert("storeCapacity", cap).unwrap();
             }
-            StructureData::Terminal { .. } => {
+            StructureData::Terminal { cooldown_time } => {
+                obj.insert("cooldownTime", *cooldown_time).unwrap();
                 obj.insert("store", store_to_json(&st.store)).unwrap();
                 obj.insert(
                     "storeCapacity",
@@ -1608,4 +1611,236 @@ pub(crate) fn place_deploying_stronghold(
             data: StructureData::Rampart { is_public: true, next_decay_time: deploy_time },
         });
     }
+}
+
+fn world_step_script() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/world_step.cjs")
+}
+
+pub(crate) fn orders_to_oracle(world: &World) -> Vec<Value> {
+    world
+        .orders
+        .values()
+        .map(|o| {
+            let mut obj = json!({
+                "_id": o.id.to_string(),
+                "created": o.created,
+                "createdTimestamp": 1_900_000_000_000_i64,
+                "active": o.active,
+                "type": simd_json::serde::to_owned_value(o.order_type).unwrap(),
+                "resourceType": simd_json::serde::to_owned_value(o.resource_type).unwrap(),
+                "roomName": o.room_name.map(|r| r.to_string()),
+                "price": o.price_milli,
+                "totalAmount": o.total_amount,
+                "remainingAmount": o.remaining_amount,
+                "amount": o.amount,
+            });
+            if let Some(u) = o.user {
+                obj.insert("user", uid_str(u)).unwrap();
+            }
+            obj
+        })
+        .collect()
+}
+
+/// An order's state without its `_id`, which a new order gets differently on each side.
+fn order_state(o: &Value) -> String {
+    let fields = [
+        "user",
+        "type",
+        "resourceType",
+        "roomName",
+        "price",
+        "totalAmount",
+        "remainingAmount",
+        "amount",
+        "active",
+        "created",
+    ];
+    let kept: Map = fields
+        .iter()
+        .filter_map(|&k| o.get(k).filter(|v| !v.is_null()).map(|v| (k.to_owned(), v.clone())))
+        .collect();
+    canonical_json(&Value::from(kept))
+}
+
+pub(crate) fn global_intent_to_oracle(user: UserId, intent: &GlobalIntent) -> Value {
+    let GlobalIntent::Market(action) = intent else {
+        panic!("expected a market intent");
+    };
+    let (method, payload) = match action {
+        MarketAction::CreateOrder {
+            order_type,
+            resource_type,
+            price_milli,
+            total_amount,
+            room_name,
+        } => (
+            "createOrder",
+            json!({
+                "type": simd_json::serde::to_owned_value(order_type).unwrap(),
+                "resourceType": simd_json::serde::to_owned_value(resource_type).unwrap(),
+                "price": (*price_milli as f64) / 1000.0,
+                "totalAmount": total_amount,
+                "roomName": room_name.map(|r| r.to_string()),
+            }),
+        ),
+        MarketAction::CancelOrder(id) => ("cancelOrder", json!({ "orderId": id.to_string() })),
+        MarketAction::ChangeOrderPrice { order_id, new_price_milli } => (
+            "changeOrderPrice",
+            json!({
+                "orderId": order_id.to_string(),
+                "newPrice": (*new_price_milli as f64) / 1000.0,
+            }),
+        ),
+        MarketAction::ExtendOrder { order_id, add_amount } => {
+            ("extendOrder", json!({ "orderId": order_id.to_string(), "addAmount": add_amount }))
+        }
+        MarketAction::Deal { order_id, amount, target_room } => (
+            "deal",
+            json!({
+                "orderId": order_id.to_string(),
+                "amount": amount,
+                "targetRoomName": target_room.map(|r| r.to_string()),
+            }),
+        ),
+    };
+    json!({ "user": uid_str(user), "method": method, "payload": payload })
+}
+
+/// One tick of a several-room world: each room's intents, then the global ones.
+#[derive(Clone, Default)]
+pub(crate) struct WorldTick {
+    pub room: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+    pub global: Vec<(UserId, GlobalIntent)>,
+}
+
+fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
+    let mut users = Map::new();
+    for (&uid, u) in &world.users {
+        users.insert(
+            uid_str(uid),
+            json!({
+                "_id": uid_str(uid),
+                "username": u.username.as_str(),
+                "gcl": u.gcl,
+                "money": u.credits_milli,
+                "rooms": [],
+            }),
+        );
+    }
+    let objects: Vec<Value> = world.rooms.values().flat_map(room_to_oracle_objects).collect();
+    let payload = json!({
+        "time": world.time,
+        "fullGrid": true,
+        "rooms": world
+            .rooms
+            .iter()
+            .map(|(name, room)| (name.to_string(), Value::from(room.terrain.to_screeps_str())))
+            .collect::<Map>(),
+        "users": Value::from(users),
+        "objects": objects,
+        "orders": orders_to_oracle(world),
+        "ticks": ticks.iter().map(|t| json!({
+            "roomIntents": t
+                .room
+                .iter()
+                .map(|(name, batch)| {
+                    let list: Vec<Value> = batch.iter().map(|(u, i)| intent_to_oracle(*u, i)).collect();
+                    (name.to_string(), Value::from(list))
+                })
+                .collect::<Map>(),
+            "globalIntents": t.global.iter().map(|(u, i)| global_intent_to_oracle(*u, i)).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    });
+    let mut child = Command::new("node")
+        .arg(world_step_script())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node oracle");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(simd_json::to_string(&payload).unwrap().as_bytes())
+        .unwrap();
+    let mut output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "oracle failed: {}", String::from_utf8_lossy(&output.stderr));
+    simd_json::to_owned_value(&mut output.stdout).unwrap()
+}
+
+fn codes_of(list: Option<&Value>) -> Vec<i64> {
+    list.and_then(Value::as_array).map_or_else(Vec::new, |a| {
+        a.iter().map(|v| v.as_i64().unwrap_or_else(|| panic!("bad code {v}"))).collect()
+    })
+}
+
+/// `None` when overtick and the official engine agree on every room's and the global phase's
+/// codes, every room's full state, credits and orders.
+pub(crate) fn world_parity_diff(initial: &World, ticks: &[WorldTick]) -> Option<String> {
+    let oracle = run_world_oracle(initial, ticks);
+    let mut world = initial.clone();
+    let known: Vec<Value> =
+        initial.rooms.values().flat_map(room_to_oracle_objects).map(|o| o["_id"].clone()).collect();
+    for (i, tick) in ticks.iter().enumerate() {
+        let report = world.step_with_global(&tick.room, &tick.global);
+        let oracle_tick = &oracle["ticks"][i];
+        for name in tick.room.keys() {
+            let rust: Vec<i64> = report
+                .codes
+                .get(name)
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .map(|c| i64::from(c.as_i8()))
+                .collect();
+            let official = codes_of(oracle_tick["roomCodes"].get(name.to_string().as_str()));
+            if rust != official {
+                return Some(format!(
+                    "tick {i} {name} codes diverged: rust={rust:?} oracle={official:?}"
+                ));
+            }
+        }
+        let rust: Vec<i64> = report.global_codes.iter().map(|c| i64::from(c.as_i8())).collect();
+        let official = codes_of(oracle_tick.get("globalCodes"));
+        if rust != official {
+            return Some(format!(
+                "tick {i} global codes diverged: rust={rust:?} oracle={official:?}"
+            ));
+        }
+    }
+
+    let time = oracle["time"].as_u64().unwrap();
+    let oracle_objs = oracle["objects"].as_array().unwrap();
+    let mut diffs = Vec::new();
+    for (name, room) in &world.rooms {
+        let here: Vec<Value> = oracle_objs
+            .iter()
+            .filter(|o| o.get_str("room") == Some(name.to_string().as_str()))
+            .cloned()
+            .collect();
+        diffs.extend(
+            full_state_diffs(room, &here, time, &known).into_iter().map(|d| format!("{name} {d}")),
+        );
+    }
+    for (&uid, u) in &world.users {
+        let official = oracle["users"][uid_str(uid).as_str()]["money"].cast_f64();
+        if official != Some(u.credits_milli as f64) {
+            diffs.push(format!(
+                "{} money: rust={} oracle={official:?}",
+                uid_str(uid),
+                u.credits_milli
+            ));
+        }
+    }
+    let mut rust_orders: Vec<String> = orders_to_oracle(&world).iter().map(order_state).collect();
+    let mut oracle_orders: Vec<String> =
+        oracle["orders"].as_array().unwrap().iter().map(order_state).collect();
+    rust_orders.sort();
+    oracle_orders.sort();
+    if rust_orders != oracle_orders {
+        diffs.push(format!("orders: rust={rust_orders:?}\n oracle={oracle_orders:?}"));
+    }
+    (!diffs.is_empty()).then(|| format!("full state diverged:\n{}", diffs.join("\n")))
 }

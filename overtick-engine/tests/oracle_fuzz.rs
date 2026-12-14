@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Randomised differential testing against the official engine: seeded rooms and
-//! multi-user intents, full-state comparison, and shrinking of any divergence.
+//! Randomised differential testing against the official engine: seeded rooms, or several
+//! terminal rooms with a market, and multi-user intents; full-state comparison, and shrinking
+//! of any divergence.
 //!
 //! `OVERTICK_FUZZ_CASES` (default 64) and `OVERTICK_FUZZ_SEED` (default 1) choose the
 //! cases; a failure reports its seed, so `OVERTICK_FUZZ_SEED=<seed> OVERTICK_FUZZ_CASES=1`
@@ -19,7 +20,7 @@ use overtick_types::{
         EXTENSION_HITS, INVADER_CORE_HITS, LAB_ENERGY_CAPACITY, LAB_MINERAL_CAPACITY,
         NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, POWER_BANK_HITS,
         POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_HITS_MAX, ROAD_HITS, STRONGHOLD_RAMPART_HITS,
-        TOWER_ENERGY_COST, WALL_HITS_MAX,
+        TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_ENERGY_COST, WALL_HITS_MAX,
     },
 };
 
@@ -1050,17 +1051,15 @@ thread_local! {
     static PANIC_AT: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
 }
 
-fn diverges(case: &Case) -> Option<String> {
-    catch_unwind(AssertUnwindSafe(|| parity_diff(&case.room, START, &case.ticks))).unwrap_or_else(
-        |e| {
-            let msg = e
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()));
-            let at = PANIC_AT.with(std::cell::Cell::take).unwrap_or_default();
-            Some(format!("harness panicked at {at}: {}", msg.unwrap_or_default()))
-        },
-    )
+fn caught(diff: impl FnOnce() -> Option<String>) -> Option<String> {
+    catch_unwind(AssertUnwindSafe(diff)).unwrap_or_else(|e| {
+        let msg = e
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()));
+        let at = PANIC_AT.with(std::cell::Cell::take).unwrap_or_default();
+        Some(format!("harness panicked at {at}: {}", msg.unwrap_or_default()))
+    })
 }
 
 /// Variants of `case` with one thing removed, smallest first.
@@ -1101,10 +1100,41 @@ fn reductions(case: &Case) -> Vec<Case> {
     out
 }
 
-fn shrink(mut case: Case, mut diff: String) -> (Case, String) {
+/// A randomly generated scenario run against both engines.
+trait FuzzCase: Clone + Send {
+    fn generate(seed: u64) -> Self;
+    fn check(&self) -> Option<String>;
+    /// Variants with one thing removed, smallest first.
+    fn reductions(&self) -> Vec<Self>;
+    fn describe(&self) -> String;
+}
+
+impl FuzzCase for Case {
+    fn generate(seed: u64) -> Self {
+        gen_case(seed)
+    }
+
+    fn check(&self) -> Option<String> {
+        caught(|| parity_diff(&self.room, START, &self.ticks))
+    }
+
+    fn reductions(&self) -> Vec<Self> {
+        reductions(self)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "minimal objects: {}\nminimal intents: {:#?}",
+            canonical_json(&Value::from(room_to_oracle_objects(&self.room))),
+            self.ticks
+        )
+    }
+}
+
+fn shrink<C: FuzzCase>(mut case: C, mut diff: String) -> (C, String) {
     'outer: loop {
-        for candidate in reductions(&case) {
-            if let Some(d) = diverges(&candidate) {
+        for candidate in case.reductions() {
+            if let Some(d) = candidate.check() {
                 (case, diff) = (candidate, d);
                 continue 'outer;
             }
@@ -1117,14 +1147,16 @@ fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-#[test]
-fn fuzz_rooms_against_official_engine() {
+fn run_fuzz<C: FuzzCase>() {
+    // The panic hook is process-wide, and each run already uses every core.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let first = env_u64("OVERTICK_FUZZ_SEED", 1);
     let count = env_u64("OVERTICK_FUZZ_CASES", 64);
     let workers =
         std::thread::available_parallelism().map_or(4, |n| n.get() as u64).min(count.max(1));
     let next = std::sync::atomic::AtomicU64::new(first);
-    let failure = std::sync::Mutex::new(None::<(u64, Case, String)>);
+    let failure = std::sync::Mutex::new(None::<(u64, C, String)>);
     // Harness panics are caught and reported as divergences; their default output is noise.
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|info| {
@@ -1138,8 +1170,8 @@ fn fuzz_rooms_against_official_engine() {
                     if seed >= first + count || failure.lock().unwrap().is_some() {
                         return;
                     }
-                    let case = gen_case(seed);
-                    if let Some(diff) = diverges(&case) {
+                    let case = C::generate(seed);
+                    if let Some(diff) = case.check() {
                         let mut slot = failure.lock().unwrap();
                         if slot.as_ref().is_none_or(|(s, ..)| seed < *s) {
                             *slot = Some((seed, case, diff));
@@ -1153,10 +1185,288 @@ fn fuzz_rooms_against_official_engine() {
     std::panic::set_hook(hook);
     if let Some((seed, (min, diff))) = found {
         panic!(
-            "seed {seed} diverged (replay: OVERTICK_FUZZ_SEED={seed} OVERTICK_FUZZ_CASES=1)\n\
-             minimal objects: {}\nminimal intents: {:#?}\n{diff}",
-            canonical_json(&Value::from(room_to_oracle_objects(&min.room))),
-            min.ticks
+            "seed {seed} diverged (replay: OVERTICK_FUZZ_SEED={seed} OVERTICK_FUZZ_CASES=1)\n{}\n{diff}",
+            min.describe()
         );
     }
+}
+
+#[test]
+fn fuzz_rooms_against_official_engine() {
+    run_fuzz::<Case>();
+}
+
+/// Several rooms with terminals, two players' credits and a market, driven by `terminal.send`
+/// and every market method.
+#[derive(Clone)]
+struct MarketCase {
+    world: World,
+    ticks: Vec<WorldTick>,
+}
+
+const MARKET_ROOMS: [&str; 6] = ["W1N1", "W2N1", "W1N3", "W6N4", "E2S3", "W9N9"];
+const TRADED: [ResourceType; 4] =
+    [ResourceType::Energy, ResourceType::Hydrogen, ResourceType::Utrium, ResourceType::Hydroxide];
+
+fn gen_terminal_room(g: &mut Gen, name: RoomName, owner: Option<UserId>) -> RoomState {
+    let mut room = RoomState::empty(name, Terrain::plain());
+    let level = owner.map_or(0, |_| g.rng.range(5, 8) as u8);
+    room.structures.push(make_controller(
+        g.raw_id(),
+        Pos::new(10, 10).unwrap(),
+        owner,
+        level,
+        None,
+    ));
+    let id = g.id();
+    let mut store = Store::with_general_capacity(TERMINAL_CAPACITY);
+    // NPC sell deals debit an unowned terminal without a stock check; official stock goes
+    // negative or NaN where overtick's stops at zero, so NPC terminals hold enough.
+    if owner.is_none() {
+        for r in TRADED {
+            store.add_unchecked(r, 30_000);
+        }
+    } else if g.rng.chance(85) {
+        store.add_unchecked(ResourceType::Energy, g.rng.range(0, 150_000));
+    }
+    for _ in 0..g.rng.range(0, 2).min(if owner.is_some() { 2 } else { 0 }) {
+        store.add_unchecked(g.rng.pick(&TRADED[1..]), g.rng.range(0, 5000));
+    }
+    let cooldown_time = if g.rng.chance(75) { 0 } else { START + g.rng.range(0, 3) };
+    room.structures.push(Structure {
+        id,
+        pos: Pos::new(25, 25).unwrap(),
+        owner,
+        hits: TERMINAL_HITS,
+        hits_max: TERMINAL_HITS,
+        store,
+        off: false,
+        data: StructureData::Terminal { cooldown_time },
+    });
+    if g.rng.chance(20) {
+        let level = g.rng.range(1, 5) as u8;
+        let effect = Effect {
+            id: EffectId::PWR_OPERATE_TERMINAL,
+            level,
+            end_time: START + g.rng.range(1, 1000),
+        };
+        room.effects.insert(id, SmallVec::from_elem(effect, 1));
+    }
+    room
+}
+
+/// Official deals read the terminal owner's account only when that user has an order or a
+/// deal of their own, so an order sits in its owner's room or in one no other player holds.
+fn gen_order(g: &mut Gen, rooms: &[(RoomName, Option<UserId>)]) -> MarketOrder {
+    let (room, owner) = g.rng.pick(rooms);
+    let room_name = match owner {
+        Some(user) if g.rng.chance(15) => {
+            let elsewhere: Vec<RoomName> = MARKET_ROOMS
+                .iter()
+                .map(|n| n.parse().unwrap())
+                .filter(|n| rooms.iter().all(|(r, o)| r != n || o.is_none_or(|o| o == user)))
+                .collect();
+            g.rng.pick(&elsewhere)
+        }
+        _ => room,
+    };
+    let user = owner;
+    let total_amount = g.rng.range(100, 10_000);
+    let remaining_amount = g.rng.range(0, total_amount);
+    // The global refresh skips NPC orders, so theirs stays what every deal keeps it: the rest.
+    let amount = if user.is_some() { g.rng.range(0, remaining_amount) } else { remaining_amount };
+    let id = g.id();
+    MarketOrder {
+        id,
+        user,
+        order_type: g.rng.pick(&[OrderType::Buy, OrderType::Sell]),
+        resource_type: g.rng.pick(&TRADED),
+        room_name: Some(room_name),
+        price_milli: u64::from(g.rng.range(1, 3000)),
+        total_amount,
+        remaining_amount,
+        amount,
+        active: amount > 0 && g.rng.chance(85),
+        created: START - g.rng.range(1, 100),
+    }
+}
+
+fn market_action(
+    rng: &mut Rng,
+    user_rooms: &[RoomName],
+    orders: &[ObjId],
+    all_rooms: &[RoomName],
+) -> MarketAction {
+    let own_room = |rng: &mut Rng| {
+        if !user_rooms.is_empty() && rng.chance(95) {
+            rng.pick(user_rooms)
+        } else {
+            rng.pick(all_rooms)
+        }
+    };
+    let price = |rng: &mut Rng| u64::from(rng.range(0, 3000));
+    match rng.below(if orders.is_empty() { 1 } else { 7 }) {
+        0 => MarketAction::CreateOrder {
+            order_type: rng.pick(&[OrderType::Buy, OrderType::Sell]),
+            resource_type: rng.pick(&TRADED),
+            price_milli: price(rng),
+            total_amount: rng.range(0, 5000),
+            room_name: Some(own_room(rng)),
+        },
+        1 => MarketAction::CancelOrder(rng.pick(orders)),
+        2 => MarketAction::ChangeOrderPrice {
+            order_id: rng.pick(orders),
+            new_price_milli: price(rng),
+        },
+        3 => {
+            MarketAction::ExtendOrder { order_id: rng.pick(orders), add_amount: rng.range(0, 3000) }
+        }
+        _ => MarketAction::Deal {
+            order_id: rng.pick(orders),
+            amount: rng.range(1, 2000),
+            target_room: Some(own_room(rng)),
+        },
+    }
+}
+
+/// Overtick runs every user's price changes before anyone's deals; official runs each user's
+/// whole list in turn, so another user's deal on an order repriced that tick may still go
+/// through (docs/DIVERGENCES.md §2).
+fn drop_deals_on_repriced_orders(world: &World, global: &mut Vec<(UserId, GlobalIntent)>) {
+    let owner = |id: &ObjId| world.orders.get(id).and_then(|o| o.user);
+    let repriced: Vec<ObjId> = global
+        .iter()
+        .filter_map(|(user, intent)| match intent {
+            GlobalIntent::Market(MarketAction::ChangeOrderPrice { order_id, .. })
+                if owner(order_id) == Some(*user) =>
+            {
+                Some(*order_id)
+            }
+            _ => None,
+        })
+        .collect();
+    global.retain(|(user, intent)| {
+        !matches!(intent, GlobalIntent::Market(MarketAction::Deal { order_id, .. })
+            if repriced.contains(order_id) && owner(order_id) != Some(*user))
+    });
+}
+
+impl FuzzCase for MarketCase {
+    fn generate(seed: u64) -> Self {
+        let mut g = Gen { rng: Rng(seed), free: Vec::new(), next_id: 0 };
+        let mut world = World::new(START);
+        for (user, name) in [(U1, "alice"), (U2, "bob")] {
+            world.register_user(user, name);
+            let credits = if g.rng.chance(20) {
+                g.rng.range(0, 5000)
+            } else {
+                g.rng.range(1_000_000, 50_000_000)
+            };
+            world.users.get_mut(&user).unwrap().credits_milli = u64::from(credits);
+        }
+        let mut names: Vec<RoomName> = MARKET_ROOMS.iter().map(|n| n.parse().unwrap()).collect();
+        let mut rooms = Vec::new();
+        for _ in 0..g.rng.range(2, 4) {
+            let name = names.swap_remove(g.rng.below(names.len() as u64) as usize);
+            let owner = g.rng.pick(&[Some(U1), Some(U2), None]);
+            world.insert_room(gen_terminal_room(&mut g, name, owner));
+            rooms.push((name, owner));
+        }
+        for _ in 0..g.rng.range(0, 6) {
+            let order = gen_order(&mut g, &rooms);
+            world.orders.insert(order.id, order);
+        }
+
+        let all_rooms: Vec<RoomName> = MARKET_ROOMS.iter().map(|n| n.parse().unwrap()).collect();
+        let order_ids: Vec<ObjId> = world.orders.keys().copied().collect();
+        let mut rng = Rng(seed ^ 0x7a7a_7a7a);
+        let mut ticks = Vec::new();
+        for _ in 0..rng.range(1, 3) {
+            let mut tick = WorldTick::default();
+            for &(name, owner) in &rooms {
+                let Some(owner) = owner.filter(|_| rng.chance(40)) else {
+                    continue;
+                };
+                let terminal = &world.rooms[&name].structures[1];
+                let stocked: Vec<ResourceType> = terminal.store.iter().map(|(r, _)| r).collect();
+                let resource = if !stocked.is_empty() && rng.chance(80) {
+                    rng.pick(&stocked)
+                } else {
+                    rng.pick(&TRADED)
+                };
+                let target_room =
+                    if rng.chance(70) { rng.pick(&rooms).0 } else { rng.pick(&all_rooms) };
+                let send = Intent::TerminalSend {
+                    actor: terminal.id,
+                    resource,
+                    amount: rng.range(1, 3000),
+                    target_room,
+                    description: None,
+                };
+                tick.room.insert(name, vec![(owner, send)]);
+            }
+            for _ in 0..rng.range(0, 4) {
+                let user = rng.pick(&[U1, U2]);
+                let mine: Vec<RoomName> =
+                    rooms.iter().filter(|(_, o)| *o == Some(user)).map(|(n, _)| *n).collect();
+                let action = market_action(&mut rng, &mine, &order_ids, &all_rooms);
+                tick.global.push((user, GlobalIntent::Market(action)));
+            }
+            // The server appends each user's global intents as one batch.
+            let first: Vec<UserId> = tick.global.iter().map(|(u, _)| *u).collect();
+            tick.global.sort_by_key(|(u, _)| first.iter().position(|f| f == u));
+            drop_deals_on_repriced_orders(&world, &mut tick.global);
+            ticks.push(tick);
+        }
+        Self { world, ticks }
+    }
+
+    fn check(&self) -> Option<String> {
+        caught(|| world_parity_diff(&self.world, &self.ticks))
+    }
+
+    fn reductions(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        if self.ticks.len() > 1 {
+            let mut c = self.clone();
+            c.ticks.pop();
+            out.push(c);
+        }
+        for t in 0..self.ticks.len() {
+            for &name in self.ticks[t].room.keys() {
+                let mut c = self.clone();
+                c.ticks[t].room.remove(&name);
+                out.push(c);
+            }
+            for i in 0..self.ticks[t].global.len() {
+                let mut c = self.clone();
+                c.ticks[t].global.remove(i);
+                out.push(c);
+            }
+        }
+        for &id in self.world.orders.keys() {
+            let mut c = self.clone();
+            c.world.orders.remove(&id);
+            out.push(c);
+        }
+        out
+    }
+
+    fn describe(&self) -> String {
+        let rooms: Vec<Value> =
+            self.world.rooms.values().flat_map(room_to_oracle_objects).collect();
+        let credits: Vec<(UserId, u64)> =
+            self.world.users.iter().map(|(&u, s)| (u, s.credits_milli)).collect();
+        format!(
+            "minimal objects: {}\nminimal orders: {}\ncredits: {credits:?}\nminimal intents: {:#?}",
+            canonical_json(&Value::from(rooms)),
+            canonical_json(&Value::from(orders_to_oracle(&self.world))),
+            self.ticks.iter().map(|t| (&t.room, &t.global)).collect::<Vec<_>>()
+        )
+    }
+}
+
+#[test]
+fn fuzz_markets_against_official_engine() {
+    run_fuzz::<MarketCase>();
 }

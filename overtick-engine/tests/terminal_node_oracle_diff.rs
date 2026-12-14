@@ -27,7 +27,7 @@ fn uid_str(u: UserId) -> String {
 }
 
 fn oracle_script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/terminal_node_step.cjs")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/world_step.cjs")
 }
 
 fn terrain_to_str(terrain: &Terrain) -> String {

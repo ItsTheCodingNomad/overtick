@@ -13,6 +13,9 @@ const gameMod = require(path.join(engineSrc, 'game/game'));
 const terminalNetwork = require(path.join(engineSrc, 'terminal-network'));
 const utils = require(path.join(engineSrc, 'utils'));
 
+// Several rooms ticking through processRoom and then global.js. With `fullGrid`, the shard has
+// no terminal nodes and every room is connected, as overtick's default network.
+
 function terrainStringToUint8(terrainStr) {
   const arr = new Uint8Array(2500);
   for (let i = 0; i < 2500; i++) {
@@ -23,6 +26,16 @@ function terrainStringToUint8(terrainStr) {
 
 // The driver-side grid is not part of the official packages: active, alive nodes over the
 // rectangle spanned by the scenario rooms.
+function buildFullGrid() {
+  const rooms = [];
+  for (let x = -10; x < 10; x++) {
+    for (let y = -10; y < 10; y++) {
+      rooms.push(`${x < 0 ? `W${-x - 1}` : `E${x}`}${y < 0 ? `N${-y - 1}` : `S${y}`}`);
+    }
+  }
+  return terminalNetwork.buildGrid(rooms, { x: -10, y: -10, width: 20, height: 20 });
+}
+
 function buildTerminalGrid(roomNames, objects) {
   const pos = roomNames.map(terminalNetwork.parseRoomName);
   const xs = pos.map((p) => p.x);
@@ -61,7 +74,7 @@ function buildRuntimeForUser(userId, ctx) {
     accessibleRooms: JSON.stringify(Object.keys(rooms)),
     roomStatusData: { novice: {}, respawn: {} },
     transactions: { incoming: [], outgoing: [] },
-    market: { orders: { all }, myOrders: orders.filter((o) => o.user === userId), history: {} },
+    market: { orders: { all }, myOrders: _.cloneDeep(orders.filter((o) => o.user === userId)), history: {} },
     userPowerCreeps: {},
     userCodeTimestamp: 1,
     cpu: 100,
@@ -129,7 +142,8 @@ function invokeRoomIntent(Game, intent) {
     case 'dismantle':
       return actor.dismantle(Game.getObjectById(p.target));
     case 'send':
-      return actor.send(p.resourceType, p.amount, p.targetRoomName);
+    case 'terminalSend':
+      return actor.send(p.resourceType, p.amount, p.targetRoomName, p.description);
     default:
       throw new Error(`Unsupported room method: ${intent.method}`);
   }
@@ -138,6 +152,14 @@ function invokeRoomIntent(Game, intent) {
 function invokeGlobalIntent(Game, intent) {
   const p = intent.payload || {};
   switch (intent.method) {
+    case 'createOrder':
+      return Game.market.createOrder(p.type, p.resourceType, p.price, p.totalAmount, p.roomName);
+    case 'cancelOrder':
+      return Game.market.cancelOrder(p.orderId);
+    case 'changeOrderPrice':
+      return Game.market.changeOrderPrice(p.orderId, p.newPrice);
+    case 'extendOrder':
+      return Game.market.extendOrder(p.orderId, p.addAmount);
     case 'deal':
       return Game.market.deal(p.orderId, p.amount, p.targetRoomName);
     default:
@@ -164,7 +186,7 @@ function runQueries(ctx, queries) {
   };
 }
 
-async function stepTick(time, rooms, spec) {
+async function stepTick(time, rooms, spec, fullGrid) {
   const objects = await find('rooms.objects', {});
   const ctx = {
     time,
@@ -172,20 +194,30 @@ async function stepTick(time, rooms, spec) {
     users: await usersById(),
     objects,
     orders: await find('market.orders', {}),
-    grid: buildTerminalGrid(Object.keys(rooms), objects),
+    grid: fullGrid ? buildFullGrid() : buildTerminalGrid(Object.keys(rooms), objects),
   };
   setTerminalConnectivity(ctx.grid);
   const result = runQueries(ctx, spec.queries || {});
 
-  const runtimes = new Map();
-  const runtimeOf = (user) => {
-    if (!runtimes.has(user)) runtimes.set(user, buildRuntimeForUser(user, ctx));
-    return runtimes.get(user);
-  };
-  result.roomCodes = _.mapValues(spec.roomIntents || {}, (list) =>
-    list.map((i) => invokeRoomIntent(runtimeOf(i.user).Game, i)),
+  // Game prototypes write to the intents of the latest runtime built, so each user's intents
+  // are all invoked before the next user's runtime exists.
+  const calls = [];
+  for (const [room, list] of Object.entries(spec.roomIntents || {})) {
+    list.forEach((intent, i) => calls.push({ intent, done: (code) => (result.roomCodes[room][i] = code) }));
+  }
+  (spec.globalIntents || []).forEach((intent, i) =>
+    calls.push({ intent, global: true, done: (code) => (result.globalCodes[i] = code) }),
   );
-  result.globalCodes = (spec.globalIntents || []).map((i) => invokeGlobalIntent(runtimeOf(i.user).Game, i));
+  result.roomCodes = _.mapValues(spec.roomIntents || {}, () => []);
+  result.globalCodes = [];
+  const runtimes = new Map();
+  for (const user of _.uniq(calls.map((c) => c.intent.user))) {
+    const rt = buildRuntimeForUser(user, ctx);
+    runtimes.set(user, rt);
+    for (const c of calls.filter((c) => c.intent.user === user)) {
+      c.done(c.global ? invokeGlobalIntent(rt.Game, c.intent) : invokeRoomIntent(rt.Game, c.intent));
+    }
+  }
 
   const roomIntents = {};
   for (const [user, rt] of runtimes) {
@@ -214,6 +246,9 @@ function isNodePosition(terrain, objects, x, y) {
 
 async function run(input) {
   const rooms = input.rooms || {};
+  if (input.fullGrid) {
+    driver.terminalNodes.findNodePosition = () => null;
+  }
   await open({
     rooms: Object.entries(rooms).map(([room, terrain]) => ({ room, terrain })),
     objects: input.objects || [],
@@ -224,7 +259,7 @@ async function run(input) {
   let time = input.time;
   const ticks = [];
   for (const spec of input.ticks || []) {
-    ticks.push(await stepTick(time, rooms, spec));
+    ticks.push(await stepTick(time, rooms, spec, input.fullGrid));
     time += 1;
   }
 
@@ -238,6 +273,7 @@ async function run(input) {
     users: await usersById(),
     objects: objects.sort(byId),
     orders: (await find('market.orders', {})).sort(byId),
+    transactions: await find('transactions', {}),
     ticks,
     posChecks,
   };
