@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+clap.workspace = true
 compio.workspace = true
 mimalloc.workspace = true
 overtick-engine.workspace = true

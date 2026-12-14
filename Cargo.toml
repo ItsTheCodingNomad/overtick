@@ -26,14 +26,18 @@ overtick-sdk = { path = "overtick-sdk" }
 overtick-runtime-wasm = { path = "overtick-runtime-wasm" }
 overtick-runtime-v8 = { path = "overtick-runtime-v8" }
 overtick-server = { path = "overtick-server" }
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "matched-path", "original-uri", "query"] }
-base64 = "0.22"
+base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
 compio = { version = "0.19", features = ["io", "macros", "net", "runtime", "signal", "time"] }
 cyper-axum = { version = "0.9", features = ["ws"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-channel = "0.3"
 futures-util = "0.3"
+getrandom = "0.4"
+hex = "0.4"
 mimalloc = "0.1"
-miniz_oxide = "0.8"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 rayon = "1"
 redb = "5"
@@ -42,7 +46,9 @@ serde = { version = "1", features = ["derive"] }
 simd-json = "0.19"
 smallvec = { version = "1", features = ["const_generics", "serde", "union"] }
 smol_str = { version = "0.3", features = ["serde"] }
+subtle = "2"
 thiserror = "2"
+tower-http = { version = "0.7", features = ["cors"] }
 v8 = "158"
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
 

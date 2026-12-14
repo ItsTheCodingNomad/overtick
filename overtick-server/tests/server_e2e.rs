@@ -1341,13 +1341,19 @@ async fn phase1_and_phase3_isolation_persistence_and_extra_routes() {
         "Bob must not see Alice's private say"
     );
 
-    // 2. Extra HTTP endpoints + CORS OPTIONS
+    // 2. Extra HTTP endpoints + CORS OPTIONS preflight
     let (st_opt, _) = http_call(
         app.clone(),
-        Request::builder().method("OPTIONS").uri("/api/game/tick").body(Body::empty()).unwrap(),
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/api/game/tick")
+            .header("origin", "http://localhost:8080")
+            .header("access-control-request-method", "GET")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
-    assert_eq!(st_opt, StatusCode::NO_CONTENT);
+    assert!(st_opt.is_success(), "CORS preflight status={st_opt}");
 
     let (st_tick, body_tick) = http_call(
         app.clone(),

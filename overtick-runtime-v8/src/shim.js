@@ -2032,34 +2032,14 @@ const __binaryModules = Object.create(null);
 const __moduleCache = Object.create(null);
 __moduleCache['lodash'] = { exports: globalThis._ };
 
-function decodeBase64ToBytes(b64) {
-  const lut = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  const clean = String(b64).replace(/[^A-Za-z0-9+/=]/g, '');
-  const len = clean.length;
-  const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
-  const out = new Uint8Array(Math.max(0, ((len * 3) >> 2) - pad));
-  let o = 0;
-  for (let i = 0; i < len; i += 4) {
-    const a = lut.indexOf(clean[i]);
-    const b = lut.indexOf(clean[i + 1]);
-    const c = clean[i + 2] === '=' ? 0 : lut.indexOf(clean[i + 2]);
-    const d = clean[i + 3] === '=' ? 0 : lut.indexOf(clean[i + 3]);
-    const n = (a << 18) | (b << 12) | (c << 6) | d;
-    if (o < out.length) out[o++] = (n >> 16) & 255;
-    if (o < out.length) out[o++] = (n >> 8) & 255;
-    if (o < out.length) out[o++] = n & 255;
-  }
-  return out;
-}
-
 globalThis.__overtick_register_module = function (name, source) {
   __modules[name] = source;
   delete __binaryModules[name];
   delete __moduleCache[name];
 };
 
-globalThis.__overtick_register_binary_module = function (name, base64) {
-  __binaryModules[name] = decodeBase64ToBytes(base64);
+globalThis.__overtick_register_binary_module = function (name, bytes) {
+  __binaryModules[name] = bytes;
   delete __modules[name];
   delete __moduleCache[name];
 };

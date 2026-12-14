@@ -19,6 +19,9 @@ sentence, one place for a fact to two, and short reports to long ones.
   `HashMap`/`HashSet` whose order can leak into state, `Outbox`, or `EventLog`.
 - **Dependency direction (`ARCHITECTURE.md` §1)**: keep `overtick-types`
   lightweight and `wasm32-unknown-unknown`-clean.
+- **Latest dependency versions**: when adding a crate in `Cargo.toml`, check
+  `cargo info <crate>` and declare the latest release at its leftmost non-zero
+  SemVer component (e.g. `1`, `0.23`, `0.4`).
 
 ## Writing prose
 

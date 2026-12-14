@@ -95,13 +95,7 @@ impl V8BotInstance {
                         )?;
                     }
                     JsModule::Binary { binary } => {
-                        call_register_module(
-                            &mut scope,
-                            global,
-                            "__overtick_register_binary_module",
-                            name,
-                            binary,
-                        )?;
+                        call_register_binary_module(&mut scope, global, name, binary)?;
                     }
                 }
             }
@@ -392,6 +386,35 @@ fn call_register_module(
     let s =
         v8::String::new(tc, payload).ok_or_else(|| V8Error::Init("alloc payload".to_owned()))?;
     let args: [v8::Local<'_, v8::Value>; 2] = [n.into(), s.into()];
+    func.call(tc, global.into(), &args).ok_or_else(|| V8Error::Runtime(extract_tc_error(tc)))?;
+    Ok(())
+}
+
+fn call_register_binary_module(
+    scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>,
+    global: v8::Local<'_, v8::Object>,
+    name: &str,
+    b64: &str,
+) -> Result<(), V8Error> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let clean: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = STANDARD
+        .decode(&clean)
+        .map_err(|e| V8Error::Init(format!("invalid base64 in binary module `{name}`: {e}")))?;
+    let len = bytes.len();
+    v8::tc_scope!(let tc, scope);
+    let key = v8::String::new(tc, "__overtick_register_binary_module")
+        .ok_or_else(|| V8Error::Init("alloc".to_owned()))?;
+    let func = global
+        .get(tc, key.into())
+        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+        .ok_or_else(|| V8Error::Init("missing __overtick_register_binary_module".to_owned()))?;
+    let n = v8::String::new(tc, name).ok_or_else(|| V8Error::Init("alloc name".to_owned()))?;
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    let ab = v8::ArrayBuffer::with_backing_store(tc, &store);
+    let u8_arr = v8::Uint8Array::new(tc, ab, 0, len)
+        .ok_or_else(|| V8Error::Init("alloc Uint8Array".to_owned()))?;
+    let args: [v8::Local<'_, v8::Value>; 2] = [n.into(), u8_arr.into()];
     func.call(tc, global.into(), &args).ok_or_else(|| V8Error::Runtime(extract_tc_error(tc)))?;
     Ok(())
 }

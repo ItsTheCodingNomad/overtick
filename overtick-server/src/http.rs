@@ -4,7 +4,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, FromRequest, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -15,6 +15,7 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use overtick_types::{Pos, RoomName, RoomStatusKind, StructureData, StructureType, UserId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
+use tower_http::cors::{Any, CorsLayer};
 
 use crate::{
     auth,
@@ -89,22 +90,28 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/socket/info", get(sockjs_info))
         .route("/socket/websocket", get(ws_raw))
         .route("/socket/{server_id}/{session_id}/websocket", get(ws_sockjs));
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            HeaderName::from_static("x-token"),
+            HeaderName::from_static("x-username"),
+        ])
+        .expose_headers([HeaderName::from_static("x-token")]);
     mount_extra_routes(router)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(state.clone(), cors_and_token_middleware))
+        .layer(middleware::from_fn_with_state(state.clone(), token_middleware))
+        .layer(cors)
         .with_state(state)
 }
 
-async fn cors_and_token_middleware(
+async fn token_middleware(
     State(state): State<ServerState>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    if req.method() == Method::OPTIONS {
-        let mut resp = StatusCode::NO_CONTENT.into_response();
-        apply_cors_headers(resp.headers_mut());
-        return resp;
-    }
     if !req.headers().contains_key("x-token")
         && let Some(tok) = extract_query_token(req.uri().query())
         && let Ok(hv) = HeaderValue::from_str(&tok)
@@ -118,26 +125,12 @@ async fn cors_and_token_middleware(
         .filter(|t| state.authenticate(t).is_some())
         .map(str::to_owned);
     let mut resp = next.run(req).await;
-    apply_cors_headers(resp.headers_mut());
     if let Some(tok) = valid_token
         && let Ok(hv) = HeaderValue::from_str(&tok)
     {
         resp.headers_mut().insert("x-token", hv);
     }
     resp
-}
-
-fn apply_cors_headers(headers: &mut HeaderMap) {
-    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS"),
-    );
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Content-Type, X-Token, X-Username, Authorization"),
-    );
-    headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("X-Token"));
 }
 
 fn extract_query_token(query: Option<&str>) -> Option<String> {
