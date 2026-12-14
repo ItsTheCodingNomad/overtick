@@ -459,7 +459,12 @@ fn trample_hostile_site(
     if room.safe_mode_owner(time).is_some_and(|sm| sm != mover_owner) {
         return;
     }
-    if let Some(s_idx) = room.sites.iter().position(|s| s.pos == dest && s.owner != mover_owner) {
+    // Official `bulk.remove(site._id)` is a no-op for a site inserted this tick: it has no `_id` yet.
+    if let Some(s_idx) = room
+        .sites
+        .iter()
+        .position(|s| s.pos == dest && s.owner != mover_owner && !id_gen.allocated_this_tick(s.id))
+    {
         let site = room.sites.remove(s_idx);
         if site.progress > 1 {
             create_dropped_resource(room, id_gen, dest, ResourceType::Energy, site.progress / 2);

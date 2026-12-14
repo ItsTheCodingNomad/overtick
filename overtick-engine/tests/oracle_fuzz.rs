@@ -1,0 +1,685 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Randomised differential testing against the official engine: seeded rooms and
+//! multi-user intents, full-state comparison, and shrinking of any divergence.
+//!
+//! `OVERTICK_FUZZ_CASES` (default 64) and `OVERTICK_FUZZ_SEED` (default 1) choose the
+//! cases; a failure reports its seed, so `OVERTICK_FUZZ_SEED=<seed> OVERTICK_FUZZ_CASES=1`
+//! replays it.
+
+mod oracle;
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use oracle::*;
+use overtick_types::constants::{EXTENSION_HITS, RAMPART_HITS_MAX, ROAD_HITS, WALL_HITS_MAX};
+
+const START: u32 = 1000;
+const ARENA: std::ops::RangeInclusive<u8> = 18..=31;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+
+    fn range(&mut self, lo: u32, hi: u32) -> u32 {
+        lo + self.below(u64::from(hi - lo + 1)) as u32
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        *self.pick_ref(items)
+    }
+
+    fn pick_ref<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len() as u64) as usize]
+    }
+}
+
+type Ticks = Vec<Vec<(UserId, Intent)>>;
+
+#[derive(Clone)]
+struct Case {
+    room: RoomState,
+    ticks: Ticks,
+}
+
+struct Gen {
+    rng: Rng,
+    free: Vec<Pos>,
+    next_id: u64,
+}
+
+impl Gen {
+    fn raw_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn id(&mut self) -> ObjId {
+        ObjId::from_u64(self.raw_id())
+    }
+
+    fn tile(&mut self) -> Pos {
+        let i = self.rng.below(self.free.len() as u64) as usize;
+        self.free.swap_remove(i)
+    }
+}
+
+const MINERALS: [ResourceType; 5] = [
+    ResourceType::Hydrogen,
+    ResourceType::Oxygen,
+    ResourceType::Utrium,
+    ResourceType::Hydroxide,
+    ResourceType::UtriumHydride,
+];
+
+const PARTS: [BodyPartType; 8] = [
+    BodyPartType::Work,
+    BodyPartType::Carry,
+    BodyPartType::Move,
+    BodyPartType::Attack,
+    BodyPartType::RangedAttack,
+    BodyPartType::Heal,
+    BodyPartType::Tough,
+    BodyPartType::Claim,
+];
+
+/// A tier-1 boost for the part; carry stays unboosted so the store capacity stays exact.
+fn boost_for(rng: &mut Rng, part: BodyPartType) -> Option<ResourceType> {
+    Some(match part {
+        BodyPartType::Work => rng.pick(&[
+            ResourceType::LemergiumHydride,
+            ResourceType::UtriumOxide,
+            ResourceType::ZynthiumHydride,
+            ResourceType::GhodiumHydride,
+        ]),
+        BodyPartType::Move => ResourceType::ZynthiumOxide,
+        BodyPartType::Attack => ResourceType::UtriumHydride,
+        BodyPartType::RangedAttack => ResourceType::KeaniumOxide,
+        BodyPartType::Heal => ResourceType::LemergiumOxide,
+        BodyPartType::Tough => ResourceType::GhodiumOxide,
+        _ => return None,
+    })
+}
+
+fn gen_terrain(rng: &mut Rng) -> Terrain {
+    let mut terrain = Terrain::plain();
+    for x in ARENA {
+        for y in ARENA {
+            let pos = Pos::new(x, y).unwrap();
+            match rng.below(100) {
+                0..=6 => terrain.set(pos, TileTerrain::Wall),
+                7..=14 => terrain.set(pos, TileTerrain::Swamp),
+                _ => {}
+            }
+        }
+    }
+    terrain
+}
+
+fn gen_creep(g: &mut Gen, i: usize, owner: UserId) -> Creep {
+    let len = g.rng.range(1, 6) as usize;
+    let mut parts: Vec<BodyPartType> = (0..len).map(|_| g.rng.pick(&PARTS)).collect();
+    if g.rng.chance(70) {
+        parts.push(BodyPartType::Move);
+    }
+    let mut c = Creep::new(g.id(), format!("c{i}"), owner, g.tile(), &parts);
+    for p in &mut c.body {
+        if g.rng.chance(20) {
+            p.boost = boost_for(&mut g.rng, p.kind);
+        }
+    }
+    // Damage always eats the body front to back, which official `_hasActiveBodypart` relies on.
+    if g.rng.chance(30) {
+        let mut damage = g.rng.range(1, c.hits_max - 1);
+        for p in &mut c.body {
+            let taken = damage.min(u32::from(p.hits));
+            p.hits -= taken as u8;
+            damage -= taken;
+        }
+    }
+    c.hits = c.body.iter().map(|p| u32::from(p.hits)).sum();
+    let cap = c.store.capacity_for(ResourceType::Energy).unwrap_or(0);
+    let energy = g.rng.range(0, cap);
+    c.store.add_unchecked(ResourceType::Energy, energy);
+    if g.rng.chance(20) {
+        c.store.add_unchecked(g.rng.pick(&MINERALS), g.rng.range(0, cap - energy));
+    }
+    c.age_time = Some(START + g.rng.range(1, 1500));
+    c.fatigue = if g.rng.chance(20) { g.rng.range(1, 6) * 2 } else { 0 };
+    c
+}
+
+fn plain_structure(
+    id: ObjId,
+    pos: Pos,
+    owner: Option<UserId>,
+    hits: u32,
+    hits_max: u32,
+    data: StructureData,
+) -> Structure {
+    Structure { id, pos, owner, hits, hits_max, store: Store::default(), off: false, data }
+}
+
+fn gen_structures(g: &mut Gen, level: u8) -> Vec<Structure> {
+    let mut out = Vec::new();
+    let n = |g: &mut Gen, max: u32| g.rng.range(0, max);
+    for _ in 0..n(g, 1) + 1 {
+        let (id, pos, e) = (g.raw_id(), g.tile(), g.rng.range(0, 300));
+        out.push(make_spawn(id, pos, U1, &format!("Spawn{}", out.len()), e, false));
+    }
+    for _ in 0..n(g, 4) {
+        let (id, pos, e) = (g.raw_id(), g.tile(), g.rng.range(0, 50));
+        out.push(make_extension(id, pos, U1, e));
+    }
+    for _ in 0..n(g, 2) {
+        let (id, pos, e) = (g.raw_id(), g.tile(), g.rng.range(0, 1000));
+        out.push(make_tower(id, pos, U1, e));
+    }
+    for _ in 0..n(g, 2) {
+        let (id, pos, e, cd) =
+            (g.raw_id(), g.tile(), g.rng.range(0, 800), g.rng.range(0, 2) as u16);
+        out.push(make_link(id, pos, U1, e, cd));
+    }
+    for _ in 0..n(g, 3) {
+        let (id, pos, e) = (g.raw_id(), g.tile(), g.rng.range(0, 2000));
+        let mineral = g.rng.chance(70).then(|| (g.rng.pick(&MINERALS), g.rng.range(1, 3000)));
+        out.push(make_lab(id, pos, U1, e, mineral));
+    }
+    if g.rng.chance(50) {
+        let (id, pos) = (g.id(), g.tile());
+        let mut s = plain_structure(
+            id,
+            pos,
+            None,
+            g.rng.range(1, CONTAINER_HITS),
+            CONTAINER_HITS,
+            StructureData::Container { next_decay_time: START + g.rng.range(1, 500) },
+        );
+        s.store = Store::with_general_capacity(CONTAINER_CAPACITY);
+        s.store.add_unchecked(ResourceType::Energy, g.rng.range(0, 2000));
+        out.push(s);
+    }
+    for _ in 0..n(g, 2) {
+        let (id, pos) = (g.id(), g.tile());
+        let hits = g.rng.range(1, 50_000);
+        out.push(plain_structure(
+            id,
+            pos,
+            None,
+            hits,
+            WALL_HITS_MAX,
+            StructureData::ConstructedWall { decay_time: None, newbie_wall: false },
+        ));
+    }
+    for _ in 0..n(g, 2) {
+        let (id, pos) = (g.id(), g.tile());
+        let hits = g.rng.range(1, ROAD_HITS);
+        out.push(plain_structure(
+            id,
+            pos,
+            None,
+            hits,
+            ROAD_HITS,
+            StructureData::Road { next_decay_time: START + g.rng.range(1, 1000) },
+        ));
+    }
+    for _ in 0..n(g, 2) {
+        let (id, pos) = (g.id(), g.tile());
+        let owner = if g.rng.chance(70) { U1 } else { U2 };
+        let hits_max = RAMPART_HITS_MAX[usize::from(level.max(2))];
+        let hits = g.rng.range(1, 30_000).min(hits_max);
+        out.push(plain_structure(
+            id,
+            pos,
+            Some(owner),
+            hits,
+            hits_max,
+            StructureData::Rampart {
+                is_public: g.rng.chance(30),
+                next_decay_time: START + g.rng.range(1, 100),
+            },
+        ));
+    }
+    out
+}
+
+fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
+    let mut rng = rng;
+    let terrain = gen_terrain(&mut rng);
+    let mut free = Vec::new();
+    for x in ARENA {
+        for y in ARENA {
+            let pos = Pos::new(x, y).unwrap();
+            if terrain.get(pos) != TileTerrain::Wall {
+                free.push(pos);
+            }
+        }
+    }
+    let mut g = Gen { rng, free, next_id: 0 };
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), terrain);
+
+    let owned = g.rng.chance(80);
+    let level = if owned { g.rng.range(1, 8) as u8 } else { 0 };
+    let (cid, cpos) = (g.raw_id(), g.tile());
+    let mut controller = make_controller(cid, cpos, owned.then_some(U1), level, None);
+    if let StructureData::Controller {
+        downgrade_time,
+        safe_mode_available,
+        safe_mode,
+        reservation,
+        progress,
+        ..
+    } = &mut controller.data
+    {
+        if owned {
+            *downgrade_time = Some(START + g.rng.range(100, 20_000));
+            *safe_mode_available = g.rng.range(0, 2) as u16;
+            *progress = g.rng.range(0, 1000);
+            if g.rng.chance(10) {
+                *safe_mode = Some(START + g.rng.range(1, 50));
+            }
+        } else {
+            *downgrade_time = None;
+            if g.rng.chance(50) {
+                let user = g.rng.pick(&[U1, U2]);
+                *reservation = Some(Reservation { user, end_time: START + g.rng.range(1, 3000) });
+            }
+        }
+    }
+    room.structures.push(controller);
+    if owned {
+        room.structures.extend(gen_structures(&mut g, level));
+    }
+    if owned && level >= 4 && g.rng.chance(50) {
+        let (id, pos) = (g.id(), g.tile());
+        let mut s =
+            plain_structure(id, pos, Some(U1), STORAGE_HITS, STORAGE_HITS, StructureData::Storage);
+        s.store = Store::with_general_capacity(STORAGE_CAPACITY);
+        s.store.add_unchecked(ResourceType::Energy, g.rng.range(0, 5000));
+        s.store.add_unchecked(g.rng.pick(&MINERALS), g.rng.range(0, 500));
+        room.structures.push(s);
+    }
+    for _ in 0..g.rng.range(0, 1) {
+        let (id, pos) = (g.id(), g.tile());
+        let mut store = Store::default();
+        store.add_unchecked(ResourceType::Energy, g.rng.range(0, 200));
+        store.add_unchecked(g.rng.pick(&MINERALS), g.rng.range(0, 50));
+        let creep_owner = g.rng.pick(&[U1, U2]);
+        room.tombstones.push(Tombstone {
+            id,
+            pos,
+            creep_id: ObjId::from_u64(0xdead),
+            creep_name: "dead".into(),
+            creep_owner,
+            creep_body: vec![BodyPartType::Move],
+            creep_ticks_to_live: 100,
+            creep_saying: None,
+            power_creep: None,
+            death_time: START - 5,
+            decay_time: START + g.rng.range(1, 10),
+            store,
+        });
+    }
+    for _ in 0..g.rng.range(0, 1) {
+        let (id, pos) = (g.id(), g.tile());
+        let mut store = Store::default();
+        store.add_unchecked(ResourceType::Energy, g.rng.range(0, 300));
+        room.ruins.push(Ruin {
+            id,
+            pos,
+            structure_id: ObjId::from_u64(0xbeef),
+            structure_type: StructureType::Extension,
+            structure_owner: Some(U2),
+            structure_hits_max: EXTENSION_HITS,
+            destroy_time: START - 5,
+            decay_time: START + g.rng.range(1, 10),
+            store,
+        });
+    }
+
+    let (sid, spos) = (g.id(), g.tile());
+    room.sources.push(Source {
+        id: sid,
+        pos: spos,
+        energy: g.rng.range(0, 3000),
+        energy_capacity: 3000,
+        next_regeneration_time: g.rng.chance(50).then(|| START + g.rng.range(1, 300)),
+        invader_harvested: 0,
+    });
+
+    for i in 0..g.rng.range(2, 7) as usize {
+        let owner = if g.rng.chance(60) { U1 } else { U2 };
+        let c = gen_creep(&mut g, i, owner);
+        room.creeps.push(c);
+    }
+    for _ in 0..g.rng.range(0, 2) {
+        let (id, pos) = (g.id(), g.tile());
+        let structure_type =
+            g.rng.pick(&[StructureType::Road, StructureType::Extension, StructureType::Rampart]);
+        room.sites.push(ConstructionSite {
+            id,
+            pos,
+            owner: U1,
+            structure_type,
+            progress: g.rng.range(0, 250),
+            progress_total: 300,
+            name: None,
+        });
+    }
+    for _ in 0..g.rng.range(0, 2) {
+        let (id, pos) = (g.id(), g.tile());
+        room.resources.push(DroppedResource {
+            id,
+            pos,
+            resource_type: ResourceType::Energy,
+            amount: g.rng.range(1, 500),
+        });
+    }
+    let targets = room_ids(&room);
+    (room, targets)
+}
+
+fn room_ids(room: &RoomState) -> Vec<ObjId> {
+    room.structures
+        .iter()
+        .map(|s| s.id)
+        .chain(room.creeps.iter().map(|c| c.id))
+        .chain(room.sources.iter().map(|s| s.id))
+        .chain(room.sites.iter().map(|s| s.id))
+        .chain(room.resources.iter().map(|r| r.id))
+        .chain(room.tombstones.iter().map(|t| t.id))
+        .chain(room.ruins.iter().map(|r| r.id))
+        .collect()
+}
+
+fn creep_action(rng: &mut Rng, target: ObjId) -> CreepAction {
+    let resource = if rng.chance(75) { ResourceType::Energy } else { rng.pick(&MINERALS) };
+    match rng.below(24) {
+        16 => CreepAction::ClaimController(target),
+        17 => CreepAction::ReserveController(target),
+        18 => CreepAction::AttackController(target),
+        19 => CreepAction::GenerateSafeMode(target),
+        20 => CreepAction::SignController { target, text: "fuzz".into() },
+        21 => CreepAction::Say { message: "hi".into(), is_public: rng.chance(50) },
+        22 => CreepAction::Suicide,
+        0 => CreepAction::Harvest(target),
+        1 => CreepAction::Attack(target),
+        2 => CreepAction::RangedAttack(target),
+        3 => CreepAction::RangedMassAttack,
+        4 => CreepAction::Heal(target),
+        5 => CreepAction::RangedHeal(target),
+        6 => CreepAction::Build(target),
+        7 => CreepAction::Repair(target),
+        8 => CreepAction::UpgradeController(target),
+        9 => CreepAction::Transfer {
+            target,
+            resource,
+            amount: rng.chance(50).then(|| rng.range(1, 60)),
+        },
+        10 => CreepAction::Withdraw {
+            target,
+            resource,
+            amount: rng.chance(50).then(|| rng.range(1, 60)),
+        },
+        11 => CreepAction::Dismantle(target),
+        12 => CreepAction::Drop { resource, amount: rng.chance(50).then(|| rng.range(1, 30)) },
+        13 => CreepAction::Pickup(target),
+        14 => CreepAction::Pull(target),
+        _ => CreepAction::MoveToCreep(target),
+    }
+}
+
+fn structure_intent(
+    rng: &mut Rng,
+    s: &Structure,
+    targets: &[ObjId],
+    labs: &[ObjId],
+    tick: usize,
+) -> Option<Intent> {
+    let actor = s.id;
+    let target = rng.pick(targets);
+    Some(match &s.data {
+        StructureData::Spawn { .. } if rng.chance(40) => {
+            let len = rng.range(1, 4) as usize;
+            Intent::Spawn {
+                actor,
+                action: SpawnAction::SpawnCreep {
+                    name: format!("n{tick}{actor}").into(),
+                    body: (0..len).map(|_| rng.pick(&PARTS[..6])).collect(),
+                    directions: None,
+                    energy_structures: None,
+                },
+            }
+        }
+        StructureData::Spawn { .. } if rng.chance(30) => {
+            Intent::Spawn { actor, action: SpawnAction::RenewCreep(target) }
+        }
+        StructureData::Spawn { .. } if rng.chance(30) => {
+            Intent::Spawn { actor, action: SpawnAction::RecycleCreep(target) }
+        }
+        StructureData::Controller { .. } if rng.chance(10) => Intent::Controller {
+            actor,
+            action: if rng.chance(20) {
+                ControllerAction::Unclaim
+            } else {
+                ControllerAction::ActivateSafeMode
+            },
+        },
+        StructureData::Rampart { .. } => Intent::SetPublic { actor, is_public: rng.chance(50) },
+        StructureData::Tower => Intent::Tower {
+            actor,
+            action: match rng.below(3) {
+                0 => TowerAction::Attack(target),
+                1 => TowerAction::Heal(target),
+                _ => TowerAction::Repair(target),
+            },
+        },
+        StructureData::Link { .. } => Intent::LinkTransfer {
+            actor,
+            target,
+            amount: rng.chance(50).then(|| rng.range(1, 400)),
+        },
+        StructureData::Lab { .. } if labs.len() >= 3 && rng.chance(50) => {
+            let (lab1, lab2) = (rng.pick(labs), rng.pick(labs));
+            Intent::Lab { actor, action: LabAction::RunReaction { lab1, lab2 } }
+        }
+        StructureData::Lab { .. } => Intent::Lab {
+            actor,
+            action: LabAction::BoostCreep {
+                target,
+                body_parts_count: rng.chance(50).then(|| rng.range(1, 3) as u8),
+            },
+        },
+        _ => return None,
+    })
+}
+
+/// `remove()` exists only on sites and `destroy()` only on structures, so targets match.
+fn room_action(rng: &mut Rng, room: &RoomState) -> RoomAction {
+    match rng.below(3) {
+        0 => {
+            let x = rng.range(u32::from(*ARENA.start()), u32::from(*ARENA.end())) as u8;
+            let y = rng.range(u32::from(*ARENA.start()), u32::from(*ARENA.end())) as u8;
+            let structure_type = rng.pick(&[
+                StructureType::Road,
+                StructureType::Extension,
+                StructureType::Rampart,
+                StructureType::Tower,
+                StructureType::Container,
+                StructureType::Spawn,
+            ]);
+            let name = (structure_type == StructureType::Spawn).then(|| "Fuzz".into());
+            RoomAction::CreateConstructionSite {
+                pos: Pos::new(x, y).unwrap(),
+                structure_type,
+                name,
+            }
+        }
+        1 if !room.sites.is_empty() => {
+            RoomAction::RemoveConstructionSite(rng.pick_ref(&room.sites).id)
+        }
+        _ => RoomAction::DestroyStructure(rng.pick_ref(&room.structures).id),
+    }
+}
+
+fn gen_case(seed: u64) -> Case {
+    let (room, targets) = gen_room(Rng(seed));
+    let mut rng = Rng(seed ^ 0x5151_5151);
+    let labs: Vec<ObjId> = room
+        .structures
+        .iter()
+        .filter(|s| matches!(s.data, StructureData::Lab { .. }))
+        .map(|s| s.id)
+        .collect();
+    let mut ticks = Vec::new();
+    for tick in 0..rng.range(1, 8) as usize {
+        let mut batch = Vec::new();
+        for c in &room.creeps {
+            if rng.chance(60) {
+                let dir = rng.pick(&Direction::ALL);
+                batch
+                    .push((c.owner, Intent::Creep { actor: c.id, action: CreepAction::Move(dir) }));
+            }
+            for _ in 0..rng.range(0, 2) {
+                let target = rng.pick(&targets);
+                let action = creep_action(&mut rng, target);
+                batch.push((c.owner, Intent::Creep { actor: c.id, action }));
+            }
+        }
+        for s in &room.structures {
+            if rng.chance(50)
+                && let Some(intent) = structure_intent(&mut rng, s, &targets, &labs, tick)
+            {
+                batch.push((s.owner.unwrap_or(U1), intent));
+            }
+        }
+        if rng.chance(30) {
+            batch.push((U1, Intent::Room(room_action(&mut rng, &room))));
+        }
+        ticks.push(batch);
+    }
+    Case { room, ticks }
+}
+
+fn diverges(case: &Case) -> Option<String> {
+    catch_unwind(AssertUnwindSafe(|| parity_diff(&case.room, START, &case.ticks))).unwrap_or_else(
+        |e| {
+            let msg = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()));
+            Some(format!("harness panicked: {}", msg.unwrap_or_default()))
+        },
+    )
+}
+
+/// Variants of `case` with one thing removed, smallest first.
+fn reductions(case: &Case) -> Vec<Case> {
+    let mut out = Vec::new();
+    if case.ticks.len() > 1 {
+        let mut c = case.clone();
+        c.ticks.pop();
+        out.push(c);
+    }
+    for t in 0..case.ticks.len() {
+        for i in 0..case.ticks[t].len() {
+            let mut c = case.clone();
+            c.ticks[t].remove(i);
+            out.push(c);
+        }
+    }
+    for i in 0..case.room.creeps.len() {
+        let mut c = case.clone();
+        c.room.creeps.remove(i);
+        out.push(c);
+    }
+    // The controller stays: the room's rules depend on it.
+    for i in 1..case.room.structures.len() {
+        let mut c = case.clone();
+        c.room.structures.remove(i);
+        out.push(c);
+    }
+    for i in 0..case.room.sites.len() {
+        let mut c = case.clone();
+        c.room.sites.remove(i);
+        out.push(c);
+    }
+    for i in 0..case.room.resources.len() {
+        let mut c = case.clone();
+        c.room.resources.remove(i);
+        out.push(c);
+    }
+    out
+}
+
+fn shrink(mut case: Case, mut diff: String) -> (Case, String) {
+    'outer: loop {
+        for candidate in reductions(&case) {
+            if let Some(d) = diverges(&candidate) {
+                (case, diff) = (candidate, d);
+                continue 'outer;
+            }
+        }
+        return (case, diff);
+    }
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+#[test]
+fn fuzz_rooms_against_official_engine() {
+    let first = env_u64("OVERTICK_FUZZ_SEED", 1);
+    let count = env_u64("OVERTICK_FUZZ_CASES", 64);
+    let workers =
+        std::thread::available_parallelism().map_or(4, |n| n.get() as u64).min(count.max(1));
+    let next = std::sync::atomic::AtomicU64::new(first);
+    let failure = std::sync::Mutex::new(None::<(u64, Case, String)>);
+    // Harness panics are caught and reported as divergences; their default output is noise.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if seed >= first + count || failure.lock().unwrap().is_some() {
+                        return;
+                    }
+                    let case = gen_case(seed);
+                    if let Some(diff) = diverges(&case) {
+                        let mut slot = failure.lock().unwrap();
+                        if slot.as_ref().is_none_or(|(s, ..)| seed < *s) {
+                            *slot = Some((seed, case, diff));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let found = failure.into_inner().unwrap().map(|(seed, case, diff)| (seed, shrink(case, diff)));
+    std::panic::set_hook(hook);
+    if let Some((seed, (min, diff))) = found {
+        panic!(
+            "seed {seed} diverged (replay: OVERTICK_FUZZ_SEED={seed} OVERTICK_FUZZ_CASES=1)\n\
+             minimal objects: {}\nminimal intents: {:#?}\n{diff}",
+            canonical_json(&Value::from(room_to_oracle_objects(&min.room))),
+            min.ticks
+        );
+    }
+}

@@ -1,0 +1,1191 @@
+//! Shared oracle harness: exports overtick rooms and intents to the official engine
+//! (`oracle/step.cjs`) and compares codes, events and full object state.
+#![allow(dead_code, unused_imports)]
+
+pub(crate) use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+
+pub(crate) use overtick_engine::{RoomState, World, processor::process_room};
+pub(crate) use overtick_types::{
+    BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, Deposit,
+    DestroyedObjectType, Direction, DroppedResource, Effect, EffectId, ErrorCode, EventKind,
+    Intent, LabAction, Mineral, Nuke, ObjId, Pos, Reservation, ResourceType, RoomAction, RoomEvent,
+    RoomName, Ruin, Source, SpawnAction, Store, Structure, StructureData, StructureType, Terrain,
+    TileTerrain, Tombstone, TowerAction, UserId,
+    constants::{
+        CONTAINER_CAPACITY, CONTAINER_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
+        LAB_ENERGY_CAPACITY, LAB_HITS, LAB_MINERAL_CAPACITY, LINK_CAPACITY, LINK_HITS,
+        NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, POWER_BANK_HITS,
+        POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY,
+        SPAWN_ENERGY_CAPACITY, SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS, TOWER_CAPACITY,
+        TOWER_HITS,
+    },
+};
+pub(crate) use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
+pub(crate) use smallvec::SmallVec;
+
+pub(crate) const U1: UserId = UserId(10);
+pub(crate) const U2: UserId = UserId(20);
+
+pub(crate) fn uid_str(u: UserId) -> String {
+    if u == UserId::INVADER {
+        "2".to_owned()
+    } else if u == UserId::SOURCE_KEEPER {
+        "3".to_owned()
+    } else {
+        format!("u{}", u.0)
+    }
+}
+
+pub(crate) fn oracle_script() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/step.cjs")
+}
+
+pub(crate) fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let inner = entries
+                .into_iter()
+                .map(|(k, val)| format!("{}:{}", json!(k).encode(), canonical_json(val)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{inner}}}")
+        }
+        Value::Array(arr) => {
+            let inner = arr.iter().map(canonical_json).collect::<Vec<_>>().join(",");
+            format!("[{inner}]")
+        }
+        other => other.encode(),
+    }
+}
+
+pub(crate) fn store_to_json(store: &Store) -> Value {
+    let mut map = Map::new();
+    for (res, amt) in store.iter() {
+        let key = simd_json::serde::to_owned_value(res).unwrap().as_str().unwrap().to_owned();
+        map.insert(key, json!(amt));
+    }
+    if !map.contains_key("energy") {
+        map.insert("energy".to_owned(), json!(0));
+    }
+    Value::from(map)
+}
+
+pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
+    let room_name = room.name.to_string();
+    let mut objs = Vec::new();
+
+    for s in &room.sources {
+        let mut obj = json!({
+            "_id": s.id.to_string(),
+            "type": "source",
+            "room": room_name,
+            "x": s.pos.x(),
+            "y": s.pos.y(),
+            "energy": s.energy,
+            "energyCapacity": s.energy_capacity,
+        });
+        if let Some(regen) = s.next_regeneration_time {
+            obj.insert("nextRegenerationTime", regen).unwrap();
+        }
+        if s.invader_harvested > 0 {
+            obj.insert("invaderHarvested", s.invader_harvested).unwrap();
+        }
+        if let Some(effects) = room.effects.get(&s.id) {
+            obj.insert(
+                "effects",
+                json!(
+                    effects
+                        .iter()
+                        .map(|e| json!({ "effect": e.id.0, "power": e.id.0, "level": e.level, "endTime": e.end_time }))
+                        .collect::<Vec<_>>()
+                ),
+            )
+            .unwrap();
+        }
+        objs.push(obj);
+    }
+
+    for m in &room.minerals {
+        let mut obj = json!({
+            "_id": m.id.to_string(),
+            "type": "mineral",
+            "room": room_name,
+            "x": m.pos.x(),
+            "y": m.pos.y(),
+            "mineralType": simd_json::serde::to_owned_value(m.mineral_type).unwrap(),
+            "mineralAmount": m.amount,
+            "density": m.density,
+        });
+        if let Some(regen) = m.next_regeneration_time {
+            obj.insert("nextRegenerationTime", regen).unwrap();
+        }
+        if let Some(effects) = room.effects.get(&m.id) {
+            obj.insert(
+                "effects",
+                json!(
+                    effects
+                        .iter()
+                        .map(|e| json!({ "effect": e.id.0, "power": e.id.0, "level": e.level, "endTime": e.end_time }))
+                        .collect::<Vec<_>>()
+                ),
+            )
+            .unwrap();
+        }
+        objs.push(obj);
+    }
+
+    for d in &room.deposits {
+        let mut obj = json!({
+            "_id": d.id.to_string(),
+            "type": "deposit",
+            "room": room_name,
+            "x": d.pos.x(),
+            "y": d.pos.y(),
+            "depositType": simd_json::serde::to_owned_value(d.deposit_type).unwrap(),
+            "harvested": d.harvested,
+        });
+        if d.cooldown_time > 0 {
+            obj.insert("cooldownTime", d.cooldown_time).unwrap();
+        }
+        if d.decay_time > 0 {
+            obj.insert("decayTime", d.decay_time).unwrap();
+        }
+        objs.push(obj);
+    }
+
+    for st in &room.structures {
+        let mut obj = json!({
+            "_id": st.id.to_string(),
+            "type": st.structure_type().screeps_name(),
+            "room": room_name,
+            "x": st.pos.x(),
+            "y": st.pos.y(),
+            "hits": st.hits,
+            "hitsMax": st.hits_max,
+            "off": st.off,
+        });
+        if let Some(owner) = st.owner {
+            obj.insert("user", uid_str(owner)).unwrap();
+        }
+        match &st.data {
+            StructureData::Spawn { name, spawning } => {
+                obj.insert("name", name.as_str()).unwrap();
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacityResource", json!({ "energy": SPAWN_ENERGY_CAPACITY }))
+                    .unwrap();
+                if let Some(sp) = spawning {
+                    let mut sp_val = json!({
+                        "name": sp.name,
+                        "needTime": sp.need_time,
+                        "spawnTime": sp.spawn_time,
+                    });
+                    if !sp.directions.is_empty() {
+                        sp_val
+                            .insert(
+                                "directions",
+                                sp.directions.iter().map(|d| d.as_u8()).collect::<Vec<_>>(),
+                            )
+                            .unwrap();
+                    }
+                    obj.insert("spawning", sp_val).unwrap();
+                }
+            }
+            StructureData::Extension => {
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                let cap = match st.store.capacity_mode() {
+                    overtick_types::StoreCapacity::PerResource(caps) => caps
+                        .iter()
+                        .find(|&&(r, _)| r == ResourceType::Energy)
+                        .map_or(50, |&(_, c)| c),
+                    _ => st.store.capacity_for(ResourceType::Energy).unwrap_or(0),
+                };
+                obj.insert("storeCapacityResource", json!({ "energy": cap })).unwrap();
+            }
+            StructureData::Road { next_decay_time } => {
+                obj.insert("nextDecayTime", *next_decay_time).unwrap();
+            }
+            StructureData::Container { next_decay_time } => {
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                let cap = match st.store.capacity_mode() {
+                    overtick_types::StoreCapacity::General(c) => *c,
+                    _ => CONTAINER_CAPACITY,
+                };
+                obj.insert("storeCapacity", cap).unwrap();
+                obj.insert("nextDecayTime", *next_decay_time).unwrap();
+            }
+            StructureData::Storage => {
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                let cap = match st.store.capacity_mode() {
+                    overtick_types::StoreCapacity::General(c) => *c,
+                    _ => STORAGE_CAPACITY,
+                };
+                obj.insert("storeCapacity", cap).unwrap();
+            }
+            StructureData::Terminal { .. } => {
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert(
+                    "storeCapacity",
+                    st.store.capacity_for(ResourceType::Energy).unwrap_or(0),
+                )
+                .unwrap();
+            }
+            StructureData::Tower => {
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacityResource", json!({ "energy": TOWER_CAPACITY })).unwrap();
+            }
+            StructureData::Link { cooldown } => {
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacityResource", json!({ "energy": LINK_CAPACITY })).unwrap();
+                obj.insert("cooldown", *cooldown).unwrap();
+            }
+            StructureData::Extractor { cooldown } => {
+                obj.insert("cooldown", *cooldown).unwrap();
+            }
+            StructureData::Lab { cooldown_time } => {
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                let mut cap_res = Map::new();
+                cap_res.insert("energy".to_owned(), json!(LAB_ENERGY_CAPACITY));
+                let mineral = st.store.iter().find(|&(r, a)| r != ResourceType::Energy && a > 0);
+                if let Some((m, _)) = mineral {
+                    let key =
+                        simd_json::serde::to_owned_value(m).unwrap().as_str().unwrap().to_owned();
+                    cap_res.insert(key, json!(LAB_MINERAL_CAPACITY));
+                } else {
+                    obj.insert("storeCapacity", LAB_ENERGY_CAPACITY + LAB_MINERAL_CAPACITY)
+                        .unwrap();
+                }
+                obj.insert("storeCapacityResource", Value::from(cap_res)).unwrap();
+                obj.insert("cooldownTime", *cooldown_time).unwrap();
+            }
+            StructureData::PowerSpawn => {
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert(
+                    "storeCapacityResource",
+                    json!({
+                        "energy": POWER_SPAWN_ENERGY_CAPACITY,
+                        "power": POWER_SPAWN_POWER_CAPACITY,
+                    }),
+                )
+                .unwrap();
+            }
+            StructureData::Nuker { cooldown_time } => {
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert(
+                    "storeCapacityResource",
+                    json!({
+                        "energy": NUKER_ENERGY_CAPACITY,
+                        "G": NUKER_GHODIUM_CAPACITY,
+                    }),
+                )
+                .unwrap();
+                obj.insert("cooldownTime", *cooldown_time).unwrap();
+            }
+            StructureData::Factory { level, cooldown_time } => {
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("storeCapacity", FACTORY_CAPACITY).unwrap();
+                obj.insert("level", *level).unwrap();
+                obj.insert("cooldownTime", *cooldown_time).unwrap();
+            }
+            StructureData::KeeperLair { next_spawn_time: Some(t) } => {
+                obj.insert("nextSpawnTime", *t).unwrap();
+            }
+            StructureData::PowerBank { decay_time } => {
+                obj.insert("store", store_to_json(&st.store)).unwrap();
+                obj.insert("decayTime", *decay_time).unwrap();
+            }
+            StructureData::ConstructedWall { decay_time, newbie_wall } => {
+                if let Some(dt) = decay_time {
+                    obj.insert("decayTime", *dt).unwrap();
+                }
+                if *newbie_wall {
+                    obj.insert("newbieWall", true).unwrap();
+                }
+            }
+            StructureData::Portal { destination_room, destination_pos, decay_time, .. } => {
+                obj.insert(
+                    "destination",
+                    json!({
+                        "room": destination_room.to_string(),
+                        "x": destination_pos.x(),
+                        "y": destination_pos.y(),
+                    }),
+                )
+                .unwrap();
+                if let Some(dt) = decay_time {
+                    obj.insert("decayTime", *dt).unwrap();
+                }
+            }
+            StructureData::Rampart { is_public, next_decay_time } => {
+                obj.insert("isPublic", *is_public).unwrap();
+                obj.insert("nextDecayTime", *next_decay_time).unwrap();
+            }
+            StructureData::Controller {
+                level,
+                progress,
+                downgrade_time,
+                safe_mode,
+                safe_mode_available,
+                safe_mode_cooldown,
+                upgrade_blocked,
+                reservation,
+                sign,
+            } => {
+                obj.insert("level", *level).unwrap();
+                obj.insert("progress", *progress).unwrap();
+                obj.insert("safeModeAvailable", *safe_mode_available).unwrap();
+                if let Some(dt) = downgrade_time {
+                    obj.insert("downgradeTime", *dt).unwrap();
+                }
+                if let Some(sm) = safe_mode {
+                    obj.insert("safeMode", *sm).unwrap();
+                }
+                if let Some(smc) = safe_mode_cooldown {
+                    obj.insert("safeModeCooldown", *smc).unwrap();
+                }
+                if let Some(ub) = upgrade_blocked {
+                    obj.insert("upgradeBlocked", *ub).unwrap();
+                }
+                if let Some(res) = reservation {
+                    obj.insert(
+                        "reservation",
+                        json!({ "user": uid_str(res.user), "endTime": res.end_time }),
+                    )
+                    .unwrap();
+                }
+                if let Some(sg) = sign {
+                    obj.insert(
+                        "sign",
+                        json!({ "user": uid_str(sg.user), "text": sg.text, "time": sg.time }),
+                    )
+                    .unwrap();
+                }
+            }
+            _ => {}
+        }
+        if let Some(effects) = room.effects.get(&st.id) {
+            obj.insert(
+                "effects",
+                json!(
+                    effects
+                        .iter()
+                        .map(|e| {
+                            if e.id.0 >= 1000 {
+                                json!({ "effect": e.id.0, "level": e.level, "endTime": e.end_time })
+                            } else {
+                                json!({ "power": e.id.0, "level": e.level, "endTime": e.end_time })
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                ),
+            )
+            .unwrap();
+        }
+        objs.push(obj);
+    }
+
+    for c in &room.creeps {
+        let body: Vec<Value> = c
+            .body
+            .iter()
+            .map(|p| match p.boost {
+                Some(b) => json!({ "type": p.kind.screeps_name(), "hits": p.hits, "boost": simd_json::serde::to_owned_value(b).unwrap() }),
+                None => json!({ "type": p.kind.screeps_name(), "hits": p.hits }),
+            })
+            .collect();
+        let mut obj = json!({
+            "_id": c.id.to_string(),
+            "type": "creep",
+            "room": room_name,
+            "x": c.pos.x(),
+            "y": c.pos.y(),
+            "user": uid_str(c.owner),
+            "name": c.name,
+            "hits": c.hits,
+            "hitsMax": c.hits_max,
+            "fatigue": c.fatigue,
+            "spawning": c.spawning,
+            "store": store_to_json(&c.store),
+            "storeCapacity": c.store.capacity_for(ResourceType::Energy).unwrap_or(0),
+            "body": body,
+        });
+        if let Some(age) = c.age_time {
+            obj.insert("ageTime", age).unwrap();
+        }
+        if let Some(u) = c.user_summoned {
+            obj.insert("userSummoned", uid_str(u)).unwrap();
+        }
+        objs.push(obj);
+    }
+
+    for site in &room.sites {
+        let mut obj = json!({
+            "_id": site.id.to_string(),
+            "type": "constructionSite",
+            "room": room_name,
+            "x": site.pos.x(),
+            "y": site.pos.y(),
+            "user": uid_str(site.owner),
+            "structureType": site.structure_type.screeps_name(),
+            "progress": site.progress,
+            "progressTotal": site.progress_total,
+        });
+        if let Some(ref name) = site.name {
+            obj.insert("name", name.as_str()).unwrap();
+        }
+        objs.push(obj);
+    }
+
+    for n in &room.nukes {
+        objs.push(json!({
+            "_id": n.id.to_string(),
+            "type": "nuke",
+            "room": room_name,
+            "x": n.pos.x(),
+            "y": n.pos.y(),
+            "launchRoomName": n.launch_room.to_string(),
+            "landTime": n.land_time,
+        }));
+    }
+
+    for tomb in &room.tombstones {
+        objs.push(json!({
+            "_id": tomb.id.to_string(),
+            "type": "tombstone",
+            "room": room_name,
+            "x": tomb.pos.x(),
+            "y": tomb.pos.y(),
+            "user": uid_str(tomb.creep_owner),
+            "creepId": tomb.creep_id.to_string(),
+            "creepName": tomb.creep_name,
+            "creepBody": tomb.creep_body.iter().map(|p| p.screeps_name()).collect::<Vec<_>>(),
+            "creepTicksToLive": tomb.creep_ticks_to_live,
+            "deathTime": tomb.death_time,
+            "decayTime": tomb.decay_time,
+            "store": store_to_json(&tomb.store),
+            "creepSaying": tomb.creep_saying.as_deref().map_or(Value::null(), Value::from),
+        }));
+    }
+
+    for ruin in &room.ruins {
+        let mut s = json!({
+            "id": ruin.structure_id.to_string(),
+            "type": ruin.structure_type.screeps_name(),
+            "hits": 0,
+            "hitsMax": ruin.structure_hits_max,
+        });
+        if let Some(owner) = ruin.structure_owner {
+            s.insert("user", uid_str(owner)).unwrap();
+        }
+        let mut obj = json!({
+            "_id": ruin.id.to_string(),
+            "type": "ruin",
+            "room": room_name,
+            "x": ruin.pos.x(),
+            "y": ruin.pos.y(),
+            "structure": s,
+            "destroyTime": ruin.destroy_time,
+            "decayTime": ruin.decay_time,
+            "store": store_to_json(&ruin.store),
+        });
+        if let Some(owner) = ruin.structure_owner {
+            obj.insert("user", uid_str(owner)).unwrap();
+        }
+        objs.push(obj);
+    }
+
+    for r in &room.resources {
+        let key =
+            simd_json::serde::to_owned_value(r.resource_type).unwrap().as_str().unwrap().to_owned();
+        let mut obj = json!({
+            "_id": r.id.to_string(),
+            "type": "energy",
+            "room": room_name,
+            "x": r.pos.x(),
+            "y": r.pos.y(),
+            "resourceType": key,
+        });
+        obj.insert(key, r.amount).unwrap();
+        objs.push(obj);
+    }
+
+    objs
+}
+
+pub(crate) fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
+    match intent {
+        Intent::Creep { actor, action } => {
+            let (method, payload) = match action {
+                CreepAction::Move(dir) => ("move", json!({ "direction": dir.as_u8() })),
+                CreepAction::MoveToCreep(id) => ("moveToCreep", json!({ "id": id.to_string() })),
+                CreepAction::Pull(id) => ("pull", json!({ "id": id.to_string() })),
+                CreepAction::Harvest(id) => ("harvest", json!({ "id": id.to_string() })),
+                CreepAction::Attack(id) => ("attack", json!({ "id": id.to_string() })),
+                CreepAction::RangedAttack(id) => ("rangedAttack", json!({ "id": id.to_string() })),
+                CreepAction::RangedMassAttack => ("rangedMassAttack", json!({})),
+                CreepAction::Heal(id) => ("heal", json!({ "id": id.to_string() })),
+                CreepAction::RangedHeal(id) => ("rangedHeal", json!({ "id": id.to_string() })),
+                CreepAction::Drop { resource, amount } => {
+                    let key = simd_json::serde::to_owned_value(resource).unwrap();
+                    ("drop", json!({ "resourceType": key, "amount": amount }))
+                }
+                CreepAction::Pickup(id) => ("pickup", json!({ "id": id.to_string() })),
+                CreepAction::Transfer { target, resource, amount } => {
+                    let key = simd_json::serde::to_owned_value(resource).unwrap();
+                    (
+                        "transfer",
+                        json!({ "id": target.to_string(), "resourceType": key, "amount": amount }),
+                    )
+                }
+                CreepAction::Withdraw { target, resource, amount } => {
+                    let key = simd_json::serde::to_owned_value(resource).unwrap();
+                    (
+                        "withdraw",
+                        json!({ "id": target.to_string(), "resourceType": key, "amount": amount }),
+                    )
+                }
+                CreepAction::Build(id) => ("build", json!({ "id": id.to_string() })),
+                CreepAction::Repair(id) => ("repair", json!({ "id": id.to_string() })),
+                CreepAction::Dismantle(id) => ("dismantle", json!({ "id": id.to_string() })),
+                CreepAction::ClaimController(id) => {
+                    ("claimController", json!({ "id": id.to_string() }))
+                }
+                CreepAction::UpgradeController(id) => {
+                    ("upgradeController", json!({ "id": id.to_string() }))
+                }
+                CreepAction::ReserveController(id) => {
+                    ("reserveController", json!({ "id": id.to_string() }))
+                }
+                CreepAction::AttackController(id) => {
+                    ("attackController", json!({ "id": id.to_string() }))
+                }
+                CreepAction::GenerateSafeMode(id) => {
+                    ("generateSafeMode", json!({ "id": id.to_string() }))
+                }
+                CreepAction::SignController { target, text } => {
+                    ("signController", json!({ "id": target.to_string(), "text": text }))
+                }
+                CreepAction::Suicide => ("suicide", json!({})),
+                CreepAction::Say { message, is_public } => {
+                    ("say", json!({ "message": message, "isPublic": is_public }))
+                }
+            };
+            json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": method,
+                "payload": payload,
+            })
+        }
+        Intent::Spawn { actor, action } => match action {
+            SpawnAction::SpawnCreep { name, body, directions, energy_structures } => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "spawnCreep",
+                "payload": {
+                    "name": name,
+                    "body": body.iter().map(|p| p.screeps_name()).collect::<Vec<_>>(),
+                    "directions": directions.as_ref().map(|v| v.iter().map(|d| d.as_u8()).collect::<Vec<_>>()),
+                    "energyStructures": energy_structures.as_ref().map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()),
+                },
+            }),
+            SpawnAction::CancelSpawning => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "cancelSpawning",
+                "payload": {},
+            }),
+            SpawnAction::SetDirections(dirs) => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "setDirections",
+                "payload": { "directions": dirs.iter().map(|d| d.as_u8()).collect::<Vec<_>>() },
+            }),
+            SpawnAction::RenewCreep(id) => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "renewCreep",
+                "payload": { "id": id.to_string() },
+            }),
+            SpawnAction::RecycleCreep(id) => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "recycleCreep",
+                "payload": { "id": id.to_string() },
+            }),
+        },
+        Intent::Tower { actor, action } => {
+            let (method, id) = match *action {
+                TowerAction::Attack(id) => ("towerAttack", id),
+                TowerAction::Heal(id) => ("towerHeal", id),
+                TowerAction::Repair(id) => ("towerRepair", id),
+            };
+            json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": method,
+                "payload": { "id": id.to_string() },
+            })
+        }
+        Intent::LinkTransfer { actor, target, amount } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "linkTransfer",
+            "payload": { "id": target.to_string(), "amount": amount },
+        }),
+        Intent::TerminalSend { actor, resource, amount, target_room, .. } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "terminalSend",
+            "payload": {
+                "resourceType": simd_json::serde::to_owned_value(resource).unwrap(),
+                "amount": amount,
+                "targetRoomName": target_room.to_string(),
+            },
+        }),
+        Intent::ObserveRoom { actor, target_room } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "observeRoom",
+            "payload": { "roomName": target_room.to_string() },
+        }),
+        Intent::ProcessPower { actor } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "processPower",
+            "payload": {},
+        }),
+        Intent::LaunchNuke { actor, target_room, target_pos } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "launchNuke",
+            "payload": {
+                "roomName": target_room.to_string(),
+                "x": target_pos.x(),
+                "y": target_pos.y(),
+            },
+        }),
+        Intent::FactoryProduce { actor, resource } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "produce",
+            "payload": { "resourceType": simd_json::serde::to_owned_value(resource).unwrap() },
+        }),
+        Intent::SetPublic { actor, is_public } => json!({
+            "user": uid_str(user),
+            "actor": actor.to_string(),
+            "method": "setPublic",
+            "payload": { "isPublic": is_public },
+        }),
+        Intent::Lab { actor, action } => match *action {
+            LabAction::RunReaction { lab1, lab2 } => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "runReaction",
+                "payload": { "lab1": lab1.to_string(), "lab2": lab2.to_string() },
+            }),
+            LabAction::ReverseReaction { lab1, lab2 } => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "reverseReaction",
+                "payload": { "lab1": lab1.to_string(), "lab2": lab2.to_string() },
+            }),
+            LabAction::BoostCreep { target, body_parts_count } => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "boostCreep",
+                "payload": { "id": target.to_string(), "bodyPartsCount": body_parts_count },
+            }),
+            LabAction::UnboostCreep(target) => json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": "unboostCreep",
+                "payload": { "id": target.to_string() },
+            }),
+        },
+        Intent::Controller { actor, action } => {
+            let method = match action {
+                ControllerAction::Unclaim => "unclaim",
+                ControllerAction::ActivateSafeMode => "activateSafeMode",
+            };
+            json!({
+                "user": uid_str(user),
+                "actor": actor.to_string(),
+                "method": method,
+                "payload": {},
+            })
+        }
+        Intent::PowerCreep { .. } => {
+            panic!("power creep intents are verified in power_creep_oracle_diff")
+        }
+        Intent::Room(action) => match action {
+            RoomAction::CreateConstructionSite { pos, structure_type, name } => json!({
+                "user": uid_str(user),
+                "actor": "room",
+                "method": "createConstructionSite",
+                "payload": {
+                    "x": pos.x(),
+                    "y": pos.y(),
+                    "structureType": structure_type.screeps_name(),
+                    "name": name,
+                },
+            }),
+            RoomAction::RemoveConstructionSite(id) => json!({
+                "user": uid_str(user),
+                "actor": "room",
+                "method": "removeConstructionSite",
+                "payload": { "id": id.to_string() },
+            }),
+            RoomAction::DestroyStructure(id) => json!({
+                "user": uid_str(user),
+                "actor": "room",
+                "method": "destroyStructure",
+                "payload": { "id": id.to_string() },
+            }),
+        },
+    }
+}
+
+pub(crate) fn run_oracle(
+    room: &RoomState,
+    start_time: u32,
+    tick_intents: &[Vec<(UserId, Intent)>],
+) -> Value {
+    let mut users = Map::new();
+    users.insert(
+        uid_str(U1),
+        json!({ "_id": uid_str(U1), "username": "alice", "gcl": 1_000_000, "rooms": [] }),
+    );
+    users.insert(
+        uid_str(U2),
+        json!({ "_id": uid_str(U2), "username": "bob", "gcl": 1_000_000, "rooms": [] }),
+    );
+    let payload = json!({
+        "time": start_time,
+        "roomName": room.name.to_string(),
+        "terrain": room.terrain.to_screeps_str(),
+        "users": Value::from(users),
+        "objects": room_to_oracle_objects(room),
+        "tickIntents": tick_intents
+            .iter()
+            .map(|batch| batch.iter().map(|(u, i)| intent_to_oracle(*u, i)).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+    });
+
+    let mut child = Command::new("node")
+        .arg(oracle_script())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node oracle");
+
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(simd_json::to_string(&payload).unwrap().as_bytes())
+        .unwrap();
+
+    let mut output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "oracle failed: {}", String::from_utf8_lossy(&output.stderr));
+    simd_json::to_owned_value(&mut output.stdout).unwrap_or_else(|e| {
+        panic!("oracle JSON parse failed ({e}): {}", String::from_utf8_lossy(&output.stdout))
+    })
+}
+
+pub(crate) fn normalize_event(ev: &RoomEvent) -> Value {
+    match &ev.kind {
+        EventKind::Attack { target_id, damage, attack_type } => json!({
+            "event": 1,
+            "objectId": ev.object_id.to_string(),
+            "data": { "targetId": target_id.to_string(), "damage": damage, "attackType": *attack_type as u8 },
+        }),
+        EventKind::ObjectDestroyed { object_type } => {
+            let t = match object_type {
+                DestroyedObjectType::Creep => "creep",
+                DestroyedObjectType::Structure(st) => st.screeps_name(),
+            };
+            json!({
+                "event": 2,
+                "objectId": ev.object_id.to_string(),
+                "data": { "type": t },
+            })
+        }
+        EventKind::AttackController => json!({
+            "event": 3,
+            "objectId": ev.object_id.to_string(),
+        }),
+        EventKind::Build { target_id, amount, structure_type, pos, incomplete } => json!({
+            "event": 4,
+            "objectId": ev.object_id.to_string(),
+            "data": {
+                "targetId": target_id.to_string(),
+                "amount": amount,
+                "structureType": structure_type.screeps_name(),
+                "x": pos.x(),
+                "y": pos.y(),
+                "incomplete": incomplete,
+            },
+        }),
+        EventKind::Harvest { target_id, amount } => json!({
+            "event": 5,
+            "objectId": ev.object_id.to_string(),
+            "data": { "targetId": target_id.to_string(), "amount": amount },
+        }),
+        EventKind::Heal { target_id, amount, heal_type } => json!({
+            "event": 6,
+            "objectId": ev.object_id.to_string(),
+            "data": { "targetId": target_id.to_string(), "amount": amount, "healType": *heal_type as u8 },
+        }),
+        EventKind::Repair { target_id, amount, energy_spent } => json!({
+            "event": 7,
+            "objectId": ev.object_id.to_string(),
+            "data": { "targetId": target_id.to_string(), "amount": amount, "energySpent": energy_spent },
+        }),
+        EventKind::ReserveController { amount } => json!({
+            "event": 8,
+            "objectId": ev.object_id.to_string(),
+            "data": { "amount": amount },
+        }),
+        EventKind::UpgradeController { amount, energy_spent } => json!({
+            "event": 9,
+            "objectId": ev.object_id.to_string(),
+            "data": { "amount": amount, "energySpent": energy_spent },
+        }),
+        EventKind::Exit { room, pos } => json!({
+            "event": 10,
+            "objectId": ev.object_id.to_string(),
+            "data": { "room": room.to_string(), "x": pos.x(), "y": pos.y() },
+        }),
+        EventKind::Power { power, target_id } => json!({
+            "event": 11,
+            "objectId": ev.object_id.to_string(),
+            "data": { "power": power.as_u16(), "targetId": target_id.map(|id| id.to_string()) },
+        }),
+        EventKind::Transfer { target_id, resource_type, amount } => json!({
+            "event": 12,
+            "objectId": ev.object_id.to_string(),
+            "data": {
+                "targetId": target_id.to_string(),
+                "resourceType": simd_json::serde::to_owned_value(resource_type).unwrap(),
+                "amount": amount,
+            },
+        }),
+    }
+}
+
+pub(crate) fn assert_parity(
+    initial: &RoomState,
+    start_time: u32,
+    tick_intents: &[Vec<(UserId, Intent)>],
+) {
+    if let Some(diff) = parity_diff(initial, start_time, tick_intents) {
+        panic!("{diff}");
+    }
+}
+
+/// `None` when overtick and the official engine agree on codes, events and full state.
+pub(crate) fn parity_diff(
+    initial: &RoomState,
+    start_time: u32,
+    tick_intents: &[Vec<(UserId, Intent)>],
+) -> Option<String> {
+    let oracle = run_oracle(initial, start_time, tick_intents);
+    let mut room = initial.clone();
+    let known: Vec<Value> =
+        room_to_oracle_objects(initial).into_iter().map(|o| o["_id"].clone()).collect();
+
+    for (tick_idx, batch) in tick_intents.iter().enumerate() {
+        let (codes, outbox) = process_room(&mut room, start_time + tick_idx as u32, batch);
+        for (seq, launch) in outbox.nuke_launches.into_iter().enumerate() {
+            if launch.target_room == room.name {
+                room.nukes.push(Nuke {
+                    id: ObjId::from_u64(0x9000_0000 + tick_idx as u64 * 100 + seq as u64),
+                    pos: launch.target_pos,
+                    launch_room: launch.launch_room,
+                    land_time: launch.land_time,
+                });
+            }
+        }
+
+        let rust_codes: Vec<i64> = codes.iter().map(|c| i64::from(c.as_i8())).collect();
+        let oracle_codes: Vec<i64> = oracle["ticks"][tick_idx]["codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        if rust_codes != oracle_codes {
+            return Some(format!(
+                "tick {tick_idx} sync error codes diverged: rust={rust_codes:?} oracle={oracle_codes:?}"
+            ));
+        }
+
+        let mut rust_events: Vec<Value> =
+            room.events.iter().map(|e| mask_new_ids(normalize_event(e), &known)).collect();
+        let mut oracle_events: Vec<Value> = oracle["ticks"][tick_idx]["eventLog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| mask_new_ids(e.clone(), &known))
+            .collect();
+        rust_events.sort_by_key(canonical_json);
+        oracle_events.sort_by_key(canonical_json);
+        if rust_events != oracle_events {
+            return Some(format!(
+                "tick {tick_idx} eventLog diverged:\n rust={}\n oracle={}",
+                canonical_json(&Value::from(rust_events)),
+                canonical_json(&Value::from(oracle_events))
+            ));
+        }
+    }
+
+    let oracle_objs = oracle["objects"].as_array().unwrap();
+    let diffs = full_state_diffs(&room, oracle_objs, oracle["time"].as_u64().unwrap());
+    (!diffs.is_empty()).then(|| format!("full state diverged:\n{}", diffs.join("\n")))
+}
+
+/// Objects created during the run get different ids on each side.
+fn mask_new_ids(mut event: Value, known: &[Value]) -> Value {
+    let mask = |slot: Option<&mut Value>| {
+        if let Some(slot) = slot.filter(|v| v.is_str() && !known.contains(v)) {
+            *slot = Value::from("<new>");
+        }
+    };
+    mask(event.get_mut("objectId"));
+    mask(event.get_mut("data").and_then(|d| d.get_mut("targetId")));
+    event
+}
+
+/// Objects created during the run get different ids on each side.
+pub(crate) fn object_identity(o: &Value) -> String {
+    let field = |k: &str| o.get(k).map_or_else(String::new, canonical_json);
+    format!(
+        "{}@{},{}#{}{}{}{}",
+        field("type"),
+        field("x"),
+        field("y"),
+        field("name"),
+        field("creepName"),
+        field("structureType"),
+        field("resourceType")
+    )
+}
+
+/// Keys that differ by design (`docs/DIVERGENCES.md`) and are therefore not compared:
+/// `notifyWhenAttacked` is validated but not stored; NPC `memory_*` path caches are not kept.
+pub(crate) fn ignored_key(key: &str) -> bool {
+    key == "notifyWhenAttacked" || key.starts_with("memory_")
+}
+
+/// Official storage keeps `null` fields, zero store entries and expired effects; overtick
+/// drops them. Sign `datetime` is wall-clock in official code.
+pub(crate) fn normalize_object(o: &Value, time: u64) -> Map {
+    let mut out = Map::new();
+    for (k, v) in o.as_object().unwrap() {
+        let k = k.as_str();
+        if matches!(k, "_id" | "room") || ignored_key(k) || v.is_null() {
+            continue;
+        }
+        let v = match k {
+            "off" | "isPowerEnabled" if v.as_bool() == Some(false) => continue,
+            "store" => {
+                let kept: Map = v
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, a)| a.as_u64() != Some(0))
+                    .map(|(r, a)| (r.clone(), a.clone()))
+                    .collect();
+                Value::from(kept)
+            }
+            "effects" => {
+                let live: Vec<Value> = v
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e["endTime"].as_u64().is_some_and(|t| t > time))
+                    .cloned()
+                    .collect();
+                if live.is_empty() {
+                    continue;
+                }
+                Value::from(live)
+            }
+            "sign" => {
+                let mut sign = v.clone();
+                sign.as_object_mut().unwrap().remove("datetime");
+                sign
+            }
+            _ => v.clone(),
+        };
+        out.insert(k.to_owned(), v);
+    }
+    out
+}
+
+/// Every field of every object must match, not only the ones a test looks at.
+pub(crate) fn full_state_diffs(room: &RoomState, oracle_objs: &[Value], time: u64) -> Vec<String> {
+    let rust = room_to_oracle_objects(room);
+    // Terminal nodes are opt-in in overtick (`docs/DIVERGENCES.md` §5).
+    let mut oracle_left: Vec<&Value> =
+        oracle_objs.iter().filter(|o| o["type"] != "terminalNode").collect();
+    let mut diffs = Vec::new();
+    for r in &rust {
+        let pos = oracle_left
+            .iter()
+            .position(|o| o["_id"] == r["_id"])
+            .or_else(|| oracle_left.iter().position(|o| object_identity(o) == object_identity(r)));
+        let Some(i) = pos else {
+            diffs.push(format!("rust-only {}", canonical_json(r)));
+            continue;
+        };
+        let o = oracle_left.remove(i);
+        let (ro, oo) = (normalize_object(r, time), normalize_object(o, time));
+        let mut keys: Vec<&String> = ro.keys().chain(oo.keys()).collect();
+        keys.sort();
+        keys.dedup();
+        for k in keys {
+            let (a, b) =
+                (ro.get(k.as_str()).map(canonical_json), oo.get(k.as_str()).map(canonical_json));
+            if a != b {
+                diffs.push(format!(
+                    "{} {k}: rust={} oracle={}",
+                    object_identity(r),
+                    a.unwrap_or_else(|| "-".into()),
+                    b.unwrap_or_else(|| "-".into())
+                ));
+            }
+        }
+    }
+    diffs.extend(oracle_left.into_iter().map(|o| format!("oracle-only {}", canonical_json(o))));
+    diffs
+}
+
+pub(crate) fn make_controller(
+    id: u64,
+    pos: Pos,
+    owner: Option<UserId>,
+    level: u8,
+    safe_mode: Option<u32>,
+) -> Structure {
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level,
+            progress: 0,
+            downgrade_time: None,
+            safe_mode,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    }
+}
+
+pub(crate) fn make_spawn(
+    id: u64,
+    pos: Pos,
+    owner: UserId,
+    name: &str,
+    energy: u32,
+    off: bool,
+) -> Structure {
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+    store.add(ResourceType::Energy, energy);
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner: Some(owner),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store,
+        off,
+        data: StructureData::Spawn { name: name.into(), spawning: None },
+    }
+}
+
+pub(crate) fn make_extension(id: u64, pos: Pos, owner: UserId, energy: u32) -> Structure {
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, 50);
+    store.add(ResourceType::Energy, energy);
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner: Some(owner),
+        hits: 1000,
+        hits_max: 1000,
+        store,
+        off: false,
+        data: StructureData::Extension,
+    }
+}
+
+pub(crate) fn make_tower(id: u64, pos: Pos, owner: UserId, energy: u32) -> Structure {
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, TOWER_CAPACITY);
+    store.add(ResourceType::Energy, energy);
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner: Some(owner),
+        hits: TOWER_HITS,
+        hits_max: TOWER_HITS,
+        store,
+        off: false,
+        data: StructureData::Tower,
+    }
+}
+
+pub(crate) fn make_link(id: u64, pos: Pos, owner: UserId, energy: u32, cooldown: u16) -> Structure {
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, LINK_CAPACITY);
+    store.add(ResourceType::Energy, energy);
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner: Some(owner),
+        hits: LINK_HITS,
+        hits_max: LINK_HITS,
+        store,
+        off: false,
+        data: StructureData::Link { cooldown },
+    }
+}
+
+pub(crate) fn make_lab(
+    id: u64,
+    pos: Pos,
+    owner: UserId,
+    energy: u32,
+    mineral: Option<(ResourceType, u32)>,
+) -> Structure {
+    let mut store = Store::for_empty_lab();
+    store.add(ResourceType::Energy, energy);
+    if let Some((res, amt)) = mineral {
+        store.bind_lab_mineral(res);
+        store.add(res, amt);
+    }
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner: Some(owner),
+        hits: LAB_HITS,
+        hits_max: LAB_HITS,
+        store,
+        off: false,
+        data: StructureData::Lab { cooldown_time: 0 },
+    }
+}

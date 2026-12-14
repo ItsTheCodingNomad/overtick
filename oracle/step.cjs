@@ -222,14 +222,20 @@ async function stepTick(state, tickIntents) {
     intentsByUser.get(user).push({ idx: i, intent: tickIntents[i] });
   }
   const codes = new Array(tickIntents.length);
-  const intents = {};
+  const recorded = [];
   for (const [user, list] of intentsByUser.entries()) {
     const rt = buildRuntimeForUser(user, roomName, roomObjects, roomTerrain, users, gameTime);
+    let firstOk = Infinity;
     for (const { idx, intent } of list) {
       codes[idx] = invokeIntent(rt.Game, rt.globals, roomName, intent);
+      if (codes[idx] === 0) firstOk = Math.min(firstOk, idx);
     }
-    intents[user] = rt.recorded;
+    // Official user order is whichever runtime saved first; overtick orders users by their
+    // first accepted intent, and a user with none saves nothing.
+    if (firstOk !== Infinity) recorded.push([firstOk, user, rt.recorded]);
   }
+  recorded.sort((a, b) => a[0] - b[0]);
+  const intents = Object.fromEntries(recorded.map(([, user, r]) => [user, r]));
 
   const eventLog = await runRoom(roomName, gameTime, intents, roomObjects);
   state.time += 1;

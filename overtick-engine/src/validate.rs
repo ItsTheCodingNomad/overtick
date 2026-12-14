@@ -1229,7 +1229,11 @@ fn validate_move(creep: &Creep) -> Result<(), ErrorCode> {
 }
 
 fn validate_move_to_creep(r: Reach<'_>, creep: &Creep, target_id: ObjId) -> Result<(), ErrorCode> {
-    let target = r.target.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    // Official `move(target)` treats a non-creep argument as a direction, which fails to parse.
+    let Some(target) = r.target.creep(target_id) else {
+        validate_move(creep)?;
+        return Err(ErrorCode::InvalidArgs);
+    };
     if !r.near(creep.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }

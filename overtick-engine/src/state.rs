@@ -79,6 +79,10 @@ impl RoomIdGen {
         self.seq = self.seq.wrapping_add(1);
         id
     }
+
+    pub(crate) fn allocated_this_tick(&self, id: ObjId) -> bool {
+        id.raw() & !u128::from(u32::MAX) == ObjId::from_u128(self.prefix).raw()
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

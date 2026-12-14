@@ -25,7 +25,9 @@ Object.assign(storageConfig, {
   },
 });
 
-const bulk = require('@screeps/driver/lib/bulk.js');
+// Official `remove()` of a same-batch insert decrements `insertCnt`, so the next insert
+// overwrites another pending one and loses it; overtick keeps both (docs/DIVERGENCES.md).
+const bulk = compilePatched('@screeps/driver/lib/bulk.js', (src) => src.replace(/\n\s*insertCnt--;/, ''));
 const pathFinderFactory = require('@screeps/driver/lib/path-finder.js');
 const nativePathFinder = require('@screeps/driver/native/build/Release/native.node');
 
@@ -139,14 +141,22 @@ function stripStored(o) {
   return c;
 }
 
-// Loads the official processor.js unchanged, only exposing its module-private processRoom.
-function loadProcessRoom() {
-  const file = require.resolve('@screeps/engine/src/processor.js');
+function compilePatched(id, patch) {
+  const file = require.resolve(id);
   const m = new Module(file, module);
   m.filename = file;
   m.paths = Module._nodeModulePaths(path.dirname(file));
-  m._compile(`${fs.readFileSync(file, 'utf8')}\nmodule.exports.processRoom = processRoom;\n`, file);
-  return m.exports.processRoom;
+  const source = fs.readFileSync(file, 'utf8');
+  const patched = patch(source);
+  if (patched === source) throw new Error(`oracle patch for ${id} no longer applies`);
+  m._compile(patched, file);
+  return m.exports;
+}
+
+// Loads the official processor.js unchanged, only exposing its module-private processRoom.
+function loadProcessRoom() {
+  return compilePatched('@screeps/engine/src/processor.js',
+    (src) => `${src}\nmodule.exports.processRoom = processRoom;\n`).processRoom;
 }
 
 async function insert(collection, docs) {
