@@ -27,6 +27,7 @@ const SEGMENTS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("us
 const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_tokens");
 const PASSWORD_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_passwords");
 const EMAIL_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("user_emails");
+const USER_EXTRAS_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("user_extras");
 
 const META_KEY: &str = "latest";
 
@@ -63,6 +64,24 @@ pub struct PersistedUserSegments {
     pub default_public_segment: Option<u8>,
     #[serde(default)]
     pub foreign_request: Option<(String, Option<u8>)>,
+}
+
+/// Backend `users` / `users.messages` / `users.code` fields outside the world.
+/// Stored as JSON so fields added later decode older rows through `serde(default)`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct PersistedUserExtras {
+    /// `(user, badge JSON)`.
+    #[serde(default)]
+    pub badges: Vec<(UserId, String)>,
+    /// `(user, notifyPrefs JSON)`.
+    #[serde(default)]
+    pub notify_prefs: Vec<(UserId, String)>,
+    #[serde(default)]
+    pub branch_timestamps: Vec<(UserId, String, u64)>,
+    #[serde(default)]
+    pub messages: Vec<crate::runtime::UserMessage>,
+    #[serde(default)]
+    pub next_message_seq: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -111,6 +130,8 @@ pub enum StorageError {
     Commit(#[from] redb::CommitError),
     #[error("snapshot codec error: {0}")]
     Codec(#[from] postcard::Error),
+    #[error("user extras codec error: {0}")]
+    Json(#[from] simd_json::Error),
     #[error("store lock poisoned")]
     LockPoisoned,
 }
@@ -144,6 +165,7 @@ impl WorldStore {
             let _ = tx.open_table(TOKEN_TABLE)?;
             let _ = tx.open_table(PASSWORD_TABLE)?;
             let _ = tx.open_table(EMAIL_TABLE)?;
+            let _ = tx.open_table(USER_EXTRAS_TABLE)?;
         }
         tx.commit()?;
         Ok(Self { db })
@@ -525,6 +547,21 @@ impl WorldStore {
 
     pub fn list_user_segments(&self) -> Result<Vec<(UserId, PersistedUserSegments)>, StorageError> {
         self.scan_decoded(SEGMENTS_TABLE)
+    }
+
+    pub fn save_user_extras(&self, extras: &PersistedUserExtras) -> Result<(), StorageError> {
+        let bytes = simd_json::serde::to_vec(extras)?;
+        self.put_entry(USER_EXTRAS_TABLE, META_KEY, bytes.as_slice())
+    }
+
+    pub fn load_user_extras(&self) -> Result<PersistedUserExtras, StorageError> {
+        let tx = self.db.begin_read()?;
+        let tbl = tx.open_table(USER_EXTRAS_TABLE)?;
+        let Some(guard) = tbl.get(META_KEY)? else {
+            return Ok(PersistedUserExtras::default());
+        };
+        let mut bytes = guard.value().to_vec();
+        Ok(simd_json::serde::from_slice(&mut bytes)?)
     }
 
     pub fn save_token(&self, token: &str, user: UserId) -> Result<(), StorageError> {

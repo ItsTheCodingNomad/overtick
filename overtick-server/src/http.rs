@@ -22,7 +22,7 @@ use crate::{
     diff::{format_user_id, parse_user_id},
     gzip::{decode_gz_base64, encode_gz_base64, encode_zlib_base64},
     http_extra::mount_extra_routes,
-    runtime::ServerState,
+    runtime::{MemoryEdit, ServerState},
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -920,78 +920,18 @@ async fn api_set_memory(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let bytes = if let Some(path) = req.path.as_deref().filter(|p| !p.is_empty()) {
-        let mut buf = state.raw_memory(uid);
-        let mut root = simd_json::to_owned_value(&mut buf).unwrap_or_else(|_| Value::object());
-        if !root.is_object() {
-            root = Value::object();
-        }
-        set_or_delete_json_path(&mut root, path, req.value);
-        root.encode().into_bytes()
-    } else {
-        match req.value {
-            None => b"{}".to_vec(),
-            Some(Value::String(s)) if s.starts_with("gz:") => match decode_gz_base64(&s) {
-                Some(raw) => raw,
-                None => {
-                    return (StatusCode::OK, Json(json!({ "error": "invalid gz payload" })));
-                }
-            },
-            Some(Value::String(s)) => s.into_bytes(),
-            Some(other) => other.encode().into_bytes(),
-        }
+    let edit = match (req.path.filter(|p| !p.is_empty()), req.value) {
+        (Some(path), Some(value)) => MemoryEdit::Set(path, value),
+        (Some(path), None) => MemoryEdit::Delete(path),
+        (None, Some(Value::String(s))) if s.starts_with("gz:") => match decode_gz_base64(&s) {
+            Some(raw) => MemoryEdit::Raw(raw),
+            None => return (StatusCode::OK, Json(json!({ "error": "invalid gz payload" }))),
+        },
+        (None, value) => MemoryEdit::Replace(value),
     };
-    match state.set_raw_memory(uid, bytes) {
+    match state.queue_memory_edit(uid, edit) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
-    }
-}
-
-fn descend_json_segment<'a>(cur: &'a mut Value, seg: &str, create: bool) -> Option<&'a mut Value> {
-    if cur.is_array()
-        && let Ok(idx) = seg.parse::<usize>()
-    {
-        return cur.as_array_mut().and_then(|arr| arr.get_mut(idx));
-    }
-    if !cur.get(seg).is_some_and(|v| v.is_object() || v.is_array()) {
-        if !create {
-            return None;
-        }
-        let _ = cur.insert(seg, Value::object());
-    }
-    cur.get_mut(seg)
-}
-
-fn set_or_delete_json_path(root: &mut Value, path: &str, val: Option<Value>) {
-    let segs: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-    if segs.is_empty() {
-        return;
-    }
-    let mut cur = root;
-    for &seg in &segs[..segs.len() - 1] {
-        let Some(next) = descend_json_segment(cur, seg, val.is_some()) else {
-            return;
-        };
-        cur = next;
-    }
-    let leaf = segs[segs.len() - 1];
-    if let Some(arr) = cur.as_array_mut()
-        && let Ok(idx) = leaf.parse::<usize>()
-    {
-        if idx < arr.len() {
-            arr[idx] = val.unwrap_or(Value::Static(simd_json::StaticNode::Null));
-        }
-        return;
-    }
-    match val {
-        Some(v) => {
-            let _ = cur.insert(leaf, v);
-        }
-        None => {
-            if let Some(obj) = cur.as_object_mut() {
-                obj.remove(leaf);
-            }
-        }
     }
 }
 

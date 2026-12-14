@@ -15,13 +15,12 @@ use overtick_engine::{
 use overtick_runtime_v8::{ForeignSegment, JsModule, V8BotWorker, V8SandboxConfig};
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
 use overtick_types::{
-    GlobalIntent, Intent, Pos, ResourceType, RoomName, RoomStatusKind, Store, Structure,
+    GlobalIntent, Intent, ObjId, Pos, ResourceType, RoomName, RoomStatusKind, Store, Structure,
     StructureData, StructureType, TileTerrain, UserId,
     constants::{
-        CONTROLLER_DOWNGRADE, CPU_BUCKET_SIZE, RAW_MEMORY_MAX_BYTES, SAFE_MODE_DURATION,
-        SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
+        CPU_BUCKET_SIZE, RAW_MEMORY_MAX_BYTES, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY,
+        SPAWN_HITS,
     },
-    power::POWER_CREEP_SPAWN_COOLDOWN_TICKS,
 };
 use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::*};
 use thiserror::Error;
@@ -34,7 +33,9 @@ use crate::{
         serialize_room_objects, serialize_room_objects_for_viewer, serialize_room_objects_public,
     },
     hub::{ClientTx, SubscriptionHub, UserRoomOverlay},
-    persistence::{PersistedUserSegments, StorageError, UserCodeBranches, WorldStore},
+    persistence::{
+        PersistedUserExtras, PersistedUserSegments, StorageError, UserCodeBranches, WorldStore,
+    },
 };
 
 #[derive(Debug, Error)]
@@ -97,7 +98,7 @@ pub enum ServerError {
     RejectedOwned(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UserMessage {
     pub id: String,
     pub sender: UserId,
@@ -212,6 +213,118 @@ struct BotTickBatch {
     updated_foreign_requests: BTreeMap<UserId, (String, Option<u8>)>,
 }
 
+/// Official `JSON.stringify(value).length` limit of `POST /user/memory`.
+const MEMORY_EDIT_MAX_CHARS: usize = 1024 * 1024;
+
+/// A queued `POST /user/memory` request.
+#[derive(Debug, Clone)]
+pub enum MemoryEdit {
+    /// No `path`: `for(i in Memory) delete Memory[i]; _.extend(Memory, value)`.
+    Replace(Option<Value>),
+    /// `Memory[...path] = value`.
+    Set(String, Value),
+    /// `delete Memory[...path]`.
+    Delete(String),
+    /// Overtick extension: a `gz:` payload replaces the raw memory bytes.
+    Raw(Vec<u8>),
+}
+
+fn apply_memory_edits(raw: Vec<u8>, edits: Vec<MemoryEdit>) -> Vec<u8> {
+    let mut raw = raw;
+    for edit in edits {
+        let root = match edit {
+            MemoryEdit::Raw(bytes) => {
+                raw = bytes;
+                continue;
+            }
+            MemoryEdit::Replace(value) => lodash_extend_source(value),
+            MemoryEdit::Set(path, value) => edit_memory_path(&raw, &path, Some(value)),
+            MemoryEdit::Delete(path) => edit_memory_path(&raw, &path, None),
+        };
+        raw = root.encode().into_bytes();
+    }
+    raw
+}
+
+/// lodash 3 `_.extend({}, source)`: object entries, array/string indices, nothing otherwise.
+fn lodash_extend_source(value: Option<Value>) -> Value {
+    let mut out = Map::new();
+    match value {
+        Some(Value::Object(obj)) => return Value::Object(obj),
+        Some(Value::Array(items)) => {
+            for (i, v) in items.into_iter().enumerate() {
+                out.insert(i.to_string(), v);
+            }
+        }
+        Some(Value::String(s)) => {
+            for (i, ch) in s.encode_utf16().enumerate() {
+                out.insert(i.to_string(), Value::from(String::from_utf16_lossy(&[ch])));
+            }
+        }
+        _ => {}
+    }
+    Value::from(out)
+}
+
+/// JS `Memory['a']['b'] = value` / `delete Memory['a']['b']`: a missing or primitive parent
+/// makes the hidden expression fail, leaving memory unchanged.
+fn edit_memory_path(raw: &[u8], path: &str, value: Option<Value>) -> Value {
+    let mut buf = raw.to_vec();
+    let mut root = simd_json::to_owned_value(&mut buf)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(Value::object);
+    let segs: Vec<&str> = path.split('.').collect();
+    let (leaf, parents) = segs.split_last().unwrap_or((&"", &[]));
+    let mut cur = Some(&mut root);
+    for seg in parents {
+        cur = cur.and_then(|v| memory_child(v, seg));
+    }
+    if let Some(parent) = cur {
+        set_memory_child(parent, leaf, value);
+    }
+    root
+}
+
+fn memory_child<'a>(v: &'a mut Value, seg: &str) -> Option<&'a mut Value> {
+    let child = match v {
+        Value::Array(items) => items.get_mut(seg.parse::<usize>().ok()?),
+        Value::Object(obj) => obj.get_mut(seg),
+        _ => None,
+    }?;
+    (child.is_object() || child.is_array()).then_some(child)
+}
+
+fn set_memory_child(parent: &mut Value, key: &str, value: Option<Value>) {
+    match parent {
+        Value::Array(items) => {
+            // A hole-filled array this long would serialize past the memory limit anyway.
+            let Some(idx) = key.parse::<usize>().ok().filter(|&i| i < RAW_MEMORY_MAX_BYTES / 5)
+            else {
+                return;
+            };
+            let null = Value::Static(simd_json::StaticNode::Null);
+            if let Some(v) = value {
+                if idx >= items.len() {
+                    items.resize(idx + 1, null);
+                }
+                items[idx] = v;
+            } else if let Some(slot) = items.get_mut(idx) {
+                *slot = null;
+            }
+        }
+        Value::Object(obj) => match value {
+            Some(v) => {
+                obj.insert(key.to_owned(), v);
+            }
+            None => {
+                obj.remove(key);
+            }
+        },
+        _ => {}
+    }
+}
+
 struct ServerInner {
     config: ServerConfig,
     wasm_engine: WasmEngine,
@@ -227,7 +340,6 @@ struct ServerInner {
     room_visuals: RwLock<BTreeMap<UserId, BTreeMap<String, String>>>,
     map_visuals: RwLock<BTreeMap<UserId, String>>,
     last_client_room_visuals: Mutex<BTreeMap<(u64, RoomName), String>>,
-    last_client_room_flags: Mutex<BTreeMap<(u64, RoomName), String>>,
     last_client_private_says: Mutex<BTreeMap<(u64, RoomName), BTreeMap<String, Value>>>,
     last_user_map_visuals: Mutex<BTreeMap<UserId, String>>,
     tokens: RwLock<BTreeMap<String, UserId>>,
@@ -238,11 +350,15 @@ struct ServerInner {
     branch_timestamps: RwLock<BTreeMap<(UserId, String), u64>>,
     messages: Mutex<Vec<UserMessage>>,
     next_message_seq: AtomicU64,
+    extras_dirty: AtomicBool,
     room_history: Mutex<BTreeMap<(u32, RoomName), RoomHistoryChunk>>,
     hub: Mutex<SubscriptionHub>,
     diffs: Mutex<RoomDiffTracker>,
     recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
     pending_console: Mutex<BTreeMap<UserId, Vec<String>>>,
+    pending_memory_edits: Mutex<BTreeMap<UserId, Vec<MemoryEdit>>>,
+    /// Segments written over HTTP since this tick's bots started; they win over the bots' saves.
+    http_segment_writes: Mutex<BTreeSet<(UserId, u8)>>,
     pending_ui_intents: Mutex<RoomIntentsMap>,
     pending_ui_globals: Mutex<GlobalIntentsVec>,
     dirty_rooms: Mutex<BTreeSet<RoomName>>,
@@ -275,7 +391,9 @@ impl ServerState {
         let mut user_foreign_requests = BTreeMap::new();
 
         let mut loaded_from_db = false;
+        let mut extras = PersistedUserExtras::default();
         if let Some(ref db) = store {
+            extras = db.load_user_extras()?;
             if let Some(saved) = db.load_world()? {
                 world = saved;
                 loaded_from_db = true;
@@ -327,22 +445,26 @@ impl ServerState {
                 room_visuals: RwLock::new(BTreeMap::new()),
                 map_visuals: RwLock::new(BTreeMap::new()),
                 last_client_room_visuals: Mutex::new(BTreeMap::new()),
-                last_client_room_flags: Mutex::new(BTreeMap::new()),
                 last_client_private_says: Mutex::new(BTreeMap::new()),
                 last_user_map_visuals: Mutex::new(BTreeMap::new()),
                 tokens: RwLock::new(tokens),
                 passwords: RwLock::new(passwords),
                 emails: RwLock::new(emails),
-                user_badges: RwLock::new(BTreeMap::new()),
-                user_notify_prefs: RwLock::new(BTreeMap::new()),
-                branch_timestamps: RwLock::new(BTreeMap::new()),
-                messages: Mutex::new(Vec::new()),
-                next_message_seq: AtomicU64::new(1),
+                user_badges: RwLock::new(decode_json_entries(extras.badges)),
+                user_notify_prefs: RwLock::new(decode_json_entries(extras.notify_prefs)),
+                branch_timestamps: RwLock::new(
+                    extras.branch_timestamps.into_iter().map(|(u, b, t)| ((u, b), t)).collect(),
+                ),
+                messages: Mutex::new(extras.messages),
+                next_message_seq: AtomicU64::new(extras.next_message_seq.max(1)),
+                extras_dirty: AtomicBool::new(false),
                 room_history: Mutex::new(BTreeMap::new()),
                 hub: Mutex::new(SubscriptionHub::default()),
                 diffs: Mutex::new(RoomDiffTracker::default()),
                 recent_logs: Mutex::new(BTreeMap::new()),
                 pending_console: Mutex::new(BTreeMap::new()),
+                pending_memory_edits: Mutex::new(BTreeMap::new()),
+                http_segment_writes: Mutex::new(BTreeSet::new()),
                 pending_ui_intents: Mutex::new(BTreeMap::new()),
                 pending_ui_globals: Mutex::new(Vec::new()),
                 dirty_rooms: Mutex::new(BTreeSet::new()),
@@ -483,6 +605,7 @@ impl ServerState {
         if let Ok(mut ts) = self.inner.branch_timestamps.write() {
             ts.insert((user, bname.to_owned()), ts_ms);
         }
+        self.mark_extras_dirty();
         if is_active {
             self.seat_active_js_branch(user, &merged)?;
         }
@@ -644,6 +767,7 @@ impl ServerState {
         if let Ok(mut ts) = self.inner.branch_timestamps.write() {
             ts.insert((user, dst.clone()), ts_ms);
         }
+        self.mark_extras_dirty();
         self.persist_branches(user, &snapshot, None)?;
         self.publish_code_update(user, &dst, &mods, ts_ms, None);
         Ok(ts_ms)
@@ -1006,14 +1130,33 @@ impl ServerState {
         self.inner.user_memories.read().ok().and_then(|m| m.get(&user).cloned()).unwrap_or_default()
     }
 
-    pub fn set_raw_memory(&self, user: UserId, bytes: Vec<u8>) -> Result<(), ServerError> {
-        if bytes.len() > RAW_MEMORY_MAX_BYTES {
-            return Err(ServerError::MemoryTooLarge);
+    /// Official `POST /user/memory` queues a hidden console expression, so the edit composes
+    /// with the script's own writes; here it is applied before the next tick's bots run.
+    pub fn queue_memory_edit(&self, user: UserId, edit: MemoryEdit) -> Result<(), ServerError> {
+        let too_large = match &edit {
+            MemoryEdit::Replace(Some(v)) | MemoryEdit::Set(_, v) => {
+                v.encode().encode_utf16().count() > MEMORY_EDIT_MAX_CHARS
+            }
+            MemoryEdit::Raw(bytes) => bytes.len() > RAW_MEMORY_MAX_BYTES,
+            MemoryEdit::Replace(None) | MemoryEdit::Delete(_) => false,
+        };
+        if too_large {
+            return Err(ServerError::Rejected("memory size is too large"));
         }
-        let mut updates = BTreeMap::new();
-        updates.insert(user, bytes);
-        self.apply_updated_memories(updates);
+        let mut pending =
+            self.inner.pending_memory_edits.lock().map_err(|_| ServerError::LockPoisoned)?;
+        pending.entry(user).or_default().push(edit);
         Ok(())
+    }
+
+    fn apply_pending_memory_edits(&self) {
+        let pending =
+            self.inner.pending_memory_edits.lock().map_or_default(|mut p| std::mem::take(&mut *p));
+        let updates = pending
+            .into_iter()
+            .map(|(user, edits)| (user, apply_memory_edits(self.raw_memory(user), edits)))
+            .collect();
+        self.apply_updated_memories(updates);
     }
 
     #[must_use]
@@ -1030,32 +1173,23 @@ impl ServerState {
         if segment >= 100 || data.as_ref().is_some_and(|d| d.encode_utf16().count() > 100 * 1024) {
             return Err(ServerError::MemoryTooLarge);
         }
+        if let Ok(mut writes) = self.inner.http_segment_writes.lock() {
+            writes.insert((user, segment));
+        }
         if let Ok(bots) = self.inner.bots.lock()
             && let Some(SeatedBot::V8(worker)) = bots.get(&user)
         {
             worker.sync_segment_updates(BTreeMap::from([(segment, data.clone())]), None);
         }
-        if let Some(val) = data {
-            let mut per_user = BTreeMap::new();
-            per_user.insert(segment, val);
-            let mut updates = BTreeMap::new();
-            updates.insert(user, per_user);
-            self.apply_segment_updates(
-                updates,
-                BTreeMap::new(),
-                BTreeMap::new(),
-                BTreeMap::new(),
-                BTreeMap::new(),
-            );
-        } else {
-            if let Ok(mut segs) = self.inner.user_segments.write()
-                && let Some(map) = segs.get_mut(&user)
-            {
-                map.remove(&segment);
-            }
-            if let Ok(mut dirty) = self.inner.dirty_segments.lock() {
-                dirty.insert(user);
-            }
+        if let Ok(mut segs) = self.inner.user_segments.write() {
+            let map = segs.entry(user).or_default();
+            match data {
+                Some(val) => map.insert(segment, val),
+                None => map.remove(&segment),
+            };
+        }
+        if let Ok(mut dirty) = self.inner.dirty_segments.lock() {
+            dirty.insert(user);
         }
         Ok(())
     }
@@ -1077,9 +1211,6 @@ impl ServerState {
     fn clear_client_room_caches(&self, client_id: u64) {
         if let Ok(mut last) = self.inner.last_client_room_visuals.lock() {
             last.retain(|&(cid, _), _| cid != client_id);
-        }
-        if let Ok(mut lf) = self.inner.last_client_room_flags.lock() {
-            lf.retain(|&(cid, _), _| cid != client_id);
         }
         if let Ok(mut ls) = self.inner.last_client_private_says.lock() {
             ls.retain(|&(cid, _), _| cid != client_id);
@@ -1318,30 +1449,15 @@ impl ServerState {
         }
         let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
         validate_spawn_world(&world, user, room_name, pos)?;
+        let room = world.rooms.get(&room_name).ok_or(ServerError::RoomNotFound)?;
+        validate_room_ready_for_spawn(room, pos)?;
+        let ruined = room.structures.iter().filter(|s| leaves_spawn_ruin(s)).count();
         let time = world.time;
         let spawn_id = world.alloc_global_id(time);
+        let ruin_ids: Vec<ObjId> = (0..ruined).map(|_| world.alloc_global_id(time)).collect();
         let room = world.rooms.get_mut(&room_name).ok_or(ServerError::RoomNotFound)?;
-        validate_room_ready_for_spawn(room, pos)?;
-        let evicted_pcs: Vec<overtick_types::ObjId> =
-            room.power_creeps.iter().map(|pc| pc.id).collect();
-        clear_room_for_new_spawn(room);
-        let ctrl_idx = room
-            .structures
-            .iter()
-            .position(|s| s.structure_type() == StructureType::Controller)
-            .ok_or(ServerError::RoomNotFound)?;
-        room.structures[ctrl_idx].owner = Some(user);
-        room.structures[ctrl_idx].data = StructureData::Controller {
-            level: 1,
-            progress: 0,
-            downgrade_time: Some(time + CONTROLLER_DOWNGRADE[1]),
-            safe_mode: Some(time + SAFE_MODE_DURATION),
-            safe_mode_available: 0,
-            safe_mode_cooldown: None,
-            reservation: None,
-            upgrade_blocked: None,
-            sign: None,
-        };
+        clear_room_for_new_spawn(room, time, ruin_ids);
+        claim_controller(room, user, time)?;
         let mut store = Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
         store.add(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
         room.structures.push(Structure {
@@ -1354,13 +1470,7 @@ impl ServerState {
             off: false,
             data: StructureData::Spawn { name: trimmed.into(), spawning: None },
         });
-        for pc_id in evicted_pcs {
-            if let Some(acc) = world.power_creeps.get_mut(&pc_id) {
-                acc.room = None;
-                acc.spawn_cooldown_time =
-                    Some(time.saturating_add(POWER_CREEP_SPAWN_COOLDOWN_TICKS));
-            }
-        }
+        world.invader_goal.insert(room_name, NEWBIE_INVADER_GOAL);
         world.active_rooms.insert(room_name);
         if let Ok(mut dirty) = self.inner.dirty_rooms.lock() {
             dirty.insert(room_name);
@@ -1421,45 +1531,41 @@ impl ServerState {
         if !world.rooms.contains_key(&room) {
             return Err("room not found");
         }
-        let subscribed = self
+        let active = self
             .inner
             .hub
             .lock()
             .is_ok_and(|mut h| h.subscribe_room(client_id, authed_user, room, channel, tx));
-        if !subscribed {
+        if !active {
             return Err("subscribe limit reached");
         }
-        let vis = authed_user.map_or_default(|u| self.merged_visual_for(u, room));
-        if let Some(u) = authed_user {
-            if !vis.is_empty()
-                && let Ok(mut last) = self.inner.last_client_room_visuals.lock()
-            {
-                last.insert((client_id, room), vis.clone());
-            }
-            let cur_flags = serialize_room_flags_for_user(&world, room, Some(u));
-            if let Ok(mut lf) = self.inner.last_client_room_flags.lock() {
-                lf.insert((client_id, room), cur_flags);
-            }
-            if let Some(rstate) = world.rooms.get(&room)
-                && let Ok(mut ls) = self.inner.last_client_private_says.lock()
-            {
-                let says = private_says_for_user(rstate, u);
-                if !says.is_empty() {
-                    ls.insert((client_id, room), says);
-                }
+        self.initial_room_frame(&world, client_id, authed_user, room).ok_or("room not found")
+    }
+
+    fn initial_room_frame(
+        &self,
+        world: &World,
+        client_id: u64,
+        user: Option<UserId>,
+        room: RoomName,
+    ) -> Option<Value> {
+        if let Ok(mut ls) = self.inner.last_client_private_says.lock() {
+            let says = user
+                .zip(world.rooms.get(&room))
+                .map_or_default(|(u, r)| private_says_for_user(r, u));
+            if says.is_empty() {
+                ls.remove(&(client_id, room));
+            } else {
+                ls.insert((client_id, room), says);
             }
         }
         let badges = self.inner.user_badges.read().map_or_default(|b| b.clone());
-        let mut diffs = self.inner.diffs.lock().map_err(|_| "server unavailable")?;
-        diffs.snapshot_for_viewer(&world, room, authed_user, &vis, &badges).ok_or("room not found")
+        self.inner.diffs.lock().ok()?.snapshot_for_viewer(world, room, user, &badges)
     }
 
     pub fn unsubscribe_room(&self, client_id: u64, room: RoomName) {
         if let Ok(mut last) = self.inner.last_client_room_visuals.lock() {
             last.remove(&(client_id, room));
-        }
-        if let Ok(mut lf) = self.inner.last_client_room_flags.lock() {
-            lf.remove(&(client_id, room));
         }
         if let Ok(mut ls) = self.inner.last_client_private_says.lock() {
             ls.remove(&(client_id, room));
@@ -1475,25 +1581,26 @@ impl ServerState {
         self.user_js_branch_modules(user, None).1
     }
 
+    /// Official `utils.js` `respawnUser`; market orders are left to expire.
     pub fn respawn_user(&self, user: UserId) -> Result<(), ServerError> {
         let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        let time = world.time;
+        world.power_creeps.retain(|_, pc| pc.owner != user);
+        let names: Vec<RoomName> = world.rooms.keys().copied().collect();
         let mut touched = Vec::new();
-        for (&rname, room) in &mut world.rooms {
-            if clear_user_from_room(room, user) {
+        for rname in names {
+            let ruined = world.rooms.get(&rname).map_or(0, |r| {
+                r.structures.iter().filter(|s| leaves_respawn_ruin(s, user)).count()
+            });
+            let ruin_ids: Vec<ObjId> = (0..ruined).map(|_| world.alloc_global_id(time)).collect();
+            if let Some(room) = world.rooms.get_mut(&rname)
+                && clear_user_from_room(room, user, time, ruin_ids)
+            {
                 touched.push(rname);
             }
         }
         world.flags.retain(|(u, _), _| *u != user);
-        world.orders.retain(|_, o| o.user != Some(user));
         world.observed_rooms.remove(&user);
-        for pc in world.power_creeps.values_mut() {
-            if pc.owner == user {
-                pc.room = None;
-                if pc.spawn_cooldown_time.is_none() {
-                    pc.spawn_cooldown_time = Some(0);
-                }
-            }
-        }
         for rname in &touched {
             world.active_rooms.insert(*rname);
         }
@@ -1715,9 +1822,6 @@ impl ServerState {
         if let Ok(mut last) = self.inner.last_client_room_visuals.lock() {
             last.retain(|&(_, r), _| !rooms.contains(&r));
         }
-        if let Ok(mut lf) = self.inner.last_client_room_flags.lock() {
-            lf.retain(|&(_, r), _| !rooms.contains(&r));
-        }
         if let Ok(mut ls) = self.inner.last_client_private_says.lock() {
             ls.retain(|&(_, r), _| !rooms.contains(&r));
         }
@@ -1752,10 +1856,37 @@ impl ServerState {
             self.restore_dirty_sets(taken_dirty_rooms, taken_dirty_mems, taken_dirty_segs);
             return Err(e);
         }
+        if (self.inner.extras_dirty.swap(false, Ordering::Relaxed) || !already_persisted)
+            && let Err(e) = db.save_user_extras(&self.snapshot_extras())
+        {
+            self.mark_extras_dirty();
+            return Err(e);
+        }
         if !already_persisted {
             self.inner.persisted_once.store(true, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn mark_extras_dirty(&self) {
+        self.inner.extras_dirty.store(true, Ordering::Relaxed);
+    }
+
+    fn snapshot_extras(&self) -> PersistedUserExtras {
+        let encode_all = |lock: &RwLock<BTreeMap<UserId, Value>>| {
+            lock.read().map_or_default(|m| m.iter().map(|(&u, v)| (u, v.encode())).collect())
+        };
+        PersistedUserExtras {
+            badges: encode_all(&self.inner.user_badges),
+            notify_prefs: encode_all(&self.inner.user_notify_prefs),
+            branch_timestamps: self
+                .inner
+                .branch_timestamps
+                .read()
+                .map_or_default(|m| m.iter().map(|((u, b), &t)| (*u, b.clone(), t)).collect()),
+            messages: self.inner.messages.lock().map_or_default(|m| m.clone()),
+            next_message_seq: self.inner.next_message_seq.load(Ordering::Relaxed),
+        }
     }
 
     fn collect_memories_to_write(
@@ -1835,6 +1966,8 @@ impl ServerState {
     /// observed rooms, and persists periodic snapshots. Returns the new `world.time`.
     pub fn step_once(&self) -> u32 {
         self.record_tick_interval();
+        self.apply_pending_memory_edits();
+        drop(take_set(&self.inner.http_segment_writes));
 
         let mut batch = self.run_all_bots();
         if let Ok(mut ui_q) = self.inner.pending_ui_intents.lock() {
@@ -1967,8 +2100,10 @@ impl ServerState {
         foreign_reqs: BTreeMap<UserId, (String, Option<u8>)>,
     ) {
         let mut touched_users = BTreeSet::new();
+        let http_writes = take_set(&self.inner.http_segment_writes);
         apply_map_updates(&self.inner.user_segments, segments, &mut touched_users, |m, u, v| {
-            m.entry(u).or_default().extend(v);
+            let fresh = v.into_iter().filter(|(id, _)| !http_writes.contains(&(u, *id)));
+            m.entry(u).or_default().extend(fresh);
         });
         apply_map_updates(
             &self.inner.user_active_segments,
@@ -2193,6 +2328,7 @@ impl ServerState {
         if let Ok(mut map) = self.inner.user_badges.write() {
             map.insert(user, badge);
         }
+        self.mark_extras_dirty();
     }
 
     #[must_use]
@@ -2209,6 +2345,7 @@ impl ServerState {
         if let Ok(mut map) = self.inner.user_notify_prefs.write() {
             map.insert(user, prefs);
         }
+        self.mark_extras_dirty();
     }
 
     pub fn rename_user(&self, user: UserId, new_name: &str) -> Result<(), ServerError> {
@@ -2243,6 +2380,7 @@ impl ServerState {
                 list.drain(..excess);
             }
         }
+        self.mark_extras_dirty();
         if let Ok(mut hub) = self.inner.hub.lock() {
             let incoming = simd_json::json!({ "message": msg.client_json(recipient) });
             let outgoing = simd_json::json!({ "message": msg.client_json(sender) });
@@ -2296,6 +2434,7 @@ impl ServerState {
             m.unread = false;
             Some(m.sender)
         });
+        self.mark_extras_dirty();
         let Some(sender) = sender else {
             return false;
         };
@@ -2499,25 +2638,6 @@ impl ServerState {
         }
     }
 
-    fn take_client_room_flags_update(
-        &self,
-        world: &World,
-        client_id: u64,
-        user: UserId,
-        room: RoomName,
-    ) -> Option<String> {
-        let cur = serialize_room_flags_for_user(world, room, Some(user));
-        let Ok(mut last) = self.inner.last_client_room_flags.lock() else {
-            return (!cur.is_empty()).then_some(cur);
-        };
-        let changed = last.get(&(client_id, room)).is_none_or(|prev| prev != &cur);
-        if !changed {
-            return None;
-        }
-        last.insert((client_id, room), cur.clone());
-        Some(cur)
-    }
-
     fn take_client_private_says_update(
         &self,
         world: &World,
@@ -2572,6 +2692,9 @@ impl ServerState {
             return;
         };
         let badges = self.inner.user_badges.read().map_or_default(|b| b.clone());
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.enforce_room_limits();
+        }
         let mut emptied = Vec::new();
         for room_name in observed {
             let delta = self
@@ -2581,14 +2704,19 @@ impl ServerState {
                 .ok()
                 .and_then(|mut d| d.diff_and_advance_world_public(&world, room_name, &badges));
             let room_emptied = self.inner.hub.lock().is_ok_and(|mut h| {
-                h.publish_room_with_overlays(room_name, delta.as_ref(), time, |cid, uid| {
-                    UserRoomOverlay {
+                h.publish_room_with_overlays(
+                    room_name,
+                    delta.as_ref(),
+                    time,
+                    |cid, uid| UserRoomOverlay {
                         visual: self.take_client_room_visual_update(cid, uid, room_name),
-                        flags: self.take_client_room_flags_update(&world, cid, uid, room_name),
+                        flags: Some(serialize_room_flags_for_user(&world, room_name, Some(uid)))
+                            .filter(|f| !f.is_empty()),
                         private_says: self
                             .take_client_private_says_update(&world, cid, uid, room_name),
-                    }
-                })
+                    },
+                    |cid, uid| self.initial_room_frame(&world, cid, uid, room_name),
+                )
             });
             if room_emptied {
                 emptied.push(room_name);
@@ -2623,55 +2751,120 @@ fn apply_map_updates<M, V>(
     }
 }
 
-fn clear_user_from_room(room: &mut overtick_types::RoomState, user: UserId) -> bool {
-    let owned_room = room.controller().and_then(|c| c.owner) == Some(user);
-    let before =
-        room.creeps.len() + room.power_creeps.len() + room.sites.len() + room.structures.len();
+/// Official `respawnUser` ruins (owned by the system user; overtick has none, so unowned).
+const RESPAWN_RUIN_DECAY: u32 = 500_000;
+/// Official `place-spawn` ruins of other users' structures.
+const PLACE_SPAWN_RUIN_DECAY: u32 = 100_000;
+/// Official `place-spawn` `invaderGoal`.
+const NEWBIE_INVADER_GOAL: u32 = 1_000_000;
+
+fn leaves_respawn_ruin(s: &Structure, user: UserId) -> bool {
+    s.owner == Some(user) && s.structure_type().is_constructible()
+}
+
+fn leaves_spawn_ruin(s: &Structure) -> bool {
+    s.owner.is_some() && s.structure_type().is_constructible()
+}
+
+fn structure_ruin(
+    s: Structure,
+    id: ObjId,
+    owner: Option<UserId>,
+    time: u32,
+    decay: u32,
+) -> overtick_types::Ruin {
+    let structure_type = s.structure_type();
+    let mut store = s.store;
+    store.set_general_capacity(0);
+    overtick_types::Ruin {
+        id,
+        pos: s.pos,
+        structure_id: s.id,
+        structure_type,
+        structure_owner: owner,
+        structure_hits_max: s.hits_max,
+        destroy_time: time,
+        decay_time: time + decay,
+        store,
+    }
+}
+
+/// Moves structures matching `ruined` into ruins (paired with `ruin_ids` in order).
+fn ruin_structures(
+    room: &mut overtick_types::RoomState,
+    ruin_ids: Vec<ObjId>,
+    mut ruined: impl FnMut(&Structure) -> bool,
+    mut ruin_of: impl FnMut(Structure, ObjId) -> overtick_types::Ruin,
+) -> bool {
+    let (gone, kept): (Vec<Structure>, Vec<Structure>) =
+        std::mem::take(&mut room.structures).into_iter().partition(|s| ruined(s));
+    room.structures = kept;
+    let changed = !gone.is_empty();
+    room.ruins.extend(gone.into_iter().zip(ruin_ids).map(|(s, id)| ruin_of(s, id)));
+    changed
+}
+
+fn clear_user_from_room(
+    room: &mut overtick_types::RoomState,
+    user: UserId,
+    time: u32,
+    ruin_ids: Vec<ObjId>,
+) -> bool {
+    let before = room.creeps.len() + room.power_creeps.len() + room.sites.len();
+    let tombs_before = room.tombstones.len();
     room.creeps.retain(|c| c.owner != user);
     room.power_creeps.retain(|p| p.owner != user);
     room.sites.retain(|s| s.owner != user);
-    room.structures.retain(|s| {
-        if is_preserved_on_room_clear(s) {
-            return true;
-        }
-        if s.owner == Some(user) {
-            return false;
-        }
-        !(owned_room && s.owner.is_none())
-    });
-    let mut changed =
-        room.creeps.len() + room.power_creeps.len() + room.sites.len() + room.structures.len()
-            != before;
-    for s in &mut room.structures {
-        if s.structure_type() != StructureType::Controller {
-            continue;
-        }
-        if s.owner == Some(user) {
-            s.owner = None;
-            s.data = StructureData::Controller {
-                level: 0,
-                progress: 0,
-                downgrade_time: None,
-                safe_mode: None,
-                safe_mode_available: 0,
-                safe_mode_cooldown: None,
-                reservation: None,
-                upgrade_blocked: None,
-                sign: None,
-            };
-            room.power_enabled = false;
-            changed = true;
-        } else if let StructureData::Controller { ref mut reservation, .. } = s.data
-            && reservation.as_ref().is_some_and(|r| r.user == user)
-        {
-            *reservation = None;
-            changed = true;
-        }
+    room.tombstones.retain(|t| t.creep_owner != user);
+    let mut changed = before != room.creeps.len() + room.power_creeps.len() + room.sites.len()
+        || tombs_before != room.tombstones.len();
+    for r in room.ruins.iter_mut().filter(|r| r.structure_owner == Some(user)) {
+        r.structure_owner = None;
+        changed = true;
     }
+    changed |= ruin_structures(
+        room,
+        ruin_ids,
+        |s| leaves_respawn_ruin(s, user),
+        |s, id| structure_ruin(s, id, None, time, RESPAWN_RUIN_DECAY),
+    );
+    room.structures
+        .retain(|s| s.owner != Some(user) || s.structure_type() == StructureType::Controller);
+    changed |= release_controller(room, user);
     if changed {
         prune_orphaned_effects(room);
     }
     changed
+}
+
+fn release_controller(room: &mut overtick_types::RoomState, user: UserId) -> bool {
+    let Some(ctrl) = room
+        .structures
+        .iter_mut()
+        .find(|s| s.structure_type() == StructureType::Controller && s.owner == Some(user))
+    else {
+        return false;
+    };
+    ctrl.owner = None;
+    if let StructureData::Controller {
+        level,
+        progress,
+        downgrade_time,
+        safe_mode,
+        safe_mode_available,
+        safe_mode_cooldown,
+        ..
+    } = &mut ctrl.data
+    {
+        *level = 0;
+        *progress = 0;
+        *downgrade_time = None;
+        *safe_mode = None;
+        *safe_mode_available = 0;
+        *safe_mode_cooldown = None;
+    }
+    room.power_enabled = false;
+    true
 }
 
 fn prune_orphaned_effects(room: &mut overtick_types::RoomState) {
@@ -2736,13 +2929,6 @@ fn validate_spawn_world(
     Ok(())
 }
 
-fn is_preserved_on_room_clear(s: &Structure) -> bool {
-    s.structure_type() == StructureType::Controller
-        || (!s.structure_type().is_constructible()
-            && s.structure_type() != StructureType::InvaderCore)
-        || matches!(s.data, StructureData::ConstructedWall { newbie_wall: true, .. })
-}
-
 fn check_invader_room(room: &overtick_types::RoomState, user: UserId) -> Result<(), ServerError> {
     if room.creeps.iter().filter(|c| c.owner == UserId::INVADER).count() >= 5 {
         return Err(ServerError::Rejected("too many invaders exist"));
@@ -2757,16 +2943,7 @@ fn check_invader_room(room: &overtick_types::RoomState, user: UserId) -> Result<
     if owned { Ok(()) } else { Err(ServerError::Rejected("not owned")) }
 }
 
-fn room_has_other_player_or_core(room: &overtick_types::RoomState) -> bool {
-    let is_player_id = |u: UserId| u != UserId::INVADER && u != UserId::SOURCE_KEEPER;
-    room.creeps.iter().any(|c| is_player_id(c.owner))
-        || room.power_creeps.iter().any(|p| is_player_id(p.owner))
-        || room.sites.iter().any(|s| is_player_id(s.owner))
-        || room.structures.iter().any(|s| {
-            s.structure_type() == StructureType::InvaderCore || s.owner.is_some_and(is_player_id)
-        })
-}
-
+/// Official `checkController(room, 'spawn')`: only the controller decides whether a room is busy.
 fn validate_room_ready_for_spawn(
     room: &overtick_types::RoomState,
     pos: Pos,
@@ -2774,30 +2951,75 @@ fn validate_room_ready_for_spawn(
     let ctrl = room.controller().ok_or(ServerError::RoomNotFound)?;
     let claimable = ctrl.owner.is_none()
         && matches!(ctrl.data, StructureData::Controller { reservation: None, .. });
-    if !claimable || room_has_other_player_or_core(room) {
+    if !claimable {
         return Err(ServerError::RoomBusy);
     }
-    let blocked_by_preserved =
-        room.structures.iter().any(|s| s.pos == pos && is_preserved_on_room_clear(s));
-    let blocked_by_natural = room.sources.iter().any(|s| s.pos == pos)
-        || room.minerals.iter().any(|m| m.pos == pos)
-        || room.deposits.iter().any(|d| d.pos == pos);
-    if blocked_by_preserved || blocked_by_natural {
+    if spawn_spot_blocked(room, pos) {
         return Err(ServerError::InvalidLocation);
     }
     Ok(())
 }
 
-fn clear_room_for_new_spawn(room: &mut overtick_types::RoomState) {
+/// Official `checkConstructionSpot('spawn')` blockers, plus non-constructible structures and
+/// natural objects, which official never has to check because the client cannot target them.
+fn spawn_spot_blocked(room: &overtick_types::RoomState, pos: Pos) -> bool {
+    let blocks = |s: &Structure| {
+        !s.structure_type().is_constructible()
+            || matches!(
+                s.structure_type(),
+                StructureType::ConstructedWall
+                    | StructureType::Spawn
+                    | StructureType::Extension
+                    | StructureType::Link
+                    | StructureType::Storage
+                    | StructureType::Tower
+                    | StructureType::Observer
+                    | StructureType::PowerSpawn
+            )
+    };
+    room.sites.iter().any(|s| s.pos == pos)
+        || room.structures.iter().any(|s| s.pos == pos && blocks(s))
+        || room.sources.iter().any(|s| s.pos == pos)
+        || room.minerals.iter().any(|m| m.pos == pos)
+        || room.deposits.iter().any(|d| d.pos == pos)
+}
+
+/// Official `place-spawn`: every creep and site goes, owned structures become ruins;
+/// drops, tombstones, ruins and power creeps stay.
+fn clear_room_for_new_spawn(room: &mut overtick_types::RoomState, time: u32, ruin_ids: Vec<ObjId>) {
     room.creeps.clear();
-    room.power_creeps.clear();
     room.sites.clear();
-    room.resources.clear();
-    room.tombstones.clear();
-    room.ruins.clear();
-    room.effects.clear();
-    room.power_enabled = false;
-    room.structures.retain(is_preserved_on_room_clear);
+    ruin_structures(room, ruin_ids, leaves_spawn_ruin, |s, id| {
+        let owner = s.owner;
+        structure_ruin(s, id, owner, time, PLACE_SPAWN_RUIN_DECAY)
+    });
+    for src in &mut room.sources {
+        src.invader_harvested = 0;
+    }
+    prune_orphaned_effects(room);
+}
+
+/// Official `place-spawn`: `downgradeTime: null`, so the first controller tick sets it.
+fn claim_controller(
+    room: &mut overtick_types::RoomState,
+    user: UserId,
+    time: u32,
+) -> Result<(), ServerError> {
+    let ctrl = room
+        .structures
+        .iter_mut()
+        .find(|s| s.structure_type() == StructureType::Controller)
+        .ok_or(ServerError::RoomNotFound)?;
+    ctrl.owner = Some(user);
+    if let StructureData::Controller { level, progress, downgrade_time, safe_mode, .. } =
+        &mut ctrl.data
+    {
+        *level = 1;
+        *progress = 0;
+        *downgrade_time = None;
+        *safe_mode = Some(time + SAFE_MODE_DURATION);
+    }
+    Ok(())
 }
 
 fn load_persisted_segments(
@@ -2969,6 +3191,16 @@ struct V8TickInput {
 }
 
 type RoomSig = (usize, usize, usize, usize, usize, usize, u64);
+
+fn decode_json_entries(entries: Vec<(UserId, String)>) -> BTreeMap<UserId, Value> {
+    entries
+        .into_iter()
+        .filter_map(|(u, text)| {
+            let mut bytes = text.into_bytes();
+            simd_json::to_owned_value(&mut bytes).ok().map(|v| (u, v))
+        })
+        .collect()
+}
 
 fn take_set<T: Ord>(lock: &Mutex<BTreeSet<T>>) -> BTreeSet<T> {
     lock.lock().map_or_else(|_| BTreeSet::new(), |mut d| std::mem::take(&mut *d))

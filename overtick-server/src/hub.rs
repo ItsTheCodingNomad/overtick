@@ -17,6 +17,11 @@ struct RoomSub {
     user: Option<UserId>,
     channel: String,
     tx: ClientTx,
+    seq: u64,
+    /// Official `rooms.js`: over-limit subscriptions stay tracked and get `err@` every tick.
+    limited: bool,
+    /// Resumed from `limited`: the next frame must be a full snapshot.
+    resync: bool,
 }
 
 #[derive(Debug)]
@@ -51,12 +56,8 @@ impl SubscriptionHub {
         self.next_id
     }
 
-    #[must_use]
-    pub fn client_room_sub_count(&self, client_id: u64) -> usize {
-        self.room_subs.values().filter(|list| list.iter().any(|s| s.client_id == client_id)).count()
-    }
-
-    /// Subscribes `client_id` to `room`. Returns `false` if the per-connection 2-room limit is reached.
+    /// Subscribes `client_id` to `room`. Returns `false` if the subscription is over the
+    /// per-connection limit; it stays tracked and resumes once the client is back under it.
     pub fn subscribe_room(
         &mut self,
         client_id: u64,
@@ -65,13 +66,8 @@ impl SubscriptionHub {
         channel: String,
         tx: ClientTx,
     ) -> bool {
-        let already_in_room = self
-            .room_subs
-            .get(&room)
-            .is_some_and(|list| list.iter().any(|s| s.client_id == client_id));
-        if !already_in_room && self.client_room_sub_count(client_id) >= MAX_ROOM_SUBS_PER_CLIENT {
-            return false;
-        }
+        self.next_id += 1;
+        let seq = self.next_id;
         let list = self.room_subs.entry(room).or_default();
         if let Some(existing) =
             list.iter_mut().find(|s| s.client_id == client_id && s.channel == channel)
@@ -79,9 +75,48 @@ impl SubscriptionHub {
             existing.user = user;
             existing.tx = tx;
         } else {
-            list.push(RoomSub { client_id, user, channel, tx });
+            list.push(RoomSub {
+                client_id,
+                user,
+                channel: channel.clone(),
+                tx,
+                seq,
+                limited: false,
+                resync: false,
+            });
         }
-        true
+        self.enforce_room_limits();
+        let Some(sub) = self
+            .room_subs
+            .get_mut(&room)
+            .and_then(|l| l.iter_mut().find(|s| s.client_id == client_id && s.channel == channel))
+        else {
+            return false;
+        };
+        // The caller sends the snapshot right away.
+        sub.resync = false;
+        !sub.limited
+    }
+
+    /// Oldest subscriptions of each client win; the rest are limited until older ones go.
+    pub fn enforce_room_limits(&mut self) {
+        let mut order: Vec<(u64, RoomName, usize)> = self
+            .room_subs
+            .iter()
+            .flat_map(|(&room, list)| list.iter().enumerate().map(move |(i, s)| (s.seq, room, i)))
+            .collect();
+        order.sort_unstable();
+        let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+        for (_, room, idx) in order {
+            let Some(sub) = self.room_subs.get_mut(&room).and_then(|l| l.get_mut(idx)) else {
+                continue;
+            };
+            let n = counts.entry(sub.client_id).or_default();
+            *n += 1;
+            let limited = *n > MAX_ROOM_SUBS_PER_CLIENT;
+            sub.resync |= sub.limited && !limited;
+            sub.limited = limited;
+        }
     }
 
     /// Returns `true` if the room now has zero observers and its diff baseline can be evicted.
@@ -320,6 +355,20 @@ impl UserRoomOverlay {
     }
 }
 
+fn overlay_frame(base_frame: Option<&Value>, time: u32, overlay: UserRoomOverlay) -> Value {
+    let mut frame = base_frame
+        .cloned()
+        .unwrap_or_else(|| json!({ "objects": {}, "gameTime": time, "info": { "mode": "world" } }));
+    if let Some(vis) = overlay.visual {
+        let _ = frame.insert("visual", vis);
+    }
+    if let Some(flags) = overlay.flags {
+        let _ = frame.insert("flags", flags);
+    }
+    apply_private_says(&mut frame, &overlay.private_says);
+    frame
+}
+
 fn apply_private_says(frame: &mut Value, private_says: &BTreeMap<String, Value>) {
     if private_says.is_empty() {
         return;
@@ -332,10 +381,6 @@ fn apply_private_says(frame: &mut Value, private_says: &BTreeMap<String, Value>)
         if entry.is_null() {
             continue;
         }
-        // If the public diff already cleared the entire `actionLog` to `null`, keep it `null`.
-        if say_val.is_null() && entry.get("actionLog").is_some_and(Value::is_null) {
-            continue;
-        }
         // Do not clobber a public `say` emitted on this tick when clearing a prior private `say`.
         if say_val.is_null()
             && entry
@@ -345,10 +390,8 @@ fn apply_private_says(frame: &mut Value, private_says: &BTreeMap<String, Value>)
         {
             continue;
         }
-        let was_cleared = entry.get("actionLog").is_some_and(Value::is_null);
         if !entry.get("actionLog").is_some_and(Value::is_object) {
-            let log = if was_cleared { cleared_action_log_object() } else { Value::object() };
-            let _ = entry.insert("actionLog", log);
+            let _ = entry.insert("actionLog", Value::object());
         }
         if let Some(log) = entry.get_mut("actionLog") {
             let _ = log.insert("say", say_val.clone());
@@ -356,32 +399,9 @@ fn apply_private_says(frame: &mut Value, private_says: &BTreeMap<String, Value>)
     }
 }
 
-fn cleared_action_log_object() -> Value {
-    // Public diff cleared `actionLog` to `null` (stopping prior beams like `harvest`);
-    // emit explicit `null` clears alongside private `say` so 2-level merge clears them.
-    let mut log = Value::object();
-    for key in [
-        "attack",
-        "attacked",
-        "healed",
-        "heal",
-        "rangedAttack",
-        "rangedMassAttack",
-        "rangedHeal",
-        "harvest",
-        "repair",
-        "build",
-        "upgradeController",
-        "reserveController",
-        "power",
-    ] {
-        let _ = log.insert(key, Value::Static(simd_json::StaticNode::Null));
-    }
-    log
-}
-
 impl SubscriptionHub {
-    /// Publishes a room diff frame with per-subscriber visual, flag, and private `say` isolation.
+    /// Publishes a room diff frame with per-subscriber visual, flag, and private `say` isolation;
+    /// limited subscriptions get `err@`, resumed ones a full `snapshot_for` frame.
     /// Returns `true` if all observers disconnected.
     pub fn publish_room_with_overlays(
         &mut self,
@@ -389,23 +409,24 @@ impl SubscriptionHub {
         base_frame: Option<&Value>,
         time: u32,
         mut overlay_for_client: impl FnMut(u64, UserId) -> UserRoomOverlay,
+        mut snapshot_for: impl FnMut(u64, Option<UserId>) -> Option<Value>,
     ) -> bool {
         let Some(list) = self.room_subs.get_mut(&room) else {
             return true;
         };
-        list.retain(|sub| {
-            let overlay = sub.user.map_or_default(|uid| overlay_for_client(sub.client_id, uid));
-            let mut frame = base_frame.cloned().unwrap_or_else(
-                || json!({ "objects": {}, "gameTime": time, "info": { "mode": "world" } }),
-            );
-            if let Some(vis) = overlay.visual {
-                let _ = frame.insert("visual", vis);
-            }
-            if let Some(flags) = overlay.flags {
-                let _ = frame.insert("flags", flags);
-            }
-            apply_private_says(&mut frame, &overlay.private_says);
-            let msg = json!([&sub.channel, frame]).encode();
+        list.retain_mut(|sub| {
+            let msg = if sub.limited {
+                json!([format!("err@{}", sub.channel), "subscribe limit reached"]).encode()
+            } else if sub.resync {
+                let Some(frame) = snapshot_for(sub.client_id, sub.user) else {
+                    return true;
+                };
+                sub.resync = false;
+                json!([&sub.channel, frame]).encode()
+            } else {
+                let overlay = sub.user.map_or_default(|uid| overlay_for_client(sub.client_id, uid));
+                json!([&sub.channel, overlay_frame(base_frame, time, overlay)]).encode()
+            };
             sub.tx.unbounded_send(msg).is_ok()
         });
         if list.is_empty() {
@@ -417,22 +438,6 @@ impl SubscriptionHub {
 }
 
 impl SubscriptionHub {
-    /// Publishes a room diff frame with per-subscriber visual isolation.
-    /// Returns `true` if all observers disconnected.
-    pub fn publish_room_with_visuals(
-        &mut self,
-        room: RoomName,
-        base_frame: Option<&Value>,
-        time: u32,
-        mut visual_for_user: impl FnMut(UserId) -> Option<String>,
-    ) -> bool {
-        self.publish_room_with_overlays(room, base_frame, time, |_cid, uid| UserRoomOverlay {
-            visual: visual_for_user(uid),
-            flags: None,
-            private_says: BTreeMap::new(),
-        })
-    }
-
     pub fn publish_console(
         &mut self,
         user: UserId,

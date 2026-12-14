@@ -527,6 +527,7 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    state.step_once();
 
     let (st, mem) = http_call(
         app.clone(),
@@ -759,7 +760,19 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     assert_eq!(st_occ, StatusCode::OK);
     assert!(body_occ["error"].as_str().is_some());
 
-    // 4. Memory path POST & GET
+    // 4. Memory path POST & GET (official `Memory['nested']['count'] = 99` needs `nested`)
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/memory")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "value": { "nested": {} } }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
     let (st, _) = http_call(
         app.clone(),
         Request::builder()
@@ -772,6 +785,7 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    state.step_once();
     let (st, sub) = http_call(
         app.clone(),
         Request::builder()
@@ -801,6 +815,7 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    state.step_once();
     let (st, raw_mem) = http_call(
         app.clone(),
         Request::builder()
@@ -1308,7 +1323,7 @@ async fn phase1_and_phase3_isolation_persistence_and_extra_routes() {
         },
     );
 
-    // Seed an unspawned PowerCreep on Alice and verify respawn preserves spawn_cooldown_time = Some(0)
+    // Seed an unspawned PowerCreep on Alice; official `respawnUser` deletes it
     let pc_id = ObjId::from_u64(900);
     world.power_creeps.insert(
         pc_id,
@@ -1358,7 +1373,7 @@ async fn phase1_and_phase3_isolation_persistence_and_extra_routes() {
         Some("SECRET")
     );
     assert!(
-        snap_b["objects"][cid_str.as_str()].get("actionLog").and_then(|a| a.get("say")).is_none(),
+        snap_b["objects"][cid_str.as_str()]["actionLog"]["say"].is_null(),
         "Bob must not see Alice's private say"
     );
 
@@ -1420,7 +1435,7 @@ async fn phase1_and_phase3_isolation_persistence_and_extra_routes() {
     assert_eq!(st_cf, StatusCode::OK);
     assert_eq!(body_cf["ok"].as_u64(), Some(1));
 
-    // 3. Respawn preserves PowerCreep with spawn_cooldown_time = Some(0)
+    // 3. Respawn deletes the user's power creeps
     let (st_rsp, _) = http_call(
         app.clone(),
         Request::builder()
@@ -1432,7 +1447,7 @@ async fn phase1_and_phase3_isolation_persistence_and_extra_routes() {
     )
     .await;
     assert_eq!(st_rsp, StatusCode::OK);
-    assert_eq!(state.world_clone().power_creeps[&pc_id].spawn_cooldown_time, Some(0));
+    assert!(!state.world_clone().power_creeps.contains_key(&pc_id));
 
     // 4. Persist & reload: verify next_global_seq advances cleanly without ID collision
     state.flush_snapshot().unwrap();
@@ -1636,6 +1651,7 @@ async fn audit_server_auth_endpoints_memory_null_atomic_reg_and_ui_intents() {
             .unwrap(),
     )
     .await;
+    state.step_once();
     let (_, mem_raw) = http_call(
         app.clone(),
         Request::builder()
@@ -2174,7 +2190,7 @@ async fn batch3_sharded_protocol_flag_helpers_power_creeps_and_place_spawn_safet
     assert_eq!(st_br, StatusCode::OK);
     assert!(br["list"][0].get("modules").is_some());
 
-    // place-spawn rejects room containing another player's remote creep
+    // Official place-spawn only checks the controller and removes other players' creeps
     state.place_spawn(u1, r0, Pos::new(25, 25).unwrap(), Some("Home1")).expect("u1 spawn");
     {
         let mut w = state.world_clone();
@@ -2201,7 +2217,8 @@ async fn batch3_sharded_protocol_flag_helpers_power_creeps_and_place_spawn_safet
     )
     .await;
     assert_eq!(st_ps2, StatusCode::OK);
-    assert!(ps2.get("error").is_some(), "cannot place spawn in room with another player's creep");
+    assert_eq!(ps2["ok"], 1, "{ps2:?}");
+    assert!(state.world_clone().rooms[&r1].creeps.is_empty());
 }
 
 async fn post_json(app: &axum::Router, token: &str, uri: &str, body: &Value) -> Value {
@@ -2369,4 +2386,461 @@ async fn get_json_auth(app: &axum::Router, token: &str, uri: &str) -> Value {
     .await;
     assert_eq!(st, StatusCode::OK, "{uri}");
     resp
+}
+
+fn owned_structure(id: u64, x: u8, owner: Option<UserId>, data: StructureData) -> Structure {
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, 50);
+    if matches!(data, StructureData::Extension) {
+        store.add(ResourceType::Energy, 40);
+    }
+    Structure {
+        id: ObjId::from_u64(id),
+        pos: Pos::new(x, 10).unwrap(),
+        owner,
+        hits: 1000,
+        hits_max: 1000,
+        store,
+        off: false,
+        data,
+    }
+}
+
+fn controller_data(level: u8, reservation: Option<UserId>) -> StructureData {
+    StructureData::Controller {
+        level,
+        progress: 0,
+        downgrade_time: (level > 0).then_some(50_000),
+        safe_mode: None,
+        safe_mode_available: 2,
+        safe_mode_cooldown: None,
+        upgrade_blocked: None,
+        reservation: reservation.map(|user| overtick_types::Reservation { user, end_time: 900 }),
+        sign: Some(overtick_types::ControllerSign {
+            user: UserId(1),
+            text: "kept".into(),
+            time: 1,
+            datetime_ms: 1,
+        }),
+    }
+}
+
+fn tombstone(id: u64, owner: UserId) -> overtick_types::Tombstone {
+    overtick_types::Tombstone {
+        id: ObjId::from_u64(id),
+        pos: Pos::new(30, 30).unwrap(),
+        creep_id: ObjId::from_u64(id + 1000),
+        creep_name: "dead".into(),
+        creep_owner: owner,
+        creep_body: vec![overtick_types::BodyPartType::Move],
+        creep_ticks_to_live: 1,
+        creep_saying: None,
+        power_creep: None,
+        death_time: 90,
+        decay_time: 5000,
+        store: Store::default(),
+    }
+}
+
+fn ruins_of(world: &World, room: RoomName) -> Vec<overtick_types::Ruin> {
+    world.rooms[&room].ruins.clone()
+}
+
+/// Official `utils.js` `respawnUser`.
+#[test]
+fn respawn_ruins_only_own_structures_deletes_power_creeps_keeps_orders() {
+    use overtick_types::{
+        BodyPartType, Creep, MarketOrder, OrderType, PowerClass, PowerCreepAccount,
+    };
+
+    let (alice, bob) = (UserId(1), UserId(2_000));
+    let r0: RoomName = "W0N0".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(alice, "alice");
+    world.register_user(bob, "bob");
+    let mut room = RoomState::empty(r0, Terrain::plain());
+    room.structures.push(owned_structure(1, 5, Some(alice), controller_data(3, None)));
+    room.structures.push(owned_structure(2, 6, Some(alice), StructureData::Extension));
+    room.structures.push(owned_structure(3, 7, None, StructureData::Road { next_decay_time: 500 }));
+    room.structures.push(owned_structure(
+        4,
+        8,
+        None,
+        StructureData::Container { next_decay_time: 500 },
+    ));
+    room.structures.push(owned_structure(5, 9, Some(bob), StructureData::Extension));
+    room.creeps.push(Creep::new(
+        ObjId::from_u64(6),
+        "a",
+        alice,
+        Pos::new(20, 20).unwrap(),
+        &[BodyPartType::Move],
+    ));
+    room.tombstones.push(tombstone(7, alice));
+    room.tombstones.push(tombstone(8, bob));
+    world.insert_room(room);
+    let pc_id = ObjId::from_u64(50);
+    world.power_creeps.insert(
+        pc_id,
+        PowerCreepAccount {
+            id: pc_id,
+            name: "Op".into(),
+            owner: alice,
+            class: PowerClass::Operator,
+            level: 20,
+            hits_max: 2000,
+            store_capacity: 200,
+            powers: std::collections::BTreeMap::new(),
+            spawn_cooldown_time: Some(0),
+            delete_time: None,
+            room: None,
+        },
+    );
+    let order_id = ObjId::from_u64(60);
+    world.orders.insert(
+        order_id,
+        MarketOrder {
+            id: order_id,
+            user: Some(alice),
+            order_type: OrderType::Buy,
+            resource_type: ResourceType::Energy,
+            room_name: Some(r0),
+            price_milli: 10_000,
+            total_amount: 100,
+            remaining_amount: 100,
+            amount: 100,
+            active: true,
+            created: 1,
+        },
+    );
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    state.respawn_user(alice).unwrap();
+
+    let w = state.world_clone();
+    let room = &w.rooms[&r0];
+    let types: Vec<_> = room.structures.iter().map(|s| (s.id.raw(), s.owner)).collect();
+    assert_eq!(types, vec![(1, None), (3, None), (4, None), (5, Some(bob))]);
+    let StructureData::Controller { level, sign, safe_mode_available, .. } =
+        &room.structures[0].data
+    else {
+        panic!("controller");
+    };
+    assert_eq!((*level, *safe_mode_available), (0, 0));
+    assert!(sign.is_some(), "respawnUser leaves the sign");
+    let ruins = ruins_of(&w, r0);
+    assert_eq!(ruins.len(), 1);
+    assert_eq!(ruins[0].structure_id, ObjId::from_u64(2));
+    assert_eq!(ruins[0].structure_owner, None);
+    assert_eq!(ruins[0].decay_time, 100 + 500_000);
+    assert_eq!(ruins[0].store.amount(ResourceType::Energy), 40);
+    assert!(room.creeps.is_empty());
+    assert_eq!(room.tombstones.iter().map(|t| t.creep_owner).collect::<Vec<_>>(), vec![bob]);
+    assert!(!w.power_creeps.contains_key(&pc_id));
+    assert!(w.orders.contains_key(&order_id));
+}
+
+/// Official `game.js` `place-spawn`.
+#[test]
+fn place_spawn_checks_only_controller_and_ruins_owned_structures() {
+    use overtick_types::{BodyPartType, ConstructionSite, Creep, DroppedResource, StructureType};
+
+    let (alice, bob) = (UserId(1), UserId(2_000));
+    let (r0, r1): (RoomName, RoomName) = ("W0N0".parse().unwrap(), "W1N0".parse().unwrap());
+    let mut world = World::new(100);
+    world.register_user(alice, "alice");
+    world.register_user(bob, "bob");
+    let mut room = RoomState::empty(r0, Terrain::plain());
+    room.sources.push(Source {
+        id: ObjId::from_u64(9),
+        pos: Pos::new(40, 40).unwrap(),
+        energy: 3000,
+        energy_capacity: 3000,
+        next_regeneration_time: None,
+        invader_harvested: 90_000,
+    });
+    room.structures.push(owned_structure(1, 5, None, controller_data(0, None)));
+    room.structures.push(owned_structure(2, 6, Some(bob), StructureData::Extension));
+    room.structures.push(owned_structure(3, 7, None, StructureData::Road { next_decay_time: 500 }));
+    room.creeps.push(Creep::new(
+        ObjId::from_u64(4),
+        "k",
+        UserId::SOURCE_KEEPER,
+        Pos::new(20, 20).unwrap(),
+        &[BodyPartType::Move],
+    ));
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(5),
+        pos: Pos::new(21, 21).unwrap(),
+        owner: bob,
+        structure_type: StructureType::Road,
+        progress: 0,
+        progress_total: 300,
+        name: None,
+    });
+    room.resources.push(DroppedResource {
+        id: ObjId::from_u64(6),
+        pos: Pos::new(22, 22).unwrap(),
+        resource_type: ResourceType::Energy,
+        amount: 10,
+    });
+    room.tombstones.push(tombstone(7, bob));
+    world.insert_room(room);
+    let mut reserved = RoomState::empty(r1, Terrain::plain());
+    reserved.structures.push(owned_structure(11, 5, None, controller_data(0, Some(bob))));
+    world.insert_room(reserved);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+
+    assert_eq!(
+        state.place_spawn(alice, r1, Pos::new(25, 25).unwrap(), None).unwrap_err().to_string(),
+        overtick_server::ServerError::RoomBusy.to_string()
+    );
+    state.place_spawn(alice, r0, Pos::new(25, 25).unwrap(), Some("Home")).unwrap();
+    let w = state.world_clone();
+    let room = &w.rooms[&r0];
+    assert!(room.creeps.is_empty() && room.sites.is_empty());
+    assert_eq!(room.resources.len(), 1);
+    assert_eq!(room.tombstones.len(), 1);
+    assert!(room.structures.iter().any(|s| s.id == ObjId::from_u64(3)), "unowned road stays");
+    let ruins = ruins_of(&w, r0);
+    assert_eq!(ruins.len(), 1);
+    assert_eq!((ruins[0].structure_owner, ruins[0].decay_time), (Some(bob), 100 + 100_000));
+    assert_eq!(ruins[0].store.amount(ResourceType::Energy), 40);
+    assert_eq!(room.sources[0].invader_harvested, 0);
+    assert_eq!(w.invader_goal[&r0], 1_000_000);
+    let StructureData::Controller { level, downgrade_time, safe_mode, .. } =
+        room.structures[0].data
+    else {
+        panic!("controller");
+    };
+    assert_eq!((level, downgrade_time, safe_mode), (1, None, Some(100 + 20_000)));
+
+    state.step_once();
+    let w = state.world_clone();
+    let StructureData::Controller { downgrade_time, .. } = w.rooms[&r0].structures[0].data else {
+        panic!("controller");
+    };
+    assert!(downgrade_time.is_some(), "the first controller tick sets downgradeTime");
+}
+
+/// Official `processor.js` null-key `actionLog`, stronghold `decayTime`, and effect `duration`.
+#[test]
+fn room_objects_carry_null_action_logs_decay_time_and_effect_durations() {
+    use overtick_types::{BodyPartType, Creep, Effect, EffectId, Say};
+
+    let r0: RoomName = "W0N0".parse().unwrap();
+    let mut room = RoomState::empty(r0, Terrain::plain());
+    room.structures.push(owned_structure(1, 5, None, controller_data(0, None)));
+    room.structures.push(owned_structure(2, 6, Some(UserId(1)), StructureData::Tower));
+    room.structures.push(owned_structure(
+        3,
+        7,
+        Some(UserId(1)),
+        StructureData::Lab { cooldown_time: 0 },
+    ));
+    room.structures.push(owned_structure(
+        4,
+        8,
+        Some(UserId::INVADER),
+        StructureData::InvaderCore {
+            level: 2,
+            deploy_time: None,
+            template_name: None,
+            deposit_type: None,
+            spawning: None,
+            stronghold_id: None,
+            next_expand_time: None,
+        },
+    ));
+    let mut creep = Creep::new(
+        ObjId::from_u64(5),
+        "c",
+        UserId(1),
+        Pos::new(20, 20).unwrap(),
+        &[BodyPartType::Move],
+    );
+    creep.say = Some(Say { message: "hi".into(), is_public: true });
+    room.creeps.push(creep);
+    room.effects.insert(
+        ObjId::from_u64(4),
+        [Effect { id: EffectId::COLLAPSE_TIMER, level: 0, end_time: 75_100 }].into_iter().collect(),
+    );
+    room.effects.insert(
+        ObjId::from_u64(1),
+        [Effect { id: EffectId::INVULNERABILITY, level: 0, end_time: 5_100 }].into_iter().collect(),
+    );
+
+    let prev = overtick_server::serialize_room_objects(&room);
+    let obj =
+        |m: &overtick_server::diff::ObjectMap, id: u64| m[&ObjId::from_u64(id).to_string()].clone();
+    let tower = obj(&prev, 2);
+    assert!(["attack", "heal", "repair"].iter().all(|k| tower["actionLog"][*k].is_null()));
+    assert_eq!(tower["actionLog"].as_object().unwrap().len(), 3);
+    assert_eq!(obj(&prev, 3)["actionLog"].as_object().unwrap().len(), 2);
+    assert_eq!(obj(&prev, 5)["actionLog"]["say"]["message"], "hi");
+    assert!(obj(&prev, 5)["actionLog"]["harvest"].is_null());
+    let core = obj(&prev, 4);
+    assert_eq!(core["decayTime"], 75_100);
+    assert_eq!(core["effects"][0]["duration"], 75_000);
+    assert_eq!(core["effects"][0]["power"], 1002);
+    assert_eq!(core["actionLog"].as_object().unwrap().len(), 4);
+    let ctrl = obj(&prev, 1);
+    assert_eq!(ctrl["effects"][0]["duration"], 5_000);
+    assert!(ctrl["effects"][0].get("power").is_none());
+
+    room.creeps[0].say = None;
+    let next = overtick_server::serialize_room_objects(&room);
+    let diff = overtick_server::compute_object_diff(&prev, &next);
+    let patch = &diff[ObjId::from_u64(5).to_string().as_str()];
+    assert!(patch["actionLog"].is_object(), "never `actionLog: null`: {patch:?}");
+    assert!(patch["actionLog"]["say"].is_null());
+}
+
+fn drain_frames(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<Value> {
+    let mut out = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        let mut bytes = msg.into_bytes();
+        out.push(simd_json::to_owned_value(&mut bytes).unwrap());
+    }
+    out
+}
+
+/// Official `rooms.js`: first frame shape, flags every tick, over-limit subscriptions resume.
+#[test]
+fn room_frames_resend_flags_and_resume_limited_subscriptions() {
+    let alice = UserId(1);
+    let (mut world, r1, r2) = make_server_world(alice);
+    let r3: RoomName = "W1N0".parse().unwrap();
+    world.insert_room(RoomState::empty(r3, Terrain::plain()));
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    state
+        .create_flag_direct(
+            alice,
+            r1,
+            Pos::new(10, 10).unwrap(),
+            "F1",
+            overtick_types::Color::Red,
+            overtick_types::Color::Red,
+        )
+        .unwrap();
+    let cid = state.alloc_client_id();
+    let (tx1, mut rx1) = mpsc::unbounded();
+    let (tx2, _rx2) = mpsc::unbounded();
+    let (tx3, mut rx3) = mpsc::unbounded();
+
+    let first =
+        state.subscribe_room_for_user(cid, Some(alice), r1, "room:W0N0".into(), tx1).unwrap();
+    assert!(first.get("gameTime").is_none() && first.get("visual").is_none());
+    assert_eq!(first["flags"], "F1~1~1~10~10");
+    state.subscribe_room_for_user(cid, Some(alice), r2, "room:E0N0".into(), tx2).unwrap();
+    assert_eq!(
+        state.subscribe_room_for_user(cid, Some(alice), r3, "room:W1N0".into(), tx3),
+        Err("subscribe limit reached")
+    );
+
+    for _ in 0..2 {
+        state.step_once();
+        let frames = drain_frames(&mut rx1);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0][1]["flags"], "F1~1~1~10~10", "flags are sent every tick");
+        let limited = drain_frames(&mut rx3);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0][0], "err@room:W1N0");
+    }
+
+    state.unsubscribe_room(cid, r2);
+    state.step_once();
+    let resumed = drain_frames(&mut rx3);
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0][0], "room:W1N0");
+    assert!(resumed[0][1].get("gameTime").is_none(), "resumed with a full snapshot");
+    assert!(resumed[0][1]["objects"].is_object());
+    state.step_once();
+    assert!(drain_frames(&mut rx3)[0][1]["gameTime"].is_u64());
+}
+
+/// Official `POST /user/memory` runs as a hidden console expression in the next tick.
+#[compio::test]
+async fn memory_edits_apply_at_tick_boundary_with_official_semantics() {
+    let alice = UserId(1);
+    let (world, ..) = make_server_world(alice);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let app = build_router(state.clone());
+    state.set_user_password(alice, "pw").unwrap();
+    let (_, tok) = state.signin_with_password("alice", "pw").unwrap();
+    let mut mods = std::collections::BTreeMap::new();
+    mods.insert(
+        "main".to_owned(),
+        "module.exports.loop = function() { Memory.seen = Memory.http; };".to_owned(),
+    );
+    state.upload_user_js(alice, &mods).unwrap();
+
+    let uri = "/api/user/memory";
+    assert_eq!(
+        post_json(&app, &tok, uri, &json!({ "value": { "http": 1, "arr": [1] } })).await["ok"],
+        1
+    );
+    assert!(state.raw_memory(alice).is_empty(), "queued until the tick boundary");
+    state.step_once();
+    let mem = |state: &ServerState| {
+        let mut raw = state.raw_memory(alice);
+        simd_json::to_owned_value(&mut raw).unwrap()
+    };
+    assert_eq!(mem(&state)["seen"], 1, "the bot sees the edit in the same tick");
+
+    post_json(&app, &tok, uri, &json!({ "path": "missing.child", "value": 5 })).await;
+    post_json(&app, &tok, uri, &json!({ "path": "arr.2", "value": 7 })).await;
+    state.step_once();
+    assert!(mem(&state).get("missing").is_none(), "a missing parent makes the expression throw");
+    assert_eq!(mem(&state)["arr"], json!([1, null, 7]));
+
+    post_json(&app, &tok, uri, &json!({ "value": "ab" })).await;
+    state.step_once();
+    assert_eq!(mem(&state)["0"], "a");
+    assert_eq!(mem(&state)["1"], "b");
+
+    let big = "x".repeat(1024 * 1024);
+    assert_eq!(
+        post_json(&app, &tok, uri, &json!({ "value": big })).await["error"],
+        "memory size is too large"
+    );
+}
+
+/// Badges, notify prefs, messages and branch timestamps survive a restart.
+#[test]
+fn user_extras_persist_across_restart() {
+    let tmp_dir = std::env::temp_dir().join(format!("overtick-extras-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("world.redb");
+    let (alice, bob) = (UserId(1), UserId(2_000));
+    let (mut world, ..) = make_server_world(alice);
+    world.register_user(bob, "bob");
+
+    let state =
+        ServerState::new(world, Some(WorldStore::open(&db_path).unwrap()), ServerConfig::default())
+            .unwrap();
+    state.set_user_badge(alice, json!({ "type": 3, "color1": "#ff0000" }));
+    state.set_user_notify_prefs(alice, json!({ "disabled": true }));
+    let msg_id = state.send_user_message(bob, alice, "hello");
+    let mut mods = std::collections::BTreeMap::new();
+    mods.insert("main".to_owned(), "module.exports.loop = function() {};".to_owned());
+    state.upload_user_js(alice, &mods).unwrap();
+    let branch = state.active_branch_name(alice);
+    let ts = state.branch_timestamp(alice, &branch);
+    assert!(ts > 0);
+    state.flush_snapshot().unwrap();
+    drop(state);
+
+    let state = ServerState::new(
+        World::new(1),
+        Some(WorldStore::open(&db_path).unwrap()),
+        ServerConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(state.user_badge(alice)["color1"], "#ff0000");
+    assert_eq!(state.user_notify_prefs(alice)["disabled"], true);
+    assert_eq!(state.unread_message_count(alice), 1);
+    assert_eq!(state.list_user_messages(alice, bob)[0].id, msg_id);
+    assert_eq!(state.branch_timestamp(alice, &branch), ts);
+    assert_ne!(state.send_user_message(bob, alice, "again"), msg_id, "message ids keep counting");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

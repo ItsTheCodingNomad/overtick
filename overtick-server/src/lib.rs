@@ -26,7 +26,7 @@ pub use crate::{
     diff::{RoomDiffTracker, compute_object_diff, serialize_room_objects},
     http::build_router,
     persistence::{StorageError, WorldStore},
-    runtime::{SeatedBot, ServerConfig, ServerError, ServerState},
+    runtime::{MemoryEdit, SeatedBot, ServerConfig, ServerError, ServerState},
 };
 
 /// Runs the HTTP/SockJS server and background simulation tick thread until Ctrl-C,

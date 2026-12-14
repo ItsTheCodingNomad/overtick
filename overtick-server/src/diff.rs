@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_engine::World;
 use overtick_types::{
-    Creep, PowerCreep, ResourceType, RoomName, RoomState, Say, Store, StoreCapacity, Structure,
-    StructureData, UserId,
+    Creep, Effect, EffectId, PowerCreep, ResourceType, RoomName, RoomState, Store, StoreCapacity,
+    Structure, StructureData, UserId,
+    constants::{INVADER_CORE_CONTROLLER_DOWNGRADE, STRONGHOLD_DECAY_TICKS},
 };
 use simd_json::{OwnedValue as Value, StaticNode, json, owned::Object as Map, prelude::*};
 
@@ -14,8 +15,6 @@ pub type ObjectMap = BTreeMap<String, Value>;
 #[derive(Debug, Default)]
 pub struct RoomDiffTracker {
     baselines: BTreeMap<RoomName, ObjectMap>,
-    last_flags: BTreeMap<RoomName, String>,
-    last_visuals: BTreeMap<RoomName, String>,
 }
 
 impl RoomDiffTracker {
@@ -24,33 +23,31 @@ impl RoomDiffTracker {
     /// clobbering an active baseline when a second client subscribes).
     pub fn snapshot_for(&mut self, room: &RoomState, time: u32) -> Value {
         let map = self.baselines.entry(room.name).or_insert_with(|| serialize_room_objects(room));
-        build_room_frame(map_to_json_obj(map), time, None, None, None)
+        build_room_frame(map_to_json_obj(map), time, None)
     }
 
-    /// World-aware initial snapshot for a specific viewer (`None` = spectator).
-    /// Includes viewer-isolated `flags`, viewer-isolated private `say`, and `visual` without
-    /// polluting shared tracker state.
+    /// Official first `room:` frame (`rooms.js` onSubscribe): `objects`, `users`, the viewer's
+    /// `flags` and `info`, without `gameTime` or `visual`.
     pub fn snapshot_for_viewer(
         &mut self,
         world: &World,
         room_name: RoomName,
         viewer: Option<UserId>,
-        visual: &str,
         badges: &BTreeMap<UserId, Value>,
     ) -> Option<Value> {
         let room = world.rooms.get(&room_name)?;
         self.baselines.entry(room_name).or_insert_with(|| serialize_room_objects_public(room));
         let viewer_objs = serialize_room_objects_for_viewer(room, viewer);
+        let mut frame = json!({
+            "objects": Value::from(map_to_json_obj(&viewer_objs)),
+            "users": Value::from(collect_room_users_with_badges(world, room, badges)),
+            "info": { "mode": "world" },
+        });
         let flags = serialize_room_flags_for_user(world, room_name, viewer);
-        let vis_opt = (!visual.is_empty()).then(|| visual.to_owned());
-        let users = collect_room_users_with_badges(world, room, badges);
-        Some(build_room_frame(
-            map_to_json_obj(&viewer_objs),
-            world.time,
-            Some(users),
-            Some(flags),
-            vis_opt,
-        ))
+        if !flags.is_empty() {
+            let _ = frame.insert("flags", flags);
+        }
+        Some(frame)
     }
 
     /// World-aware incremental object diff using public-safe baseline (zero private `say` leakage).
@@ -72,32 +69,7 @@ impl RoomDiffTracker {
         }
         let users =
             (!patch.is_empty()).then(|| collect_room_users_with_badges(world, room, badges));
-        Some(build_room_frame(patch, world.time, users, None, None))
-    }
-
-    /// World-aware initial snapshot including `users`, `flags`, and optional `visual`.
-    pub fn snapshot_for_world(&mut self, world: &World, room_name: RoomName) -> Option<Value> {
-        self.snapshot_for_world_with_visual(world, room_name, "")
-    }
-
-    pub fn snapshot_for_world_with_visual(
-        &mut self,
-        world: &World,
-        room_name: RoomName,
-        visual: &str,
-    ) -> Option<Value> {
-        let room = world.rooms.get(&room_name)?;
-        let map = self.baselines.entry(room_name).or_insert_with(|| serialize_room_objects(room));
-        let flags = serialize_room_flags(world, room_name);
-        self.last_flags.entry(room_name).or_insert_with(|| flags.clone());
-        let vis_opt = if visual.is_empty() {
-            None
-        } else {
-            self.last_visuals.entry(room_name).or_insert_with(|| visual.to_owned());
-            Some(visual.to_owned())
-        };
-        let users = collect_room_users(world, room);
-        Some(build_room_frame(map_to_json_obj(map), world.time, Some(users), Some(flags), vis_opt))
+        Some(build_room_frame(patch, world.time, users))
     }
 
     /// Computes a minimal Screeps client diff patch (`changed fields` / `null` deletions)
@@ -113,56 +85,12 @@ impl RoomDiffTracker {
         if patch.is_empty() {
             return None;
         }
-        Some(build_room_frame(patch, time, None, None, None))
-    }
-
-    /// World-aware incremental diff including updated `users`, changed `flags`, and `visual`.
-    pub fn diff_and_advance_world(&mut self, world: &World, room_name: RoomName) -> Option<Value> {
-        self.diff_and_advance_world_with_visual(world, room_name, "")
-    }
-
-    pub fn diff_and_advance_world_with_visual(
-        &mut self,
-        world: &World,
-        room_name: RoomName,
-        visual: &str,
-    ) -> Option<Value> {
-        let room = world.rooms.get(&room_name)?;
-        let next = serialize_room_objects(room);
-        let patch = match self.baselines.get(&room_name) {
-            Some(prev) => compute_object_diff(prev, &next),
-            None => map_to_json_obj(&next),
-        };
-        self.baselines.insert(room_name, next);
-
-        let flags = serialize_room_flags(world, room_name);
-        let flags_changed = self.last_flags.get(&room_name).is_none_or(|prev| prev != &flags);
-        if flags_changed {
-            self.last_flags.insert(room_name, flags.clone());
-        }
-        let prev_vis = self.last_visuals.get(&room_name).map_or("", String::as_str);
-        let vis_changed = !visual.is_empty() || !prev_vis.is_empty();
-        if vis_changed {
-            self.last_visuals.insert(room_name, visual.to_owned());
-        }
-        if patch.is_empty() && !flags_changed && !vis_changed {
-            return None;
-        }
-        let users = collect_room_users(world, room);
-        Some(build_room_frame(
-            patch,
-            world.time,
-            Some(users),
-            flags_changed.then_some(flags),
-            vis_changed.then(|| visual.to_owned()),
-        ))
+        Some(build_room_frame(patch, time, None))
     }
 
     /// Evicts cached JSON state immediately when the last observer unsubscribes.
     pub fn evict(&mut self, room: RoomName) {
         self.baselines.remove(&room);
-        self.last_flags.remove(&room);
-        self.last_visuals.remove(&room);
     }
 
     #[must_use]
@@ -171,13 +99,7 @@ impl RoomDiffTracker {
     }
 }
 
-fn build_room_frame(
-    objects: Map,
-    game_time: u32,
-    users: Option<Map>,
-    flags: Option<String>,
-    visual: Option<String>,
-) -> Value {
+fn build_room_frame(objects: Map, game_time: u32, users: Option<Map>) -> Value {
     let mut frame = json!({
         "objects": Value::from(objects),
         "gameTime": game_time,
@@ -185,12 +107,6 @@ fn build_room_frame(
     });
     if let Some(u) = users {
         let _ = frame.insert("users", Value::from(u));
-    }
-    if let Some(f) = flags {
-        let _ = frame.insert("flags", f);
-    }
-    if let Some(v) = visual {
-        let _ = frame.insert("visual", v);
     }
     frame
 }
@@ -328,17 +244,11 @@ fn serialize_room_objects_inner(
     }
 
     for creep in &room.creeps {
-        out.insert(
-            creep.id.to_string(),
-            serialize_creep(creep, &room_str, viewer, include_all_private),
-        );
+        out.insert(creep.id.to_string(), serialize_creep(creep, &room_str));
     }
 
     for pc in &room.power_creeps {
-        out.insert(
-            pc.id.to_string(),
-            serialize_power_creep(pc, &room_str, viewer, include_all_private),
-        );
+        out.insert(pc.id.to_string(), serialize_power_creep(pc, &room_str));
     }
 
     for dep in &room.deposits {
@@ -364,6 +274,8 @@ fn serialize_room_objects_inner(
 
     serialize_ephemeral_objects(room, &room_str, &mut out);
     attach_effects(room, &mut out);
+    seed_action_logs(&mut out);
+    attach_says(room, viewer, include_all_private, &mut out);
     attach_action_logs(room, &mut out);
     out
 }
@@ -374,49 +286,104 @@ fn attach_effects(room: &RoomState, out: &mut ObjectMap) {
             continue;
         }
         if let Some(obj) = out.get_mut(&id.to_string()) {
-            let list: Vec<Value> = effects
-                .iter()
-                .map(|e| {
-                    let mut entry = json!({ "effect": e.id.0, "endTime": e.end_time });
-                    if e.id.0 < 1000 {
-                        let _ = entry.insert("power", e.id.0);
-                        let _ = entry.insert("level", e.level);
-                    }
-                    entry
-                })
-                .collect();
+            let on_controller = obj.get("type").and_then(Value::as_str) == Some("controller");
+            let list: Vec<Value> = effects.iter().map(|e| effect_json(e, on_controller)).collect();
             let _ = obj.insert("effects", Value::from(list));
+            if let Some(collapse) = effects.iter().find(|e| e.id == EffectId::COLLAPSE_TIMER) {
+                let _ = obj.insert("decayTime", collapse.end_time);
+            }
         }
     }
 }
 
-fn attach_say_filtered(
-    obj: &mut Value,
-    say: Option<&Say>,
-    owner: UserId,
-    viewer: Option<UserId>,
-    include_all_private: bool,
-) {
-    let Some(s) = say else {
-        return;
+/// Official effect documents: `usePower.js` (power, level), `stronghold.js` collapse timer,
+/// `invader-core/upgradeController.js` controller invulnerability (no `power`).
+fn effect_json(e: &Effect, on_controller: bool) -> Value {
+    let mut entry = json!({ "effect": e.id.0, "endTime": e.end_time });
+    if e.id.0 < 1000 {
+        let _ = entry.insert("power", e.id.0);
+        let _ = entry.insert("level", e.level);
+    } else if e.id == EffectId::COLLAPSE_TIMER {
+        let _ = entry.insert("power", e.id.0);
+        let _ = entry.insert("duration", STRONGHOLD_DECAY_TICKS);
+    } else if e.id == EffectId::INVULNERABILITY {
+        if on_controller {
+            let _ = entry.insert("duration", INVADER_CORE_CONTROLLER_DOWNGRADE);
+        } else {
+            let _ = entry.insert("power", e.id.0);
+        }
+    }
+    entry
+}
+
+/// Official `processor.js` resets `actionLog` to these null keys every tick.
+fn null_action_log(object_type: &str) -> Option<Value> {
+    let keys: &[&str] = match object_type {
+        "creep" => &[
+            "attacked",
+            "healed",
+            "attack",
+            "rangedAttack",
+            "rangedMassAttack",
+            "rangedHeal",
+            "harvest",
+            "heal",
+            "repair",
+            "build",
+            "say",
+            "upgradeController",
+            "reserveController",
+        ],
+        "powerCreep" => &["spawned", "attack", "attacked", "healed", "power", "say"],
+        "invaderCore" => {
+            &["transferEnergy", "reserveController", "attackController", "upgradeController"]
+        }
+        "tower" => &["attack", "heal", "repair"],
+        "link" => &["transferEnergy"],
+        "lab" => &["runReaction", "reverseReaction"],
+        "factory" => &["produce"],
+        _ => return None,
     };
-    if !s.is_public && !include_all_private && viewer != Some(owner) {
-        return;
+    let mut log = Value::object();
+    for &k in keys {
+        let _ = log.insert(k, Value::Static(StaticNode::Null));
     }
-    if !obj.get("actionLog").is_some_and(Value::is_object) {
-        let _ = obj.insert("actionLog", Value::object());
-    }
-    if let Some(log) = obj.get_mut("actionLog") {
-        let _ = log.insert("say", json!({ "message": s.message, "isPublic": s.is_public }));
+    Some(log)
+}
+
+fn seed_action_logs(out: &mut ObjectMap) {
+    for obj in out.values_mut() {
+        if let Some(log) = obj.get("type").and_then(Value::as_str).and_then(null_action_log) {
+            let _ = obj.insert("actionLog", log);
+        }
     }
 }
 
-fn serialize_power_creep(
-    pc: &PowerCreep,
-    room_str: &str,
+fn attach_says(
+    room: &RoomState,
     viewer: Option<UserId>,
     include_all_private: bool,
-) -> Value {
+    out: &mut ObjectMap,
+) {
+    let says = room
+        .creeps
+        .iter()
+        .map(|c| (c.id, c.owner, c.say.as_ref()))
+        .chain(room.power_creeps.iter().map(|p| (p.id, p.owner, p.say.as_ref())));
+    for (id, owner, say) in says {
+        let Some(s) = say else {
+            continue;
+        };
+        if !s.is_public && !include_all_private && viewer != Some(owner) {
+            continue;
+        }
+        if let Some(log) = out.get_mut(&id.to_string()).and_then(|o| o.get_mut("actionLog")) {
+            let _ = log.insert("say", json!({ "message": s.message, "isPublic": s.is_public }));
+        }
+    }
+}
+
+fn serialize_power_creep(pc: &PowerCreep, room_str: &str) -> Value {
     let mut powers_map = Map::new();
     for (&pid, st) in &pc.powers {
         powers_map.insert(
@@ -440,7 +407,6 @@ fn serialize_power_creep(
         "powers": powers_map,
     });
     attach_store_fields(&mut obj, &pc.store);
-    attach_say_filtered(&mut obj, pc.say.as_ref(), pc.owner, viewer, include_all_private);
     obj
 }
 
@@ -540,13 +506,8 @@ fn attach_action_logs(room: &RoomState, out: &mut ObjectMap) {
         collect_reciprocal_action_log(room, &ev.kind, &actor_key, out, &mut updates);
     }
     for (obj_key, field, val) in updates {
-        if let Some(obj) = out.get_mut(&obj_key) {
-            if !obj.get("actionLog").is_some_and(Value::is_object) {
-                let _ = obj.insert("actionLog", Value::object());
-            }
-            if let Some(log) = obj.get_mut("actionLog") {
-                let _ = log.insert(field, val);
-            }
+        if let Some(log) = out.get_mut(&obj_key).and_then(|o| o.get_mut("actionLog")) {
+            let _ = log.insert(field, val);
         }
     }
 }
@@ -720,12 +681,7 @@ fn serialize_ephemeral_objects(room: &RoomState, room_str: &str, out: &mut Objec
     }
 }
 
-fn serialize_creep(
-    c: &Creep,
-    room_str: &str,
-    viewer: Option<UserId>,
-    include_all_private: bool,
-) -> Value {
+fn serialize_creep(c: &Creep, room_str: &str) -> Value {
     let body: Vec<Value> = c
         .body
         .iter()
@@ -760,7 +716,6 @@ fn serialize_creep(
     if let Some(sh) = c.stronghold_id {
         let _ = obj.insert("strongholdId", sh.to_string());
     }
-    attach_say_filtered(&mut obj, c.say.as_ref(), c.owner, viewer, include_all_private);
     obj
 }
 
@@ -1505,7 +1460,9 @@ mod tests {
         );
 
         let mut tracker = RoomDiffTracker::default();
-        let snap = tracker.snapshot_for_world(&world, rname).unwrap();
+        let badges = std::collections::BTreeMap::new();
+        let snap = tracker.snapshot_for_viewer(&world, rname, Some(UserId(1)), &badges).unwrap();
+        assert!(snap.get("gameTime").is_none() && snap.get("visual").is_none());
         assert_eq!(snap["users"]["u1"]["username"], "alice");
         assert_eq!(snap["flags"], "Rally~1~6~5~6");
         assert_eq!(
@@ -1527,15 +1484,15 @@ mod tests {
         // Second subscriber joins mid-tick after room mutates: baseline must NOT be overwritten
         world.rooms.get_mut(&rname).unwrap().creeps[0].store.remove(ResourceType::Hydrogen, 5);
         world.time = 51;
-        let _snap2 = tracker.snapshot_for_world(&world, rname).unwrap();
+        let _snap2 = tracker.snapshot_for_viewer(&world, rname, None, &badges).unwrap();
 
         // Recursive diff must emit `store: { H: null }` (leaving `energy` untouched)!
-        let delta = tracker.diff_and_advance_world(&world, rname).unwrap();
+        let delta = tracker.diff_and_advance_world_public(&world, rname, &badges).unwrap();
         let store_patch = delta["objects"][cid.to_string().as_str()]["store"].as_object().unwrap();
         assert_eq!(store_patch.len(), 1);
         assert!(store_patch.get("H").is_some_and(simd_json::OwnedValue::is_null));
 
-        // Reciprocal actionLog (`attacked` / `healed`) + visual streaming
+        // Reciprocal actionLog (`attacked` / `healed`)
         let attacker_id = ObjId::from_u64(50);
         world.rooms.get_mut(&rname).unwrap().creeps.push(Creep::new(
             attacker_id,
@@ -1553,14 +1510,8 @@ mod tests {
             },
         });
         world.time = 52;
-        let vis_delta = tracker
-            .diff_and_advance_world_with_visual(&world, rname, r#"{"t":"c","x":10,"y":10}"#)
-            .unwrap();
-        assert_eq!(
-            vis_delta["objects"][cid.to_string().as_str()]["actionLog"]["attacked"]["x"],
-            11
-        );
-        assert_eq!(vis_delta["visual"], r#"{"t":"c","x":10,"y":10}"#);
+        let delta = tracker.diff_and_advance_world_public(&world, rname, &badges).unwrap();
+        assert_eq!(delta["objects"][cid.to_string().as_str()]["actionLog"]["attacked"]["x"], 11);
     }
 
     #[test]
