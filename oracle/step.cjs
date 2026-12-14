@@ -1,61 +1,15 @@
 'use strict';
 
 const path = require('path');
-process.env.DRIVER_MODULE = path.resolve(__dirname, 'driver.cjs');
+process.env.DRIVER_MODULE = path.resolve(__dirname, 'real_driver.cjs');
 
 const _ = require('lodash');
-const driver = require('./driver.cjs');
+const driver = require('./real_driver.cjs');
 const C = driver.constants;
 
-const engineRoot = path.dirname(require.resolve('@screeps/engine/package.json'));
-const engineSrc = path.join(engineRoot, 'src');
-
-const movement = require(path.join(engineSrc, 'processor/intents/movement'));
-const creepIntents = require(path.join(engineSrc, 'processor/intents/creeps/intents'));
-const spawnIntents = require(path.join(engineSrc, 'processor/intents/spawns/intents'));
-const towerIntents = require(path.join(engineSrc, 'processor/intents/towers/intents'));
-const linkIntents = require(path.join(engineSrc, 'processor/intents/links/intents'));
-const labIntents = require(path.join(engineSrc, 'processor/intents/labs/intents'));
-const roomIntents = require(path.join(engineSrc, 'processor/intents/room/intents'));
-const ctrlUnclaim = require(path.join(engineSrc, 'processor/intents/controllers/unclaim'));
-const ctrlSafeMode = require(path.join(engineSrc, 'processor/intents/controllers/activateSafeMode'));
-const rampartSetPublic = require(path.join(engineSrc, 'processor/intents/ramparts/set-public'));
-const powerSpawnIntents = require(path.join(engineSrc, 'processor/intents/power-spawns/intents'));
-const nukerLaunch = require(path.join(engineSrc, 'processor/intents/nukers/launch-nuke'));
-const factoryProduce = require(path.join(engineSrc, 'processor/intents/factories/produce'));
-const nukePretick = require(path.join(engineSrc, 'processor/intents/nukes/pretick'));
-const keeperPretick = require(path.join(engineSrc, 'processor/intents/creeps/keepers/pretick'));
-const invaderPretick = require(path.join(engineSrc, 'processor/intents/creeps/invaders/pretick'));
-const fakeRuntime = require(path.join(engineSrc, 'processor/common/fake-runtime'));
-const calcSpawns = require(path.join(engineSrc, 'processor/intents/_calc_spawns'));
-
-driver.pathFinder.make({ RoomPosition: fakeRuntime.RoomPosition });
-
-const tickHandlers = {
-  energy: require(path.join(engineSrc, 'processor/intents/energy/tick')),
-  source: require(path.join(engineSrc, 'processor/intents/sources/tick')),
-  deposit: require(path.join(engineSrc, 'processor/intents/deposits/tick')),
-  mineral: require(path.join(engineSrc, 'processor/intents/minerals/tick')),
-  extractor: require(path.join(engineSrc, 'processor/intents/extractors/tick')),
-  creep: require(path.join(engineSrc, 'processor/intents/creeps/tick')),
-  spawn: require(path.join(engineSrc, 'processor/intents/spawns/tick')),
-  link: require(path.join(engineSrc, 'processor/intents/links/tick')),
-  tombstone: require(path.join(engineSrc, 'processor/intents/tombstones/tick')),
-  ruin: require(path.join(engineSrc, 'processor/intents/ruins/tick')),
-  road: require(path.join(engineSrc, 'processor/intents/roads/tick')),
-  rampart: require(path.join(engineSrc, 'processor/intents/ramparts/tick')),
-  container: require(path.join(engineSrc, 'processor/intents/containers/tick')),
-  storage: require(path.join(engineSrc, 'processor/intents/storages/tick')),
-  terminal: require(path.join(engineSrc, 'processor/intents/terminal/tick')),
-  extension: require(path.join(engineSrc, 'processor/intents/extensions/tick')),
-  controller: require(path.join(engineSrc, 'processor/intents/controllers/tick')),
-  factory: require(path.join(engineSrc, 'processor/intents/factories/tick')),
-  keeperLair: require(path.join(engineSrc, 'processor/intents/keeper-lairs/tick')),
-  portal: require(path.join(engineSrc, 'processor/intents/portals/tick')),
-  constructedWall: require(path.join(engineSrc, 'processor/intents/constructedWalls/tick')),
-  invaderCore: require(path.join(engineSrc, 'processor/intents/invader-core/tick')),
-  nuke: require(path.join(engineSrc, 'processor/intents/nukes/tick')),
-};
+const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/package.json')), 'src');
+const { open, find, loadProcessRoom, saved } = driver._oracle;
+const processRoom = loadProcessRoom();
 
 const gameMod = require(path.join(engineSrc, 'game/game'));
 
@@ -253,17 +207,18 @@ function invokeIntent(Game, globals, roomName, intent) {
   }
 }
 
-function stepTick(state, tickIntents) {
-  const { roomName, roomTerrain, users } = state;
+async function stepTick(state, tickIntents) {
+  const { roomName, roomTerrain } = state;
   const gameTime = state.time;
-  // Each tick reloads from the store, as the real driver does: in-memory edits without a
-  // `bulk` write are lost.
-  const db = state.roomObjects;
-  const roomObjects = _.cloneDeep(db);
+  const roomObjects = {};
+  // MMO's MongoDB returns objects in ObjectId (creation) order; loki's index reorders them on
+  // every update, which would leak into tie-breaks such as spawn energy draw order.
+  const stored = await find('rooms.objects', { room: roomName });
+  for (const o of _.sortBy(stored, '_id')) roomObjects[o._id] = o;
+  const users = {};
+  for (const u of await find('users', {})) users[u._id] = u;
 
-  driver._setActiveObjects(roomObjects, db);
-
-  // 1. Validate intents grouped per user (game/*.js keeps module-level runtime state)
+  // 1. Validate intents per user through the official game API.
   const intentsByUser = new Map();
   for (let i = 0; i < tickIntents.length; i++) {
     const user = tickIntents[i].user;
@@ -272,201 +227,36 @@ function stepTick(state, tickIntents) {
     }
     intentsByUser.get(user).push({ idx: i, intent: tickIntents[i] });
   }
-
-  const byUser = new Map();
   const codes = new Array(tickIntents.length);
-
+  const intents = { users: {} };
   for (const [user, list] of intentsByUser.entries()) {
     const rt = buildRuntimeForUser(user, roomName, roomObjects, roomTerrain, users, gameTime);
-    byUser.set(user, rt);
     for (const { idx, intent } of list) {
       codes[idx] = invokeIntent(rt.Game, rt.globals, roomName, intent);
     }
+    intents.users[user] = { objects: rt.recorded };
   }
 
-  // 2. Run official @screeps/engine room processor pipeline
-  const bulk = driver.bulkObjectsWrite();
-  const eventLog = [];
-  const roomSpawns = [];
-  const roomExtensions = [];
-  let roomController = null;
-
-  for (const obj of Object.values(roomObjects)) {
-    if (!obj) continue;
-    if (obj.type === 'creep') {
-      obj._actionLog = obj.actionLog;
-      obj._ticksToLive = obj.ageTime ? obj.ageTime - gameTime : undefined;
-      obj.actionLog = {
-        attacked: null,
-        healed: null,
-        attack: null,
-        rangedAttack: null,
-        rangedMassAttack: null,
-        rangedHeal: null,
-        harvest: null,
-        heal: null,
-        repair: null,
-        build: null,
-        say: null,
-        upgradeController: null,
-        reserveController: null,
-      };
-    }
-    if (obj.type === 'controller') roomController = obj;
-    if (obj.type === 'spawn') roomSpawns.push(obj);
-    if (obj.type === 'extension') roomExtensions.push(obj);
-    if (obj.type === 'tower') {
-      obj._actionLog = obj.actionLog;
-      obj.actionLog = { attack: null, heal: null, repair: null };
-    }
-    if (obj.type === 'link') {
-      obj._actionLog = obj.actionLog;
-      obj.actionLog = { transferEnergy: null };
-    }
-    if (obj.type === 'lab') {
-      obj._actionLog = obj.actionLog;
-      obj.actionLog = { runReaction: null, reverseReaction: null };
-    }
-    if (obj.type === 'factory') {
-      obj._actionLog = obj.actionLog;
-      obj.actionLog = { produce: null };
-    }
-  }
-
-  const scope = {
+  // 2. Run the official room processor.
+  saved.eventLog = [];
+  await processRoom(roomName, {
+    intents,
     roomObjects,
-    roomTerrain,
-    bulk,
-    bulkUsers: driver.bulkUsersWrite(),
-    bulkFlags: driver.bulkFlagsWrite(),
-    bulkUsersPowerCreeps: driver.bulkUsersPowerCreeps(),
-    stats: driver.getRoomStatsUpdater(roomName),
-    flags: [],
-    gameTime,
-    roomInfo: { _id: roomName },
     users,
-    eventLog,
-    roomController,
-  };
-
-  if (roomSpawns.length || roomExtensions.length) {
-    calcSpawns(roomSpawns, roomExtensions, scope);
-  }
-  driver.pathFinder.make({ RoomPosition: fakeRuntime.RoomPosition });
-
-  const usersIntentWrap = { users: {} };
-  for (const [userId, { recorded }] of byUser.entries()) {
-    usersIntentWrap.users[userId] = { objects: recorded };
-  }
-  for (const obj of Object.values(roomObjects)) {
-    if (obj && obj.type === 'nuke') {
-      nukePretick(obj, usersIntentWrap, scope);
-    }
-  }
-
-  for (const obj of Object.values(roomObjects)) {
-    if (!obj || obj.type !== 'creep' || obj.spawning) continue;
-    let npcIntents = null;
-    if (obj.user === '3') {
-      npcIntents = keeperPretick(obj, scope);
-    } else if (obj.user === '2') {
-      npcIntents = invaderPretick(obj, scope);
-    }
-    if (npcIntents && Object.keys(npcIntents).length > 0) {
-      usersIntentWrap.users[obj.user] = usersIntentWrap.users[obj.user] || { objects: {} };
-      const targetObjs = usersIntentWrap.users[obj.user].objects;
-      for (const [oid, ii] of Object.entries(npcIntents)) {
-        targetObjs[oid] = Object.assign(ii, targetObjs[oid] || {});
-      }
-    }
-  }
-
-  movement.init(roomObjects, roomTerrain);
-
-  // Match official `processor.js:241`: iterate plain JS object `intents.users` (integer keys
-  // `"2"` Invader and `"3"` SourceKeeper precede non-integer player IDs in ES2015 property order).
-  for (const [userId, userIntents] of Object.entries(usersIntentWrap.users)) {
-    const recorded = userIntents.objects || {};
-    for (const [objectId, objectIntents] of Object.entries(recorded)) {
-      if (objectId === 'room') {
-        roomIntents(userId, objectIntents, scope);
-        continue;
-      }
-      const object = roomObjects[objectId];
-      if (!object || object._skip || (object.user && object.user !== userId)) {
-        continue;
-      }
-      if (object.type === 'creep') {
-        creepIntents(object, objectIntents, scope);
-      } else if (object.type === 'spawn') {
-        spawnIntents(object, objectIntents, scope);
-      } else if (object.type === 'tower') {
-        towerIntents(object, objectIntents, scope);
-      } else if (object.type === 'link') {
-        linkIntents(object, objectIntents, scope);
-      } else if (object.type === 'lab') {
-        labIntents(object, objectIntents, scope);
-      } else if (object.type === 'controller') {
-        if (objectIntents.unclaim) ctrlUnclaim(object, objectIntents.unclaim, scope);
-        if (objectIntents.activateSafeMode) ctrlSafeMode(object, objectIntents.activateSafeMode, scope);
-      } else if (object.type === 'powerSpawn') {
-        powerSpawnIntents(object, objectIntents, scope);
-      } else if (object.type === 'nuker' && objectIntents.launchNuke) {
-        nukerLaunch(object, objectIntents.launchNuke, scope);
-      } else if (object.type === 'factory' && objectIntents.produce) {
-        factoryProduce(object, objectIntents.produce, scope);
-      } else if (object.type === 'rampart' && objectIntents.setPublic) {
-        rampartSetPublic(object, objectIntents.setPublic, scope);
-      }
-    }
-  }
-
-  movement.check(
-    roomController && roomController.safeMode > gameTime ? roomController.user : false,
-  );
-
-  scope.energyAvailable = _.sum(
-    _.filter(roomObjects, (i) => !i.off && (i.type === 'spawn' || i.type === 'extension')),
-    (i) => (i.store ? i.store.energy || 0 : 0),
-  );
-
-  _.forEach(roomObjects, (obj) => {
-    if (!obj || obj._skip) return;
-    const handler = tickHandlers[obj.type];
-    if (handler) {
-      handler(obj, scope);
-    }
-    if (
-      (obj.type === 'powerBank' || obj.type === 'deposit') &&
-      obj.decayTime &&
-      gameTime >= obj.decayTime - 1
-    ) {
-      bulk.remove(obj._id);
-      delete roomObjects[obj._id];
-    }
+    roomTerrain: { [roomName]: { terrain: roomTerrain } },
+    gameTime,
+    roomInfo: { _id: roomName, status: 'normal' },
+    flags: [],
   });
-
-  bulk.execute();
-  for (const key of Object.keys(db)) {
-    const obj = db[key];
-    if (obj) {
-      for (const field of Object.keys(obj)) {
-        if (field.startsWith('_') && field !== '_id') {
-          delete obj[field];
-        }
-      }
-    }
-  }
   state.time += 1;
-
-  return { codes, eventLog };
+  return { codes, eventLog: saved.eventLog };
 }
 
 function cleanObject(obj) {
   const out = {};
   for (const [k, v] of Object.entries(obj)) {
     if (k.startsWith('_') && k !== '_id') continue;
-    if (k === 'actionLog') continue;
+    if (k === 'actionLog' || k === 'room') continue;
     if (k === 'body' && Array.isArray(v)) {
       out.body = v.map(({ type, hits, boost }) => (boost ? { type, hits, boost } : { type, hits }));
     } else {
@@ -476,35 +266,26 @@ function cleanObject(obj) {
   return out;
 }
 
-function run(input) {
-  driver._resetIdCounter(100000);
-  const roomObjects = {};
-  for (const obj of input.objects) {
-    roomObjects[obj._id] = _.cloneDeep(obj);
-  }
-  const state = {
-    time: input.time,
-    roomName: input.roomName,
-    roomTerrain: input.terrain,
-    users: input.users || {},
-    roomObjects,
-  };
+async function run(input) {
+  const roomName = input.roomName;
+  await open({
+    rooms: [{ room: roomName, terrain: input.terrain }],
+    objects: input.objects.map((o) => Object.assign({ room: roomName }, _.cloneDeep(o))),
+    users: Object.entries(input.users || {}).map(([id, u]) => Object.assign({ _id: id }, u)),
+  });
+  const state = { time: input.time, roomName, roomTerrain: input.terrain };
 
   const tickResults = [];
   const batches = input.tickIntents || [input.intents || []];
   for (const batch of batches) {
-    tickResults.push(stepTick(state, batch));
+    tickResults.push(await stepTick(state, batch));
   }
 
-  const objects = Object.values(state.roomObjects)
+  const objects = (await find('rooms.objects', { room: roomName }))
     .map(cleanObject)
     .sort((a, b) => a._id.localeCompare(b._id));
 
-  return {
-    time: state.time,
-    objects,
-    ticks: tickResults,
-  };
+  return { time: state.time, objects, ticks: tickResults };
 }
 
 let buf = '';
@@ -513,7 +294,11 @@ process.stdin.on('data', (chunk) => {
   buf += chunk;
 });
 process.stdin.on('end', () => {
-  const input = JSON.parse(buf);
-  const result = run(input);
-  process.stdout.write(JSON.stringify(result));
+  run(JSON.parse(buf)).then(
+    (result) => process.stdout.write(JSON.stringify(result), () => process.exit(0)),
+    (e) => {
+      console.error((e && e.stack) || e);
+      process.exit(1);
+    },
+  );
 });

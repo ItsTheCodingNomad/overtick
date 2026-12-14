@@ -3,6 +3,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# The oracle's native pathfinder is built against the Node of the oracle flake.
+if [ -z "${IN_NIX_SHELL:-}" ]; then
+  exec nix develop path:./oracle --command "$PWD/scripts/check.sh" "$@"
+fi
+
 RUSTFMT="${RUSTFMT:-$(rustup which --toolchain nightly rustfmt)}"
 export RUSTFMT
 

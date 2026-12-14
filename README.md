@@ -22,7 +22,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and crate boundaries.
 | `overtick-runtime-v8` | V8 (`v8` 158) isolate runtime with Screeps JS API shim and `TerminateExecution` watchdog. |
 | `overtick-server` | Screeps-compatible HTTP / WebSocket / SockJS server, on-demand incremental room JSON diffs (zero cost for unobserved rooms), and ACID `redb` per-room snapshot persistence. |
 | `overtick` | CLI binary (`sim` / `bench` / `serve`). |
-| `oracle/` | Official `@screeps/engine` Node differential verification harness. |
+| `oracle/` | Differential harness running the official engine `processRoom` over the real driver bulk, storage and native pathfinder; `nix develop ./oracle` provides them. |
 
 ## Quickstart
 

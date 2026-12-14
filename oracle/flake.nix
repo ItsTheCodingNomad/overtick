@@ -1,0 +1,83 @@
+{
+  description = "overtick oracle: official Screeps engine, driver and storage for differential tests";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+
+  outputs =
+    { nixpkgs, ... }:
+    let
+      forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+      modulesFor =
+        pkgs:
+        let
+          nodejs = pkgs.nodejs_24;
+          npm =
+            name: version: hash:
+            pkgs.fetchurl {
+              url = "https://registry.npmjs.org/${name}/-/${baseNameOf name}-${version}.tgz";
+              inherit hash;
+            };
+          lockModules = pkgs.importNpmLock.buildNodeModules {
+            npmRoot = ./.;
+            inherit nodejs;
+          };
+          driver = npm "@screeps/driver" "5.3.0" "sha512-rDFIfQuP7djgKZssBrvfaEb1kooOzxJ5GySia7DDA/wpIes6qmlK2rDHmcysM3iC5w1ey3eTK1tCIaVpQ/J5Fg==";
+          storage = npm "@screeps/storage" "5.1.4" "sha512-I4dYEC4kMid1wpQVlx0iQrY4dYxRU8GAEKfey2/KlSCBZwFDUpWgupp8ePXkABvdq3714rIt4NDwA0PusNEmrA==";
+          lokijs = npm "lokijs" "1.5.12" "sha512-Q5ALD6JiS6xAUWCwX3taQmgwxyveCtIIuL08+ml0nHwT3k0S/GIFJN+Hd38b1qYIMaE5X++iqsqWVksz7SYW+Q==";
+          nan = npm "nan" "2.25.0" "sha512-0M90Ag7Xn5KMLLZ7zliPWP3rT90P6PN+IzVFS0VqmnPktBk3700xUVv8Ikm9EUaUE5SDWdp/BIxdENzVznpm1g==";
+        in
+        pkgs.stdenv.mkDerivation {
+          name = "overtick-oracle-modules";
+          dontUnpack = true;
+          nativeBuildInputs = [
+            nodejs
+            pkgs.node-gyp
+            pkgs.python3
+          ];
+          buildPhase = ''
+            export HOME=$TMPDIR
+            unpackTo() { mkdir -p "$2" && tar xzf "$1" -C "$2" --strip-components=1; }
+            m=$out/node_modules
+            mkdir -p $out
+            cp -r ${lockModules}/node_modules $m
+            chmod -R u+w $m
+            unpackTo ${storage} $m/@screeps/storage
+            unpackTo ${lokijs} $m/lokijs
+            # Only the processor-side pieces of the driver are used: lib/bulk.js,
+            # lib/path-finder.js and the native pathfinder (no isolated-vm runtime).
+            unpackTo ${driver} $m/@screeps/driver
+            unpackTo ${nan} $m/@screeps/driver/node_modules/nan
+            (cd $m/@screeps/driver/native && node-gyp rebuild --nodedir=${nodejs})
+            rm -rf $m/@screeps/driver/native/build/Release/obj.target
+          '';
+          dontInstall = true;
+          passthru = { inherit nodejs; };
+        };
+    in
+    {
+      packages = forAllSystems (system: {
+        default = modulesFor nixpkgs.legacyPackages.${system};
+      });
+      devShells = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          modules = modulesFor pkgs;
+        in
+        {
+          default = pkgs.mkShell {
+            packages = [ modules.nodejs ];
+            # `node` on PATH is the one the native pathfinder was built against.
+            shellHook = ''
+              link="$(git rev-parse --show-toplevel)/oracle/node_modules"
+              if [ -e "$link" ] && [ ! -L "$link" ]; then
+                echo "oracle/node_modules is a real directory; remove it to use the nix-built modules" >&2
+              else
+                ln -sfn ${modules}/node_modules "$link"
+              fi
+            '';
+          };
+        }
+      );
+    };
+}

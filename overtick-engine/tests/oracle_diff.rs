@@ -5914,6 +5914,7 @@ fn diff_audit_tower_dual_power_withdraw_lab_spawn_empty_opts_and_nuke_ruin_order
 
     // Expiring ruin (decay_time = 101 -> expires on tick 100) on a Container outside nuke 5x5 blast zone,
     // with nuke landing on tick 100 (land_time = 101): nuke destroys the ruin BEFORE it can dump into Container!
+    // A nuke is launched 50 000 ticks before it lands, so it is older (lower id) than any ruin.
     let cont_id = ObjId::from_u64(8);
     room.structures.push(Structure {
         id: cont_id,
@@ -5928,7 +5929,7 @@ fn diff_audit_tower_dual_power_withdraw_lab_spawn_empty_opts_and_nuke_ruin_order
     let mut ruin_store = Store::default();
     ruin_store.add_unchecked(ResourceType::Energy, 500);
     room.ruins.push(Ruin {
-        id: ObjId::from_u64(9),
+        id: ObjId::from_u64(10),
         pos: Pos::new(40, 40).unwrap(),
         structure_id: ObjId::from_u64(90),
         structure_type: StructureType::Storage,
@@ -5939,7 +5940,7 @@ fn diff_audit_tower_dual_power_withdraw_lab_spawn_empty_opts_and_nuke_ruin_order
         store: ruin_store,
     });
     room.nukes.push(Nuke {
-        id: ObjId::from_u64(10),
+        id: ObjId::from_u64(9),
         pos: Pos::new(30, 30).unwrap(),
         launch_room: "W2N1".parse().unwrap(),
         land_time: 101,
