@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod oracle;
+
 use std::{
     collections::BTreeMap,
     io::Write,
@@ -7,6 +9,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+use oracle::intent_to_oracle;
 use overtick_engine::{RoomState, World};
 use overtick_types::{
     BodyPartType, Creep, CreepAction, ErrorCode, GlobalIntent, Intent, MarketAction, MarketOrder,
@@ -212,36 +215,6 @@ fn world_to_oracle(world: &World) -> Value {
         "objects": objects,
         "orders": orders,
     })
-}
-
-fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
-    match intent {
-        Intent::Creep { actor, action } => {
-            let (method, target) = match action {
-                CreepAction::Attack(t) => ("attack", t),
-                CreepAction::Repair(t) => ("repair", t),
-                CreepAction::Dismantle(t) => ("dismantle", t),
-                other => panic!("unsupported creep action in test: {other:?}"),
-            };
-            json!({
-                "user": uid_str(user),
-                "actor": actor.to_string(),
-                "method": method,
-                "payload": { "target": target.to_string() },
-            })
-        }
-        Intent::TerminalSend { actor, resource, amount, target_room, .. } => json!({
-            "user": uid_str(user),
-            "actor": actor.to_string(),
-            "method": "send",
-            "payload": {
-                "resourceType": simd_json::serde::to_owned_value(resource).unwrap(),
-                "amount": amount,
-                "targetRoomName": target_room.to_string(),
-            },
-        }),
-        other => panic!("unsupported room intent in test: {other:?}"),
-    }
 }
 
 fn global_intent_to_oracle(user: UserId, intent: &GlobalIntent) -> Value {

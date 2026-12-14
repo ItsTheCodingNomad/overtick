@@ -1204,12 +1204,24 @@ struct MarketCase {
     ticks: Vec<WorldTick>,
 }
 
+const TERMINAL_POWERS: [PowerId; 4] = [
+    PowerId::OperateTerminal,
+    PowerId::DisruptTerminal,
+    PowerId::OperateExtension,
+    PowerId::GenerateOps,
+];
 const MARKET_ROOMS: [&str; 6] = ["W1N1", "W2N1", "W1N3", "W6N4", "E2S3", "W9N9"];
 const TRADED: [ResourceType; 4] =
     [ResourceType::Energy, ResourceType::Hydrogen, ResourceType::Utrium, ResourceType::Hydroxide];
 
 fn gen_terminal_room(g: &mut Gen, name: RoomName, owner: Option<UserId>) -> RoomState {
     let mut room = RoomState::empty(name, Terrain::plain());
+    let terminal_pos = Pos::new(25, 25).unwrap();
+    g.free = ARENA
+        .flat_map(|x| ARENA.map(move |y| Pos::new(x, y).unwrap()))
+        .filter(|&p| p != terminal_pos)
+        .collect();
+    room.power_enabled = g.rng.chance(85);
     let level = owner.map_or(0, |_| g.rng.range(5, 8) as u8);
     room.structures.push(make_controller(
         g.raw_id(),
@@ -1243,16 +1255,124 @@ fn gen_terminal_room(g: &mut Gen, name: RoomName, owner: Option<UserId>) -> Room
         off: false,
         data: StructureData::Terminal { cooldown_time },
     });
-    if g.rng.chance(20) {
-        let level = g.rng.range(1, 5) as u8;
-        let effect = Effect {
-            id: EffectId::PWR_OPERATE_TERMINAL,
-            level,
-            end_time: START + g.rng.range(1, 1000),
-        };
-        room.effects.insert(id, SmallVec::from_elem(effect, 1));
+    for (effect, percent) in
+        [(EffectId::PWR_OPERATE_TERMINAL, 20), (EffectId::PWR_DISRUPT_TERMINAL, 15)]
+    {
+        if g.rng.chance(percent) {
+            let effect = Effect {
+                id: effect,
+                level: g.rng.range(1, 5) as u8,
+                end_time: START + g.rng.range(0, 15),
+            };
+            room.effects.entry(id).or_default().push(effect);
+        }
+    }
+    if let Some(owner) = owner {
+        for _ in 0..g.rng.range(0, 3) {
+            let (eid, pos) = (g.raw_id(), g.tile_near(terminal_pos, 4));
+            room.structures.push(make_extension(eid, pos, owner, g.rng.range(0, 50)));
+        }
+    }
+    for i in 0..g.rng.range(0, 2) as usize {
+        let pc_owner = owner.filter(|_| g.rng.chance(70)).unwrap_or_else(|| g.rng.pick(&[U1, U2]));
+        let near = if g.rng.chance(85) { 3 } else { 10 };
+        let pos = g.tile_near(terminal_pos, near);
+        room.power_creeps.push(gen_terminal_operator(g, &format!("{name}pc{i}"), pc_owner, pos));
+    }
+    for i in 0..g.rng.range(0, 2) as usize {
+        let c_owner = owner.filter(|_| g.rng.chance(70)).unwrap_or_else(|| g.rng.pick(&[U1, U2]));
+        let pos = g.tile_near(terminal_pos, 1);
+        let mut c = Creep::new(
+            g.id(),
+            format!("{name}c{i}"),
+            c_owner,
+            pos,
+            &[BodyPartType::Carry, BodyPartType::Carry, BodyPartType::Move],
+        );
+        c.store.add_unchecked(g.rng.pick(&TRADED), g.rng.range(0, 100));
+        c.age_time = Some(START + g.rng.range(1, 1500));
+        room.creeps.push(c);
     }
     room
+}
+
+/// An operator with the powers that act on terminals, at levels its own level allows.
+fn gen_terminal_operator(g: &mut Gen, name: &str, owner: UserId, pos: Pos) -> PowerCreep {
+    let mut powers = BTreeMap::new();
+    let mut level = 0u8;
+    for power in TERMINAL_POWERS {
+        if g.rng.chance(60) {
+            let have = g.rng.range(1, 5) as u8;
+            level = level.saturating_add(have).max(power.info().level[usize::from(have - 1)]);
+            let cooldown_time = if g.rng.chance(25) { START + g.rng.range(1, 30) } else { 0 };
+            powers.insert(power, PowerState { level: have, cooldown_time });
+        }
+    }
+    let level = level.min(25);
+    let per_level = u32::from(level) + 1;
+    let mut store = Store::with_general_capacity(POWER_CREEP_CARRY * per_level);
+    store.add_unchecked(ResourceType::Ops, g.rng.range(0, POWER_CREEP_CARRY * per_level));
+    PowerCreep {
+        id: g.id(),
+        name: name.into(),
+        owner,
+        class: PowerClass::Operator,
+        pos,
+        level,
+        hits: POWER_CREEP_HITS * per_level,
+        hits_max: POWER_CREEP_HITS * per_level,
+        age_time: START + g.rng.range(1, 5000),
+        store,
+        powers,
+        say: None,
+    }
+}
+
+/// What a creep or power creep next to `room`'s terminal does with it this tick.
+fn terminal_room_intents(rng: &mut Rng, room: &RoomState) -> Vec<(UserId, Intent)> {
+    let terminal = &room.structures[1];
+    let stocked: Vec<ResourceType> = terminal.store.iter().map(|(r, _)| r).collect();
+    let resource = |rng: &mut Rng, held: &Store| {
+        let held: Vec<ResourceType> = held.iter().map(|(r, _)| r).collect();
+        match rng.below(3) {
+            0 if !held.is_empty() => rng.pick(&held),
+            1 if !stocked.is_empty() => rng.pick(&stocked),
+            _ => rng.pick(&TRADED),
+        }
+    };
+    let mut out = Vec::new();
+    for pc in &room.power_creeps {
+        if !rng.chance(70) {
+            continue;
+        }
+        let amount = rng.chance(50).then(|| rng.range(1, 200));
+        let target = terminal.id;
+        let action = match rng.below(5) {
+            0..=2 => {
+                let power = rng.pick(&TERMINAL_POWERS);
+                let target =
+                    if rng.chance(85) { terminal.id } else { rng.pick_ref(&room.structures).id };
+                PowerCreepAction::UsePower { power, target: Some(target) }
+            }
+            3 => PowerCreepAction::Withdraw { target, resource: resource(rng, &pc.store), amount },
+            _ => PowerCreepAction::Transfer { target, resource: resource(rng, &pc.store), amount },
+        };
+        out.push((pc.owner, Intent::PowerCreep { actor: pc.id, action }));
+    }
+    for c in &room.creeps {
+        if !rng.chance(70) {
+            continue;
+        }
+        let amount = rng.chance(50).then(|| rng.range(1, 100));
+        let (target, resource) = (terminal.id, resource(rng, &c.store));
+        let action = if rng.chance(60) {
+            CreepAction::Withdraw { target, resource, amount }
+        } else {
+            CreepAction::Transfer { target, resource, amount }
+        };
+        out.push((c.owner, Intent::Creep { actor: c.id, action }));
+    }
+    out
 }
 
 /// Official deals read the terminal owner's account only when that user has an order or a
@@ -1369,7 +1489,9 @@ impl FuzzCase for MarketCase {
         for _ in 0..g.rng.range(2, 4) {
             let name = names.swap_remove(g.rng.below(names.len() as u64) as usize);
             let owner = g.rng.pick(&[Some(U1), Some(U2), None]);
-            world.insert_room(gen_terminal_room(&mut g, name, owner));
+            let room = gen_terminal_room(&mut g, name, owner);
+            register_power_creeps(&mut world, &room);
+            world.insert_room(room);
             rooms.push((name, owner));
         }
         for _ in 0..g.rng.range(0, 6) {
@@ -1384,7 +1506,11 @@ impl FuzzCase for MarketCase {
         for _ in 0..rng.range(1, 3) {
             let mut tick = WorldTick::default();
             for &(name, owner) in &rooms {
+                let mut batch = terminal_room_intents(&mut rng, &world.rooms[&name]);
                 let Some(owner) = owner.filter(|_| rng.chance(40)) else {
+                    if !batch.is_empty() {
+                        tick.room.insert(name, batch);
+                    }
                     continue;
                 };
                 let terminal = &world.rooms[&name].structures[1];
@@ -1403,7 +1529,8 @@ impl FuzzCase for MarketCase {
                     target_room,
                     description: None,
                 };
-                tick.room.insert(name, vec![(owner, send)]);
+                batch.insert(rng.below(batch.len() as u64 + 1) as usize, (owner, send));
+                tick.room.insert(name, batch);
             }
             for _ in 0..rng.range(0, 4) {
                 let user = rng.pick(&[U1, U2]);
@@ -1433,10 +1560,15 @@ impl FuzzCase for MarketCase {
             out.push(c);
         }
         for t in 0..self.ticks.len() {
-            for &name in self.ticks[t].room.keys() {
+            for (&name, batch) in &self.ticks[t].room {
                 let mut c = self.clone();
                 c.ticks[t].room.remove(&name);
                 out.push(c);
+                for i in (0..batch.len()).filter(|_| batch.len() > 1) {
+                    let mut c = self.clone();
+                    c.ticks[t].room.get_mut(&name).unwrap().remove(i);
+                    out.push(c);
+                }
             }
             for i in 0..self.ticks[t].global.len() {
                 let mut c = self.clone();

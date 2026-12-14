@@ -12,6 +12,7 @@ const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/packag
 const gameMod = require(path.join(engineSrc, 'game/game'));
 const terminalNetwork = require(path.join(engineSrc, 'terminal-network'));
 const utils = require(path.join(engineSrc, 'utils'));
+const { invokeIntent, cleanObject } = require('./common.cjs');
 
 // Several rooms ticking through processRoom and then global.js. With `fullGrid`, the shard has
 // no terminal nodes and every room is connected, as overtick's default network.
@@ -55,7 +56,7 @@ function buildTerminalGrid(roomNames, objects) {
 
 // Mirrors driver runtime/data.js `market` and runtime.js `intents`.
 function buildRuntimeForUser(userId, ctx) {
-  const { time, rooms, users, objects, orders, grid } = ctx;
+  const { time, rooms, users, objects, orders, grid, powerCreeps } = ctx;
   const all = {};
   for (const order of orders.filter((o) => o.active)) {
     const o = Object.assign({ id: order._id }, order);
@@ -75,7 +76,7 @@ function buildRuntimeForUser(userId, ctx) {
     roomStatusData: { novice: {}, respawn: {} },
     transactions: { incoming: [], outgoing: [] },
     market: { orders: { all }, myOrders: _.cloneDeep(orders.filter((o) => o.user === userId)), history: {} },
-    userPowerCreeps: {},
+    userPowerCreeps: _.indexBy(powerCreeps.filter((pc) => pc.user === userId), '_id'),
     userCodeTimestamp: 1,
     cpu: 100,
     cpuBucket: 10000,
@@ -127,26 +128,7 @@ function buildRuntimeForUser(userId, ctx) {
     () => ({}),
     () => {},
   );
-  return { Game: cache.globals.Game, intents, runtimeData };
-}
-
-function invokeRoomIntent(Game, intent) {
-  const actor = Game.getObjectById(intent.actor);
-  if (!actor) return C.ERR_NOT_FOUND;
-  const p = intent.payload || {};
-  switch (intent.method) {
-    case 'attack':
-      return actor.attack(Game.getObjectById(p.target));
-    case 'repair':
-      return actor.repair(Game.getObjectById(p.target));
-    case 'dismantle':
-      return actor.dismantle(Game.getObjectById(p.target));
-    case 'send':
-    case 'terminalSend':
-      return actor.send(p.resourceType, p.amount, p.targetRoomName, p.description);
-    default:
-      throw new Error(`Unsupported room method: ${intent.method}`);
-  }
+  return { Game: cache.globals.Game, globals: cache.globals, intents, runtimeData };
 }
 
 function invokeGlobalIntent(Game, intent) {
@@ -194,6 +176,7 @@ async function stepTick(time, rooms, spec, fullGrid) {
     users: await usersById(),
     objects,
     orders: await find('market.orders', {}),
+    powerCreeps: await find('users.power_creeps', {}),
     grid: fullGrid ? buildFullGrid() : buildTerminalGrid(Object.keys(rooms), objects),
   };
   setTerminalConnectivity(ctx.grid);
@@ -203,30 +186,45 @@ async function stepTick(time, rooms, spec, fullGrid) {
   // are all invoked before the next user's runtime exists.
   const calls = [];
   for (const [room, list] of Object.entries(spec.roomIntents || {})) {
-    list.forEach((intent, i) => calls.push({ intent, done: (code) => (result.roomCodes[room][i] = code) }));
+    list.forEach((intent, i) => calls.push({ intent, room, i }));
   }
-  (spec.globalIntents || []).forEach((intent, i) =>
-    calls.push({ intent, global: true, done: (code) => (result.globalCodes[i] = code) }),
-  );
+  (spec.globalIntents || []).forEach((intent, i) => calls.push({ intent, i }));
   result.roomCodes = _.mapValues(spec.roomIntents || {}, () => []);
   result.globalCodes = [];
   const runtimes = new Map();
   for (const user of _.uniq(calls.map((c) => c.intent.user))) {
     const rt = buildRuntimeForUser(user, ctx);
     runtimes.set(user, rt);
-    for (const c of calls.filter((c) => c.intent.user === user)) {
-      c.done(c.global ? invokeGlobalIntent(rt.Game, c.intent) : invokeRoomIntent(rt.Game, c.intent));
+    for (const { intent, room, i } of calls.filter((c) => c.intent.user === user)) {
+      if (!room) {
+        result.globalCodes[i] = invokeGlobalIntent(rt.Game, intent);
+        continue;
+      }
+      try {
+        result.roomCodes[room][i] = invokeIntent(rt.Game, rt.globals, room, intent);
+      } catch (e) {
+        // An official API that throws records nothing; the Rust side must report an error code.
+        if (!(e instanceof TypeError)) throw e;
+        result.roomCodes[room][i] = 'throw';
+      }
     }
   }
 
+  // As in step.cjs: a room takes its users in the order of their first accepted intent there.
+  const firstOk = (room, user) =>
+    _.findIndex(spec.roomIntents[room] || [], (intent, i) => intent.user === user && result.roomCodes[room][i] === 0);
   const roomIntents = {};
   for (const [user, rt] of runtimes) {
     const stored = utils.storeIntents(user, rt.intents.list, rt.runtimeData);
     if (stored.global) await insert('users.intents', [{ user, intents: stored.global }]);
     delete stored.global;
     for (const [room, objs] of Object.entries(stored)) {
-      roomIntents[room] = Object.assign(roomIntents[room] || {}, { [user]: objs });
+      (roomIntents[room] = roomIntents[room] || []).push([firstOk(room, user), user, objs]);
     }
+  }
+  for (const room of Object.keys(roomIntents)) {
+    const ranked = _.sortBy(roomIntents[room], ([rank]) => (rank < 0 ? Infinity : rank));
+    roomIntents[room] = Object.fromEntries(ranked.map(([, user, objs]) => [user, objs]));
   }
   for (const room of Object.keys(rooms)) {
     await runRoom(room, time, roomIntents[room] || {});
@@ -253,7 +251,7 @@ async function run(input) {
     rooms: Object.entries(rooms).map(([room, terrain]) => ({ room, terrain })),
     objects: input.objects || [],
     users: Object.values(input.users || {}),
-    collections: { 'market.orders': input.orders || [] },
+    collections: { 'market.orders': input.orders || [], 'users.power_creeps': input.userPowerCreeps || [] },
     idStart: 600000,
   });
   let time = input.time;
@@ -263,7 +261,7 @@ async function run(input) {
     time += 1;
   }
 
-  const objects = await find('rooms.objects', {});
+  const objects = (await find('rooms.objects', {})).map((o) => Object.assign(cleanObject(o), { room: o.room }));
   const posChecks = (input.posChecks || []).map((c) =>
     isNodePosition(rooms[c.room], objects.filter((o) => o.room === c.room), c.x, c.y),
   );

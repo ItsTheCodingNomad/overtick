@@ -1,0 +1,150 @@
+'use strict';
+
+const driver = require('./real_driver.cjs');
+const C = driver.constants;
+
+// Shared by step.cjs and world_step.cjs.
+
+// Calls the official game API method an exported overtick intent names.
+function invokeIntent(Game, globals, roomName, intent) {
+  const p = intent.payload || {};
+  if (intent.method === 'createConstructionSite') {
+    const room = Game.rooms[roomName];
+    return room ? room.createConstructionSite(p.x, p.y, p.structureType, p.name) : C.ERR_NOT_FOUND;
+  }
+  if (intent.method === 'removeConstructionSite') {
+    const site = Game.getObjectById(p.id);
+    return site ? site.remove() : C.ERR_NOT_FOUND;
+  }
+  if (intent.method === 'destroyStructure') {
+    const st = Game.getObjectById(p.id);
+    return st ? st.destroy() : C.ERR_NOT_FOUND;
+  }
+  const actor = Game.getObjectById(intent.actor);
+  if (!actor) {
+    return C.ERR_NOT_FOUND;
+  }
+  switch (intent.method) {
+    case 'move':
+      return actor.move(p.direction);
+    case 'usePower':
+      return actor.usePower(p.power, p.id ? Game.getObjectById(p.id) : undefined);
+    case 'enableRoom':
+      return actor.enableRoom(Game.getObjectById(p.id));
+    case 'renew':
+      return actor.renew(Game.getObjectById(p.id));
+    case 'moveToCreep':
+      return actor.move(Game.getObjectById(p.id));
+    case 'pull':
+      return actor.pull(Game.getObjectById(p.id));
+    case 'harvest':
+      return actor.harvest(Game.getObjectById(p.id));
+    case 'attack':
+      return actor.attack(Game.getObjectById(p.id));
+    case 'rangedAttack':
+      return actor.rangedAttack(Game.getObjectById(p.id));
+    case 'rangedMassAttack':
+      return actor.rangedMassAttack();
+    case 'heal':
+      return actor.heal(Game.getObjectById(p.id));
+    case 'rangedHeal':
+      return actor.rangedHeal(Game.getObjectById(p.id));
+    case 'drop':
+      return actor.drop(p.resourceType, p.amount);
+    case 'pickup':
+      return actor.pickup(Game.getObjectById(p.id));
+    case 'transfer':
+      return actor.transfer(Game.getObjectById(p.id), p.resourceType, p.amount);
+    case 'withdraw':
+      return actor.withdraw(Game.getObjectById(p.id), p.resourceType, p.amount);
+    case 'build':
+      return actor.build(Game.getObjectById(p.id));
+    case 'repair':
+      return actor.repair(Game.getObjectById(p.id));
+    case 'dismantle':
+      return actor.dismantle(Game.getObjectById(p.id));
+    case 'claimController':
+      return actor.claimController(Game.getObjectById(p.id));
+    case 'upgradeController':
+      return actor.upgradeController(Game.getObjectById(p.id));
+    case 'reserveController':
+      return actor.reserveController(Game.getObjectById(p.id));
+    case 'attackController':
+      return actor.attackController(Game.getObjectById(p.id));
+    case 'generateSafeMode':
+      return actor.generateSafeMode(Game.getObjectById(p.id));
+    case 'signController':
+      return actor.signController(Game.getObjectById(p.id), p.text);
+    case 'runReaction':
+      return actor.runReaction(Game.getObjectById(p.lab1), Game.getObjectById(p.lab2));
+    case 'reverseReaction':
+      return actor.reverseReaction(Game.getObjectById(p.lab1), Game.getObjectById(p.lab2));
+    case 'boostCreep':
+      return actor.boostCreep(Game.getObjectById(p.id), p.bodyPartsCount);
+    case 'unboostCreep':
+      return actor.unboostCreep(Game.getObjectById(p.id));
+    case 'unclaim':
+      return actor.unclaim();
+    case 'activateSafeMode':
+      return actor.activateSafeMode();
+    case 'suicide':
+      return actor.suicide();
+    case 'say':
+      return actor.say(p.message, p.isPublic);
+    case 'spawnCreep': {
+      const opts = {};
+      if (Array.isArray(p.directions)) {
+        opts.directions = p.directions;
+      }
+      if (Array.isArray(p.energyStructures)) {
+        opts.energyStructures = p.energyStructures.map((id) => Game.getObjectById(id));
+      }
+      return actor.spawnCreep(p.body, p.name, opts);
+    }
+    case 'cancelSpawning':
+      return actor.spawning ? actor.spawning.cancel() : C.ERR_INVALID_TARGET;
+    case 'setDirections':
+      return actor.spawning ? actor.spawning.setDirections(p.directions) : C.ERR_INVALID_TARGET;
+    case 'renewCreep':
+      return actor.renewCreep(Game.getObjectById(p.id));
+    case 'recycleCreep':
+      return actor.recycleCreep(Game.getObjectById(p.id));
+    case 'towerAttack':
+      return actor.attack(Game.getObjectById(p.id));
+    case 'towerHeal':
+      return actor.heal(Game.getObjectById(p.id));
+    case 'towerRepair':
+      return actor.repair(Game.getObjectById(p.id));
+    case 'linkTransfer':
+      return actor.transferEnergy(Game.getObjectById(p.id), p.amount);
+    case 'processPower':
+      return actor.processPower();
+    case 'launchNuke':
+      return actor.launchNuke(new globals.RoomPosition(p.x, p.y, p.roomName));
+    case 'produce':
+      return actor.produce(p.resourceType);
+    case 'setPublic':
+      return actor.setPublic(p.isPublic);
+    case 'terminalSend':
+      return actor.send(p.resourceType, p.amount, p.targetRoomName, p.description);
+    default:
+      throw new Error(`Unsupported oracle intent method: ${intent.method}`);
+  }
+}
+
+// An object as the comparison sees it: no engine scratch fields, action log or room.
+function cleanObject(obj) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k.startsWith('_') && k !== '_id') continue;
+    if (k === 'actionLog' || k === 'room') continue;
+    if (k === 'body' && Array.isArray(v)) {
+      out.body = v.map(({ type, hits, boost }) => (boost ? { type, hits, boost } : { type, hits }));
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+module.exports = { invokeIntent, cleanObject };

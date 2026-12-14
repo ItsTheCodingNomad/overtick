@@ -922,6 +922,55 @@ fn with_rampart_hits_targets(room: &RoomState, mut objs: Vec<Value>, time: u32) 
     objs
 }
 
+/// The `users.power_creeps` document behind a spawned power creep.
+fn power_creep_account(pc: &PowerCreep) -> Value {
+    json!({
+        "_id": pc.id.to_string(),
+        "user": uid_str(pc.owner),
+        "name": pc.name,
+        "className": pc.class.screeps_name(),
+        "level": pc.level,
+        "hitsMax": pc.hits_max,
+        "store": {},
+        "storeCapacity": pc.store.capacity_for(ResourceType::Ops).unwrap_or(0),
+        "powers": powers_to_json(&pc.powers),
+        "shard": "shard0",
+    })
+}
+
+/// Registers the accounts of `room`'s power creeps, as spawning them would have.
+pub(crate) fn register_power_creeps(world: &mut World, room: &RoomState) {
+    for pc in &room.power_creeps {
+        world.power_creeps.insert(
+            pc.id,
+            PowerCreepAccount {
+                id: pc.id,
+                name: pc.name.clone(),
+                owner: pc.owner,
+                class: pc.class,
+                level: pc.level,
+                hits_max: pc.hits_max,
+                store_capacity: pc.store.capacity_for(ResourceType::Ops).unwrap_or(0),
+                powers: pc.powers.clone(),
+                spawn_cooldown_time: None,
+                delete_time: None,
+                room: Some(room.name),
+            },
+        );
+    }
+}
+
+/// `None` in `oracle`: the official API threw (docs/DIVERGENCES.md §4); any error code matches it.
+fn codes_agree(rust: &[i64], oracle: Option<&Value>) -> bool {
+    let oracle = oracle.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    rust.len() == oracle.len()
+        && rust.iter().zip(oracle).all(|(r, o)| match o.as_i64() {
+            Some(o) => o == *r,
+            None if o.as_str() == Some("throw") => *r < 0,
+            None => panic!("bad code {o}"),
+        })
+}
+
 pub(crate) fn run_oracle(
     room: &RoomState,
     start_time: u32,
@@ -945,18 +994,7 @@ pub(crate) fn run_oracle(
         "terrain": room.terrain.to_screeps_str(),
         "users": Value::from(users),
         "objects": with_rampart_hits_targets(room, room_to_oracle_objects(room), start_time),
-        "userPowerCreeps": room.power_creeps.iter().map(|pc| json!({
-            "_id": pc.id.to_string(),
-            "user": uid_str(pc.owner),
-            "name": pc.name,
-            "className": pc.class.screeps_name(),
-            "level": pc.level,
-            "hitsMax": pc.hits_max,
-            "store": {},
-            "storeCapacity": pc.store.capacity_for(ResourceType::Ops).unwrap_or(0),
-            "powers": powers_to_json(&pc.powers),
-            "shard": "shard0",
-        })).collect::<Vec<_>>(),
+        "userPowerCreeps": room.power_creeps.iter().map(power_creep_account).collect::<Vec<_>>(),
         "tickIntents": tick_intents
             .iter()
             .map(|batch| batch.iter().map(|(u, i)| intent_to_oracle(*u, i)).collect::<Vec<_>>())
@@ -1102,24 +1140,7 @@ fn world_of(room: &RoomState, start_time: u32) -> World {
             u.gcl = PLAYER_GCL;
         }
     }
-    for pc in &room.power_creeps {
-        world.power_creeps.insert(
-            pc.id,
-            PowerCreepAccount {
-                id: pc.id,
-                name: pc.name.clone(),
-                owner: pc.owner,
-                class: pc.class,
-                level: pc.level,
-                hits_max: pc.hits_max,
-                store_capacity: pc.store.capacity_for(ResourceType::Ops).unwrap_or(0),
-                powers: pc.powers.clone(),
-                spawn_cooldown_time: None,
-                delete_time: None,
-                room: Some(room.name),
-            },
-        );
-    }
+    register_power_creeps(&mut world, room);
     world.insert_room(room.clone());
     world
 }
@@ -1147,18 +1168,8 @@ pub(crate) fn parity_diff(
             .iter()
             .map(|c| i64::from(c.as_i8()))
             .collect();
-        let oracle_codes: Vec<Option<i64>> = oracle["ticks"][tick_idx]["codes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| {
-                v.as_i64().or_else(|| (v.as_str() != Some("throw")).then(|| panic!("bad code {v}")))
-            })
-            .collect();
-        // `None`: the official API threw (docs/DIVERGENCES.md §4); any error code matches it.
-        let codes_match = rust_codes.len() == oracle_codes.len()
-            && rust_codes.iter().zip(&oracle_codes).all(|(r, o)| o.map_or(*r < 0, |o| o == *r));
-        if !codes_match {
+        let oracle_codes = oracle["ticks"][tick_idx].get("codes");
+        if !codes_agree(&rust_codes, oracle_codes) {
             return Some(format!(
                 "tick {tick_idx} sync error codes diverged: rust={rust_codes:?} oracle={oracle_codes:?}"
             ));
@@ -1730,7 +1741,10 @@ fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
         );
     }
     let objects: Vec<Value> = world.rooms.values().flat_map(room_to_oracle_objects).collect();
+    let power_creeps: Vec<Value> =
+        world.rooms.values().flat_map(|r| &r.power_creeps).map(power_creep_account).collect();
     let payload = json!({
+        "userPowerCreeps": power_creeps,
         "time": world.time,
         "fullGrid": true,
         "rooms": world
@@ -1771,12 +1785,6 @@ fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
     simd_json::to_owned_value(&mut output.stdout).unwrap()
 }
 
-fn codes_of(list: Option<&Value>) -> Vec<i64> {
-    list.and_then(Value::as_array).map_or_else(Vec::new, |a| {
-        a.iter().map(|v| v.as_i64().unwrap_or_else(|| panic!("bad code {v}"))).collect()
-    })
-}
-
 /// `None` when overtick and the official engine agree on every room's and the global phase's
 /// codes, every room's full state, credits and orders.
 pub(crate) fn world_parity_diff(initial: &World, ticks: &[WorldTick]) -> Option<String> {
@@ -1785,7 +1793,12 @@ pub(crate) fn world_parity_diff(initial: &World, ticks: &[WorldTick]) -> Option<
     let known: Vec<Value> =
         initial.rooms.values().flat_map(room_to_oracle_objects).map(|o| o["_id"].clone()).collect();
     for (i, tick) in ticks.iter().enumerate() {
-        let report = world.step_with_global(&tick.room, &tick.global);
+        let room_intents = tick
+            .room
+            .iter()
+            .map(|(name, batch)| (*name, as_runtime_sees(&world.rooms[name], batch)))
+            .collect();
+        let report = world.step_with_global(&room_intents, &tick.global);
         let oracle_tick = &oracle["ticks"][i];
         for name in tick.room.keys() {
             let rust: Vec<i64> = report
@@ -1795,16 +1808,16 @@ pub(crate) fn world_parity_diff(initial: &World, ticks: &[WorldTick]) -> Option<
                 .iter()
                 .map(|c| i64::from(c.as_i8()))
                 .collect();
-            let official = codes_of(oracle_tick["roomCodes"].get(name.to_string().as_str()));
-            if rust != official {
+            let official = oracle_tick["roomCodes"].get(name.to_string().as_str());
+            if !codes_agree(&rust, official) {
                 return Some(format!(
                     "tick {i} {name} codes diverged: rust={rust:?} oracle={official:?}"
                 ));
             }
         }
         let rust: Vec<i64> = report.global_codes.iter().map(|c| i64::from(c.as_i8())).collect();
-        let official = codes_of(oracle_tick.get("globalCodes"));
-        if rust != official {
+        let official = oracle_tick.get("globalCodes");
+        if !codes_agree(&rust, official) {
             return Some(format!(
                 "tick {i} global codes diverged: rust={rust:?} oracle={official:?}"
             ));
