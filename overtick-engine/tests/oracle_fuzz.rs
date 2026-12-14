@@ -242,17 +242,8 @@ fn gen_npcs(g: &mut Gen, room: &mut RoomState) {
             0,
             StructureData::KeeperLair { next_spawn_time },
         ));
-        // Spawned beside its lair and named after it (`keeper-lairs/tick.js`). Official binds the
-        // first resource within 5 of the keeper, overtick the closest to the lair
-        // (docs/DIVERGENCES.md): keep a single candidate both agree on.
-        let resources: Vec<Pos> =
-            room.sources.iter().map(|s| s.pos).filter(|p| p.range_to(pos) <= 6).collect();
-        let keeper_pos = g.free.iter().position(|p| {
-            p.range_to(pos) == 1
-                && resources.iter().all(|r| (r.range_to(*p) <= 5) == (r.range_to(pos) <= 5))
-        });
-        if let Some(i) = keeper_pos.filter(|_| resources.len() <= 1 && g.rng.chance(70)) {
-            let keeper_pos = g.free.swap_remove(i);
+        // Spawned on its lair and named after it (`keeper-lairs/tick.js`).
+        if g.rng.chance(70) {
             let body = [
                 BodyPartType::Tough,
                 BodyPartType::Attack,
@@ -260,7 +251,7 @@ fn gen_npcs(g: &mut Gen, room: &mut RoomState) {
                 BodyPartType::Move,
             ];
             let mut c =
-                Creep::new(g.id(), format!("Keeper{id}"), UserId::SOURCE_KEEPER, keeper_pos, &body);
+                Creep::new(g.id(), format!("Keeper{id}"), UserId::SOURCE_KEEPER, pos, &body);
             c.age_time = Some(START + g.rng.range(1, 300));
             room.creeps.push(c);
         }

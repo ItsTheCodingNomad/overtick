@@ -294,8 +294,7 @@ fn run_keeper(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
 }
 
 fn move_keeper_to_guard(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
-    // Anchor resource lookup on the keeper's home lair (matching official `memory_sourceId`
-    // binding at spawn time so a mineral keeper never abandons its mineral for a range-5 source).
+    // Official binds `memory_sourceId` once, on the keeper's first tick, which it spends on its lair.
     let anchor = keeper_lair_pos(room, &creep.name).unwrap_or(creep.pos);
     let Some(target_pos) = find_keeper_resource_pos(room, anchor) else {
         return;
@@ -348,13 +347,15 @@ fn keeper_lair_pos(room: &RoomState, creep_name: &str) -> Option<Pos> {
         .map(|s| s.pos)
 }
 
+/// Official `_.find` over `roomObjects`: the first (oldest) resource in range, not the closest.
 fn find_keeper_resource_pos(room: &RoomState, from: Pos) -> Option<Pos> {
     room.sources
         .iter()
-        .map(|s| s.pos)
-        .chain(room.minerals.iter().map(|m| m.pos))
-        .filter(|&p| from.range_to(p) <= 5)
-        .min_by_key(|&p| from.range_to(p))
+        .map(|s| (s.id, s.pos))
+        .chain(room.minerals.iter().map(|m| (m.id, m.pos)))
+        .filter(|&(_, p)| from.range_to(p) <= 5)
+        .min_by_key(|&(id, _)| id)
+        .map(|(_, p)| p)
 }
 
 /// Returns whether `moveTo` yielded a direction.

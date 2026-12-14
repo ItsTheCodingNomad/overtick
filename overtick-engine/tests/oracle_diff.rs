@@ -1013,6 +1013,43 @@ fn diff_piles_created_after_a_same_tick_pile_vanishes_all_survive() {
 }
 
 #[test]
+fn diff_keeper_guards_oldest_resource_in_range_not_closest() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    for (id, x) in [(5, 15), (8, 12)] {
+        room.sources.push(Source {
+            id: ObjId::from_u64(id),
+            pos: Pos::new(x, 10).unwrap(),
+            energy: 3000,
+            energy_capacity: 3000,
+            next_regeneration_time: None,
+            invader_harvested: 0,
+        });
+    }
+    let lair = ObjId::from_u64(2);
+    let lair_pos = Pos::new(10, 10).unwrap();
+    room.structures.push(Structure {
+        id: lair,
+        pos: lair_pos,
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::KeeperLair { next_spawn_time: None },
+    });
+    let mut keeper = Creep::new(
+        ObjId::from_u64(3),
+        format!("Keeper{lair}"),
+        UserId::SOURCE_KEEPER,
+        lair_pos,
+        &[BodyPartType::Move],
+    );
+    keeper.age_time = Some(1300);
+    room.creeps.push(keeper);
+    assert_parity(&room, 1000, &[vec![], vec![], vec![]]);
+}
+
+#[test]
 fn diff_keeper_breaks_hits_ties_by_oldest_target() {
     let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
     let lair = ObjId::from_u64(2);
