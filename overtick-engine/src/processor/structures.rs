@@ -162,24 +162,25 @@ pub(crate) fn run_invader_core_intents(
     just_deployed: bool,
 ) {
     let core_info = room.structures.iter().find_map(|s| match &s.data {
-        StructureData::InvaderCore { deploy_time, spawning, .. } => Some((
-            s.id,
-            s.owner.unwrap_or(UserId::INVADER),
-            deploy_time.is_some(),
-            spawning.is_some(),
-        )),
+        StructureData::InvaderCore { deploy_time, .. } => {
+            Some((s.id, s.owner.unwrap_or(UserId::INVADER), deploy_time.is_some()))
+        }
         _ => None,
     });
-    let Some((core_id, core_owner, is_deploying, is_spawning)) = core_info else {
+    let Some((core_id, core_owner, is_deploying)) = core_info else {
         return;
     };
 
-    invader_core_controller_action(room, ctrl_state, core_id, core_owner, is_spawning, time);
-    if is_deploying || just_deployed {
-        return;
+    if !is_deploying && !just_deployed {
+        crate::stronghold::tick_stronghold_refills(room, time);
+        crate::stronghold::maybe_start_defender_spawn(room, id_gen, pending_creeps, time);
     }
-    crate::stronghold::tick_stronghold_refills(room, time);
-    crate::stronghold::maybe_start_defender_spawn(room, id_gen, pending_creeps, time);
+    // Official `invader-core/intents.js` runs `createCreep` first, so a spawn started this
+    // tick already blocks `attackController`.
+    let is_spawning = room
+        .structure(core_id)
+        .is_some_and(|s| matches!(s.data, StructureData::InvaderCore { spawning: Some(_), .. }));
+    invader_core_controller_action(room, ctrl_state, core_id, core_owner, is_spawning, time);
 }
 
 fn tick_invader_cores(

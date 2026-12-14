@@ -21,7 +21,8 @@ use crate::{
 
 const TIME: u32 = 100;
 const HOSTILE: UserId = UserId(10);
-const CORE: u64 = 1;
+// Its seeded bunker4 population starts with a fortifier and a coordinated ranger.
+const CORE: u64 = 6;
 
 fn p(x: u8, y: u8) -> Pos {
     Pos::new(x, y).unwrap()
@@ -41,7 +42,7 @@ impl Scene {
         Self { room: RoomState::empty("W5N5".parse().unwrap(), Terrain::plain()), objects: vec![] }
     }
 
-    fn core(&mut self, level: u8, behavior: &str, population: &[(&str, &str)]) {
+    fn core(&mut self, level: u8, behavior: &str) {
         self.room.structures.push(Structure {
             id: ObjId::from_u64(CORE),
             pos: p(25, 25),
@@ -60,8 +61,10 @@ impl Scene {
                 next_expand_time: None,
             },
         });
-        let population: Vec<Value> =
-            population.iter().map(|(b, h)| json!({"body": *b, "behavior": *h})).collect();
+        let population: Vec<Value> = crate::stronghold_population(level, ObjId::from_u64(CORE))
+            .iter()
+            .map(|d| json!({"body": d.body_name, "behavior": d.behavior}))
+            .collect();
         self.objects.push(json!({
             "_id": ObjId::from_u64(CORE).to_string(), "type": "invaderCore", "room": "W5N5",
             "x": 25, "y": 25, "user": "2", "level": level, "hits": INVADER_CORE_HITS,
@@ -208,7 +211,7 @@ impl Scene {
 #[test]
 fn raid_invader_intents_win_over_core_focus() {
     let mut s = Scene::new();
-    s.core(1, "bunker1", &[]);
+    s.core(1, "bunker1");
     s.creep(
         10,
         "raider",
@@ -228,7 +231,7 @@ fn raid_invader_intents_win_over_core_focus() {
 /// bunker4 fortifier walking east along a rampart corridor with a coordinated defender ahead.
 fn corridor_scene(ahead_last_move: Option<u32>) -> Scene {
     let mut s = Scene::new();
-    s.core(4, "bunker4", &[("fortifier", "fortifier"), ("boostedDefender", "coordinated")]);
+    s.core(4, "bunker4");
     s.defender(
         10,
         "defender0",

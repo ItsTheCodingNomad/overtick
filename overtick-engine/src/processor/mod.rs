@@ -873,11 +873,6 @@ fn process_room_with_context(
     // do not fire on the exact deployment tick (matching official `stronghold.js:390-393`).
     run_npc_pretick(room, time, &mut table);
     exec.core_just_deployed = crate::stronghold::maybe_deploy_core(room, &mut exec.id_gen, time);
-    if let Some(core) =
-        room.structures.iter().find(|s| s.structure_type() == StructureType::InvaderCore)
-    {
-        table.record_invader_core(core.owner.unwrap_or(UserId::INVADER), core.id);
-    }
     let mut extra_ctx = IntentValidationCtx::default();
     for (user, intent) in extra_intents {
         record_valid_intent(room, *user, intent, &mut extra_ctx, &mut table);

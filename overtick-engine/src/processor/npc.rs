@@ -161,17 +161,27 @@ fn find_closest_by_path(
     targets: &[(ObjId, Pos)],
     opts: PathOpts,
 ) -> Option<(ObjId, Pos)> {
+    closest_by_path(room.name, from, targets, |goals| {
+        npc_search_path(room, user, from, goals, opts)
+    })
+}
+
+/// Official `fake-runtime.js` `findClosestByPath`, with `search` as its `findPath`.
+pub(crate) fn closest_by_path(
+    room: RoomName,
+    from: Pos,
+    targets: &[(ObjId, Pos)],
+    search: impl FnOnce(&[Goal]) -> Vec<Pos>,
+) -> Option<(ObjId, Pos)> {
     if targets.is_empty() {
         return None;
     }
     if let Some(&here) = targets.iter().find(|&&(_, p)| p == from) {
         return Some(here);
     }
-    let goals: Vec<Goal> = targets
-        .iter()
-        .map(|&(_, pos)| Goal { pos: WorldPos::new(room.name, pos), range: 1 })
-        .collect();
-    let path = npc_search_path(room, user, from, &goals, opts);
+    let goals: Vec<Goal> =
+        targets.iter().map(|&(_, pos)| Goal { pos: WorldPos::new(room, pos), range: 1 }).collect();
+    let path = search(&goals);
     let last_pos = path.last().copied().unwrap_or(from);
     // Official `fake-runtime.js:302-306` updates `result` in forward order (last match wins).
     targets.iter().copied().rfind(|&(_, p)| last_pos.range_to(p) <= 1)
@@ -323,6 +333,13 @@ fn gather_npc_intents(room: &RoomState, moves: &mut NpcMoves, table: &mut RoomIn
         } else {
             run_invader(room, creep, moves, table);
         }
+    }
+    // Official core pretick's first intent is its own `handleController`, so its intents run
+    // before those of the towers and defenders it commands.
+    if let Some(core) =
+        room.structures.iter().find(|s| s.structure_type() == StructureType::InvaderCore)
+    {
+        table.record_invader_core(core.owner.unwrap_or(UserId::INVADER), core.id);
     }
     crate::stronghold::run_stronghold_ai(room, moves, table);
 }

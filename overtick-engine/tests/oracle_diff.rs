@@ -3,7 +3,10 @@
 mod oracle;
 
 use oracle::*;
-use overtick_types::{POWER_CREEP_CARRY, POWER_CREEP_HITS};
+use overtick_types::{
+    POWER_CREEP_CARRY, POWER_CREEP_HITS,
+    constants::{INVADER_CORE_HITS, RAMPART_HITS_MAX, STRONGHOLD_RAMPART_HITS},
+};
 
 #[test]
 fn diff_movement_terrain_fatigue_road_wall_and_conflict() {
@@ -5620,4 +5623,138 @@ fn diff_orphaned_spawning_creep_uses_busy_spawn_directions() {
         room.creeps.push(c);
     }
     assert_parity(&room, 100, &[vec![]]);
+}
+
+const CORE_ID: u64 = 2;
+
+/// An unowned room with a deployed `bunker{level}` core at (25,25), far from collapse.
+fn stronghold_room(level: u8) -> RoomState {
+    stronghold_room_with_core(level, CORE_ID)
+}
+
+fn stronghold_room_with_core(level: u8, core_id: u64) -> RoomState {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), None, 0, None));
+    let core = ObjId::from_u64(core_id);
+    room.structures.push(Structure {
+        id: core,
+        pos: Pos::new(25, 25).unwrap(),
+        owner: Some(UserId::INVADER),
+        hits: INVADER_CORE_HITS,
+        hits_max: INVADER_CORE_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::InvaderCore {
+            level,
+            deploy_time: None,
+            template_name: Some(format!("bunker{level}").into()),
+            deposit_type: None,
+            spawning: None,
+            stronghold_id: Some(core),
+            next_expand_time: None,
+        },
+    });
+    let collapse = Effect { id: EffectId::COLLAPSE_TIMER, level: 0, end_time: 50_000 };
+    room.effects.insert(core, SmallVec::from_elem(collapse, 1));
+    room
+}
+
+fn invader_rampart(id: u64, pos: Pos, hits: u32) -> Structure {
+    Structure {
+        id: ObjId::from_u64(id),
+        pos,
+        owner: Some(UserId::INVADER),
+        hits,
+        hits_max: RAMPART_HITS_MAX[8],
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 50_000 },
+    }
+}
+
+fn invader(id: u64, name: &str, pos: Pos, parts: &[BodyPartType]) -> Creep {
+    let mut c = Creep::new(ObjId::from_u64(id), name, UserId::INVADER, pos, parts);
+    c.age_time = Some(50_000);
+    c
+}
+
+fn player_creep(id: u64, pos: Pos) -> Creep {
+    let mut c = Creep::new(ObjId::from_u64(id), format!("p{id}"), U1, pos, &[BodyPartType::Move]);
+    c.age_time = Some(1500);
+    c
+}
+
+#[test]
+fn diff_core_spawning_this_tick_skips_attack_controller() {
+    let mut room = stronghold_room(2);
+    if let StructureData::Controller { reservation, .. } = &mut room.structures[0].data {
+        *reservation = Some(Reservation { user: U1, end_time: 3000 });
+    }
+    assert_parity(&room, 1000, &[vec![]]);
+}
+
+#[test]
+fn diff_core_refills_tower_from_its_energy_before_the_tick() {
+    let mut room = stronghold_room(4);
+    let pos = Pos::new(25, 22).unwrap();
+    room.structures.push(make_tower(3, pos, UserId::INVADER, 22));
+    room.structures.push(invader_rampart(4, pos, 10_000));
+    room.creeps.push(player_creep(20, Pos::new(28, 20).unwrap()));
+    assert_parity(&room, 1000, &[vec![]]);
+}
+
+#[test]
+fn diff_core_refills_creep_up_to_its_stored_capacity() {
+    let mut room = stronghold_room(4);
+    let parts = [BodyPartType::Carry, BodyPartType::Carry, BodyPartType::Carry, BodyPartType::Move];
+    let mut raider = invader(10, "raider", Pos::new(30, 30).unwrap(), &parts);
+    for part in &mut raider.body[..3] {
+        part.hits = 0;
+    }
+    raider.hits = 100;
+    raider.store.add_unchecked(ResourceType::Energy, 40);
+    room.creeps.push(raider);
+    assert_parity(&room, 1000, &[vec![]]);
+}
+
+#[test]
+fn diff_simple_melee_ignores_a_hostile_it_has_no_path_to() {
+    let mut room = stronghold_room(2);
+    let mut defender = invader(
+        10,
+        "defender0",
+        Pos::new(20, 20).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Move],
+    );
+    defender.stronghold_id = Some(ObjId::from_u64(CORE_ID));
+    room.creeps.push(defender);
+    room.creeps.push(player_creep(20, Pos::new(23, 20).unwrap()));
+    assert_parity(&room, 1000, &[vec![], vec![]]);
+}
+
+#[test]
+fn diff_stronghold_ranger_walks_through_a_stuck_fortifier() {
+    // Core 5's population is [boostedDefender, boostedRanger, boostedDefender, fortifier].
+    let core = ObjId::from_u64(5);
+    let mut room = stronghold_room_with_core(4, 5);
+    let full = STRONGHOLD_RAMPART_HITS[4];
+    // A V-shaped corridor through the fortifier's tile; the ranger's spot (28,21) is the oldest
+    // rampart within 3 of the hostile.
+    let corridor = [(28, 21), (27, 21), (26, 21), (25, 20), (24, 21)];
+    for (i, (x, y)) in corridor.into_iter().enumerate() {
+        room.structures.push(invader_rampart(6 + i as u64, Pos::new(x, y).unwrap(), full));
+    }
+    // The fortifier's own tile is the corridor's closest to this damaged rampart.
+    room.structures.push(invader_rampart(40, Pos::new(25, 14).unwrap(), 1000));
+    let population = stronghold_population(4, core);
+    for (i, pos) in [(1, Pos::new(24, 21).unwrap()), (3, Pos::new(25, 20).unwrap())] {
+        let kinds: Vec<BodyPartType> = population[i].body.iter().map(|p| p.kind).collect();
+        let mut c = invader(50 + i as u64, &format!("defender{i}"), pos, &kinds);
+        c.body.clone_from(&population[i].body);
+        c.stronghold_id = Some(core);
+        c.store.add_unchecked(ResourceType::Energy, 100);
+        room.creeps.push(c);
+    }
+    room.creeps.push(player_creep(60, Pos::new(29, 18).unwrap()));
+    assert_parity(&room, 1000, &[vec![]]);
 }

@@ -11,8 +11,13 @@ mod oracle;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use oracle::*;
-use overtick_types::constants::{
-    EXTENSION_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_HITS_MAX, ROAD_HITS, WALL_HITS_MAX,
+use overtick_engine::{stronghold_population, stronghold_template_for_level};
+use overtick_types::{
+    SpawningCreep,
+    constants::{
+        EXTENSION_HITS, INVADER_CORE_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_HITS_MAX,
+        ROAD_HITS, STRONGHOLD_RAMPART_HITS, TOWER_ENERGY_COST, WALL_HITS_MAX,
+    },
 };
 
 const START: u32 = 1000;
@@ -258,6 +263,120 @@ fn gen_npcs(g: &mut Gen, room: &mut RoomState) {
     }
 }
 
+/// A deployed stronghold: core, towers, ramparts and some of its `defender{i}` population.
+fn gen_stronghold(g: &mut Gen, room: &mut RoomState) {
+    let level = g.rng.range(0, 5) as u8;
+    let (core_id, core_pos) = (g.id(), g.tile());
+    let data = StructureData::InvaderCore {
+        level,
+        deploy_time: None,
+        template_name: stronghold_template_for_level(level).map(|t| t.name.into()),
+        deposit_type: None,
+        spawning: None,
+        stronghold_id: Some(core_id),
+        next_expand_time: None,
+    };
+    let mut core = plain_structure(
+        core_id,
+        core_pos,
+        Some(UserId::INVADER),
+        INVADER_CORE_HITS,
+        INVADER_CORE_HITS,
+        data,
+    );
+    core.hits =
+        if g.rng.chance(20) { g.rng.range(1, INVADER_CORE_HITS) } else { INVADER_CORE_HITS };
+    room.structures.push(core);
+    let collapse = if g.rng.chance(15) { START + g.rng.range(1, 6) } else { START + 50_000 };
+    let collapse_timer = Effect { id: EffectId::COLLAPSE_TIMER, level: 0, end_time: collapse };
+    room.effects.insert(core_id, SmallVec::from_elem(collapse_timer, 1));
+
+    let rampart_at = |g: &mut Gen, room: &mut RoomState, pos: Pos| {
+        let id = g.id();
+        let hits_goal = STRONGHOLD_RAMPART_HITS[usize::from(level)].max(1000);
+        let data = StructureData::Rampart { is_public: false, next_decay_time: collapse };
+        let hits = g.rng.range(1, hits_goal + hits_goal / 5);
+        room.structures.push(plain_structure(
+            id,
+            pos,
+            Some(UserId::INVADER),
+            hits,
+            RAMPART_HITS_MAX[8],
+            data,
+        ));
+        room.effects.insert(id, SmallVec::from_elem(collapse_timer, 1));
+    };
+    for _ in 0..g.rng.range(0, 2) {
+        let (id, pos) = (g.id(), g.tile());
+        let mut tower = plain_structure(
+            id,
+            pos,
+            Some(UserId::INVADER),
+            TOWER_HITS,
+            TOWER_HITS,
+            StructureData::Tower,
+        );
+        tower.store = Store::with_resource_capacity(ResourceType::Energy, TOWER_CAPACITY);
+        // Below level 4 official refills towers on a `Math.random()` roll (docs/DIVERGENCES.md);
+        // keep them full enough that no roll matters within a case.
+        let low = if (1..=3).contains(&level) { 2 * TOWER_ENERGY_COST + 100 } else { 0 };
+        tower.store.add_unchecked(ResourceType::Energy, g.rng.range(low, TOWER_CAPACITY));
+        room.structures.push(tower);
+        room.effects.insert(id, SmallVec::from_elem(collapse_timer, 1));
+        if g.rng.chance(60) {
+            rampart_at(g, room, pos);
+        }
+    }
+    for _ in 0..g.rng.range(0, 3) {
+        let pos = g.tile();
+        rampart_at(g, room, pos);
+    }
+    let mut spawning = None;
+    for (i, d) in stronghold_population(level, core_id).into_iter().enumerate() {
+        if !g.rng.chance(70) {
+            if spawning.is_none() && g.rng.chance(50) {
+                let mut c =
+                    Creep::new(g.id(), format!("defender{i}"), UserId::INVADER, core_pos, &[]);
+                c.body = d.body;
+                c.hits_max = 100 * c.body.len() as u32;
+                c.hits = c.hits_max;
+                c.spawning = true;
+                c.stronghold_id = Some(core_id);
+                c.age_time = Some(collapse);
+                spawning = Some(SpawningCreep {
+                    name: c.name.clone(),
+                    need_time: 150,
+                    spawn_time: START + g.rng.range(1, 4),
+                    directions: SmallVec::new(),
+                });
+                room.creeps.push(c);
+            }
+            continue;
+        }
+        let kinds: Vec<BodyPartType> = d.body.iter().map(|p| p.kind).collect();
+        let mut c = Creep::new(g.id(), format!("defender{i}"), UserId::INVADER, g.tile(), &kinds);
+        c.body = d.body;
+        c.stronghold_id = Some(core_id);
+        c.age_time = Some(collapse);
+        let carry = c.store.capacity_for(ResourceType::Energy).unwrap_or(0);
+        c.store.add_unchecked(ResourceType::Energy, g.rng.range(0, carry));
+        if g.rng.chance(30) {
+            c.hits = g.rng.range(1, c.hits_max);
+            let mut left = c.hits;
+            for part in c.body.iter_mut().rev() {
+                part.hits = left.min(100) as u8;
+                left = left.saturating_sub(100);
+            }
+        }
+        room.creeps.push(c);
+    }
+    if let Some(core) = room.structure_mut(core_id)
+        && let StructureData::InvaderCore { spawning: slot, .. } = &mut core.data
+    {
+        *slot = spawning;
+    }
+}
+
 fn plain_structure(
     id: ObjId,
     pos: Pos,
@@ -480,6 +599,11 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         invader_harvested: 0,
     });
 
+    // Cores only ever spawn in rooms no player owns. Like every structure here the core predates
+    // the room's other creeps: overtick ticks structures first (docs/DIVERGENCES.md).
+    if !owned && g.rng.chance(60) {
+        gen_stronghold(&mut g, &mut room);
+    }
     for i in 0..g.rng.range(2, 7) as usize {
         let owner = if g.rng.chance(60) { U1 } else { U2 };
         let c = gen_creep(&mut g, i, owner);

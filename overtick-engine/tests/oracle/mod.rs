@@ -9,7 +9,9 @@ pub(crate) use std::{
     process::{Command, Stdio},
 };
 
-pub(crate) use overtick_engine::{RoomState, World, processor::process_room};
+pub(crate) use overtick_engine::{
+    RoomState, World, processor::process_room, rampart_hits_goal, stronghold_population,
+};
 pub(crate) use overtick_types::{
     BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, Deposit,
     DestroyedObjectType, Direction, DroppedResource, Effect, EffectId, ErrorCode, EventKind,
@@ -105,9 +107,24 @@ pub(crate) fn powers_to_json(powers: &BTreeMap<PowerId, PowerState>) -> Value {
     Value::from(map)
 }
 
+fn collapse_end(room: &RoomState, id: ObjId) -> Option<u32> {
+    room.effects.get(&id)?.iter().find(|e| e.id == EffectId::COLLAPSE_TIMER).map(|e| e.end_time)
+}
+
+/// The room's stronghold core: its id, level and official `strongholdId`.
+fn stronghold_core(room: &RoomState) -> Option<(ObjId, u8, ObjId)> {
+    room.structures.iter().find_map(|s| match s.data {
+        StructureData::InvaderCore { level, stronghold_id, .. } => {
+            Some((s.id, level, stronghold_id.unwrap_or(s.id)))
+        }
+        _ => None,
+    })
+}
+
 pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
     let room_name = room.name.to_string();
     let mut objs = Vec::new();
+    let stronghold_id = stronghold_core(room).map(|(_, _, sid)| sid.to_string());
 
     for s in &room.sources {
         let mut obj = json!({
@@ -340,6 +357,48 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 obj.insert("isPublic", *is_public).unwrap();
                 obj.insert("nextDecayTime", *next_decay_time).unwrap();
             }
+            StructureData::InvaderCore {
+                level,
+                deploy_time,
+                template_name,
+                deposit_type,
+                spawning,
+                stronghold_id,
+                next_expand_time,
+            } => {
+                obj.insert("level", *level).unwrap();
+                obj.insert("strongholdId", stronghold_id.unwrap_or(st.id).to_string()).unwrap();
+                if let Some(t) = template_name {
+                    // Official templates name their core's behaviour after themselves.
+                    obj.insert("templateName", t.as_str()).unwrap();
+                    obj.insert("strongholdBehavior", t.as_str()).unwrap();
+                }
+                if let Some(t) = deploy_time {
+                    obj.insert("deployTime", *t).unwrap();
+                } else {
+                    let population: Vec<Value> = stronghold_population(*level, st.id)
+                        .iter()
+                        .map(|d| json!({ "body": d.body_name, "behavior": d.behavior }))
+                        .collect();
+                    if !population.is_empty() {
+                        obj.insert("population", population).unwrap();
+                    }
+                }
+                if let Some(d) = deposit_type {
+                    obj.insert("depositType", simd_json::serde::to_owned_value(d).unwrap())
+                        .unwrap();
+                }
+                if let Some(t) = next_expand_time {
+                    obj.insert("nextExpandTime", *t).unwrap();
+                }
+                if let Some(sp) = spawning {
+                    obj.insert(
+                        "spawning",
+                        json!({ "name": sp.name, "needTime": sp.need_time, "spawnTime": sp.spawn_time }),
+                    )
+                    .unwrap();
+                }
+            }
             StructureData::Controller {
                 level,
                 progress,
@@ -386,6 +445,15 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
         }
         if let Some(effects) = room.effects.get(&st.id) {
             obj.insert("effects", effects_to_json(effects)).unwrap();
+        }
+        // Deployed stronghold structures carry the collapse timer and their stronghold's id.
+        if let Some(end) = collapse_end(room, st.id) {
+            obj.insert("decayTime", end).unwrap();
+            if let Some(sid) = &stronghold_id
+                && !matches!(st.data, StructureData::InvaderCore { .. })
+            {
+                obj.insert("strongholdId", sid.as_str()).unwrap();
+            }
         }
         objs.push(obj);
     }
@@ -445,6 +513,10 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
         }
         if let Some(u) = c.user_summoned {
             obj.insert("userSummoned", uid_str(u)).unwrap();
+        }
+        if let Some(core) = c.stronghold_id {
+            let sid = stronghold_id.clone().unwrap_or_else(|| core.to_string());
+            obj.insert("strongholdId", sid).unwrap();
         }
         if let Some(mem) = room.npc_move.get(&c.id) {
             obj.insert("memory_move", memory_move_to_json(mem)).unwrap();
@@ -831,6 +903,20 @@ pub(crate) fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
     }
 }
 
+/// Official stronghold ramparts store `hitsTarget`, which overtick derives when it needs it.
+fn with_rampart_hits_targets(room: &RoomState, mut objs: Vec<Value>, time: u32) -> Vec<Value> {
+    let Some((_, level, _)) = stronghold_core(room) else {
+        return objs;
+    };
+    for o in &mut objs {
+        if o["type"] == "rampart" && o["user"] == uid_str(UserId::INVADER).as_str() {
+            let pos = Pos::new(o["x"].as_u8().unwrap(), o["y"].as_u8().unwrap()).unwrap();
+            o.insert("hitsTarget", rampart_hits_goal(room, level, time, pos)).unwrap();
+        }
+    }
+    objs
+}
+
 pub(crate) fn run_oracle(
     room: &RoomState,
     start_time: u32,
@@ -853,7 +939,7 @@ pub(crate) fn run_oracle(
         "roomName": room.name.to_string(),
         "terrain": room.terrain.to_screeps_str(),
         "users": Value::from(users),
-        "objects": room_to_oracle_objects(room),
+        "objects": with_rampart_hits_targets(room, room_to_oracle_objects(room), start_time),
         "userPowerCreeps": room.power_creeps.iter().map(|pc| json!({
             "_id": pc.id.to_string(),
             "user": uid_str(pc.owner),
@@ -1160,10 +1246,12 @@ fn memory_move_to_json(mem: &NpcMoveMemory) -> Value {
 }
 
 /// Keys that differ by design (`docs/DIVERGENCES.md`) and are therefore not compared:
-/// `notifyWhenAttacked` is validated but not stored; a keeper's `memory_sourceId` is derived
+/// `notifyWhenAttacked` is validated but not stored; stronghold `hitsTarget` is derived;
+/// a keeper's `memory_sourceId` is derived
 /// from its lair instead.
 pub(crate) fn ignored_key(key: &str) -> bool {
-    key == "notifyWhenAttacked" || (key.starts_with("memory_") && key != "memory_move")
+    matches!(key, "notifyWhenAttacked" | "hitsTarget")
+        || (key.starts_with("memory_") && key != "memory_move")
 }
 
 /// Official storage keeps `null` fields, zero store entries and expired effects; overtick
@@ -1195,12 +1283,12 @@ pub(crate) fn normalize_object(o: &Value, time: u64, known: &[Value]) -> Map {
                 Value::from(kept)
             }
             "off" | "isPowerEnabled" | "isPublic" if v.as_bool() == Some(false) => continue,
-            "store" => {
+            "store" | "storeCapacityResource" => {
                 let kept: Map = v
                     .as_object()
                     .unwrap()
                     .iter()
-                    .filter(|(_, a)| a.as_u64() != Some(0))
+                    .filter(|(_, a)| a.as_u64() != Some(0) && !a.is_null())
                     .map(|(r, a)| (r.clone(), a.clone()))
                     .collect();
                 Value::from(kept)
