@@ -176,6 +176,12 @@ pub const POWER_BANK_DECAY: u32 = 5_000;
 pub const POWER_BANK_HIT_BACK: f64 = 0.5;
 pub const POWER_BANK_RESPAWN_TIME: u32 = 50_000;
 pub const INVADERS_ENERGY_GOAL: u32 = 100_000;
+/// Backend `place-spawn` `invaderGoal` for a newly placed spawn.
+pub const NEWBIE_INVADER_GOAL: u32 = 1_000_000;
+/// Backend `respawnUser` ruin lifetime.
+pub const RESPAWN_RUIN_DECAY: u32 = 500_000;
+/// Backend `place-spawn` lifetime of ruins left by other users' structures.
+pub const PLACE_SPAWN_RUIN_DECAY: u32 = 100_000;
 pub const INVADER_CORE_HITS: u32 = 100_000;
 pub const INVADER_CORE_CONTROLLER_POWER: u32 = 2;
 pub const INVADER_CORE_CONTROLLER_DOWNGRADE: u32 = 5_000;

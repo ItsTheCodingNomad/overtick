@@ -18,8 +18,8 @@ use overtick_types::{
     GlobalIntent, Intent, ObjId, Pos, ResourceType, RoomName, RoomStatusKind, Store, Structure,
     StructureData, StructureType, TileTerrain, UserId,
     constants::{
-        CPU_BUCKET_SIZE, RAW_MEMORY_MAX_BYTES, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY,
-        SPAWN_HITS,
+        CPU_BUCKET_SIZE, NEWBIE_INVADER_GOAL, PLACE_SPAWN_RUIN_DECAY, RAW_MEMORY_MAX_BYTES,
+        RESPAWN_RUIN_DECAY, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
     },
 };
 use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::*};
@@ -2762,13 +2762,6 @@ fn apply_map_updates<M, V>(
         }
     }
 }
-
-/// Official `respawnUser` ruins (owned by the system user; overtick has none, so unowned).
-const RESPAWN_RUIN_DECAY: u32 = 500_000;
-/// Official `place-spawn` ruins of other users' structures.
-const PLACE_SPAWN_RUIN_DECAY: u32 = 100_000;
-/// Official `place-spawn` `invaderGoal`.
-const NEWBIE_INVADER_GOAL: u32 = 1_000_000;
 
 fn leaves_respawn_ruin(s: &Structure, user: UserId) -> bool {
     s.owner == Some(user) && s.structure_type().is_constructible()
