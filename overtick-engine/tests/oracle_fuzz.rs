@@ -267,9 +267,10 @@ fn gen_npcs(g: &mut Gen, room: &mut RoomState) {
 fn gen_stronghold(g: &mut Gen, room: &mut RoomState) {
     let level = g.rng.range(0, 5) as u8;
     let (core_id, core_pos) = (g.id(), g.tile());
+    let deploy_time = (level > 0 && g.rng.chance(40)).then(|| START + g.rng.range(1, 4));
     let data = StructureData::InvaderCore {
         level,
-        deploy_time: None,
+        deploy_time,
         template_name: stronghold_template_for_level(level).map(|t| t.name.into()),
         deposit_type: None,
         spawning: None,
@@ -287,6 +288,10 @@ fn gen_stronghold(g: &mut Gen, room: &mut RoomState) {
     core.hits =
         if g.rng.chance(20) { g.rng.range(1, INVADER_CORE_HITS) } else { INVADER_CORE_HITS };
     room.structures.push(core);
+    if let Some(deploy_time) = deploy_time {
+        place_deploying_stronghold(room, core_id, core_pos, level, deploy_time, &mut || g.id());
+        return;
+    }
     let collapse = if g.rng.chance(15) { START + g.rng.range(1, 6) } else { START + 50_000 };
     let collapse_timer = Effect { id: EffectId::COLLAPSE_TIMER, level: 0, end_time: collapse };
     room.effects.insert(core_id, SmallVec::from_elem(collapse_timer, 1));
@@ -564,7 +569,7 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             creep_name: "dead".into(),
             creep_owner,
             creep_body: vec![BodyPartType::Move],
-            creep_ticks_to_live: 100,
+            creep_ticks_to_live: Some(100),
             creep_saying: None,
             power_creep: None,
             death_time: START - 5,
@@ -633,7 +638,12 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         });
     }
     gen_npcs(&mut g, &mut room);
-    for i in 0..g.rng.range(0, 2) as usize {
+    // Official deploy kills a power creep on a template tile through creeps/_die, which throws.
+    let deploying = room
+        .structures
+        .iter()
+        .any(|s| matches!(s.data, StructureData::InvaderCore { deploy_time: Some(_), .. }));
+    for i in 0..if deploying { 0 } else { g.rng.range(0, 2) as usize } {
         let owner = if g.rng.chance(70) { U1 } else { U2 };
         let pc = gen_power_creep(&mut g, i, owner);
         room.power_creeps.push(pc);
@@ -845,7 +855,7 @@ fn gen_case(seed: u64) -> Case {
             let action = power_creep_action(&mut rng, pc, &targets);
             batch.push((pc.owner, Intent::PowerCreep { actor: pc.id, action }));
         }
-        for s in &room.structures {
+        for s in room.structures.iter().filter(|s| matches!(s.owner, None | Some(U1 | U2))) {
             if rng.chance(50)
                 && let Some(intent) = structure_intent(&mut rng, s, &targets, &labs, tick)
             {

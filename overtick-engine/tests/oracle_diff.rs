@@ -651,7 +651,7 @@ fn diff_logistics_transfer_withdraw_pickup_rampart_and_ruin() {
         creep_name: "dead".into(),
         creep_owner: U1,
         creep_body: vec![BodyPartType::Move],
-        creep_ticks_to_live: 100,
+        creep_ticks_to_live: Some(100),
         creep_saying: None,
         power_creep: None,
         death_time: 95,
@@ -988,7 +988,7 @@ fn diff_piles_created_after_a_same_tick_pile_vanishes_all_survive() {
         creep_name: "dead".into(),
         creep_owner: U1,
         creep_body: vec![BodyPartType::Move],
-        creep_ticks_to_live: 100,
+        creep_ticks_to_live: Some(100),
         creep_saying: None,
         power_creep: None,
         death_time: 95,
@@ -3942,7 +3942,7 @@ fn diff_transfer_abort_own_tombstone_rampart_overflow_and_powerbank_half_hitback
         creep_name: "fallen".into(),
         creep_owner: U1,
         creep_body: vec![BodyPartType::Move],
-        creep_ticks_to_live: 100,
+        creep_ticks_to_live: Some(100),
         creep_saying: None,
         power_creep: None,
         death_time: 99,
@@ -5757,4 +5757,92 @@ fn diff_stronghold_ranger_walks_through_a_stuck_fortifier() {
     }
     room.creeps.push(player_creep(60, Pos::new(29, 18).unwrap()));
     assert_parity(&room, 1000, &[vec![]]);
+}
+
+/// A `bunker{level}` core at `center` that deploys on tick `deploy_time - 1`.
+fn deploying_room(level: u8, center: Pos, deploy_time: u32) -> RoomState {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), None, 0, None));
+    let core = ObjId::from_u64(CORE_ID);
+    room.structures.push(Structure {
+        id: core,
+        pos: center,
+        owner: Some(UserId::INVADER),
+        hits: INVADER_CORE_HITS,
+        hits_max: INVADER_CORE_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::InvaderCore {
+            level,
+            deploy_time: Some(deploy_time),
+            template_name: Some(format!("bunker{level}").into()),
+            deposit_type: None,
+            spawning: None,
+            stronghold_id: Some(core),
+            next_expand_time: None,
+        },
+    });
+    let mut next = 100;
+    place_deploying_stronghold(&mut room, core, center, level, deploy_time, &mut || {
+        next += 1;
+        ObjId::from_u64(next)
+    });
+    room
+}
+
+#[test]
+fn diff_structures_deployed_this_tick_take_no_damage() {
+    let mut room = deploying_room(1, Pos::new(25, 25).unwrap(), 1001);
+    let mut c = Creep::new(
+        ObjId::from_u64(20),
+        "p",
+        U1,
+        Pos::new(25, 29).unwrap(),
+        &[BodyPartType::RangedAttack, BodyPartType::Move],
+    );
+    c.age_time = Some(1500);
+    room.creeps.push(c);
+    let rma =
+        (U1, Intent::Creep { actor: ObjId::from_u64(20), action: CreepAction::RangedMassAttack });
+    assert_parity(&room, 1000, &[vec![rma.clone()], vec![rma]]);
+}
+
+#[test]
+fn diff_roads_deployed_this_tick_do_not_wear() {
+    // The invader heads for the hostile and steps onto a road of the bunker deploying on 1002.
+    let mut room = deploying_room(4, Pos::new(25, 23).unwrap(), 1003);
+    room.creeps.push(invader(
+        10,
+        "invader1",
+        Pos::new(26, 18).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Move],
+    ));
+    let mut hostile = player_creep(20, Pos::new(30, 29).unwrap());
+    hostile.body = Creep::new(
+        hostile.id,
+        "p",
+        U1,
+        hostile.pos,
+        &[BodyPartType::Move, BodyPartType::RangedAttack, BodyPartType::Move],
+    )
+    .body;
+    room.creeps.push(hostile);
+    assert_parity(&room, 1000, &[vec![], vec![], vec![]]);
+}
+
+#[test]
+fn diff_deploy_kills_a_keeper_before_it_is_born() {
+    let mut room = deploying_room(1, Pos::new(25, 25).unwrap(), 1002);
+    let lair = stronghold_tiles(Pos::new(25, 25).unwrap(), 1, StructureType::Road)[0];
+    room.structures.push(Structure {
+        id: ObjId::from_u64(30),
+        pos: lair,
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::KeeperLair { next_spawn_time: Some(1001) },
+    });
+    assert_parity(&room, 1000, &[vec![], vec![]]);
 }

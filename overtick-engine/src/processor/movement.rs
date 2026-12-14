@@ -404,7 +404,7 @@ pub(crate) fn execute_creep_move(
 
     if has_road {
         let wear = (room.creeps[creep_idx].body.len() as u32) * ROAD_WEAROUT;
-        wear_road_at(room, dest, wear);
+        wear_road_at(room, id_gen, dest, wear);
     }
 
     trample_hostile_site(room, id_gen, dest, creep_owner, time);
@@ -432,17 +432,19 @@ pub(crate) fn execute_power_creep_move(
     };
     let owner = room.power_creeps[pc_idx].owner;
     if room.has_road_at(dest) {
-        wear_road_at(room, dest, ROAD_WEAROUT_POWER_CREEP);
+        wear_road_at(room, id_gen, dest, ROAD_WEAROUT_POWER_CREEP);
     }
     trample_hostile_site(room, id_gen, dest, owner, time);
     room.power_creeps[pc_idx].pos = dest;
 }
 
-fn wear_road_at(room: &mut RoomState, pos: Pos, wear: u32) {
+fn wear_road_at(room: &mut RoomState, id_gen: &RoomIdGen, pos: Pos, wear: u32) {
     if let Some(road) = room
         .structures
         .iter_mut()
         .find(|s| s.pos == pos && s.structure_type() == StructureType::Road)
+        // Official wear of a road inserted this tick never reaches the db: it has no `_id` yet.
+        && !id_gen.allocated_this_tick(road.id)
         && let StructureData::Road { next_decay_time } = &mut road.data
     {
         *next_decay_time = next_decay_time.saturating_sub(wear);

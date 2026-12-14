@@ -340,7 +340,7 @@ fn die_power_creep(world: &mut World, time: u32, id: ObjId, killed_by_nuke: bool
                 creep_name: removed.name,
                 creep_owner: removed.owner,
                 creep_body: Vec::new(),
-                creep_ticks_to_live: removed.age_time.saturating_sub(time),
+                creep_ticks_to_live: Some(removed.age_time.saturating_sub(time)),
                 creep_saying,
                 power_creep: Some(pc_meta),
                 death_time: time,

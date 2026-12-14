@@ -429,6 +429,10 @@ fn apply_hit(
     attack_type: AttackType,
     target_attack_back: u32,
 ) {
+    // Official `_damage` skips objects inserted this tick: they get an `_id` only at bulk write.
+    if id_gen.allocated_this_tick(target_id) {
+        return;
+    }
     let is_power_bank = if target_is_creep {
         ledger.add_damage(target_id, damage);
         false
@@ -620,7 +624,7 @@ pub(crate) fn kill_creep_with_rate(
         };
 
     let decay = tombstone_decay_time(creep.body.len());
-    let ttl_now = creep.age_time.map_or(0, |a| a.saturating_sub(time));
+    let ttl_now = creep.age_time.map(|a| a.saturating_sub(time));
     let creep_saying = creep.say.as_ref().and_then(|s| s.is_public.then(|| s.message.clone()));
     room.tombstones.push(Tombstone {
         id: id_gen.alloc(),

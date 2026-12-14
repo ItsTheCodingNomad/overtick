@@ -11,6 +11,7 @@ pub(crate) use std::{
 
 pub(crate) use overtick_engine::{
     RoomState, World, processor::process_room, rampart_hits_goal, stronghold_population,
+    stronghold_template_for_level,
 };
 pub(crate) use overtick_types::{
     BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, Deposit,
@@ -375,14 +376,15 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 }
                 if let Some(t) = deploy_time {
                     obj.insert("deployTime", *t).unwrap();
-                } else {
-                    let population: Vec<Value> = stronghold_population(*level, st.id)
-                        .iter()
-                        .map(|d| json!({ "body": d.body_name, "behavior": d.behavior }))
-                        .collect();
-                    if !population.is_empty() {
-                        obj.insert("population", population).unwrap();
-                    }
+                }
+                // Official rolls a population on the first tick after deploying; overtick's is
+                // seeded by the core (docs/DIVERGENCES.md), so hand that one over.
+                let population: Vec<Value> = stronghold_population(*level, st.id)
+                    .iter()
+                    .map(|d| json!({ "body": d.body_name, "behavior": d.behavior }))
+                    .collect();
+                if !population.is_empty() {
+                    obj.insert("population", population).unwrap();
                 }
                 if let Some(d) = deposit_type {
                     obj.insert("depositType", simd_json::serde::to_owned_value(d).unwrap())
@@ -1254,6 +1256,20 @@ pub(crate) fn ignored_key(key: &str) -> bool {
         || (key.starts_with("memory_") && key != "memory_move")
 }
 
+fn has_collapse_timer(o: &Value) -> bool {
+    let Some(effects) = o.get("effects") else {
+        return false;
+    };
+    let list: Vec<&Value> = effects.as_array().map_or_else(
+        || effects.as_object().map_or_else(Vec::new, |m| m.values().collect()),
+        |a| a.iter().collect(),
+    );
+    let collapse = u64::from(EffectId::COLLAPSE_TIMER.0);
+    list.iter().any(|e| {
+        ["effect", "power"].iter().any(|k| e.get(*k).and_then(Value::as_u64) == Some(collapse))
+    })
+}
+
 /// Official storage keeps `null` fields, zero store entries and expired effects; overtick
 /// drops them. Sign `datetime` is wall-clock in official code.
 pub(crate) fn normalize_object(o: &Value, time: u64, known: &[Value]) -> Map {
@@ -1283,6 +1299,8 @@ pub(crate) fn normalize_object(o: &Value, time: u64, known: &[Value]) -> Map {
                 Value::from(kept)
             }
             "off" | "isPowerEnabled" | "isPublic" if v.as_bool() == Some(false) => continue,
+            // Stronghold loot is a random roll on both sides (docs/DIVERGENCES.md).
+            "store" if o.get_str("type") == Some("container") && has_collapse_timer(o) => continue,
             "store" | "storeCapacityResource" => {
                 let kept: Map = v
                     .as_object()
@@ -1302,14 +1320,11 @@ pub(crate) fn normalize_object(o: &Value, time: u64, known: &[Value]) -> Map {
                 let live: Vec<Value> = list
                     .into_iter()
                     .filter(|e| e["endTime"].as_u64().is_some_and(|t| t > time))
+                    // The game API reads `effect || power` and `level || 0`; `duration` is unused.
                     .map(|e| {
-                        // The game API reads `effect || power`, so a power effect may omit `effect`.
-                        let mut e = e.clone();
-                        let o = e.as_object_mut().unwrap();
-                        if o.get("effect").is_some_and(|x| Some(x) == o.get("power")) {
-                            o.remove("effect");
-                        }
-                        e
+                        let effect = e.get("effect").filter(|x| !x.is_null()).or(e.get("power"));
+                        let level = e.get("level").and_then(Value::as_u64).unwrap_or(0);
+                        json!({ "effect": effect, "level": level, "endTime": e["endTime"] })
                     })
                     .collect();
                 if live.is_empty() {
@@ -1501,5 +1516,62 @@ pub(crate) fn make_lab(
         store,
         off: false,
         data: StructureData::Lab { cooldown_time: 0 },
+    }
+}
+
+/// Tiles of `level`'s stronghold template holding `kind`, as deployed around `core`.
+pub(crate) fn stronghold_tiles(core: Pos, level: u8, kind: StructureType) -> Vec<Pos> {
+    let Some(template) = stronghold_template_for_level(level) else {
+        return Vec::new();
+    };
+    template
+        .structures
+        .iter()
+        .filter(|t| t.structure_type == kind)
+        .filter_map(|t| shift(core, t.dx.into(), t.dy.into()))
+        .filter(|p| (1..=48).contains(&p.x()) && (1..=48).contains(&p.y()))
+        .collect()
+}
+
+pub(crate) fn shift(pos: Pos, dx: i16, dy: i16) -> Option<Pos> {
+    let (x, y) = (i16::from(pos.x()) + dx, i16::from(pos.y()) + dy);
+    Pos::new(u8::try_from(x).ok()?, u8::try_from(y).ok()?)
+}
+
+/// What `spawnStronghold` leaves until the deploy tick: an invulnerable core and controller
+/// (`structures[0]`) taken over by the Invader, and 1-hit public ramparts on the template's
+/// rampart tiles.
+pub(crate) fn place_deploying_stronghold(
+    room: &mut RoomState,
+    core_id: ObjId,
+    core_pos: Pos,
+    level: u8,
+    deploy_time: u32,
+    next_id: &mut dyn FnMut() -> ObjId,
+) {
+    let invulnerable = Effect { id: EffectId::INVULNERABILITY, level: 0, end_time: deploy_time };
+    room.effects.insert(core_id, SmallVec::from_elem(invulnerable, 1));
+    let controller = &mut room.structures[0];
+    controller.owner = Some(UserId::INVADER);
+    if let StructureData::Controller { level, progress, downgrade_time, reservation, .. } =
+        &mut controller.data
+    {
+        *level = 8;
+        *progress = 0;
+        *downgrade_time = Some(deploy_time);
+        *reservation = None;
+    }
+    room.effects.insert(controller.id, SmallVec::from_elem(invulnerable, 1));
+    for pos in stronghold_tiles(core_pos, level, StructureType::Rampart) {
+        room.structures.push(Structure {
+            id: next_id(),
+            pos,
+            owner: Some(UserId::INVADER),
+            hits: 1,
+            hits_max: 1,
+            store: Store::default(),
+            off: false,
+            data: StructureData::Rampart { is_public: true, next_decay_time: deploy_time },
+        });
     }
 }

@@ -373,7 +373,7 @@ mod tests {
             creep_name: "c".into(),
             creep_owner: user,
             creep_body: Vec::new(),
-            creep_ticks_to_live: 0,
+            creep_ticks_to_live: Some(0),
             creep_saying: None,
             power_creep: None,
             death_time: 1,

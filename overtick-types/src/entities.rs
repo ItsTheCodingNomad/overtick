@@ -388,7 +388,9 @@ pub struct Tombstone {
     pub creep_name: SmolStr,
     pub creep_owner: UserId,
     pub creep_body: Vec<BodyPartType>,
-    pub creep_ticks_to_live: u32,
+    /// `None` for a creep killed before it was born: official writes `NaN` there.
+    #[serde(default)]
+    pub creep_ticks_to_live: Option<u32>,
     #[serde(default)]
     pub creep_saying: Option<SmolStr>,
     #[serde(default)]

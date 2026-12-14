@@ -2432,7 +2432,7 @@ fn tombstone(id: u64, owner: UserId) -> overtick_types::Tombstone {
         creep_name: "dead".into(),
         creep_owner: owner,
         creep_body: vec![overtick_types::BodyPartType::Move],
-        creep_ticks_to_live: 1,
+        creep_ticks_to_live: Some(1),
         creep_saying: None,
         power_creep: None,
         death_time: 90,

@@ -8,6 +8,10 @@ const driver = require('./real_driver.cjs');
 const C = driver.constants;
 
 const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/package.json')), 'src');
+// overtick replaces each `Math.random()` roll with a fixed or seeded one (docs/DIVERGENCES.md);
+// a stronghold's collapse window is the official one at the midpoint roll.
+Math.random = () => 0.5;
+
 const { open, find, roomObjects: loadRoomObjects, usersById, runRoom, runGlobal } = driver._oracle;
 
 const gameMod = require(path.join(engineSrc, 'game/game'));

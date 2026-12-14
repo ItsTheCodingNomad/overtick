@@ -1562,7 +1562,7 @@ fn js_audit_v8_parity_memory_isactive_proto_spawn_pathfinder_and_visuals() {
         creep_name: "dead1".into(),
         creep_owner: user,
         creep_body: vec![BodyPartType::Move],
-        creep_ticks_to_live: 100,
+        creep_ticks_to_live: Some(100),
         creep_saying: Some("bye".into()),
         power_creep: None,
         death_time: 99,

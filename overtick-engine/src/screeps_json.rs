@@ -694,7 +694,7 @@ fn parse_tombstone(
     let creep_ticks_to_live = obj
         .get(if is_pc { "powerCreepTicksToLive" } else { "creepTicksToLive" })
         .and_then(json_u64)
-        .unwrap_or(0) as u32;
+        .map(|t| t as u32);
     let creep_saying = obj
         .get(if is_pc { "powerCreepSaying" } else { "creepSaying" })
         .and_then(Value::as_str)

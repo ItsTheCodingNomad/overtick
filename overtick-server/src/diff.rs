@@ -587,7 +587,9 @@ fn serialize_tombstone(tomb: &overtick_types::Tombstone, room_str: &str) -> Valu
         let _ = obj.insert("powerCreepName", tomb.creep_name.as_str());
         let _ = obj.insert("powerCreepClassName", pc.class.screeps_name());
         let _ = obj.insert("powerCreepLevel", pc.level);
-        let _ = obj.insert("powerCreepTicksToLive", tomb.creep_ticks_to_live);
+        if let Some(ttl) = tomb.creep_ticks_to_live {
+            let _ = obj.insert("powerCreepTicksToLive", ttl);
+        }
         let _ = obj.insert("powerCreepPowers", Value::from(powers_map));
         if let Some(ref saying) = tomb.creep_saying {
             let _ = obj.insert("powerCreepSaying", saying.as_str());
@@ -596,7 +598,9 @@ fn serialize_tombstone(tomb: &overtick_types::Tombstone, room_str: &str) -> Valu
         let body: Vec<&str> = tomb.creep_body.iter().map(|b| b.screeps_name()).collect();
         let _ = obj.insert("creepId", tomb.creep_id.to_string());
         let _ = obj.insert("creepName", tomb.creep_name.as_str());
-        let _ = obj.insert("creepTicksToLive", tomb.creep_ticks_to_live);
+        if let Some(ttl) = tomb.creep_ticks_to_live {
+            let _ = obj.insert("creepTicksToLive", ttl);
+        }
         let _ = obj.insert("creepBody", body);
         if let Some(ref saying) = tomb.creep_saying {
             let _ = obj.insert("creepSaying", saying.as_str());
@@ -1412,7 +1416,7 @@ mod tests {
             creep_name: "fallen".into(),
             creep_owner: UserId(1),
             creep_body: vec![BodyPartType::Move],
-            creep_ticks_to_live: 42,
+            creep_ticks_to_live: Some(42),
             creep_saying: Some("oof".into()),
             power_creep: None,
             death_time: 49,
