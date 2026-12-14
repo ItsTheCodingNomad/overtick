@@ -6184,3 +6184,180 @@ fn world_audit_global_names_novice_gcl_nuke_expiry_intershard_and_sk_raids() {
     assert_eq!(world.users[&U1].resources.get(&ResourceType::Pixel).copied(), Some(7));
     assert_eq!(world.users[&U2].resources.get(&ResourceType::Pixel).copied(), Some(3));
 }
+
+#[test]
+fn diff_p1_npc_order_spawn_validation_intershard_drop_and_ctrl_sleep_parity() {
+    let rname: RoomName = "E0N0".parse().unwrap();
+    // 1. Official oracle diff: Invader (user "2") executes before player on contested move tile
+    let mut room = RoomState::empty(rname, Terrain::plain());
+    let mut inv = Creep::new(
+        ObjId::from_u64(3001),
+        "inv1",
+        UserId::INVADER,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Move],
+    );
+    inv.age_time = Some(1500);
+    room.creeps.push(inv);
+    let mut p1 = Creep::new(
+        ObjId::from_u64(3002),
+        "p1",
+        U1,
+        Pos::new(12, 10).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Move],
+    );
+    p1.age_time = Some(1500);
+    room.creeps.push(p1);
+    let intents = vec![(
+        U1,
+        Intent::Creep { actor: ObjId::from_u64(3002), action: CreepAction::Move(Direction::Left) },
+    )];
+    // Both want (11,10): Invader attacks/moves toward p1 -> Invader ("2") must win tile (11,10)
+    assert_parity(&room, 100, &[intents]);
+
+    // 2. Validation parity: Spawn.spawnCreep checks !my/Busy/RclNotEnough before empty body;
+    //    Creep drop/transfer/withdraw reject intershard Pixel with InvalidArgs;
+    //    Unnamed Spawn site reserves "Spawn1" intra-tick.
+    let mut vroom = RoomState::empty(rname, Terrain::plain());
+    vroom.structures.push(make_controller(
+        4000,
+        Pos::new(5, 5).unwrap(),
+        Some(U1),
+        7,
+        Some(20_000),
+    ));
+    vroom.structures.push(Structure {
+        id: ObjId::from_u64(4001),
+        pos: Pos::new(20, 20).unwrap(),
+        owner: Some(U1),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store: Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY),
+        off: true,
+        data: StructureData::Spawn { name: "BusyOff".into(), spawning: None },
+    });
+    vroom.creeps.push(Creep::new(
+        ObjId::from_u64(4002),
+        "worker",
+        U1,
+        Pos::new(21, 20).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Move],
+    ));
+    let mut ctx = overtick_engine::IntentValidationCtx::default();
+    assert_eq!(
+        overtick_engine::validate_intent(
+            &vroom,
+            100,
+            U2,
+            &Intent::Spawn {
+                actor: ObjId::from_u64(4001),
+                action: SpawnAction::SpawnCreep {
+                    name: "c1".into(),
+                    body: vec![],
+                    directions: None,
+                    energy_structures: None,
+                },
+            },
+            &ctx,
+        ),
+        Err(ErrorCode::NotOwner)
+    );
+    assert_eq!(
+        overtick_engine::validate_intent(
+            &vroom,
+            100,
+            U1,
+            &Intent::Spawn {
+                actor: ObjId::from_u64(4001),
+                action: SpawnAction::SpawnCreep {
+                    name: "c1".into(),
+                    body: vec![],
+                    directions: None,
+                    energy_structures: None,
+                },
+            },
+            &ctx,
+        ),
+        Err(ErrorCode::RclNotEnough)
+    );
+    assert_eq!(
+        overtick_engine::validate_intent(
+            &vroom,
+            100,
+            U1,
+            &Intent::Creep {
+                actor: ObjId::from_u64(4002),
+                action: CreepAction::Drop { resource: ResourceType::Pixel, amount: None },
+            },
+            &ctx,
+        ),
+        Err(ErrorCode::InvalidArgs)
+    );
+    let unnamed_spawn = Intent::Room(RoomAction::CreateConstructionSite {
+        pos: Pos::new(10, 10).unwrap(),
+        structure_type: StructureType::Spawn,
+        name: None,
+    });
+    assert_eq!(overtick_engine::validate_intent(&vroom, 100, U1, &unnamed_spawn, &ctx), Ok(()));
+    ctx.record_accepted_intent(&vroom, U1, &unnamed_spawn);
+    let named_spawn1 = Intent::Room(RoomAction::CreateConstructionSite {
+        pos: Pos::new(11, 10).unwrap(),
+        structure_type: StructureType::Spawn,
+        name: Some("Spawn1".into()),
+    });
+    assert_eq!(
+        overtick_engine::validate_intent(&vroom, 100, U1, &named_spawn1, &ctx),
+        Err(ErrorCode::InvalidArgs)
+    );
+
+    // 3. Controller unclaim schedules follow-up tick so spawn.off flips to true on T+1
+    let mut w = World::new(100);
+    w.register_user(U1, "u1");
+    let mut r = RoomState::empty(rname, Terrain::plain());
+    r.structures.push(Structure {
+        id: ObjId::from_u64(5001),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 1,
+            progress: 0,
+            downgrade_time: Some(20_000),
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+    r.structures.push(Structure {
+        id: ObjId::from_u64(5002),
+        pos: Pos::new(20, 20).unwrap(),
+        owner: Some(U1),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store: Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY),
+        off: false,
+        data: StructureData::Spawn { name: "S1".into(), spawning: None },
+    });
+    w.insert_room(r);
+    let mut unclaim = BTreeMap::new();
+    unclaim.insert(
+        rname,
+        vec![(
+            U1,
+            Intent::Controller { actor: ObjId::from_u64(5001), action: ControllerAction::Unclaim },
+        )],
+    );
+    w.step(&unclaim);
+    assert!(w.active_rooms.contains(&rname), "unclaimed room must stay active for T+1 off sync");
+    w.step(&BTreeMap::new());
+    assert!(
+        w.rooms[&rname].structure(ObjId::from_u64(5002)).unwrap().off,
+        "spawn.off must become true after unclaim without waking externally"
+    );
+}

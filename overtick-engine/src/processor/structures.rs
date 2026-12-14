@@ -159,6 +159,7 @@ pub(crate) fn run_invader_core_intents(
     ctrl_state: &mut ControllerTickState,
     pending_creeps: &mut Vec<overtick_types::Creep>,
     time: u32,
+    just_deployed: bool,
 ) {
     let core_info = room.structures.iter().find_map(|s| match &s.data {
         StructureData::InvaderCore { deploy_time, spawning, .. } => Some((
@@ -174,7 +175,7 @@ pub(crate) fn run_invader_core_intents(
     };
 
     invader_core_controller_action(room, ctrl_state, core_id, core_owner, is_spawning, time);
-    if is_deploying {
+    if is_deploying || just_deployed {
         return;
     }
     crate::stronghold::tick_stronghold_refills(room, time);

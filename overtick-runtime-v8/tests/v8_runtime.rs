@@ -1942,3 +1942,92 @@ fn market_history_and_snapshot_privacy_match_official() {
     let enemy_creep = snap.rooms[&home].creeps.iter().find(|c| c.owner == enemy).unwrap();
     assert!(enemy_creep.say.is_none());
 }
+
+#[test]
+fn v8_p1_memory_reassign_halt_isactive_terrain_nan_and_cancel_order() {
+    let home: RoomName = "E0N0".parse().unwrap();
+    let user = UserId(1);
+    let mut world = World::new(300);
+    world.register_user(user, "alice");
+    let mut room = make_colony_room(home, 100, user);
+    // Add KeeperLair, PowerBank, and InvaderCore to test isActive() === true
+    room.structures.push(Structure {
+        id: ObjId::from_u64(8101),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(UserId::SOURCE_KEEPER),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::KeeperLair { next_spawn_time: Some(500) },
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(8102),
+        pos: Pos::new(11, 10).unwrap(),
+        owner: Some(UserId::INVADER),
+        hits: 100_000,
+        hits_max: 100_000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::InvaderCore {
+            level: 2,
+            deploy_time: None,
+            template_name: None,
+            deposit_type: None,
+            spawning: None,
+        },
+    });
+    world.insert_room(room);
+
+    let src = r#"
+    module.exports.loop = function() {
+      // Read Memory first, then reassign Memory = { replaced: 42 }
+      const _prev = Memory.init;
+      Memory = { replaced: 42 };
+
+      const r = Game.rooms['E0N0'];
+      const lair = r.find(FIND_STRUCTURES, { filter: s => s.structureType === STRUCTURE_KEEPER_LAIR })[0];
+      const core = r.find(FIND_STRUCTURES, { filter: s => s.structureType === STRUCTURE_INVADER_CORE })[0];
+      const terrain = r.getTerrain();
+      const commoditiesKeys = Object.keys(COMMODITIES);
+      const sortedCommodities = [...commoditiesKeys].sort();
+
+      console.log(JSON.stringify({
+        lairActive: lair.isActive(),
+        coreActive: core.isActive(),
+        nanTerrain: terrain.get(NaN, 0),
+        undefTerrain: terrain.get(undefined, 0),
+        deterministicKeys: JSON.stringify(commoditiesKeys) === JSON.stringify(sortedCommodities),
+      }));
+    };
+    "#;
+    let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
+    let res = bot.run_tick(&world, user).unwrap();
+    assert_eq!(res.outcome, V8TickOutcome::Ok);
+    assert_eq!(
+        res.updated_raw_memory.as_deref(),
+        Some(br#"{"replaced":42}"#.as_slice()),
+        "reassigning Memory after reading it must persist"
+    );
+    let mut bytes = res.logs[0].as_bytes().to_vec();
+    let val = simd_json::to_owned_value(&mut bytes).unwrap();
+    assert_eq!(val["lairActive"], true);
+    assert_eq!(val["coreActive"], true);
+    assert_eq!(val["nanTerrain"], 0);
+    assert_eq!(val["undefTerrain"], 0);
+    assert_eq!(val["deterministicKeys"], true);
+
+    // Game.cpu.halt() discards pre-halt intents & memory
+    let halt_src = r#"
+    module.exports.loop = function() {
+      Object.values(Game.spawns)[0].spawnCreep([MOVE], 'ShouldDiscard');
+      RawMemory.set('{"bad":1}');
+      Game.cpu.halt();
+    };
+    "#;
+    let mut hbot = V8BotInstance::from_main_js(halt_src, V8SandboxConfig::default()).unwrap();
+    let hres = hbot.run_tick(&world, user).unwrap();
+    assert_eq!(hres.outcome, V8TickOutcome::Ok);
+    assert!(hres.intents.is_empty(), "Game.cpu.halt() must discard pre-halt intents");
+    assert!(hres.updated_raw_memory.is_none(), "Game.cpu.halt() must discard RawMemory");
+}

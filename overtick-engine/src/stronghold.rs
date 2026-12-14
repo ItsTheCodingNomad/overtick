@@ -532,8 +532,12 @@ fn offset_pos(center: Pos, dx: i8, dy: i8) -> Option<Pos> {
     Pos::new(x as u8, y as u8)
 }
 
-/// Called from `tick_invader_cores` when an `InvaderCore` has `deploy_time <= time + 1`.
-pub(crate) fn maybe_deploy_core(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
+/// Called when an `InvaderCore` has `deploy_time <= time + 1`; returns the deployed core's ID.
+pub(crate) fn maybe_deploy_core(
+    room: &mut RoomState,
+    id_gen: &mut RoomIdGen,
+    time: u32,
+) -> Option<ObjId> {
     let due = room.structures.iter().find_map(|s| match &s.data {
         StructureData::InvaderCore { level, deploy_time: Some(dt), template_name, .. }
             if *dt <= time + 1 =>
@@ -546,8 +550,8 @@ pub(crate) fn maybe_deploy_core(room: &mut RoomState, id_gen: &mut RoomIdGen, ti
         }
         _ => None,
     });
-    let Some((core_id, center, Some(tpl))) = due else {
-        return;
+    let (core_id, center, Some(tpl)) = due? else {
+        return None;
     };
     let seed = mix64(core_id.raw() as u64 ^ u64::from(time));
     if let Some(core) = room.structure_mut(core_id)
@@ -558,6 +562,7 @@ pub(crate) fn maybe_deploy_core(room: &mut RoomState, id_gen: &mut RoomIdGen, ti
         core.hits_max = INVADER_CORE_HITS;
     }
     deploy_stronghold_structures(room, id_gen, core_id, center, tpl, time, seed);
+    Some(core_id)
 }
 
 fn deploy_stronghold_structures(
@@ -570,9 +575,10 @@ fn deploy_stronghold_structures(
     seed: u64,
 ) {
     let decay_time = time + STRONGHOLD_DECAY_TICKS;
-    let collapse =
-        Effect { id: EffectId::COLLAPSE_TIMER, level: tpl.reward_level, end_time: decay_time };
-    room.effects.insert(core_id, SmallVec::from_slice(&[collapse]));
+    // Official `stronghold.js:30-35` appends `EFFECT_COLLAPSE_TIMER` (no level) while leaving
+    // `EFFECT_INVULNERABILITY` intact until it expires naturally after the deploy tick.
+    let collapse = Effect { id: EffectId::COLLAPSE_TIMER, level: 0, end_time: decay_time };
+    room.effects.entry(core_id).or_default().push(collapse);
 
     // Official deployStronghold removes Invader's own ramparts and clears objects on template tiles
     // without touching player ramparts elsewhere in the room.
@@ -780,28 +786,60 @@ enum DefenderKind {
     Fortifier,
 }
 
-fn population_for_level(level: u8) -> &'static [DefenderKind] {
+fn population_for_level(level: u8, core_id: ObjId) -> Vec<DefenderKind> {
     match level {
-        2 => &[DefenderKind::WeakMelee],
-        3 => &[DefenderKind::FullMelee, DefenderKind::FullMelee],
-        4 => &[
-            DefenderKind::Fortifier,
-            DefenderKind::BoostedMelee,
-            DefenderKind::BoostedMelee,
-            DefenderKind::BoostedRanger,
-        ],
-        5 => &[
-            DefenderKind::Fortifier,
-            DefenderKind::FullBoostedMelee,
-            DefenderKind::FullBoostedMelee,
-            DefenderKind::FullBoostedMelee,
-            DefenderKind::FullBoostedMelee,
-            DefenderKind::FullBoostedRanger,
-            DefenderKind::FullBoostedRanger,
-            DefenderKind::FullBoostedRanger,
-            DefenderKind::FullBoostedRanger,
-        ],
-        _ => &[],
+        2 => vec![DefenderKind::WeakMelee],
+        3 => vec![DefenderKind::FullMelee, DefenderKind::FullMelee],
+        4 => {
+            let mut deck = vec![
+                DefenderKind::Fortifier,
+                DefenderKind::BoostedMelee,
+                DefenderKind::BoostedMelee,
+                DefenderKind::BoostedMelee,
+                DefenderKind::BoostedMelee,
+                DefenderKind::BoostedRanger,
+                DefenderKind::BoostedRanger,
+                DefenderKind::BoostedRanger,
+            ];
+            seeded_shuffle(&mut deck, core_id.raw() as u64 ^ 0xB4);
+            deck.truncate(4);
+            deck
+        }
+        5 => {
+            let mut deck = vec![
+                DefenderKind::Fortifier,
+                DefenderKind::FullBoostedMelee,
+                DefenderKind::FullBoostedMelee,
+                DefenderKind::FullBoostedMelee,
+                DefenderKind::FullBoostedMelee,
+                DefenderKind::FullBoostedMelee,
+                DefenderKind::FullBoostedMelee,
+                DefenderKind::FullBoostedMelee,
+                DefenderKind::FullBoostedRanger,
+                DefenderKind::FullBoostedRanger,
+                DefenderKind::FullBoostedRanger,
+                DefenderKind::FullBoostedRanger,
+                DefenderKind::FullBoostedRanger,
+                DefenderKind::FullBoostedRanger,
+                DefenderKind::FullBoostedRanger,
+                DefenderKind::FullBoostedRanger,
+                DefenderKind::FullBoostedRanger,
+            ];
+            seeded_shuffle(&mut deck, core_id.raw() as u64 ^ 0xB5);
+            let mut pop = Vec::with_capacity(9);
+            pop.push(DefenderKind::Fortifier);
+            pop.extend_from_slice(&deck[..8]);
+            pop
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn seeded_shuffle<T>(slice: &mut [T], mut state: u64) {
+    for i in (1..slice.len()).rev() {
+        state = mix64(state.wrapping_add(i as u64));
+        let j = (state as usize) % (i + 1);
+        slice.swap(i, j);
     }
 }
 
@@ -861,7 +899,7 @@ fn start_next_defender_spawn(
     level: u8,
     time: u32,
 ) {
-    let pop = population_for_level(level);
+    let pop = population_for_level(level, core_id);
     let missing = pop.iter().enumerate().find(|(i, _)| {
         let name = format!("defender{i}");
         !room.creeps.iter().any(|c| c.stronghold_id == Some(core_id) && c.name == name)
@@ -1126,49 +1164,65 @@ fn pick_focus_max_target(
         })
         .map(|s| (s.id, s.pos))
         .collect();
-    hostiles.iter().copied().max_by_key(|&(_, hpos)| {
-        let tower_dmg: u32 = towers
-            .iter()
-            .map(|&(tid, tp)| {
-                let mut amt = f64::from(tower_effectiveness(TOWER_POWER_ATTACK, tp.range_to(hpos)));
-                if let Some(effects) = room.effects.get(&tid) {
-                    for power in [PowerId::OperateTower, PowerId::DisruptTower] {
-                        if let Some(eff) =
-                            effects.iter().find(|e| e.id == power.effect_id() && e.end_time > time)
-                        {
-                            amt *= power.info().effect_for(eff.level);
-                        }
+    // Official `_.max` keeps the first element on equal-damage ties (unlike Rust `max_by_key`).
+    let mut best: Option<((ObjId, Pos), u32)> = None;
+    for &(hid, hpos) in hostiles {
+        let total = hostile_potential_damage(room, &towers, defenders, hpos, time);
+        if best.is_none_or(|(_, cur)| total > cur) {
+            best = Some(((hid, hpos), total));
+        }
+    }
+    best.map(|(entry, _)| entry)
+}
+
+fn hostile_potential_damage(
+    room: &RoomState,
+    towers: &[(ObjId, Pos)],
+    defenders: &[&Creep],
+    hpos: Pos,
+    time: u32,
+) -> u32 {
+    let tower_dmg: u32 = towers
+        .iter()
+        .map(|&(tid, tp)| {
+            let mut amt = f64::from(tower_effectiveness(TOWER_POWER_ATTACK, tp.range_to(hpos)));
+            if let Some(effects) = room.effects.get(&tid) {
+                for power in [PowerId::OperateTower, PowerId::DisruptTower] {
+                    if let Some(eff) =
+                        effects.iter().find(|e| e.id == power.effect_id() && e.end_time > time)
+                    {
+                        amt *= power.info().effect_for(eff.level);
                     }
                 }
-                amt.floor() as u32
-            })
-            .sum();
-        let def_dmg: u32 = defenders
-            .iter()
-            .map(|d| {
-                let dist = d.pos.range_to(hpos);
-                let mut dmg = 0u32;
-                if dist <= 3 {
-                    dmg += d.part_effectiveness(
-                        BodyPartType::RangedAttack,
-                        BoostAction::RangedAttack,
-                        RANGED_ATTACK_POWER,
-                        false,
-                    );
-                }
-                if dist <= 1 {
-                    dmg += d.part_effectiveness(
-                        BodyPartType::Attack,
-                        BoostAction::Attack,
-                        ATTACK_POWER,
-                        false,
-                    );
-                }
-                dmg
-            })
-            .sum();
-        tower_dmg + def_dmg
-    })
+            }
+            amt.floor() as u32
+        })
+        .sum();
+    let def_dmg: u32 = defenders
+        .iter()
+        .map(|d| {
+            let dist = d.pos.range_to(hpos);
+            let mut dmg = 0u32;
+            if dist <= 3 {
+                dmg += d.part_effectiveness(
+                    BodyPartType::RangedAttack,
+                    BoostAction::RangedAttack,
+                    RANGED_ATTACK_POWER,
+                    false,
+                );
+            }
+            if dist <= 1 {
+                dmg += d.part_effectiveness(
+                    BodyPartType::Attack,
+                    BoostAction::Attack,
+                    ATTACK_POWER,
+                    false,
+                );
+            }
+            dmg
+        })
+        .sum();
+    tower_dmg + def_dmg
 }
 
 fn run_stronghold_towers_on_target(
@@ -1251,7 +1305,7 @@ fn run_single_stronghold_defender(
     let desired_range = if has_melee { 1 } else { 3 };
     let move_dir = if dist > desired_range {
         step_inside_ramparts(room, def.pos, target_pos, u32::from(desired_range), safe_cm)
-    } else if core_spawning && def.pos.range_to(core_pos) == 1 {
+    } else if core_spawning && hostiles.is_empty() && def.pos.range_to(core_pos) == 1 {
         step_away_from_core(room, def.pos, core_pos, safe_cm)
     } else {
         None

@@ -220,7 +220,8 @@ impl V8BotInstance {
             });
         }
 
-        let watchdog = spawn_watchdog(state.isolate.thread_safe_handle(), self.config.timeout_ms);
+        let effective_timeout_ms = self.config.timeout_ms.min((tick_limit.ceil() as u64).max(1));
+        let watchdog = spawn_watchdog(state.isolate.thread_safe_handle(), effective_timeout_ms);
         let raw_outcome =
             invoke_js_tick(state, self.config.cpu_limit, &snapshot_json, &console_json);
         watchdog.cancel();
@@ -284,13 +285,24 @@ impl V8BotInstance {
                 false,
             );
         };
-        let effective_outcome =
-            if active.cpu_limit_exceeded { V8TickOutcome::TimedOut } else { outcome };
+        let cpu_used = active.cpu_used();
         let halt = active.halt_requested;
-        if effective_outcome == V8TickOutcome::TimedOut {
+        let exceeded = active.cpu_limit_exceeded || (!halt && cpu_used > active.tick_limit);
+        let effective_outcome = if exceeded { V8TickOutcome::TimedOut } else { outcome };
+        if effective_outcome == V8TickOutcome::TimedOut || halt {
+            // `Game.cpu.halt()` discards tick intents, Memory, segments, and visuals,
+            // while preserving `InterShardMemory.setLocal` across the isolate reset.
+            let updated_ism = if halt {
+                if let Some(ref next_ism) = active.updated_inter_shard_memory {
+                    self.inter_shard_memory = next_ism.clone();
+                }
+                active.updated_inter_shard_memory
+            } else {
+                None
+            };
             let res = V8TickResult {
                 outcome: effective_outcome,
-                cpu_used: active.cpu_used(),
+                cpu_used,
                 cpu_bucket: self.cpu_bucket,
                 accepted_intents: 0,
                 intents: BTreeMap::new(),
@@ -301,7 +313,7 @@ impl V8BotInstance {
                 visuals: BTreeMap::new(),
                 map_visual: None,
                 updated_raw_memory: None,
-                updated_inter_shard_memory: None,
+                updated_inter_shard_memory: updated_ism,
                 updated_segments: BTreeMap::new(),
                 active_segments: None,
                 public_segments: None,

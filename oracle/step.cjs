@@ -367,15 +367,20 @@ function stepTick(state, tickIntents) {
       npcIntents = invaderPretick(obj, scope);
     }
     if (npcIntents && Object.keys(npcIntents).length > 0) {
-      const existing = byUser.get(obj.user) || { recorded: {} };
-      Object.assign(existing.recorded, npcIntents);
-      byUser.set(obj.user, existing);
+      usersIntentWrap.users[obj.user] = usersIntentWrap.users[obj.user] || { objects: {} };
+      const targetObjs = usersIntentWrap.users[obj.user].objects;
+      for (const [oid, ii] of Object.entries(npcIntents)) {
+        targetObjs[oid] = Object.assign(ii, targetObjs[oid] || {});
+      }
     }
   }
 
   movement.init(roomObjects, roomTerrain);
 
-  for (const [userId, { recorded }] of byUser.entries()) {
+  // Match official `processor.js:241`: iterate plain JS object `intents.users` (integer keys
+  // `"2"` Invader and `"3"` SourceKeeper precede non-integer player IDs in ES2015 property order).
+  for (const [userId, userIntents] of Object.entries(usersIntentWrap.users)) {
+    const recorded = userIntents.objects || {};
     for (const [objectId, objectIntents] of Object.entries(recorded)) {
       if (objectId === 'room') {
         roomIntents(userId, objectIntents, scope);

@@ -144,6 +144,13 @@ impl IntentValidationCtx {
             ctx.seed_room_entities(room);
             visible_sites += room.sites.iter().filter(|s| s.owner == snapshot.user).count();
         }
+        for (_, site) in &snapshot.my_construction_sites {
+            if site.structure_type == StructureType::Spawn
+                && let Some(ref name) = site.name
+            {
+                ctx.created_spawn_names.push((site.owner, name.to_string()));
+            }
+        }
         let claimed = ctx.claimed_room_counts.get(&snapshot.user).copied().unwrap_or(0);
         let gcl = snapshot.user_state.as_ref().map_or(0, |u| u.gcl);
         let max_rooms = overtick_types::constants::gcl_level(gcl);
@@ -215,14 +222,26 @@ impl IntentValidationCtx {
                 self.record_claim(user);
             }
             Intent::Room(RoomAction::CreateConstructionSite { structure_type, name, .. }) => {
-                if *structure_type == StructureType::Spawn
-                    && let Some(n) = name.as_deref()
-                {
-                    self.record_spawn_site_name(user, n);
+                if *structure_type == StructureType::Spawn {
+                    self.reserve_spawn_site_name(room, user, name.as_deref());
                 }
                 self.record_construction_site(room, user);
             }
             _ => {}
+        }
+    }
+
+    fn reserve_spawn_site_name(&mut self, room: &RoomState, user: UserId, name: Option<&str>) {
+        if let Some(n) = name {
+            self.record_spawn_site_name(user, n);
+            return;
+        }
+        for i in 1u32.. {
+            let cand = format!("Spawn{i}");
+            if !self.is_spawn_name_taken(room, user, &cand) {
+                self.record_spawn_site_name(user, &cand);
+                return;
+            }
         }
     }
 
@@ -390,7 +409,8 @@ fn validate_terminal_send(
     // Official `@screeps/engine` `Terminal.prototype.send` validates against undiscounted cost;
     // `PWR_OPERATE_TERMINAL` discount applies only during execution.
     let cost = terminal_energy_cost(amount, room.name.distance_to(target_room));
-    let needed_energy = if resource == ResourceType::Energy { amount + cost } else { cost };
+    let needed_energy =
+        if resource == ResourceType::Energy { amount.saturating_add(cost) } else { cost };
     if term.store.amount(ResourceType::Energy) < needed_energy {
         return Err(ErrorCode::NotEnough);
     }
@@ -878,7 +898,7 @@ fn validate_create_site(
     }
     if structure_type == StructureType::Spawn
         && let Some(n) = name
-        && (n.len() > 100 || ctx.is_spawn_name_taken(room, user, n))
+        && (n.encode_utf16().count() > 100 || ctx.is_spawn_name_taken(room, user, n))
     {
         return Err(ErrorCode::InvalidArgs);
     }
@@ -1487,6 +1507,9 @@ fn validate_drop(
     resource: ResourceType,
     amount: Option<u32>,
 ) -> Result<(), ErrorCode> {
+    if resource.is_intershard() {
+        return Err(ErrorCode::InvalidArgs);
+    }
     let held = creep.store.amount(resource);
     if held == 0 {
         return Err(ErrorCode::NotEnough);
@@ -1537,6 +1560,9 @@ fn validate_transfer_actor(
     resource: ResourceType,
     amount: Option<u32>,
 ) -> Result<(), ErrorCode> {
+    if resource.is_intershard() {
+        return Err(ErrorCode::InvalidArgs);
+    }
     let (target_pos, target_store, is_lab) = transfer_target_store(room, target_id)?;
     let (cap, free) = if is_lab && resource != ResourceType::Energy {
         match lab_mineral(target_store) {
@@ -1617,6 +1643,9 @@ fn validate_withdraw_actor(
     resource: ResourceType,
     amount: Option<u32>,
 ) -> Result<(), ErrorCode> {
+    if resource.is_intershard() {
+        return Err(ErrorCode::InvalidArgs);
+    }
     let target = withdraw_target(room, time, target_id)?;
     // Official game/creeps.js:525 checks `target.my === false` synchronously, while
     // processor/intents/creeps/withdraw.js:25 blocks ownerless containers/tombstones/ruins too.
@@ -1861,12 +1890,7 @@ fn validate_spawn_creep(
     if ctx.is_name_taken(room, user, name) {
         return Err(ErrorCode::NameExists);
     }
-    if body.is_empty() || body.len() > MAX_CREEP_SIZE {
-        return Err(ErrorCode::InvalidArgs);
-    }
-    if directions.is_some_and(<[_]>::is_empty) {
-        return Err(ErrorCode::InvalidArgs);
-    }
+    // Official `game/structures.js:1103-1122` checks `!my` -> `spawning` -> `off` before `body`.
     if spawn.owner != Some(user) {
         return Err(ErrorCode::NotOwner);
     }
@@ -1875,6 +1899,12 @@ fn validate_spawn_creep(
     }
     if spawn.off {
         return Err(ErrorCode::RclNotEnough);
+    }
+    if body.is_empty() || body.len() > MAX_CREEP_SIZE {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    if directions.is_some_and(<[_]>::is_empty) {
+        return Err(ErrorCode::InvalidArgs);
     }
     let available = match energy_structures {
         None => room.energy_available(user),
@@ -2057,7 +2087,7 @@ fn validate_flag_global_action(
                 if dup {
                     return Err(ErrorCode::NameExists);
                 }
-                if n.is_empty() || n.len() > FLAG_NAME_MAX_LEN {
+                if n.is_empty() || n.encode_utf16().count() > FLAG_NAME_MAX_LEN {
                     return Err(ErrorCode::InvalidArgs);
                 }
             }
@@ -2140,7 +2170,7 @@ fn validate_power_creep_global_action<'a>(
 ) -> Result<(), ErrorCode> {
     match action {
         PowerCreepGlobalAction::Create { name, .. } => {
-            if name.is_empty() || name.len() > 100 {
+            if name.is_empty() || name.encode_utf16().count() > 100 {
                 return Err(ErrorCode::InvalidArgs);
             }
             if free_power_levels(user, user_power, pcs) <= 0 {
@@ -2252,7 +2282,7 @@ fn validate_pc_rename(
     if pc.owner != user {
         return Err(ErrorCode::NotOwner);
     }
-    if name.is_empty() || name.len() > 100 {
+    if name.is_empty() || name.encode_utf16().count() > 100 {
         return Err(ErrorCode::InvalidArgs);
     }
     if pcs.iter().any(|p| p.owner == user && p.name == name) {
@@ -2407,6 +2437,7 @@ fn any_room_object_pos(room: &RoomState, id: ObjId) -> Option<Pos> {
         .or_else(|| room.ruin(id).map(|r| r.pos))
         .or_else(|| room.dropped_resource(id).map(|r| r.pos))
         .or_else(|| room.site(id).map(|s| s.pos))
+        .or_else(|| room.nukes.iter().find(|n| n.id == id).map(|n| n.pos))
 }
 
 #[allow(clippy::too_many_arguments)]

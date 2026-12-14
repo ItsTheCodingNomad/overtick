@@ -153,7 +153,7 @@ impl RuleMod for Season12Mod {
                 if let Some(uid) = order.user {
                     let fee = overtick_types::constants::market_fee_milli(
                         order.price_milli,
-                        order.total_amount,
+                        order.remaining_amount,
                     );
                     refunds.push((uid, fee));
                     false

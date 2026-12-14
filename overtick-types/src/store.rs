@@ -117,13 +117,13 @@ impl Store {
                 }
             }
             StoreCapacity::Hybrid { per_resource, .. } => {
-                let mut caps = per_resource.clone();
-                if let Some(entry) = caps.iter_mut().find(|(r, _)| *r == resource) {
+                if let Some(entry) = per_resource.iter_mut().find(|(r, _)| *r == resource) {
                     entry.1 = capacity;
                 } else {
+                    let mut caps = per_resource.clone();
                     caps.push((resource, capacity));
+                    self.capacity = StoreCapacity::PerResource(caps);
                 }
-                self.capacity = StoreCapacity::PerResource(caps);
             }
             StoreCapacity::General(_) => {}
         }

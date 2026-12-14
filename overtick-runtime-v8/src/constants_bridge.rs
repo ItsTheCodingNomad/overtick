@@ -86,7 +86,9 @@ const ALL_STRUCTURES: [StructureType; 22] = [
     StructureType::TerminalNode,
 ];
 
-/// Exports single-source Screeps rule tables from `overtick-types` into V8 global constants.
+/// Exports single-source Screeps rule tables from `overtick-types` into V8 global constants
+/// with deterministic sorted object keys (preventing random `halfbrown::HashMap` key order
+/// for tables with >32 entries like `COMMODITIES` and `REACTION_TIME`).
 #[must_use]
 pub(crate) fn screeps_constants_json() -> String {
     let mut map = Map::new();
@@ -94,7 +96,41 @@ pub(crate) fn screeps_constants_json() -> String {
     insert_creep_and_combat_constants(&mut map);
     insert_structure_constants(&mut map);
     insert_world_and_npc_constants(&mut map);
-    Value::from(map).encode()
+    let mut out = String::with_capacity(64 * 1024);
+    encode_deterministic_json(&Value::from(map), &mut out);
+    out
+}
+
+fn encode_deterministic_json(val: &Value, out: &mut String) {
+    match val {
+        Value::Object(obj) => {
+            out.push('{');
+            let mut keys: Vec<&String> = obj.keys().collect();
+            keys.sort_unstable();
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(k.clone()).encode());
+                out.push(':');
+                if let Some(v) = obj.get(k.as_str()) {
+                    encode_deterministic_json(v, out);
+                }
+            }
+            out.push('}');
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                encode_deterministic_json(item, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.encode()),
+    }
 }
 
 fn insert_core_tables(map: &mut Map) {

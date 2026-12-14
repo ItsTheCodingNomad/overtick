@@ -1123,12 +1123,12 @@ Object.assign(Creep.prototype, {
 Object.assign(Structure.prototype, {
   isActive() {
     if (!this.owner) return true;
+    const table = globalThis.CONTROLLER_STRUCTURES && globalThis.CONTROLLER_STRUCTURES[this.structureType];
+    if (!table) return true;
     const ctrl = this.room && this.room.controller;
     if (!ctrl || ctrl.level < 1 || !ctrl.owner || ctrl.owner.username !== this.owner.username) {
       return false;
     }
-    const table = globalThis.CONTROLLER_STRUCTURES && globalThis.CONTROLLER_STRUCTURES[this.structureType];
-    if (!table) return true;
     let allowed = table[ctrl.level] || 0;
     if (allowed === 0) return false;
     if (table[8] === 1) return allowed !== 0;
@@ -1203,6 +1203,9 @@ Object.assign(StructureSpawn.prototype, {
     if (globalThis.Game.creeps[name]) {
       return ERR_NAME_EXISTS;
     }
+    if (!this.my) return ERR_NOT_OWNER;
+    if (this.spawning) return ERR_BUSY;
+    if (!this.isActive()) return ERR_RCL_NOT_ENOUGH;
     if (!Array.isArray(body) || !body.length || body.length > 50) {
       return ERR_INVALID_ARGS;
     }
@@ -1231,10 +1234,7 @@ Object.assign(StructureSpawn.prototype, {
       if (!Array.isArray(opts.energyStructures)) return ERR_INVALID_ARGS;
       structs = opts.energyStructures.map((e) => (e && e.id ? e.id : e)).filter((id) => typeof id === 'string');
     }
-    if (!this.my) return ERR_NOT_OWNER;
     if (opts && opts.dryRun) {
-      if (this.spawning) return ERR_BUSY;
-      if (!this.isActive()) return ERR_RCL_NOT_ENOUGH;
       const cost = mapped.reduce((a, p) => a + (globalThis.BODYPART_COST[p] || 0), 0);
       let avail = this.room.energyAvailable;
       if (opts.energyStructures !== undefined) {
@@ -1242,7 +1242,7 @@ Object.assign(StructureSpawn.prototype, {
         const seen = new Set();
         for (const e of opts.energyStructures) {
           if (
-            e && e.id && !seen.has(e.id) && !e._off && e.room === this.room
+            e && e.id && !seen.has(e.id) && e.my && !e._off && e.room === this.room
             && (e.structureType === STRUCTURE_SPAWN || e.structureType === STRUCTURE_EXTENSION)
             && e.store
           ) {
@@ -1294,14 +1294,23 @@ Object.assign(StructureSpawn.prototype, {
     return code;
   },
   canCreateCreep(body, name) {
-    let checkName = name;
-    if (!checkName) {
-      let idx = 0;
-      do {
-        checkName = `__canCreate_${globalThis.Game.time}_${idx++}`;
-      } while (globalThis.Game.creeps[checkName]);
+    if (!this.my) return ERR_NOT_OWNER;
+    if (this.spawning) return ERR_BUSY;
+    if (!Array.isArray(body) || !body.length || body.length > 50) return ERR_INVALID_ARGS;
+    let cost = 0;
+    for (const p of body) {
+      const m = BODY_TO_ENUM[p];
+      if (!m) return ERR_INVALID_ARGS;
+      cost += globalThis.BODYPART_COST[m] || 0;
     }
-    return this.spawnCreep(body, checkName, { dryRun: true });
+    if (this.room.energyAvailable < cost) return ERR_NOT_ENOUGH_ENERGY;
+    if (!this.isActive()) return ERR_RCL_NOT_ENOUGH;
+    if (name !== undefined && name !== null) {
+      const s = String(name);
+      if (s.length > 100) return ERR_INVALID_ARGS;
+      if (globalThis.Game.creeps[s]) return ERR_NAME_EXISTS;
+    }
+    return OK;
   },
   createCreep(body, name, memory) {
     if (name && typeof name === 'object' && memory === undefined) {
@@ -2461,7 +2470,7 @@ class RoomTerrain {
     this._raw = raw;
   }
   get(x, y) {
-    if (x < 0 || x > 49 || y < 0 || y > 49) return 0;
+    if (!(x >= 0 && x <= 49 && y >= 0 && y <= 49)) return 0;
     const v = this._raw.charCodeAt(y * 50 + x) - 48;
     return (v & 1) || (v & 2) || 0;
   }
@@ -3023,8 +3032,13 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
       Object.defineProperty(globalThis, 'Memory', {
         configurable: true,
         enumerable: true,
-        writable: true,
-        value: parsed,
+        get() {
+          return globalThis.RawMemory._parsed;
+        },
+        set(val) {
+          __memoryParseFailed = false;
+          globalThis.RawMemory._parsed = val;
+        },
       });
       return parsed;
     },
@@ -3034,8 +3048,13 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
       Object.defineProperty(globalThis, 'Memory', {
         configurable: true,
         enumerable: true,
-        writable: true,
-        value: val,
+        get() {
+          return globalThis.RawMemory._parsed;
+        },
+        set(v) {
+          __memoryParseFailed = false;
+          globalThis.RawMemory._parsed = v;
+        },
       });
     },
   });

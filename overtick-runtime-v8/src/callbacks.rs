@@ -225,7 +225,20 @@ fn cancel_actor_order(
     };
     let before = list.len();
     list.retain(|(_, intent)| !intent_matches_cancel(intent, actor_id, action_name));
-    list.len() < before
+    if list.len() < before {
+        // Rebuild `validation_ctx` so reverted intents (e.g. `claimController`) free GCL/site slots.
+        let mut rebuilt = overtick_engine::IntentValidationCtx::from_snapshot(&active.snapshot);
+        for (&rname, intents) in &active.accepted {
+            if let Some(room) = active.snapshot.rooms.get(&rname) {
+                for &(user, ref intent) in intents {
+                    rebuilt.record_accepted_intent(room, user, intent);
+                }
+            }
+        }
+        active.validation_ctx = rebuilt;
+        return true;
+    }
+    false
 }
 
 fn intent_matches_cancel(intent: &Intent, actor_id: ObjId, action_name: &str) -> bool {

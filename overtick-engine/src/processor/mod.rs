@@ -313,7 +313,11 @@ fn install_room_results(
     let mut nuked_pcs = std::collections::BTreeSet::new();
     let mut outboxes: Vec<(RoomName, Outbox)> = Vec::with_capacity(results.len());
     for (name, room, codes, outbox) in results {
-        let next_wake = next_room_wake_time(&room, time, nodes_enabled);
+        let next_wake = if outbox.needs_follow_up_tick {
+            Some(time + 1)
+        } else {
+            next_room_wake_time(&room, time, nodes_enabled)
+        };
         world.rooms.insert(name, room);
         match next_wake {
             Some(t) if t <= time + 1 => {
@@ -504,10 +508,7 @@ fn collect_special_structure_wakes(s: &Structure, time: u32, schedule: &mut impl
         StructureData::KeeperLair { next_spawn_time } => {
             schedule(next_spawn_time.map_or(time + 1, |t| t.saturating_sub(1)));
         }
-        StructureData::InvaderCore { deploy_time, spawning, .. } => match (deploy_time, spawning) {
-            (Some(dt), None) => schedule(dt.saturating_sub(1)),
-            _ => schedule(time + 1),
-        },
+        StructureData::InvaderCore { .. } => schedule(time + 1),
         StructureData::TerminalNode { active } => {
             if !*active || s.hits < overtick_types::constants::TERMINAL_NODE_HITS {
                 schedule(time + 1);
@@ -660,9 +661,11 @@ fn charge_sender_terminal(
     if matches!(term.data, StructureData::Terminal { cooldown_time } if cooldown_time > time) {
         return None;
     }
+    // Official `global-intents/market.js:26-36` checks sender stock against the full requested
+    // `intent.amount` before clamping to recipient free space.
     let needed_energy =
         if send.resource == ResourceType::Energy { amount + energy_cost } else { energy_cost };
-    if term.store.amount(send.resource) < amount
+    if term.store.amount(send.resource) < send.amount
         || term.store.amount(ResourceType::Energy) < needed_energy
     {
         return None;
@@ -758,6 +761,7 @@ struct RoomExecCtx {
     pending_structures: Vec<Structure>,
     pending_exits: Vec<(ObjId, RoomName, Pos)>,
     pending_pc_exits: Vec<(ObjId, RoomName, Pos)>,
+    core_just_deployed: Option<ObjId>,
 }
 
 pub fn process_room(
@@ -831,7 +835,9 @@ fn process_room_with_context(
         pending_structures: Vec::new(),
         pending_exits: Vec::new(),
         pending_pc_exits: Vec::new(),
+        core_just_deployed: None,
     };
+    let pre_ctrl_owner_level = controller_owner_and_level(room);
     let pre_tick_node_ids: Vec<ObjId> = room
         .structures
         .iter()
@@ -858,8 +864,10 @@ fn process_room_with_context(
 
     let (codes, mut table) = collect_intents(room, time, intents, terminal_network, limits);
     pretick_nukes(room, time, &mut table);
-    crate::stronghold::maybe_deploy_core(room, &mut exec.id_gen, time);
+    // Run NPC pretick before deploying a newly due core so newly created stronghold towers
+    // do not fire on the exact deployment tick (matching official `stronghold.js:390-393`).
     run_npc_pretick(room, time, &mut table);
+    exec.core_just_deployed = crate::stronghold::maybe_deploy_core(room, &mut exec.id_gen, time);
     if let Some(core) =
         room.structures.iter().find(|s| s.structure_type() == StructureType::InvaderCore)
     {
@@ -946,7 +954,18 @@ fn process_room_with_context(
     room.creeps.extend(exec.pending_creeps);
     room.structures.extend(exec.pending_structures);
 
+    if controller_owner_and_level(room) != pre_ctrl_owner_level {
+        outbox.needs_follow_up_tick = true;
+    }
+
     (codes, outbox)
+}
+
+fn controller_owner_and_level(room: &RoomState) -> Option<(Option<UserId>, u8)> {
+    room.controller().and_then(|c| match c.data {
+        StructureData::Controller { level, .. } => Some((c.owner, level)),
+        _ => None,
+    })
 }
 
 fn room_spawn_energy_snapshot(room: &RoomState) -> u32 {
@@ -1368,7 +1387,13 @@ fn execute_intents_in_user_order(
     is_novice: bool,
     is_protected_area: bool,
 ) {
-    for &user in &table.user_order {
+    // Official `processor.js` iterates `intents.users` as a JS object: ES2015 integer-index keys
+    // `"2"` (Invader/InvaderCore) and `"3"` (SourceKeeper) always run before player string IDs.
+    let npc_users = [UserId::INVADER, UserId::SOURCE_KEEPER];
+    let ordered_users = npc_users
+        .into_iter()
+        .chain(table.user_order.iter().copied().filter(|u| !npc_users.contains(u)));
+    for user in ordered_users {
         let Some(entries) = table.user_dispatch.get(&user) else {
             continue;
         };
@@ -1407,7 +1432,9 @@ fn dispatch_actor_intent(
             }
         }
         DispatchEntry::PowerCreep(id) => {
-            if let Some(set) = table.power_creeps.get(&id) {
+            if room.power_creep(id).is_some_and(|pc| pc.hits > 0)
+                && let Some(set) = table.power_creeps.get(&id)
+            {
                 execute_single_pc_intents(
                     room,
                     &mut exec.id_gen,
@@ -1428,6 +1455,7 @@ fn dispatch_actor_intent(
                     &mut exec.ctrl_state,
                     &mut exec.pending_creeps,
                     time,
+                    exec.core_just_deployed == Some(id),
                 );
             }
         }

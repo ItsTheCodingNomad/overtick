@@ -106,32 +106,32 @@ fn invader_body_tiered(role: InvaderRole, size: InvaderSize, tier: u8) -> Vec<Bo
     match (role, size) {
         (InvaderRole::Melee, InvaderSize::Small) => {
             push(&mut parts, BodyPartType::Tough, 2, tough);
-            push(&mut parts, BodyPartType::Move, 5, None);
             push(&mut parts, BodyPartType::Attack, 3, atk);
+            push(&mut parts, BodyPartType::Move, 5, None);
         }
         (InvaderRole::Ranged, InvaderSize::Small) => {
             push(&mut parts, BodyPartType::Tough, 2, tough);
-            push(&mut parts, BodyPartType::Move, 5, None);
             push(&mut parts, BodyPartType::RangedAttack, 3, rng);
+            push(&mut parts, BodyPartType::Move, 5, None);
         }
         (InvaderRole::Healer, InvaderSize::Small) => {
-            push(&mut parts, BodyPartType::Move, 5, None);
             push(&mut parts, BodyPartType::Heal, 5, heal);
+            push(&mut parts, BodyPartType::Move, 5, None);
         }
         (InvaderRole::Melee, InvaderSize::Big) => {
             push(&mut parts, BodyPartType::Tough, 5, tough);
-            push(&mut parts, BodyPartType::Move, 25, None);
             push(&mut parts, BodyPartType::Work, 5, work);
             push(&mut parts, BodyPartType::Attack, 15, atk);
+            push(&mut parts, BodyPartType::Move, 25, None);
         }
         (InvaderRole::Ranged, InvaderSize::Big) => {
             push(&mut parts, BodyPartType::Tough, 5, tough);
-            push(&mut parts, BodyPartType::Move, 25, None);
             push(&mut parts, BodyPartType::RangedAttack, 20, rng);
+            push(&mut parts, BodyPartType::Move, 25, None);
         }
         (InvaderRole::Healer, InvaderSize::Big) => {
-            push(&mut parts, BodyPartType::Move, 25, None);
             push(&mut parts, BodyPartType::Heal, 25, heal);
+            push(&mut parts, BodyPartType::Move, 25, None);
         }
     }
     parts
@@ -482,8 +482,8 @@ fn spawn_highway_power_bank(world: &mut World, seed: u64, time: u32) {
     if crit_roll < POWER_BANK_CAPACITY_CRIT {
         power_amt = power_amt.saturating_add(POWER_BANK_CAPACITY_MAX);
     }
-    let mut store = Store::with_resource_capacity(ResourceType::Power, power_amt);
-    store.add(ResourceType::Power, power_amt);
+    let mut store = Store::with_general_capacity(0);
+    store.add_unchecked(ResourceType::Power, power_amt);
     if let Some(room) = world.rooms.get_mut(&rname) {
         room.structures.push(Structure {
             id,
@@ -637,7 +637,15 @@ fn is_invader_spawn_tile_free(room: &overtick_types::RoomState, pos: Pos) -> boo
         && !room.sources.iter().any(|s| s.pos == pos)
         && !room.minerals.iter().any(|m| m.pos == pos)
         && !room.deposits.iter().any(|d| d.pos == pos)
-        && !room.structures.iter().any(|s| s.pos == pos && s.structure_type().is_obstacle())
+        && !room.structures.iter().any(|s| {
+            s.pos == pos
+                && (s.structure_type().is_obstacle()
+                    || matches!(
+                        s.data,
+                        StructureData::Rampart { is_public: false, .. }
+                            if s.owner != Some(UserId::INVADER)
+                    ))
+        })
 }
 
 #[cfg(test)]

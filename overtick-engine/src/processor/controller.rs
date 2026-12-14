@@ -100,7 +100,15 @@ pub(crate) fn exec_upgrade_controller(
         ..
     } = room.structures[s_idx].data
     {
-        apply_upgrade_progress(level, progress, downgrade_time, safe_mode_available, boosted, time);
+        apply_upgrade_progress(
+            level,
+            progress,
+            downgrade_time,
+            safe_mode_available,
+            ctrl_state,
+            boosted,
+            time,
+        );
     }
     let owner = room.creeps[c_idx].owner;
     ctrl_state.upgraded += base_effect;
@@ -119,6 +127,7 @@ fn apply_upgrade_progress(
     progress: &mut u32,
     downgrade_time: &mut Option<u32>,
     safe_mode_available: &mut u16,
+    ctrl_state: &mut ControllerTickState,
     amount: u32,
     time: u32,
 ) {
@@ -133,6 +142,7 @@ fn apply_upgrade_progress(
         *progress = *progress + amount - next_req;
         *level += 1;
         *downgrade_time = Some(time + CONTROLLER_DOWNGRADE[usize::from(*level)] / 2);
+        ctrl_state.downgrade_time_signed = None;
         if *level == 8 {
             *progress = 0;
         }
