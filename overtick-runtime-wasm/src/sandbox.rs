@@ -388,6 +388,23 @@ fn validate_and_record_intent(
         active.snapshot.terminal_network.as_ref(),
     )?;
     active.validation_ctx.record_accepted_intent(room, user, &envelope.intent);
+    if matches!(
+        envelope.intent,
+        Intent::Controller { action: overtick_types::ControllerAction::ActivateSafeMode, .. }
+    ) {
+        for list in active.accepted.values_mut() {
+            list.retain(|(u, prev)| {
+                !(*u == user
+                    && matches!(
+                        prev,
+                        Intent::Controller {
+                            action: overtick_types::ControllerAction::ActivateSafeMode,
+                            ..
+                        }
+                    ))
+            });
+        }
+    }
     active.accepted_count += 1;
     active.accepted.entry(envelope.room).or_default().push((user, envelope.intent));
     Ok(())

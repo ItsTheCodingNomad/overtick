@@ -67,7 +67,7 @@ fn validate_reaction_exec(
     let StructureData::Lab { cooldown_time } = lab.data else {
         return None;
     };
-    if cooldown_time > time || !room.is_structure_active(lab) {
+    if cooldown_time > time {
         return None;
     }
     let lab1 = room.structure(lab1_id)?;
@@ -134,7 +134,7 @@ fn validate_reverse_reaction_exec(
     let StructureData::Lab { cooldown_time } = lab.data else {
         return None;
     };
-    if cooldown_time > time || !room.is_structure_active(lab) {
+    if cooldown_time > time {
         return None;
     }
     let (compound, amt) = lab_mineral(&lab.store)?;
@@ -165,7 +165,7 @@ fn check_reverse_target(
 
 fn add_lab_mineral(room: &mut RoomState, lab_id: ObjId, mineral: ResourceType, amount: u32) {
     if let Some(lab) = room.structure_mut(lab_id) {
-        lab.store.set_resource_capacity(mineral, LAB_MINERAL_CAPACITY);
+        lab.store.bind_lab_mineral(mineral);
         lab.store.add(mineral, amount);
     }
 }
@@ -174,7 +174,7 @@ fn consume_lab_mineral(room: &mut RoomState, lab_id: ObjId, mineral: ResourceTyp
     if let Some(lab) = room.structure_mut(lab_id) {
         lab.store.remove(mineral, amount);
         if lab.store.amount(mineral) == 0 {
-            lab.store.remove_resource_capacity(mineral);
+            lab.store.unbind_lab_mineral();
         }
     }
 }
@@ -215,7 +215,7 @@ pub(crate) fn exec_lab_boost_creep(
         lab.store.remove(mineral, boosted * LAB_BOOST_MINERAL);
         lab.store.remove(ResourceType::Energy, boosted * LAB_BOOST_ENERGY);
         if lab.store.amount(mineral) == 0 {
-            lab.store.remove_resource_capacity(mineral);
+            lab.store.unbind_lab_mineral();
         }
     }
 }

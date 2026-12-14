@@ -72,6 +72,7 @@ pub(crate) fn destroy_structure(
         structure_id: structure.id,
         structure_type: stype,
         structure_owner: structure.owner,
+        structure_hits_max: structure.hits_max,
         destroy_time: time,
         decay_time: (time + decay).max(collapse_end),
         store: ruin_store,
@@ -85,6 +86,24 @@ pub(crate) fn destroy_structure(
     }
 }
 
+/// Official `creeps/_clear-newbie-walls.js`: removes all player-owned timed newbie walls.
+pub(crate) fn clear_newbie_walls(room: &mut RoomState) {
+    let mut removed = Vec::new();
+    room.structures.retain(|s| {
+        let is_player_newbie = s.owner.is_some()
+            && matches!(s.data, StructureData::ConstructedWall { decay_time: Some(_), .. });
+        if is_player_newbie {
+            removed.push(s.id);
+            false
+        } else {
+            true
+        }
+    });
+    for id in removed {
+        room.effects.remove(&id);
+    }
+}
+
 pub(crate) fn tick_structures_decay(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
@@ -94,13 +113,12 @@ pub(crate) fn tick_structures_decay(
 ) {
     tick_roads(room, time);
     tick_ramparts(room, time);
-    tick_extensions_terminals_factories_walls(room);
+    tick_extensions_terminals_factories_walls(room, time);
     tick_storages(room, time);
     tick_containers(room, id_gen, time);
     tick_portals(room, time);
     tick_power_banks(room, time);
     tick_invader_cores(room, id_gen, planner, ledger, time);
-    tick_ruins(room, id_gen, time);
     tick_effects(room, time);
 }
 
@@ -118,18 +136,16 @@ pub(crate) fn reset_controller_after_core(room: &mut RoomState) {
             ref mut safe_mode,
             ref mut safe_mode_available,
             ref mut safe_mode_cooldown,
-            ref mut upgrade_blocked,
             ..
         } = ctrl.data
         {
-            // Official `invader-core/{tick,destroy}.js` preserves `reservation` and `sign`.
+            // Official `invader-core/{tick,destroy}.js` preserves `reservation`, `sign`, and `upgradeBlocked`.
             *level = 0;
             *progress = 0;
             *downgrade_time = None;
             *safe_mode = None;
             *safe_mode_available = 0;
             *safe_mode_cooldown = None;
-            *upgrade_blocked = None;
         }
         room.effects.remove(&cid);
     }
@@ -302,6 +318,18 @@ fn invader_core_upgrade_controller(
 }
 
 fn tick_portals(room: &mut RoomState, time: u32) {
+    for s in &mut room.structures {
+        if let StructureData::Portal {
+            decay_time: ref mut dt @ None,
+            unstable_time: ref mut ut,
+            ..
+        } = s.data
+            && ut.is_some_and(|t| time >= t)
+        {
+            *dt = Some(time + overtick_types::constants::PORTAL_DECAY);
+            *ut = None;
+        }
+    }
     let mut walls_to_clear = Vec::new();
     let mut removed_ids = Vec::new();
     room.structures.retain(|s| match s.data {
@@ -415,11 +443,27 @@ fn tick_ramparts(room: &mut RoomState, time: u32) {
     }
 }
 
-fn tick_extensions_terminals_factories_walls(room: &mut RoomState) {
-    let Some((ctrl_owner, level)) = room.controller().map(|c| match c.data {
+fn tick_extensions_terminals_factories_walls(room: &mut RoomState, time: u32) {
+    let ctrl_info = room.controller().map(|c| match c.data {
         StructureData::Controller { level, .. } => (c.owner, level),
         _ => (c.owner, 0),
-    }) else {
+    });
+    let mut expired_walls = Vec::new();
+    let unowned_room = ctrl_info.is_none_or(|(owner, _)| owner.is_none());
+    room.structures.retain(|s| match s.data {
+        StructureData::ConstructedWall { decay_time: Some(dt), .. }
+            if time >= dt.saturating_sub(1) || (s.owner.is_some() && unowned_room) =>
+        {
+            expired_walls.push(s.id);
+            false
+        }
+        _ => true,
+    });
+    for id in expired_walls {
+        room.effects.remove(&id);
+    }
+
+    let Some((ctrl_owner, level)) = ctrl_info else {
         return;
     };
     let lvl = usize::from(level.min(8));
@@ -430,25 +474,25 @@ fn tick_extensions_terminals_factories_walls(room: &mut RoomState) {
         0
     };
     for s in &mut room.structures {
-        match s.structure_type() {
-            StructureType::Extension => {
+        match s.data {
+            StructureData::Extension => {
                 s.store.set_resource_capacity(overtick_types::ResourceType::Energy, ext_cap);
             }
-            StructureType::Terminal => {
+            StructureData::Terminal { .. } => {
                 let active = level > 0
                     && ctrl_owner == s.owner
                     && controller_structures(StructureType::Terminal, level) > 0;
                 let cap = if active { overtick_types::constants::TERMINAL_CAPACITY } else { 0 };
                 s.store.set_general_capacity(cap);
             }
-            StructureType::Factory => {
+            StructureData::Factory { .. } => {
                 let active = level > 0
                     && ctrl_owner == s.owner
                     && controller_structures(StructureType::Factory, level) > 0;
                 let cap = if active { overtick_types::constants::FACTORY_CAPACITY } else { 0 };
                 s.store.set_general_capacity(cap);
             }
-            StructureType::ConstructedWall => {
+            StructureData::ConstructedWall { decay_time: None, newbie_wall: false } => {
                 s.hits_max = wall_max;
             }
             _ => {}
@@ -494,7 +538,6 @@ fn sync_rampart_hits_max(
     ctrl_info: Option<(Option<overtick_types::UserId>, u8)>,
 ) {
     if rampart.owner == Some(UserId::INVADER) {
-        rampart.hits_max = RAMPART_HITS_MAX[8];
         return;
     }
     if let Some((ctrl_owner, level)) = ctrl_info {

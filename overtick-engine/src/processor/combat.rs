@@ -11,7 +11,7 @@ use overtick_types::{
 use rustc_hash::FxHashMap;
 
 use crate::{
-    processor::structures::destroy_structure,
+    processor::structures::{clear_newbie_walls, destroy_structure},
     state::{RoomIdGen, RoomState},
 };
 
@@ -398,9 +398,16 @@ fn apply_hit(
             return;
         }
         is_power_bank = stype == StructureType::PowerBank;
+        let is_player_newbie_wall = matches!(
+            room.structures[idx].data,
+            overtick_types::StructureData::ConstructedWall { decay_time: Some(_), .. }
+        ) && room.structures[idx].owner.is_some();
         room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
         if room.structures[idx].hits == 0 {
             destroy_structure(room, id_gen, target_id, time, true);
+        }
+        if is_player_newbie_wall {
+            clear_newbie_walls(room);
         }
     }
 
@@ -449,7 +456,7 @@ pub(crate) fn settle_creep_vitals(
         creep.hits = 0;
         return (true, Vec::new());
     }
-    let clamped = (signed_hits.floor() as u32).min(creep.hits_max);
+    let clamped = (signed_hits.floor() as u32).max(1).min(creep.hits_max);
     creep.hits = clamped;
     if clamped == old_hits {
         return (false, Vec::new());
@@ -517,11 +524,13 @@ pub(crate) fn apply_ranged_structure_hit(
     ledger: &mut CombatLedger,
     time: u32,
     attacker_id: ObjId,
+    attacker_owner: Option<UserId>,
     target_id: ObjId,
     target_is_creep: bool,
     damage: u32,
     attack_type: AttackType,
 ) {
+    let mut is_power_bank = false;
     if target_is_creep {
         ledger.add_damage(target_id, damage);
     } else if let Some(idx) = room.structures.iter().position(|s| s.id == target_id) {
@@ -529,9 +538,33 @@ pub(crate) fn apply_ranged_structure_hit(
         if room.structures[idx].hits == 0 || is_structure_fortified(room, target_id, stype, time) {
             return;
         }
+        is_power_bank = stype == StructureType::PowerBank;
+        let is_player_newbie_wall = matches!(
+            room.structures[idx].data,
+            overtick_types::StructureData::ConstructedWall { decay_time: Some(_), .. }
+        ) && room.structures[idx].owner.is_some();
         room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
         if room.structures[idx].hits == 0 {
             destroy_structure(room, id_gen, target_id, time, true);
+        }
+        if is_player_newbie_wall {
+            clear_newbie_walls(room);
+        }
+    }
+    if is_power_bank
+        && !attacker_owner
+            .is_some_and(|owner| room.safe_mode_owner(time).is_some_and(|sm| sm == owner))
+    {
+        let hit_back = (f64::from(damage) * POWER_BANK_HIT_BACK) as u32;
+        if hit_back > 0 {
+            room.events.push(RoomEvent {
+                object_id: target_id,
+                kind: EventKind::Attack {
+                    target_id: attacker_id,
+                    damage: hit_back,
+                    attack_type: AttackType::HitBack,
+                },
+            });
         }
     }
     room.events.push(RoomEvent {
@@ -569,6 +602,7 @@ pub(crate) fn kill_creep_with_rate(
 
     let decay = tombstone_decay_time(creep.body.len());
     let ttl_now = creep.age_time.map_or(0, |a| a.saturating_sub(time));
+    let creep_saying = creep.say.as_ref().and_then(|s| s.is_public.then(|| s.message.clone()));
     room.tombstones.push(Tombstone {
         id: id_gen.alloc(),
         pos: creep.pos,
@@ -577,6 +611,8 @@ pub(crate) fn kill_creep_with_rate(
         creep_owner: creep.owner,
         creep_body: body_types,
         creep_ticks_to_live: ttl_now,
+        creep_saying,
+        power_creep: None,
         death_time: time,
         decay_time: time + decay,
         store: tomb_store,

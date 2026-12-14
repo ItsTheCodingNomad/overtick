@@ -17,7 +17,8 @@ pub struct MarketOrder {
     pub user: Option<UserId>,
     pub order_type: OrderType,
     pub resource_type: ResourceType,
-    pub room_name: RoomName,
+    /// `None` for inter-shard resources (`token`, `cpuUnlock`, `pixel`, `accessKey`).
+    pub room_name: Option<RoomName>,
     /// Price in integer millicredits (`1000 == 1.000` Screeps credit).
     pub price_milli: u64,
     pub total_amount: u32,
@@ -34,9 +35,25 @@ pub struct MarketTransaction {
     pub recipient: Option<UserId>,
     pub resource_type: ResourceType,
     pub amount: u32,
-    pub from: RoomName,
-    pub to: RoomName,
+    pub from: Option<RoomName>,
+    pub to: Option<RoomName>,
     pub order_id: Option<ObjId>,
+    #[serde(default)]
+    pub order_type: Option<OrderType>,
+    #[serde(default)]
+    pub order_price_milli: Option<u64>,
+    #[serde(default)]
+    pub description: Option<SmolStr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketHistoryEntry {
+    pub resource_type: ResourceType,
+    pub date: SmolStr,
+    pub transactions: u32,
+    pub volume: u64,
+    pub avg_price_milli: u64,
+    pub stddev_price_milli: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +63,7 @@ pub enum MarketAction {
         resource_type: ResourceType,
         price_milli: u64,
         total_amount: u32,
-        room_name: RoomName,
+        room_name: Option<RoomName>,
     },
     CancelOrder(ObjId),
     ChangeOrderPrice {
@@ -60,16 +77,32 @@ pub enum MarketAction {
     Deal {
         order_id: ObjId,
         amount: u32,
-        target_room: RoomName,
+        target_room: Option<RoomName>,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlagAction {
-    Create { room: RoomName, pos: Pos, name: SmolStr, color: Color, secondary_color: Color },
-    Remove { name: SmolStr },
-    SetPosition { name: SmolStr, room: RoomName, pos: Pos },
-    SetColor { name: SmolStr, color: Color, secondary_color: Color },
+    Create {
+        room: RoomName,
+        pos: Pos,
+        name: Option<SmolStr>,
+        color: Color,
+        secondary_color: Color,
+    },
+    Remove {
+        name: SmolStr,
+    },
+    SetPosition {
+        name: SmolStr,
+        room: RoomName,
+        pos: Pos,
+    },
+    SetColor {
+        name: SmolStr,
+        color: Color,
+        secondary_color: Color,
+    },
 }
 
 /// Global-scope player intent processed once per world tick after room ticks.

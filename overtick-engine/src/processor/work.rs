@@ -4,8 +4,7 @@ use overtick_types::{
     boosts::boost_multiplier,
     constants::{
         BUILD_POWER, CONTAINER_CAPACITY, CONTAINER_DECAY_TIME, CONTAINER_HITS, DISMANTLE_POWER,
-        EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS, LAB_ENERGY_CAPACITY,
-        LAB_HITS, LINK_CAPACITY, LINK_HITS, NUKER_COOLDOWN, NUKER_ENERGY_CAPACITY,
+        EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS, LAB_HITS, LINK_CAPACITY, LINK_HITS, NUKER_COOLDOWN, NUKER_ENERGY_CAPACITY,
         NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS, POWER_SPAWN_ENERGY_CAPACITY,
         POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY, RAMPART_DECAY_TIME, RAMPART_HITS,
         RAMPART_HITS_MAX, REPAIR_POWER, ROAD_DECAY_TIME, ROAD_HITS, SPAWN_ENERGY_CAPACITY,
@@ -177,7 +176,7 @@ fn initial_structure_spec(
             )
         }
         StructureType::ConstructedWall => {
-            (None, WALL_HITS, WALL_HITS_MAX, Store::default(), StructureData::ConstructedWall)
+            (None, WALL_HITS, WALL_HITS_MAX, Store::default(), StructureData::wall())
         }
         StructureType::Container => (
             None,
@@ -241,13 +240,9 @@ fn initial_advanced_structure_spec(
             Store::default(),
             StructureData::Extractor { cooldown: 0 },
         ),
-        StructureType::Lab => (
-            Some(owner),
-            LAB_HITS,
-            LAB_HITS,
-            Store::with_resource_capacity(ResourceType::Energy, LAB_ENERGY_CAPACITY),
-            StructureData::Lab { cooldown_time: 0 },
-        ),
+        StructureType::Lab => {
+            (Some(owner), LAB_HITS, LAB_HITS, Store::for_empty_lab(), StructureData::Lab { cooldown_time: 0 })
+        }
         StructureType::Terminal => (
             Some(owner),
             TERMINAL_HITS,

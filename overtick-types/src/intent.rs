@@ -42,8 +42,10 @@ pub enum SpawnAction {
     SpawnCreep {
         name: SmolStr,
         body: Vec<BodyPartType>,
-        directions: SmallVec<[Direction; 8]>,
-        energy_structures: Vec<ObjId>,
+        /// `None` = omitted (all 8 directions); `Some(empty)` = explicit `[]` (`ERR_INVALID_ARGS`).
+        directions: Option<SmallVec<[Direction; 8]>>,
+        /// `None` = omitted (all room spawns/extensions); `Some(empty)` = 0 energy.
+        energy_structures: Option<Vec<ObjId>>,
     },
     RenewCreep(ObjId),
     RecycleCreep(ObjId),
@@ -87,7 +89,14 @@ pub enum Intent {
     Lab { actor: ObjId, action: LabAction },
     Controller { actor: ObjId, action: ControllerAction },
     LinkTransfer { actor: ObjId, target: ObjId, amount: Option<u32> },
-    TerminalSend { actor: ObjId, resource: ResourceType, amount: u32, target_room: RoomName },
+    TerminalSend {
+        actor: ObjId,
+        resource: ResourceType,
+        amount: u32,
+        target_room: RoomName,
+        #[serde(default)]
+        description: Option<SmolStr>,
+    },
     ObserveRoom { actor: ObjId, target_room: RoomName },
     ProcessPower { actor: ObjId },
     LaunchNuke { actor: ObjId, target_room: RoomName, target_pos: Pos },

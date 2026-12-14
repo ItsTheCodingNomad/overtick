@@ -81,6 +81,44 @@ impl IntentValidationCtx {
     }
 
     #[must_use]
+    pub fn with_claimed_rooms(mut self, counts: BTreeMap<UserId, u32>) -> Self {
+        self.claimed_room_counts = counts;
+        self
+    }
+
+    #[must_use]
+    pub fn with_existing_names(
+        mut self,
+        creep_names: &BTreeMap<UserId, BTreeSet<smol_str::SmolStr>>,
+        spawn_names: &BTreeMap<UserId, BTreeSet<smol_str::SmolStr>>,
+    ) -> Self {
+        for (&uid, set) in creep_names {
+            for name in set {
+                self.created_names.push((uid, name.to_string()));
+            }
+        }
+        for (&uid, set) in spawn_names {
+            for name in set {
+                self.created_spawn_names.push((uid, name.to_string()));
+            }
+        }
+        self
+    }
+
+    /// Generates official `"Spawn1"`, `"Spawn2"`, ... avoiding existing spawns, sites, and pending creations.
+    #[must_use]
+    pub fn next_unique_spawn_name(&self, room: &RoomState, user: UserId) -> smol_str::SmolStr {
+        let mut idx = 1u32;
+        loop {
+            let candidate = smol_str::SmolStr::from(format!("Spawn{idx}"));
+            if !self.is_spawn_name_taken(room, user, &candidate) {
+                return candidate;
+            }
+            idx += 1;
+        }
+    }
+
+    #[must_use]
     pub fn from_world(world: &World) -> Self {
         let mut ctx = Self::with_world_limits(
             world.users_with_active_safe_mode(),
@@ -284,7 +322,7 @@ pub fn validate_intent_with_network(
         Intent::LinkTransfer { actor, target, amount } => {
             validate_link_transfer(room, user, *actor, *target, *amount)
         }
-        Intent::TerminalSend { actor, resource, amount, target_room } => validate_terminal_send(
+        Intent::TerminalSend { actor, resource, amount, target_room, .. } => validate_terminal_send(
             room,
             time,
             user,
@@ -333,7 +371,10 @@ fn validate_terminal_send(
     if !room.is_structure_active(term) {
         return Err(ErrorCode::RclNotEnough);
     }
-    if amount == 0 || term.store.amount(resource) < amount {
+    // Official `game/structures.js:734`: `!store[resourceType] || store[resourceType] < amount`
+    // allows `amount == 0` when the terminal holds at least 1 unit (no-op in processor).
+    let held = term.store.amount(resource);
+    if held == 0 || held < amount {
         return Err(ErrorCode::NotEnough);
     }
     if matches!(term.data, StructureData::Terminal { cooldown_time } if cooldown_time > time) {
@@ -804,6 +845,11 @@ fn validate_room_action(
             if !s.structure_type().is_constructible() {
                 return Err(ErrorCode::InvalidTarget);
             }
+            if matches!(s.data, StructureData::ConstructedWall { decay_time: Some(_), .. })
+                && s.owner.is_none()
+            {
+                return Err(ErrorCode::InvalidTarget);
+            }
             Ok(())
         }
     }
@@ -822,7 +868,7 @@ fn validate_create_site(
     }
     if structure_type == StructureType::Spawn
         && let Some(n) = name
-        && (n.is_empty() || n.len() > 100 || ctx.is_spawn_name_taken(room, user, n))
+        && (n.len() > 100 || ctx.is_spawn_name_taken(room, user, n))
     {
         return Err(ErrorCode::InvalidArgs);
     }
@@ -887,13 +933,16 @@ fn validate_link_transfer(
     if target.id == link.id || target.structure_type() != StructureType::Link {
         return Err(ErrorCode::InvalidTarget);
     }
-    if target.owner != Some(user) || link.owner != Some(user) {
+    if target.owner != Some(user) {
+        return Err(ErrorCode::NotOwner);
+    }
+    if link.owner != Some(user) && room.rampart_at(link.pos).is_some() {
         return Err(ErrorCode::NotOwner);
     }
     if matches!(link.data, StructureData::Link { cooldown } if cooldown > 0) {
         return Err(ErrorCode::Tired);
     }
-    if !room.is_structure_active(link) {
+    if link.owner != Some(user) || !room.is_structure_active(link) {
         return Err(ErrorCode::RclNotEnough);
     }
     let held = link.store.amount(ResourceType::Energy);
@@ -901,7 +950,7 @@ fn validate_link_transfer(
         return Err(ErrorCode::NotEnough);
     }
     let free = target.store.free_for(ResourceType::Energy);
-    let qty = amount.unwrap_or_else(|| held.min(free));
+    let qty = amount.filter(|&a| a > 0).unwrap_or_else(|| held.min(free));
     if held < qty {
         return Err(ErrorCode::NotEnough);
     }
@@ -953,6 +1002,13 @@ fn validate_creep_action(
     action: &CreepAction,
     ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
+    // Official `game/creeps.js:1081-1100` omits `!this.my` check for `signController`.
+    if let CreepAction::SignController { target, .. } = action {
+        if creep.spawning {
+            return Err(ErrorCode::Busy);
+        }
+        return validate_sign_controller(room, creep, *target);
+    }
     check_creep_ready(user, creep)?;
     match action {
         CreepAction::Move(_) => validate_move(creep),
@@ -1559,8 +1615,7 @@ fn validate_withdraw_actor(
         return Err(ErrorCode::InvalidTarget);
     }
     let held = target.store.amount(resource);
-    let has_cap = target.store.capacity_for(resource).unwrap_or(0) > 0
-        || (target.is_lab && resource != ResourceType::Energy);
+    let has_cap = target.store.capacity_for(resource).is_some();
     if !target.is_tombstone && !has_cap && held == 0 {
         return Err(ErrorCode::InvalidTarget);
     }
@@ -1589,8 +1644,25 @@ struct WithdrawTarget<'a> {
     owner: Option<UserId>,
     store: &'a Store,
     is_tombstone: bool,
-    is_lab: bool,
     non_withdrawable: bool,
+}
+
+fn structure_has_store(stype: StructureType) -> bool {
+    matches!(
+        stype,
+        StructureType::Spawn
+            | StructureType::Extension
+            | StructureType::Link
+            | StructureType::Storage
+            | StructureType::Tower
+            | StructureType::PowerBank
+            | StructureType::PowerSpawn
+            | StructureType::Lab
+            | StructureType::Terminal
+            | StructureType::Container
+            | StructureType::Nuker
+            | StructureType::Factory
+    )
 }
 
 fn withdraw_target<'a>(
@@ -1599,6 +1671,9 @@ fn withdraw_target<'a>(
     target_id: ObjId,
 ) -> Result<WithdrawTarget<'a>, ErrorCode> {
     if let Some(s) = room.structure(target_id) {
+        if !structure_has_store(s.structure_type()) {
+            return Err(ErrorCode::InvalidTarget);
+        }
         if s.structure_type() == StructureType::Terminal
             && room.effects.get(&target_id).is_some_and(|list| {
                 list.iter()
@@ -1612,7 +1687,6 @@ fn withdraw_target<'a>(
             owner: s.owner,
             store: &s.store,
             is_tombstone: false,
-            is_lab: s.structure_type() == StructureType::Lab,
             non_withdrawable: matches!(
                 s.structure_type(),
                 StructureType::Nuker | StructureType::PowerBank
@@ -1625,7 +1699,6 @@ fn withdraw_target<'a>(
             owner: None,
             store: &t.store,
             is_tombstone: true,
-            is_lab: false,
             non_withdrawable: false,
         });
     }
@@ -1635,7 +1708,6 @@ fn withdraw_target<'a>(
             owner: None,
             store: &r.store,
             is_tombstone: false,
-            is_lab: false,
             non_withdrawable: false,
         });
     }
@@ -1679,14 +1751,15 @@ fn validate_spawn_action(
             validate_spawn_renew(room, time, user, spawn, spawning.is_some(), *tid)
         }
         SpawnAction::RecycleCreep(tid) => validate_spawn_recycle(room, user, spawn, *tid),
-        SpawnAction::SpawnCreep { name, body, energy_structures, .. } => validate_spawn_creep(
+        SpawnAction::SpawnCreep { name, body, directions, energy_structures } => validate_spawn_creep(
             room,
             user,
             spawn,
             spawning.is_some(),
             name,
             body,
-            energy_structures,
+            directions.as_deref(),
+            energy_structures.as_deref(),
             ctx,
         ),
     }
@@ -1760,7 +1833,8 @@ fn validate_spawn_creep(
     is_busy: bool,
     name: &str,
     body: &[BodyPartType],
-    energy_structures: &[ObjId],
+    directions: Option<&[overtick_types::Direction]>,
+    energy_structures: Option<&[ObjId]>,
     ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
     if name.is_empty() || name.len() > 100 {
@@ -1781,10 +1855,12 @@ fn validate_spawn_creep(
     if body.is_empty() || body.len() > MAX_CREEP_SIZE {
         return Err(ErrorCode::InvalidArgs);
     }
-    let available = if energy_structures.is_empty() {
-        room.energy_available(user)
-    } else {
-        energy_structures_available(room, user, energy_structures)
+    if directions.is_some_and(|d| d.is_empty()) {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    let available = match energy_structures {
+        None => room.energy_available(user),
+        Some(list) => energy_structures_available(room, user, list),
     };
     if available < body_cost(body) {
         return Err(ErrorCode::NotEnough);
@@ -1817,6 +1893,7 @@ pub struct GlobalValidationCtx {
     orders_created: std::collections::BTreeMap<UserId, usize>,
     deals_queued: std::collections::BTreeMap<UserId, usize>,
     flags_created: BTreeSet<(UserId, String)>,
+    unnamed_flags_created: std::collections::BTreeMap<UserId, usize>,
 }
 
 impl GlobalValidationCtx {
@@ -1829,10 +1906,11 @@ impl GlobalValidationCtx {
                 *self.deals_queued.entry(user).or_default() += 1;
             }
             GlobalIntent::Flag(FlagAction::Create { name, .. }) => {
-                self.flags_created.insert((user, name.to_string()));
-            }
-            GlobalIntent::Flag(FlagAction::Remove { name }) => {
-                self.flags_created.remove(&(user, name.to_string()));
+                if let Some(n) = name {
+                    self.flags_created.insert((user, n.to_string()));
+                } else {
+                    *self.unnamed_flags_created.entry(user).or_default() += 1;
+                }
             }
             _ => {}
         }
@@ -1848,12 +1926,16 @@ pub fn validate_global_intent(
     let orders: Vec<&overtick_types::MarketOrder> = world.orders.values().collect();
     let pcs: Vec<&PowerCreepAccount> = world.power_creeps.values().collect();
     let flags: Vec<&Flag> = world.flags.values().collect();
-    let (credits, power) = world.users.get(&user).map_or((0, 0), |u| (u.credits_milli, u.power));
+    let (credits, power, user_resources) = world
+        .users
+        .get(&user)
+        .map_or((0, 0, None), |u| (u.credits_milli, u.power, Some(&u.resources)));
     validate_global_intent_view(
         world.time,
         user,
         credits,
         power,
+        user_resources,
         |room_name| world.rooms.get(&room_name),
         &orders,
         &pcs,
@@ -1872,13 +1954,16 @@ pub fn validate_global_intent_snapshot(
     let orders: Vec<&overtick_types::MarketOrder> = snapshot.orders.iter().collect();
     let pcs: Vec<&PowerCreepAccount> = snapshot.power_creeps.iter().collect();
     let flags: Vec<&Flag> = snapshot.flags.iter().collect();
-    let (credits, power) =
-        snapshot.user_state.as_ref().map_or((0, 0), |u| (u.credits_milli, u.power));
+    let (credits, power, user_resources) = snapshot
+        .user_state
+        .as_ref()
+        .map_or((0, 0, None), |u| (u.credits_milli, u.power, Some(&u.resources)));
     validate_global_intent_view(
         snapshot.time,
         snapshot.user,
         credits,
         power,
+        user_resources,
         |room_name| snapshot.rooms.get(&room_name),
         &orders,
         &pcs,
@@ -1895,6 +1980,7 @@ fn validate_global_intent_view<'a>(
     user: UserId,
     credits_milli: u64,
     user_power: u64,
+    user_resources: Option<&BTreeMap<ResourceType, u32>>,
     room_in: impl Fn(RoomName) -> Option<&'a RoomState>,
     orders: &[&overtick_types::MarketOrder],
     power_creeps: &[&PowerCreepAccount],
@@ -1914,6 +2000,7 @@ fn validate_global_intent_view<'a>(
             time,
             user,
             credits_milli,
+            user_resources,
             &terminal_in,
             orders,
             terminal_network,
@@ -1941,17 +2028,20 @@ fn validate_flag_global_action(
     match action {
         FlagAction::Create { name, .. } => {
             let existing = flags.iter().filter(|f| f.owner == user).count();
-            let pending = ctx.flags_created.iter().filter(|(u, _)| *u == user).count();
+            let pending = ctx.flags_created.iter().filter(|(u, _)| *u == user).count()
+                + ctx.unnamed_flags_created.get(&user).copied().unwrap_or(0);
             if existing + pending >= FLAGS_LIMIT {
                 return Err(ErrorCode::Full);
             }
-            let dup = flags.iter().any(|f| f.owner == user && f.name == *name)
-                || ctx.flags_created.contains(&(user, name.to_string()));
-            if dup {
-                return Err(ErrorCode::NameExists);
-            }
-            if name.is_empty() || name.len() > FLAG_NAME_MAX_LEN {
-                return Err(ErrorCode::InvalidArgs);
+            if let Some(n) = name {
+                let dup = flags.iter().any(|f| f.owner == user && f.name == *n)
+                    || ctx.flags_created.contains(&(user, n.to_string()));
+                if dup {
+                    return Err(ErrorCode::NameExists);
+                }
+                if n.is_empty() || n.len() > FLAG_NAME_MAX_LEN {
+                    return Err(ErrorCode::InvalidArgs);
+                }
             }
             Ok(())
         }
@@ -1970,6 +2060,7 @@ fn validate_market_global_action<'a>(
     time: u32,
     user: UserId,
     credits_milli: u64,
+    user_resources: Option<&BTreeMap<ResourceType, u32>>,
     terminal_in: &impl Fn(RoomName) -> Option<&'a Structure>,
     orders: &[&overtick_types::MarketOrder],
     terminal_network: Option<&TerminalNetwork>,
@@ -1977,18 +2068,23 @@ fn validate_market_global_action<'a>(
     ctx: &GlobalValidationCtx,
 ) -> Result<(), ErrorCode> {
     match *action {
-        MarketAction::CreateOrder { price_milli, total_amount, room_name, .. } => {
-            validate_create_order(
-                user,
-                credits_milli,
-                terminal_in,
-                orders,
-                price_milli,
-                total_amount,
-                room_name,
-                ctx,
-            )
-        }
+        MarketAction::CreateOrder {
+            resource_type,
+            price_milli,
+            total_amount,
+            room_name,
+            ..
+        } => validate_create_order(
+            user,
+            credits_milli,
+            terminal_in,
+            orders,
+            resource_type,
+            price_milli,
+            total_amount,
+            room_name,
+            ctx,
+        ),
         MarketAction::CancelOrder(order_id) => {
             let owned = orders.iter().any(|o| o.id == order_id && o.user == Some(user));
             if owned { Ok(()) } else { Err(ErrorCode::InvalidArgs) }
@@ -2003,6 +2099,7 @@ fn validate_market_global_action<'a>(
             time,
             user,
             credits_milli,
+            user_resources,
             terminal_in,
             orders,
             terminal_network,
@@ -2162,6 +2259,17 @@ fn validate_power_creep_action(
     }
     match action {
         PowerCreepAction::Move(_) | PowerCreepAction::Say { .. } => Ok(()),
+        PowerCreepAction::MoveToCreep(tid) => {
+            let tpos = room
+                .creep(*tid)
+                .map(|c| c.pos)
+                .or_else(|| room.power_creep(*tid).map(|p| p.pos))
+                .ok_or(ErrorCode::InvalidArgs)?;
+            if !pc.pos.is_near_to(tpos) {
+                return Err(ErrorCode::NotInRange);
+            }
+            Ok(())
+        }
         PowerCreepAction::EnableRoom(ctrl_id) => {
             validate_pc_enable_room(room, time, user, pc, *ctrl_id)
         }
@@ -2256,15 +2364,28 @@ fn validate_pc_use_power(
     }
     if let Some(max_range) = info.range {
         let tid = target.ok_or(ErrorCode::InvalidTarget)?;
-        let tpos = power_target_pos(room, tid).ok_or(ErrorCode::InvalidTarget)?;
+        let tpos = any_room_object_pos(room, tid).ok_or(ErrorCode::InvalidTarget)?;
         if !pc.pos.in_range_to(tpos, max_range) {
             return Err(ErrorCode::NotInRange);
         }
-        if has_stronger_power_effect(room, tid, power, state.level, time) {
+        if power_target_pos(room, tid).is_some()
+            && has_stronger_power_effect(room, tid, power, state.level, time)
+        {
             return Err(ErrorCode::Full);
         }
     }
     Ok(())
+}
+
+fn any_room_object_pos(room: &RoomState, id: ObjId) -> Option<Pos> {
+    power_target_pos(room, id)
+        .or_else(|| room.creep(id).map(|c| c.pos))
+        .or_else(|| room.power_creep(id).map(|p| p.pos))
+        .or_else(|| room.deposit(id).map(|d| d.pos))
+        .or_else(|| room.tombstone(id).map(|t| t.pos))
+        .or_else(|| room.ruin(id).map(|r| r.pos))
+        .or_else(|| room.dropped_resource(id).map(|r| r.pos))
+        .or_else(|| room.site(id).map(|s| s.pos))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2273,9 +2394,10 @@ fn validate_create_order<'a>(
     credits_milli: u64,
     terminal_in: &impl Fn(RoomName) -> Option<&'a Structure>,
     orders: &[&overtick_types::MarketOrder],
+    resource_type: ResourceType,
     price_milli: u64,
     total_amount: u32,
-    room_name: RoomName,
+    room_name: Option<RoomName>,
     ctx: &GlobalValidationCtx,
 ) -> Result<(), ErrorCode> {
     if price_milli == 0 || total_amount == 0 {
@@ -2284,8 +2406,13 @@ fn validate_create_order<'a>(
     if market_fee_milli(price_milli, total_amount) > credits_milli {
         return Err(ErrorCode::NotEnough);
     }
-    if terminal_in(room_name).and_then(|t| t.owner) != Some(user) {
-        return Err(ErrorCode::NotOwner);
+    if !resource_type.is_intershard() {
+        let Some(rn) = room_name else {
+            return Err(ErrorCode::NotOwner);
+        };
+        if terminal_in(rn).and_then(|t| t.owner) != Some(user) {
+            return Err(ErrorCode::NotOwner);
+        }
     }
     let existing = orders.iter().filter(|o| o.user == Some(user)).count();
     let created = ctx.orders_created.get(&user).copied().unwrap_or(0);
@@ -2341,12 +2468,13 @@ fn validate_market_deal<'a>(
     time: u32,
     user: UserId,
     credits_milli: u64,
+    user_resources: Option<&BTreeMap<ResourceType, u32>>,
     terminal_in: &impl Fn(RoomName) -> Option<&'a Structure>,
     orders: &[&overtick_types::MarketOrder],
     terminal_network: Option<&TerminalNetwork>,
     order_id: ObjId,
     amount: u32,
-    target_room: RoomName,
+    target_room: Option<RoomName>,
     ctx: &GlobalValidationCtx,
 ) -> Result<(), ErrorCode> {
     let Some(order) = orders.iter().find(|o| o.id == order_id && o.active) else {
@@ -2355,12 +2483,39 @@ fn validate_market_deal<'a>(
     if amount == 0 {
         return Err(ErrorCode::InvalidArgs);
     }
+    if order.resource_type.is_intershard() {
+        match order.order_type {
+            OrderType::Buy => {
+                let held = user_resources
+                    .and_then(|m| m.get(&order.resource_type).copied())
+                    .unwrap_or(0);
+                if held < amount {
+                    return Err(ErrorCode::NotEnough);
+                }
+            }
+            OrderType::Sell => {
+                if credits_milli < u64::from(amount).saturating_mul(order.price_milli) {
+                    return Err(ErrorCode::NotEnough);
+                }
+            }
+        }
+        if ctx.deals_queued.get(&user).copied().unwrap_or(0) >= MARKET_MAX_DEALS_PER_TICK {
+            return Err(ErrorCode::Full);
+        }
+        return Ok(());
+    }
+    let Some(target_room) = target_room else {
+        return Err(ErrorCode::NotOwner);
+    };
+    let Some(order_room) = order.room_name else {
+        return Err(ErrorCode::InvalidArgs);
+    };
     let Some(term) = terminal_in(target_room).filter(|t| t.owner == Some(user)) else {
         return Err(ErrorCode::NotOwner);
     };
     // Official `@screeps/engine` `Game.market.deal` validates against undiscounted cost;
     // `PWR_OPERATE_TERMINAL` discount applies only during execution.
-    let transfer_cost = terminal_energy_cost(amount, target_room.distance_to(order.room_name));
+    let transfer_cost = terminal_energy_cost(amount, target_room.distance_to(order_room));
     if term.store.amount(ResourceType::Energy) < transfer_cost {
         return Err(ErrorCode::NotEnough);
     }
@@ -2371,7 +2526,7 @@ fn validate_market_deal<'a>(
     if ctx.deals_queued.get(&user).copied().unwrap_or(0) >= MARKET_MAX_DEALS_PER_TICK {
         return Err(ErrorCode::Full);
     }
-    if terminal_network.is_some_and(|net| !net.is_connected(target_room, order.room_name)) {
+    if terminal_network.is_some_and(|net| !net.is_connected(target_room, order_room)) {
         return Err(ErrorCode::NoPath);
     }
     Ok(())

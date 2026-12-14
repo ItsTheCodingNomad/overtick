@@ -126,7 +126,7 @@ fn world_to_oracle(world: &World) -> (Value, Vec<Value>, Vec<Value>) {
             "active": o.active,
             "type": simd_json::serde::to_owned_value(o.order_type).unwrap(),
             "resourceType": simd_json::serde::to_owned_value(o.resource_type).unwrap(),
-            "roomName": o.room_name.to_string(),
+            "roomName": o.room_name.map(|r| r.to_string()),
             "price": o.price_milli,
             "totalAmount": o.total_amount,
             "remainingAmount": o.remaining_amount,
@@ -159,7 +159,7 @@ fn global_intent_to_oracle(user: UserId, intent: &GlobalIntent) -> Value {
                 "resourceType": simd_json::serde::to_owned_value(resource_type).unwrap(),
                 "price": (*price_milli as f64) / 1000.0,
                 "totalAmount": total_amount,
-                "roomName": room_name.to_string(),
+                "roomName": room_name.map(|r| r.to_string()),
             }),
         ),
         MarketAction::CancelOrder(id) => ("cancelOrder", json!({ "orderId": id.to_string() })),
@@ -182,7 +182,7 @@ fn global_intent_to_oracle(user: UserId, intent: &GlobalIntent) -> Value {
             json!({
                 "orderId": order_id.to_string(),
                 "amount": amount,
-                "targetRoomName": target_room.to_string(),
+                "targetRoomName": target_room.map(|r| r.to_string()),
             }),
         ),
     };
@@ -303,7 +303,7 @@ fn assert_market_parity(initial: &World, tick_intents: &[Vec<(UserId, GlobalInte
                 "user": o.user.map(uid_str),
                 "type": simd_json::serde::to_owned_value(o.order_type).unwrap(),
                 "resourceType": simd_json::serde::to_owned_value(o.resource_type).unwrap(),
-                "roomName": o.room_name.to_string(),
+                "roomName": o.room_name.map(|r| r.to_string()),
                 "price": o.price_milli,
                 "totalAmount": o.total_amount,
                 "remainingAmount": o.remaining_amount,
@@ -392,7 +392,7 @@ fn diff_market_create_activate_extend_price_change_and_cancel() {
             user: Some(U1),
             order_type: OrderType::Sell,
             resource_type: ResourceType::Oxygen,
-            room_name: r1,
+            room_name: Some(r1),
             price_milli: 2_000, // 2.000
             total_amount: 100,
             remaining_amount: 100,
@@ -409,7 +409,7 @@ fn diff_market_create_activate_extend_price_change_and_cancel() {
             user: Some(U1),
             order_type: OrderType::Sell,
             resource_type: ResourceType::Oxygen,
-            room_name: r1,
+            room_name: Some(r1),
             price_milli: 1_500,
             total_amount: 50,
             remaining_amount: 50,
@@ -439,7 +439,7 @@ fn diff_market_create_activate_extend_price_change_and_cancel() {
                         resource_type: ResourceType::Hydrogen,
                         price_milli: 1_000,
                         total_amount: 200,
-                        room_name: r1,
+                        room_name: Some(r1),
                     }),
                 ),
                 (
@@ -449,7 +449,7 @@ fn diff_market_create_activate_extend_price_change_and_cancel() {
                         resource_type: ResourceType::Hydrogen,
                         price_milli: 1_000,
                         total_amount: 50,
-                        room_name: r2,
+                        room_name: Some(r2),
                     }),
                 ),
                 (
@@ -471,7 +471,7 @@ fn diff_market_create_activate_extend_price_change_and_cancel() {
                     GlobalIntent::Market(MarketAction::Deal {
                         order_id: ord_price_id,
                         amount: 10,
-                        target_room: r2,
+                        target_room: Some(r2),
                     }),
                 ),
                 (U1, GlobalIntent::Market(MarketAction::CancelOrder(ord_cancel_id))),
@@ -480,7 +480,7 @@ fn diff_market_create_activate_extend_price_change_and_cancel() {
                     GlobalIntent::Market(MarketAction::Deal {
                         order_id: ord_cancel_id,
                         amount: 10,
-                        target_room: r2,
+                        target_room: Some(r2),
                     }),
                 ),
             ],
@@ -538,7 +538,7 @@ fn diff_market_deals_distance_sort_energy_cost_cooldown_operate_and_npc() {
             user: Some(U1),
             order_type: OrderType::Sell,
             resource_type: ResourceType::Utrium,
-            room_name: r0,
+            room_name: Some(r0),
             price_milli: 500, // 0.500
             total_amount: 1_000,
             remaining_amount: 1_000,
@@ -557,7 +557,7 @@ fn diff_market_deals_distance_sort_energy_cost_cooldown_operate_and_npc() {
             user: None,
             order_type: OrderType::Sell,
             resource_type: ResourceType::Keanium,
-            room_name: r_npc,
+            room_name: Some(r_npc),
             price_milli: 250,
             total_amount: 5_000,
             remaining_amount: 5_000,
@@ -582,7 +582,7 @@ fn diff_market_deals_distance_sort_energy_cost_cooldown_operate_and_npc() {
                     GlobalIntent::Market(MarketAction::Deal {
                         order_id: sell_u_id,
                         amount: 800,
-                        target_room: r2,
+                        target_room: Some(r2),
                     }),
                 ),
                 (
@@ -590,7 +590,7 @@ fn diff_market_deals_distance_sort_energy_cost_cooldown_operate_and_npc() {
                     GlobalIntent::Market(MarketAction::Deal {
                         order_id: sell_u_id,
                         amount: 700,
-                        target_room: r1,
+                        target_room: Some(r1),
                     }),
                 ),
                 (
@@ -598,7 +598,7 @@ fn diff_market_deals_distance_sort_energy_cost_cooldown_operate_and_npc() {
                     GlobalIntent::Market(MarketAction::Deal {
                         order_id: npc_order_id,
                         amount: 400,
-                        target_room: r0,
+                        target_room: Some(r0),
                     }),
                 ),
             ],
@@ -607,7 +607,7 @@ fn diff_market_deals_distance_sort_energy_cost_cooldown_operate_and_npc() {
                 GlobalIntent::Market(MarketAction::Deal {
                     order_id: npc_order_id,
                     amount: 100,
-                    target_room: r1,
+                    target_room: Some(r1),
                 }),
             )],
         ],
@@ -635,7 +635,7 @@ fn diff_market_buy_energy_credit_clamp_and_order_deactivation() {
             user: Some(U1),
             order_type: OrderType::Buy,
             resource_type: ResourceType::Energy,
-            room_name: r_buy,
+            room_name: Some(r_buy),
             price_milli: 2_000,
             total_amount: 100,
             remaining_amount: 100,
@@ -657,7 +657,7 @@ fn diff_market_buy_energy_credit_clamp_and_order_deactivation() {
                 GlobalIntent::Market(MarketAction::Deal {
                     order_id: buy_energy_id,
                     amount: 180,
-                    target_room: r_sell,
+                    target_room: Some(r_sell),
                 }),
             ),
             (
@@ -665,7 +665,7 @@ fn diff_market_buy_energy_credit_clamp_and_order_deactivation() {
                 GlobalIntent::Market(MarketAction::Deal {
                     order_id: buy_energy_id,
                     amount: 80,
-                    target_room: r_sell,
+                    target_room: Some(r_sell),
                 }),
             ),
         ]],
@@ -737,6 +737,7 @@ fn diff_operate_terminal_discounted_validation_for_deal_and_send() {
         resource: ResourceType::Hydrogen,
         amount: 1000,
         target_room: r_sell,
+        description: None,
     };
     let send_res = overtick_engine::validate_intent(
         world.rooms.get(&r_buy).unwrap(),
@@ -756,7 +757,7 @@ fn diff_operate_terminal_discounted_validation_for_deal_and_send() {
             user: Some(U1),
             order_type: OrderType::Sell,
             resource_type: ResourceType::Utrium,
-            room_name: r_sell,
+            room_name: Some(r_sell),
             price_milli: 1_000,
             total_amount: 1000,
             remaining_amount: 1000,
@@ -772,7 +773,7 @@ fn diff_operate_terminal_discounted_validation_for_deal_and_send() {
             GlobalIntent::Market(MarketAction::Deal {
                 order_id: ord_id,
                 amount: 1000,
-                target_room: r_buy,
+                target_room: Some(r_buy),
             }),
         )]],
     );
@@ -892,7 +893,7 @@ fn market_order_expiration_refund_and_inactive_recipient_terminal_send() {
             user: Some(U1),
             order_type: OrderType::Sell,
             resource_type: ResourceType::Hydrogen,
-            room_name: r1,
+            room_name: Some(r1),
             price_milli: 2_000,
             total_amount: 1_000,
             remaining_amount: 400,
@@ -912,7 +913,7 @@ fn market_order_expiration_refund_and_inactive_recipient_terminal_send() {
             user: None,
             order_type: OrderType::Sell,
             resource_type: ResourceType::Oxygen,
-            room_name: r_empty,
+            room_name: Some(r_empty),
             price_milli: 100,
             total_amount: 500,
             remaining_amount: 500,
@@ -932,6 +933,7 @@ fn market_order_expiration_refund_and_inactive_recipient_terminal_send() {
                 resource: ResourceType::Hydrogen,
                 amount: 300,
                 target_room: r2,
+                description: None,
             },
         )],
     );
@@ -940,7 +942,7 @@ fn market_order_expiration_refund_and_inactive_recipient_terminal_send() {
         GlobalIntent::Market(MarketAction::Deal {
             order_id: npc_no_term,
             amount: 100,
-            target_room: r1,
+            target_room: Some(r1),
         }),
     )];
     world.step_with_global(&intents, &globals);

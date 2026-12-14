@@ -303,6 +303,7 @@ fn room_intent_to_oracle(user: UserId, intent: &Intent) -> Value {
         Intent::PowerCreep { actor, action } => {
             let (method, payload) = match action {
                 PowerCreepAction::Move(dir) => ("move", json!({ "direction": dir.as_u8() })),
+                PowerCreepAction::MoveToCreep(id) => ("move", json!({ "target": id.to_string() })),
                 PowerCreepAction::EnableRoom(id) => ("enableRoom", json!({ "id": id.to_string() })),
                 PowerCreepAction::Renew(id) => ("renew", json!({ "id": id.to_string() })),
                 PowerCreepAction::UsePower { power, target } => (
@@ -948,7 +949,7 @@ fn diff_power_creep_enable_room_renew_and_operator_powers() {
         hits_max: 300_000_000,
         store: Store::default(),
         off: false,
-        data: StructureData::ConstructedWall,
+        data: StructureData::wall(),
     });
 
     let factory_id = ObjId::from_u64(21);
@@ -1524,8 +1525,8 @@ fn diff_remaining_eight_operator_powers_downstream_effects() {
                                 BodyPartType::Move,
                                 BodyPartType::Move,
                             ],
-                            directions: SmallVec::new(),
-                            energy_structures: vec![],
+                            directions: None,
+                            energy_structures: None,
                         },
                     },
                 ),
@@ -1729,6 +1730,7 @@ fn operate_terminal_send_cross_room_safemode_and_flags() {
                     resource: ResourceType::Hydrogen,
                     amount: 1000,
                     target_room: r1,
+                    description: None,
                 },
             ),
         ],
@@ -1739,7 +1741,7 @@ fn operate_terminal_send_cross_room_safemode_and_flags() {
             GlobalIntent::Flag(FlagAction::Create {
                 room: r0,
                 pos: Pos::new(12, 12).unwrap(),
-                name: "Flag1".into(),
+                name: Some("Flag1".into()),
                 color: Color::Red,
                 secondary_color: Color::White,
             }),
@@ -1749,7 +1751,7 @@ fn operate_terminal_send_cross_room_safemode_and_flags() {
             GlobalIntent::Flag(FlagAction::Create {
                 room: r0,
                 pos: Pos::new(13, 13).unwrap(),
-                name: "Flag1".into(),
+                name: Some("Flag1".into()),
                 color: Color::Blue,
                 secondary_color: Color::Blue,
             }),
@@ -2071,6 +2073,7 @@ fn structure_dedup_terminal_clamp_and_nuke_power_creep() {
                     resource: ResourceType::Hydrogen,
                     amount: 1000,
                     target_room: r1,
+                    description: None,
                 },
             ),
             (
@@ -2080,6 +2083,7 @@ fn structure_dedup_terminal_clamp_and_nuke_power_creep() {
                     resource: ResourceType::Hydrogen,
                     amount: 1000,
                     target_room: r1,
+                    description: None,
                 },
             ),
         ],

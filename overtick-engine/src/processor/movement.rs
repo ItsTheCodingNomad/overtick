@@ -396,8 +396,10 @@ pub(crate) fn execute_creep_move(
     let has_road = room.has_road_at(dest);
     let fatigue_rate = if has_road {
         ROAD_FATIGUE_MULTIPLIER
+    } else if room.terrain.raw_bits(dest) & overtick_types::constants::TERRAIN_MASK_SWAMP != 0 {
+        TileTerrain::Swamp.fatigue_multiplier()
     } else {
-        room.terrain.get(dest).fatigue_multiplier()
+        TileTerrain::Plain.fatigue_multiplier()
     };
 
     if has_road {

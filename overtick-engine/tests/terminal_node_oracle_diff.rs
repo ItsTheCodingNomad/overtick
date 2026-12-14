@@ -192,7 +192,7 @@ fn world_to_oracle(world: &World) -> Value {
                 "active": o.active,
                 "type": simd_json::serde::to_owned_value(o.order_type).unwrap(),
                 "resourceType": simd_json::serde::to_owned_value(o.resource_type).unwrap(),
-                "roomName": o.room_name.to_string(),
+                "roomName": o.room_name.map(|r| r.to_string()),
                 "price": o.price_milli,
                 "totalAmount": o.total_amount,
                 "remainingAmount": o.remaining_amount,
@@ -231,7 +231,7 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 "payload": { "target": target.to_string() },
             })
         }
-        Intent::TerminalSend { actor, resource, amount, target_room } => json!({
+        Intent::TerminalSend { actor, resource, amount, target_room, .. } => json!({
             "user": uid_str(user),
             "actor": actor.to_string(),
             "method": "send",
@@ -253,7 +253,7 @@ fn global_intent_to_oracle(user: UserId, intent: &GlobalIntent) -> Value {
             "payload": {
                 "orderId": order_id.to_string(),
                 "amount": amount,
-                "targetRoomName": target_room.to_string(),
+                "targetRoomName": target_room.map(|r| r.to_string()),
             },
         }),
         other => panic!("unsupported global intent in test: {other:?}"),
@@ -406,7 +406,7 @@ fn diff_terminal_network_connectivity_send_deal_and_bridge_destruction() {
             active: true,
             order_type: OrderType::Sell,
             resource_type: ResourceType::Hydrogen,
-            room_name: r0,
+            room_name: Some(r0),
             price_milli: 2_000,
             total_amount: 500,
             remaining_amount: 500,
@@ -428,6 +428,7 @@ fn diff_terminal_network_connectivity_send_deal_and_bridge_destruction() {
                 resource: ResourceType::Hydrogen,
                 amount: 100,
                 target_room: r4,
+                description: None,
             },
         )],
     );
@@ -470,6 +471,7 @@ fn diff_terminal_network_connectivity_send_deal_and_bridge_destruction() {
                 resource: ResourceType::Hydrogen,
                 amount: 50,
                 target_room: r0,
+                description: None,
             },
         )],
     );
@@ -482,12 +484,13 @@ fn diff_terminal_network_connectivity_send_deal_and_bridge_destruction() {
                 resource: ResourceType::Hydrogen,
                 amount: 50,
                 target_room: r4,
+                description: None,
             },
         )],
     );
     let tick1_global = vec![(
         U2,
-        GlobalIntent::Market(MarketAction::Deal { order_id, amount: 50, target_room: r4 }),
+        GlobalIntent::Market(MarketAction::Deal { order_id, amount: 50, target_room: Some(r4) }),
     )];
 
     let oracle_payload = world_to_oracle(&world);
@@ -533,7 +536,7 @@ fn diff_terminal_network_connectivity_send_deal_and_bridge_destruction() {
         let rust_orders_for_r4: Vec<String> = world
             .orders
             .values()
-            .filter(|o| o.active && world.has_terminal_connection(r4, o.room_name))
+            .filter(|o| o.active && o.room_name.is_none_or(|rn| world.has_terminal_connection(r4, rn)))
             .map(|o| o.id.to_string())
             .collect();
         let oracle_orders_for_r4: Vec<String> = oracle["ticks"][idx]["ordersFor"][0]
@@ -668,6 +671,7 @@ fn diff_terminal_node_repair_activation_nuke_and_respawn() {
         structure_id: ObjId::from_u64(300),
         structure_type: StructureType::TerminalNode,
         structure_owner: None,
+        structure_hits_max: 0,
         destroy_time: 50,
         decay_time: 102,
         store: Store::default(),

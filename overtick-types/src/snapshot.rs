@@ -255,6 +255,10 @@ impl RoomState {
     }
 }
 
+const fn default_cpu_bucket_milli() -> u32 {
+    10_000_000
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserState {
     pub id: UserId,
@@ -265,6 +269,12 @@ pub struct UserState {
     /// Account credits in integer millicredits (`1000 == 1.000` credit).
     #[serde(default)]
     pub credits_milli: u64,
+    /// Inter-shard account resources (`token`, `cpuUnlock`, `pixel`, `accessKey`).
+    #[serde(default)]
+    pub resources: BTreeMap<crate::ResourceType, u32>,
+    /// Persisted CPU bucket in millicpu (`10_000_000 == 10_000.0` CPU).
+    #[serde(default = "default_cpu_bucket_milli")]
+    pub cpu_bucket_milli: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -327,6 +337,12 @@ pub struct TickSnapshot {
     /// Total construction sites owned by `user` across all rooms (including non-visible rooms).
     #[serde(default)]
     pub user_site_count: usize,
+    /// All construction sites owned by `user` across the world (including non-visible rooms).
+    #[serde(default)]
+    pub my_construction_sites: Vec<(RoomName, ConstructionSite)>,
+    /// Rolling market history entries for `Game.market.getHistory`.
+    #[serde(default)]
+    pub market_history: Vec<crate::MarketHistoryEntry>,
 }
 
 /// Single intent envelope sent from a sandboxed guest to the host validation layer.

@@ -124,7 +124,7 @@ fn transfer_into_structure(
         return 0;
     }
     if is_lab_mineral {
-        target.store.set_resource_capacity(resource, LAB_MINERAL_CAPACITY);
+        target.store.bind_lab_mineral(resource);
     }
     target.store.add(resource, qty)
 }
@@ -231,7 +231,7 @@ fn take_from_structure(
         && resource != ResourceType::Energy
         && room.structures[s_idx].store.amount(resource) == 0
     {
-        room.structures[s_idx].store.remove_resource_capacity(resource);
+        room.structures[s_idx].store.unbind_lab_mineral();
     }
     taken
 }

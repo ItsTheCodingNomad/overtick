@@ -207,7 +207,7 @@ impl<'a> GameCtx<'a> {
             resource_type,
             price_milli,
             total_amount,
-            room_name,
+            room_name: Some(room_name),
         }))
     }
 
@@ -243,7 +243,7 @@ impl<'a> GameCtx<'a> {
         self.submit_global(GlobalIntent::Market(MarketAction::Deal {
             order_id,
             amount,
-            target_room,
+            target_room: Some(target_room),
         }))
     }
 
@@ -357,7 +357,7 @@ impl<'a> GameCtx<'a> {
         self.submit_global(GlobalIntent::Flag(FlagAction::Create {
             room,
             pos,
-            name: name.into(),
+            name: Some(name.into()),
             color,
             secondary_color,
         }))
@@ -556,8 +556,8 @@ impl<'a> GameCtx<'a> {
                 action: SpawnAction::SpawnCreep {
                     name: name.into(),
                     body,
-                    directions: SmallVec::new(),
-                    energy_structures: Vec::new(),
+                    directions: None,
+                    energy_structures: None,
                 },
             },
         )

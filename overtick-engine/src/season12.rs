@@ -231,10 +231,9 @@ fn rotate_season12_traders(world: &mut World, cfg: Season12Config) {
         .collect();
 
     for rname in crossroads {
-        let has_buy = world
-            .orders
-            .values()
-            .any(|o| o.user.is_none() && o.room_name == rname && o.order_type == OrderType::Buy);
+        let has_buy = world.orders.values().any(|o| {
+            o.user.is_none() && o.room_name == Some(rname) && o.order_type == OrderType::Buy
+        });
         if has_buy {
             continue;
         }
@@ -254,7 +253,7 @@ fn rotate_season12_traders(world: &mut World, cfg: Season12Config) {
                 user: None,
                 order_type: OrderType::Buy,
                 resource_type,
-                room_name: rname,
+                room_name: Some(rname),
                 price_milli,
                 total_amount: amount,
                 remaining_amount: amount,
@@ -339,22 +338,30 @@ fn push_highway_keeper_intents(
 }
 
 fn find_hostile_in_range(room: &RoomState, from: Pos, range: u8) -> Option<overtick_types::ObjId> {
-    room.creeps
+    let creep_target = room
+        .creeps
         .iter()
-        .find(|c| {
+        .filter(|c| {
             !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
                 && from.range_to(c.pos) <= range
         })
-        .map(|c| c.id)
-        .or_else(|| {
-            room.power_creeps
-                .iter()
-                .find(|p| {
-                    !matches!(p.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-                        && from.range_to(p.pos) <= range
-                })
-                .map(|p| p.id)
+        .min_by_key(|c| c.hits)
+        .map(|c| (c.hits, c.id));
+    let pc_target = room
+        .power_creeps
+        .iter()
+        .filter(|p| {
+            !matches!(p.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
+                && from.range_to(p.pos) <= range
         })
+        .min_by_key(|p| p.hits)
+        .map(|p| (p.hits, p.id));
+    match (creep_target, pc_target) {
+        (Some((ch, cid)), Some((ph, pid))) => Some(if ch <= ph { cid } else { pid }),
+        (Some((_, cid)), None) => Some(cid),
+        (None, Some((_, pid))) => Some(pid),
+        (None, None) => None,
+    }
 }
 
 struct RoomTerrainOnly<'a>(&'a RoomState);
@@ -431,6 +438,7 @@ mod tests {
                 destination_room: "E5N5".parse().unwrap(),
                 destination_pos: Pos::new(25, 25).unwrap(),
                 decay_time: None,
+                unstable_time: None,
             },
         });
         let keeper_id = ObjId::from_u64(3);
@@ -500,7 +508,7 @@ mod tests {
                     user: owner,
                     order_type: OrderType::Buy,
                     resource_type: ResourceType::Energy,
-                    room_name: r1,
+                    room_name: Some(r1),
                     price_milli: 1000,
                     total_amount: 1000,
                     remaining_amount: 1000,
@@ -521,6 +529,7 @@ mod tests {
                     resource: ResourceType::Energy,
                     amount: 1000,
                     target_room: r2,
+                    description: None,
                 },
             )],
         );
@@ -583,7 +592,7 @@ mod tests {
                 hits_max: WALL_HITS,
                 store: Store::default(),
                 off: false,
-                data: StructureData::ConstructedWall,
+                data: StructureData::ConstructedWall { decay_time: Some(2), newbie_wall: true },
             });
             if let Some(ctrl) =
                 room.structures.iter_mut().find(|s| s.structure_type() == StructureType::Controller)
@@ -629,7 +638,7 @@ mod tests {
         let deal = GlobalIntent::Market(MarketAction::Deal {
             order_id: buy_order.id,
             amount: 1,
-            target_room: normal_room,
+            target_room: Some(normal_room),
         });
         world.step_with_global_and_mod(&BTreeMap::new(), &[(u1, deal)], &s12);
         assert_eq!(world.room_status_of(normal_room).status, RoomStatusKind::Normal);

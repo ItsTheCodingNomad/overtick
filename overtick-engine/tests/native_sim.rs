@@ -100,6 +100,7 @@ fn terminal_inter_room_send_and_observer_vision() {
                     resource: ResourceType::Hydrogen,
                     amount: 1000,
                     target_room: w4n1,
+                    description: None,
                 },
             ),
             (U1, Intent::ObserveRoom { actor: ObjId::from_u64(3), target_room: w4n1 }),
@@ -135,6 +136,7 @@ fn terminal_inter_room_send_and_observer_vision() {
                 resource: ResourceType::Energy,
                 amount: 100,
                 target_room: w4n1,
+                description: None,
             },
         )],
     );
@@ -175,8 +177,8 @@ impl Bot for ColonyBot {
                             BodyPartType::Carry,
                             BodyPartType::Move,
                         ],
-                        directions: SmallVec::new(),
-                        energy_structures: Vec::new(),
+                        directions: None,
+                        energy_structures: None,
                     },
                 },
             );
@@ -467,6 +469,7 @@ fn event_driven_room_sleep_is_bit_exact_with_forced_every_tick() {
                 destination_room: r1,
                 destination_pos: Pos::new(25, 25).unwrap(),
                 decay_time: None,
+                unstable_time: None,
             },
         });
         rm2.structures.push(Structure {
@@ -481,6 +484,7 @@ fn event_driven_room_sleep_is_bit_exact_with_forced_every_tick() {
                 destination_room: r1,
                 destination_pos: Pos::new(26, 25).unwrap(),
                 decay_time: Some(150),
+                unstable_time: None,
             },
         });
         world.insert_room(rm2);

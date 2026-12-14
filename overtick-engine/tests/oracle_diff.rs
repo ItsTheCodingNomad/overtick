@@ -92,6 +92,18 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
         if let Some(regen) = s.next_regeneration_time {
             obj.insert("nextRegenerationTime", regen).unwrap();
         }
+        if let Some(effects) = room.effects.get(&s.id) {
+            obj.insert(
+                "effects",
+                json!(
+                    effects
+                        .iter()
+                        .map(|e| json!({ "effect": e.id.0, "power": e.id.0, "level": e.level, "endTime": e.end_time }))
+                        .collect::<Vec<_>>()
+                ),
+            )
+            .unwrap();
+        }
         objs.push(obj);
     }
 
@@ -108,6 +120,18 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
         });
         if let Some(regen) = m.next_regeneration_time {
             obj.insert("nextRegenerationTime", regen).unwrap();
+        }
+        if let Some(effects) = room.effects.get(&m.id) {
+            obj.insert(
+                "effects",
+                json!(
+                    effects
+                        .iter()
+                        .map(|e| json!({ "effect": e.id.0, "power": e.id.0, "level": e.level, "endTime": e.end_time }))
+                        .collect::<Vec<_>>()
+                ),
+            )
+            .unwrap();
         }
         objs.push(obj);
     }
@@ -170,7 +194,12 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             }
             StructureData::Extension => {
                 obj.insert("store", store_to_json(&st.store)).unwrap();
-                let cap = st.store.capacity_for(ResourceType::Energy).unwrap_or(50);
+                let cap = match st.store.capacity_mode() {
+                    overtick_types::StoreCapacity::PerResource(caps) => {
+                        caps.iter().find(|&&(r, _)| r == ResourceType::Energy).map_or(50, |&(_, c)| c)
+                    }
+                    _ => st.store.capacity_for(ResourceType::Energy).unwrap_or(0),
+                };
                 obj.insert("storeCapacityResource", json!({ "energy": cap })).unwrap();
             }
             StructureData::Road { next_decay_time } => {
@@ -178,20 +207,20 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             }
             StructureData::Container { next_decay_time } => {
                 obj.insert("store", store_to_json(&st.store)).unwrap();
-                obj.insert(
-                    "storeCapacity",
-                    st.store.capacity_for(ResourceType::Energy).unwrap_or(CONTAINER_CAPACITY),
-                )
-                .unwrap();
+                let cap = match st.store.capacity_mode() {
+                    overtick_types::StoreCapacity::General(c) => *c,
+                    _ => CONTAINER_CAPACITY,
+                };
+                obj.insert("storeCapacity", cap).unwrap();
                 obj.insert("nextDecayTime", *next_decay_time).unwrap();
             }
             StructureData::Storage => {
                 obj.insert("store", store_to_json(&st.store)).unwrap();
-                obj.insert(
-                    "storeCapacity",
-                    st.store.capacity_for(ResourceType::Energy).unwrap_or(STORAGE_CAPACITY),
-                )
-                .unwrap();
+                let cap = match st.store.capacity_mode() {
+                    overtick_types::StoreCapacity::General(c) => *c,
+                    _ => STORAGE_CAPACITY,
+                };
+                obj.insert("storeCapacity", cap).unwrap();
             }
             StructureData::Tower => {
                 obj.insert("store", store_to_json(&st.store)).unwrap();
@@ -257,7 +286,7 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 obj.insert("store", store_to_json(&st.store)).unwrap();
                 obj.insert("decayTime", *decay_time).unwrap();
             }
-            StructureData::Portal { destination_room, destination_pos, decay_time } => {
+            StructureData::Portal { destination_room, destination_pos, decay_time, .. } => {
                 obj.insert(
                     "destination",
                     json!({
@@ -388,6 +417,18 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
         objs.push(obj);
     }
 
+    for n in &room.nukes {
+        objs.push(json!({
+            "_id": n.id.to_string(),
+            "type": "nuke",
+            "room": room_name,
+            "x": n.pos.x(),
+            "y": n.pos.y(),
+            "launchRoomName": n.launch_room.to_string(),
+            "landTime": n.land_time,
+        }));
+    }
+
     for tomb in &room.tombstones {
         objs.push(json!({
             "_id": tomb.id.to_string(),
@@ -446,18 +487,6 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
         });
         obj.insert(key, r.amount).unwrap();
         objs.push(obj);
-    }
-
-    for n in &room.nukes {
-        objs.push(json!({
-            "_id": n.id.to_string(),
-            "type": "nuke",
-            "room": room_name,
-            "x": n.pos.x(),
-            "y": n.pos.y(),
-            "launchRoomName": n.launch_room.to_string(),
-            "landTime": n.land_time,
-        }));
     }
 
     objs
@@ -536,8 +565,8 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 "payload": {
                     "name": name,
                     "body": body.iter().map(|p| p.screeps_name()).collect::<Vec<_>>(),
-                    "directions": directions.iter().map(|d| d.as_u8()).collect::<Vec<_>>(),
-                    "energyStructures": energy_structures.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "directions": directions.as_ref().map(|v| v.iter().map(|d| d.as_u8()).collect::<Vec<_>>()),
+                    "energyStructures": energy_structures.as_ref().map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()),
                 },
             }),
             SpawnAction::CancelSpawning => json!({
@@ -584,7 +613,7 @@ fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
             "method": "linkTransfer",
             "payload": { "id": target.to_string(), "amount": amount },
         }),
-        Intent::TerminalSend { actor, resource, amount, target_room } => json!({
+        Intent::TerminalSend { actor, resource, amount, target_room, .. } => json!({
             "user": uid_str(user),
             "actor": actor.to_string(),
             "method": "terminalSend",
@@ -1835,8 +1864,8 @@ fn diff_spawn_lifecycle_directions_energy_and_validation() {
                 action: SpawnAction::SpawnCreep {
                     name: "".into(),
                     body: body.clone(),
-                    directions: SmallVec::new(),
-                    energy_structures: Vec::new(),
+                    directions: None,
+                    energy_structures: None,
                 },
             },
         ),
@@ -1847,8 +1876,8 @@ fn diff_spawn_lifecycle_directions_energy_and_validation() {
                 action: SpawnAction::SpawnCreep {
                     name: "offCreep".into(),
                     body: body.clone(),
-                    directions: SmallVec::new(),
-                    energy_structures: Vec::new(),
+                    directions: None,
+                    energy_structures: None,
                 },
             },
         ),
@@ -1859,8 +1888,8 @@ fn diff_spawn_lifecycle_directions_energy_and_validation() {
                 action: SpawnAction::SpawnCreep {
                     name: "stolen".into(),
                     body: body.clone(),
-                    directions: SmallVec::new(),
-                    energy_structures: Vec::new(),
+                    directions: None,
+                    energy_structures: None,
                 },
             },
         ),
@@ -1872,8 +1901,8 @@ fn diff_spawn_lifecycle_directions_energy_and_validation() {
                 action: SpawnAction::SpawnCreep {
                     name: "worker1".into(),
                     body: body.clone(),
-                    directions: dirs,
-                    energy_structures: vec![ObjId::from_u64(4), ObjId::from_u64(2)],
+                    directions: Some(dirs),
+                    energy_structures: Some(vec![ObjId::from_u64(4), ObjId::from_u64(2)]),
                 },
             },
         ),
@@ -1885,8 +1914,8 @@ fn diff_spawn_lifecycle_directions_energy_and_validation() {
                 action: SpawnAction::SpawnCreep {
                     name: "worker1".into(),
                     body: vec![BodyPartType::Move],
-                    directions: SmallVec::new(),
-                    energy_structures: Vec::new(),
+                    directions: None,
+                    energy_structures: None,
                 },
             },
         ),
@@ -2177,6 +2206,8 @@ fn diff_logistics_transfer_withdraw_pickup_rampart_and_ruin() {
         creep_owner: U1,
         creep_body: vec![BodyPartType::Move],
         creep_ticks_to_live: 100,
+        creep_saying: None,
+        power_creep: None,
         death_time: 95,
         decay_time: 200,
         store: tomb_store,
@@ -2189,6 +2220,7 @@ fn diff_logistics_transfer_withdraw_pickup_rampart_and_ruin() {
         structure_id: ObjId::from_u64(98),
         structure_type: StructureType::Extension,
         structure_owner: Some(U2),
+        structure_hits_max: 0,
         destroy_time: 95,
         decay_time: 200,
         store: ruin_store,
@@ -3434,8 +3466,8 @@ fn diff_nuker_launch_and_nuke_detonation_impact() {
             action: SpawnAction::SpawnCreep {
                 name: "doomed".into(),
                 body: vec![BodyPartType::Move],
-                directions: SmallVec::new(),
-                energy_structures: Vec::new(),
+                directions: None,
+                energy_structures: None,
             },
         },
     )];
@@ -3942,8 +3974,8 @@ fn diff_lab_reverse_reaction_and_spawn_set_directions() {
                         action: SpawnAction::SpawnCreep {
                             name: "Scout".into(),
                             body: vec![BodyPartType::Move],
-                            directions: SmallVec::new(),
-                            energy_structures: Vec::new(),
+                            directions: None,
+                            energy_structures: None,
                         },
                     },
                 ),
@@ -4068,6 +4100,7 @@ fn diff_deposit_harvest_power_bank_hitback_and_portal_decay() {
             destination_room: "W1N0".parse().unwrap(),
             destination_pos: Pos::new(20, 20).unwrap(),
             decay_time: Some(100),
+            unstable_time: None,
         },
     });
     room.structures.push(Structure {
@@ -4078,7 +4111,7 @@ fn diff_deposit_harvest_power_bank_hitback_and_portal_decay() {
         hits_max: 300_000_000,
         store: Store::default(),
         off: false,
-        data: StructureData::ConstructedWall,
+        data: StructureData::wall(),
     });
 
     // Tick 100: harvest deposit (sets cooldown & decay), melee + rangedMassAttack break PowerBank,
@@ -4111,7 +4144,7 @@ fn diff_fortified_wall_immunity() {
         hits_max: 300_000_000,
         store: Store::default(),
         off: false,
-        data: StructureData::ConstructedWall,
+        data: StructureData::wall(),
     });
     room.structures.push(Structure {
         id: rampart_id,
@@ -4198,6 +4231,7 @@ fn diff_portal_teleport_and_world_delivery() {
             destination_room: dest_room,
             destination_pos: dest_pos,
             decay_time: None,
+            unstable_time: None,
         },
     });
     let creep_id = ObjId::from_u64(10);
@@ -4457,7 +4491,7 @@ fn gcl_claim_cap_structure_ticks_and_market_stage_order() {
         hits_max: overtick_types::constants::WALL_HITS_MAX,
         store: Store::default(),
         off: false,
-        data: StructureData::ConstructedWall,
+        data: StructureData::wall(),
     });
     let term_id = ObjId::from_u64(3);
     room0.structures.push(Structure {
@@ -4520,7 +4554,7 @@ fn gcl_claim_cap_structure_ticks_and_market_stage_order() {
     assert_eq!(world.rooms[&r0].structure(wall_id).unwrap().hits_max, 0);
     assert_eq!(
         world.rooms[&r0].structure(term_id).unwrap().store.capacity_for(ResourceType::Energy),
-        Some(0)
+        None
     );
 }
 
@@ -4847,8 +4881,8 @@ fn diff_spawn_birth_vacating_tile_and_actor_intent_order() {
                 action: SpawnAction::SpawnCreep {
                     name: "born2".into(),
                     body: vec![BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
-                    directions: Default::default(),
-                    energy_structures: vec![],
+                    directions: None,
+                    energy_structures: None,
                 },
             },
         ),
@@ -5140,7 +5174,7 @@ fn diff_spawnstomp_moving_hostile_dead_puller_and_room_intent_phases() {
             hits_max: overtick_types::constants::WALL_HITS_MAX,
             store: Store::default(),
             off: false,
-            data: StructureData::ConstructedWall,
+            data: StructureData::wall(),
         });
         next_id += 1;
     }
@@ -5254,6 +5288,8 @@ fn diff_transfer_abort_own_tombstone_rampart_overflow_and_powerbank_half_hitback
         creep_owner: U1,
         creep_body: vec![BodyPartType::Move],
         creep_ticks_to_live: 100,
+        creep_saying: None,
+        power_creep: None,
         death_time: 99,
         decay_time: 150,
         store: tomb_store,
@@ -5421,7 +5457,7 @@ fn diff_invader_adjacent_chase_and_ranged_wall_restraint() {
             hits_max: overtick_types::constants::WALL_HITS_MAX,
             store: Store::default(),
             off: false,
-            data: StructureData::ConstructedWall,
+            data: StructureData::wall(),
         });
     }
 
@@ -5612,7 +5648,7 @@ fn diff_phase4_downgrade_remainder_link_abort_frozen_amount_and_ruin_cleanup() {
     overtick_engine::processor::process_room(&mut r_check, 100, &tick0);
     assert!(!r_check.effects.contains_key(&storage_id));
     let ruin = r_check.ruins.iter().find(|r| r.structure_id == storage_id).unwrap();
-    assert_eq!(ruin.store.capacity_for(ResourceType::Energy), Some(0));
+    assert_eq!(ruin.store.capacity_for(ResourceType::Energy), None);
     assert_eq!(ruin.store.free_for(ResourceType::Energy), 0);
 }
 
@@ -5732,4 +5768,418 @@ fn validate_create_site_and_claim_order_match_official() {
         ),
         Err(ErrorCode::GclNotEnough)
     );
+}
+
+#[test]
+fn diff_audit_tower_dual_power_withdraw_lab_spawn_empty_opts_and_nuke_ruin_order() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    let ctrl_id = ObjId::from_u64(1);
+    room.structures.push(Structure {
+        id: ctrl_id,
+        pos: Pos::new(5, 5).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 8,
+            progress: 0,
+            downgrade_time: Some(50_000),
+            safe_mode: Some(200),
+            safe_mode_available: 1,
+            safe_mode_cooldown: None,
+            reservation: None,
+            upgrade_blocked: None,
+            sign: None,
+        },
+    });
+    // Tower with BOTH PWR_OPERATE_TOWER L4 (1.4x) and PWR_DISRUPT_TOWER L2 (0.8x):
+    // Official sequential: Math.floor((600 * 1.4) * 0.8) = 672 (not 600 * (1.4 * 0.8) = 671).
+    let tower_id = ObjId::from_u64(2);
+    let mut t_store = Store::with_resource_capacity(ResourceType::Energy, TOWER_CAPACITY);
+    t_store.add(ResourceType::Energy, 500);
+    room.structures.push(Structure {
+        id: tower_id,
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: TOWER_HITS,
+        hits_max: TOWER_HITS,
+        store: t_store,
+        off: false,
+        data: StructureData::Tower,
+    });
+    room.effects.insert(
+        tower_id,
+        smallvec::smallvec![
+            Effect { id: EffectId::PWR_OPERATE_TOWER, level: 4, end_time: 200 },
+            Effect { id: EffectId::PWR_DISRUPT_TOWER, level: 2, end_time: 200 },
+        ],
+    );
+    let mut target = Creep::new(
+        ObjId::from_u64(3),
+        "tank",
+        U2,
+        Pos::new(13, 10).unwrap(),
+        &[BodyPartType::Tough; 10],
+    );
+    target.age_time = Some(1000);
+    room.creeps.push(target);
+
+    // Lab bound to Hydrogen: withdraw Oxygen must return ERR_INVALID_TARGET (-7)
+    let lab_id = ObjId::from_u64(4);
+    room.structures.push(make_lab(
+        lab_id.raw() as u64,
+        Pos::new(20, 20).unwrap(),
+        U1,
+        1000,
+        Some((ResourceType::Hydrogen, 100)),
+    ));
+    let mut hauler = Creep::new(
+        ObjId::from_u64(5),
+        "h1",
+        U1,
+        Pos::new(21, 20).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Move],
+    );
+    hauler.age_time = Some(1000);
+    room.creeps.push(hauler);
+
+    // Enemy creep trying withdraw on storeless Controller under U1 safeMode -> InvalidTarget (-7), not NotOwner (-1)
+    let mut enemy = Creep::new(
+        ObjId::from_u64(6),
+        "e1",
+        U2,
+        Pos::new(6, 5).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Move],
+    );
+    enemy.age_time = Some(1000);
+    room.creeps.push(enemy);
+
+    // Spawn with 300 energy: explicit empty energy_structures -> NotEnough; explicit empty directions -> InvalidArgs
+    let spawn_id = ObjId::from_u64(7);
+    let mut s_store = Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+    s_store.add(ResourceType::Energy, 300);
+    room.structures.push(Structure {
+        id: spawn_id,
+        pos: Pos::new(25, 25).unwrap(),
+        owner: Some(U1),
+        hits: SPAWN_HITS,
+        hits_max: SPAWN_HITS,
+        store: s_store,
+        off: false,
+        data: StructureData::Spawn { name: "Spawn1".into(), spawning: None },
+    });
+
+    // Expiring ruin (decay_time = 101 -> expires on tick 100) on a Container outside nuke 5x5 blast zone,
+    // with nuke landing on tick 100 (land_time = 101): nuke destroys the ruin BEFORE it can dump into Container!
+    let cont_id = ObjId::from_u64(8);
+    room.structures.push(Structure {
+        id: cont_id,
+        pos: Pos::new(40, 40).unwrap(),
+        owner: None,
+        hits: CONTAINER_HITS,
+        hits_max: CONTAINER_HITS,
+        store: Store::with_general_capacity(CONTAINER_CAPACITY),
+        off: false,
+        data: StructureData::Container { next_decay_time: 500 },
+    });
+    let mut ruin_store = Store::default();
+    ruin_store.add_unchecked(ResourceType::Energy, 500);
+    room.ruins.push(Ruin {
+        id: ObjId::from_u64(9),
+        pos: Pos::new(40, 40).unwrap(),
+        structure_id: ObjId::from_u64(90),
+        structure_type: StructureType::Storage,
+        structure_owner: Some(U1),
+        structure_hits_max: STORAGE_HITS,
+        destroy_time: 50,
+        decay_time: 101,
+        store: ruin_store,
+    });
+    room.nukes.push(Nuke {
+        id: ObjId::from_u64(10),
+        pos: Pos::new(30, 30).unwrap(),
+        launch_room: "W2N1".parse().unwrap(),
+        land_time: 101,
+    });
+
+    let tick0 = vec![
+        (U1, Intent::Tower { actor: tower_id, action: TowerAction::Attack(ObjId::from_u64(3)) }),
+        (
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(5),
+                action: CreepAction::Withdraw {
+                    target: lab_id,
+                    resource: ResourceType::Oxygen,
+                    amount: Some(10),
+                },
+            },
+        ),
+        (
+            U2,
+            Intent::Creep {
+                actor: ObjId::from_u64(6),
+                action: CreepAction::Withdraw {
+                    target: ctrl_id,
+                    resource: ResourceType::Energy,
+                    amount: Some(10),
+                },
+            },
+        ),
+        (
+            U1,
+            Intent::Spawn {
+                actor: spawn_id,
+                action: SpawnAction::SpawnCreep {
+                    name: "c_empty_es".into(),
+                    body: vec![BodyPartType::Move],
+                    directions: None,
+                    energy_structures: Some(vec![]),
+                },
+            },
+        ),
+        (
+            U1,
+            Intent::Spawn {
+                actor: spawn_id,
+                action: SpawnAction::SpawnCreep {
+                    name: "c_empty_dir".into(),
+                    body: vec![BodyPartType::Move],
+                    directions: Some(SmallVec::new()),
+                    energy_structures: None,
+                },
+            },
+        ),
+    ];
+
+    assert_parity(&room, 100, &[tick0]);
+}
+
+#[test]
+fn world_audit_global_names_novice_gcl_nuke_expiry_intershard_and_sk_raids() {
+    use overtick_types::{
+        GlobalIntent, MarketAction, OrderType, RoomStatusKind, constants::GCL_NOVICE,
+    };
+
+    let mut world = World::new(100);
+    world.register_user(U1, "p1");
+    world.register_user(U2, "p2");
+    if let Some(u) = world.users.get_mut(&U1) {
+        u.gcl = 100_000_000; // GCL > 5
+        u.credits_milli = 10_000_000;
+        u.resources.insert(ResourceType::Pixel, 10);
+    }
+    if let Some(u) = world.users.get_mut(&U2) {
+        u.credits_milli = 10_000_000;
+    }
+
+    // 3 already-claimed rooms for U1 + 1 novice room to test GCL_NOVICE cap in step_world
+    let mut rooms_vec = Vec::new();
+    for i in 0..=GCL_NOVICE {
+        let rn = RoomName::from_coords(i as i16, -1);
+        let mut r = RoomState::empty(rn, Terrain::plain());
+        r.structures.push(Structure {
+            id: ObjId::from_u64(100 + u64::from(i)),
+            pos: Pos::new(5, 5).unwrap(),
+            owner: (i < GCL_NOVICE).then_some(U1),
+            hits: 0,
+            hits_max: 0,
+            store: Store::default(),
+            off: false,
+            data: StructureData::Controller {
+                level: if i < GCL_NOVICE { 8 } else { 0 },
+                progress: 0,
+                downgrade_time: (i < GCL_NOVICE).then_some(50_000),
+                safe_mode: None,
+                safe_mode_available: 0,
+                safe_mode_cooldown: None,
+                upgrade_blocked: None,
+                reservation: None,
+                sign: None,
+            },
+        });
+        if i == 0 {
+            let mut st = Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+            st.add(ResourceType::Energy, 300);
+            r.structures.push(Structure {
+                id: ObjId::from_u64(200),
+                pos: Pos::new(10, 10).unwrap(),
+                owner: Some(U1),
+                hits: SPAWN_HITS,
+                hits_max: SPAWN_HITS,
+                store: st,
+                off: false,
+                data: StructureData::Spawn { name: "Spawn1".into(), spawning: None },
+            });
+            let mut c = Creep::new(
+                ObjId::from_u64(201),
+                "DupName",
+                U1,
+                Pos::new(12, 12).unwrap(),
+                &[BodyPartType::Move],
+            );
+            c.age_time = Some(1000);
+            r.creeps.push(c);
+        } else if i == 1 {
+            let mut st = Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
+            st.add(ResourceType::Energy, 300);
+            r.structures.push(Structure {
+                id: ObjId::from_u64(202),
+                pos: Pos::new(10, 10).unwrap(),
+                owner: Some(U1),
+                hits: SPAWN_HITS,
+                hits_max: SPAWN_HITS,
+                store: st,
+                off: false,
+                data: StructureData::Spawn { name: "Spawn2".into(), spawning: None },
+            });
+            // Player-built permanent wall at inner ring x=1 + newbie wall at x=0
+            r.structures.push(Structure {
+                id: ObjId::from_u64(203),
+                pos: Pos::new(1, 25).unwrap(),
+                owner: None,
+                hits: 1000,
+                hits_max: overtick_types::constants::WALL_HITS_MAX,
+                store: Store::default(),
+                off: false,
+                data: StructureData::wall(),
+            });
+            r.structures.push(Structure {
+                id: ObjId::from_u64(204),
+                pos: Pos::new(0, 25).unwrap(),
+                owner: None,
+                hits: 1000,
+                hits_max: overtick_types::constants::WALL_HITS_MAX,
+                store: Store::default(),
+                off: false,
+                data: StructureData::ConstructedWall { decay_time: Some(100), newbie_wall: true },
+            });
+            let mut n_store = Store::with_capacities(overtick_types::StoreCapacity::PerResource(
+                smallvec::smallvec![
+                    (ResourceType::Energy, NUKER_ENERGY_CAPACITY),
+                    (ResourceType::Ghodium, NUKER_GHODIUM_CAPACITY),
+                ],
+            ));
+            n_store.add(ResourceType::Energy, NUKER_ENERGY_CAPACITY);
+            n_store.add(ResourceType::Ghodium, NUKER_GHODIUM_CAPACITY);
+            r.structures.push(Structure {
+                id: ObjId::from_u64(205),
+                pos: Pos::new(20, 20).unwrap(),
+                owner: Some(U1),
+                hits: NUKER_HITS,
+                hits_max: NUKER_HITS,
+                store: n_store,
+                off: false,
+                data: StructureData::Nuker { cooldown_time: 0 },
+            });
+        } else if i == GCL_NOVICE {
+            let mut claimer = Creep::new(
+                ObjId::from_u64(210),
+                "claimer",
+                U1,
+                Pos::new(6, 5).unwrap(),
+                &[BodyPartType::Claim, BodyPartType::Move],
+            );
+            claimer.age_time = Some(1000);
+            r.creeps.push(claimer);
+        }
+        world.insert_room(r);
+        rooms_vec.push(rn);
+    }
+    // Room 3 is active Novice (end_time = 200); Room 1 is expiring Novice (end_time == 100)
+    world.set_room_status(rooms_vec[3], RoomStatusKind::Novice, Some(200));
+    world.set_room_status(rooms_vec[1], RoomStatusKind::Novice, Some(100));
+
+    let mut intents = BTreeMap::new();
+    intents.insert(
+        rooms_vec[1],
+        vec![
+            // Duplicate creep name from room 0 -> NameExists
+            (
+                U1,
+                Intent::Spawn {
+                    actor: ObjId::from_u64(202),
+                    action: SpawnAction::SpawnCreep {
+                        name: "DupName".into(),
+                        body: vec![BodyPartType::Move],
+                        directions: None,
+                        energy_structures: None,
+                    },
+                },
+            ),
+            // Duplicate spawn site name from room 0 -> InvalidArgs
+            (
+                U1,
+                Intent::Room(RoomAction::CreateConstructionSite {
+                    pos: Pos::new(15, 15).unwrap(),
+                    structure_type: StructureType::Spawn,
+                    name: Some("Spawn1".into()),
+                }),
+            ),
+            // Launch nuke at expiring Novice room (time == end_time == 100) -> delivered, not dropped!
+            (
+                U1,
+                Intent::LaunchNuke {
+                    actor: ObjId::from_u64(205),
+                    target_room: rooms_vec[1],
+                    target_pos: Pos::new(25, 25).unwrap(),
+                },
+            ),
+        ],
+    );
+    intents.insert(
+        rooms_vec[3],
+        vec![(
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(210),
+                action: CreepAction::ClaimController(ObjId::from_u64(103)),
+            },
+        )],
+    );
+
+    // Intershard Pixel market order creation + deal
+    let globals_t0 = vec![(
+        U1,
+        GlobalIntent::Market(MarketAction::CreateOrder {
+            order_type: OrderType::Sell,
+            resource_type: ResourceType::Pixel,
+            price_milli: 5_000,
+            total_amount: 4,
+            room_name: None,
+        }),
+    )];
+    let rep = world.step_with_global(&intents, &globals_t0);
+    assert_eq!(
+        rep.codes[&rooms_vec[1]],
+        vec![ErrorCode::NameExists, ErrorCode::InvalidArgs, ErrorCode::Ok]
+    );
+    assert_eq!(rep.codes[&rooms_vec[3]], vec![ErrorCode::Full], "GCL_NOVICE cap enforced");
+    assert_eq!(rep.global_codes, vec![ErrorCode::Ok]);
+    assert_eq!(world.rooms[&rooms_vec[1]].nukes.len(), 1, "nuke delivered on exact expiry tick");
+    assert!(
+        world.rooms[&rooms_vec[1]].structure(ObjId::from_u64(203)).is_some(),
+        "player permanent wall at x=1 preserved on novice expiry"
+    );
+    assert!(
+        world.rooms[&rooms_vec[1]].structure(ObjId::from_u64(204)).is_none(),
+        "newbie wall removed on novice expiry"
+    );
+
+    // Activate order on tick 101 then deal on tick 102
+    world.step(&BTreeMap::new());
+    let order_id = *world.orders.keys().next().unwrap();
+    assert!(world.orders[&order_id].active);
+    let rep2 = world.step_with_global(
+        &BTreeMap::new(),
+        &[(
+            U2,
+            GlobalIntent::Market(MarketAction::Deal { order_id, amount: 3, target_room: None }),
+        )],
+    );
+    assert_eq!(rep2.global_codes, vec![ErrorCode::Ok]);
+    assert_eq!(world.users[&U1].resources.get(&ResourceType::Pixel).copied(), Some(7));
+    assert_eq!(world.users[&U2].resources.get(&ResourceType::Pixel).copied(), Some(3));
 }

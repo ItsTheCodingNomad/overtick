@@ -288,9 +288,6 @@ fn tick_single_mineral(
             mineral.amount = MINERAL_DENSITY[usize::from(old_density)];
             mineral.density = next_mineral_density(mineral.id, old_density, time);
         }
-        // Official `minerals/tick.js` uses `bulk.update` without mutating `object.mineralAmount`,
-        // so `PWR_REGEN_MINERAL` does not fire on the regeneration tick.
-        return;
     }
     if mineral.next_regeneration_time.is_none()
         && mineral.amount > 0

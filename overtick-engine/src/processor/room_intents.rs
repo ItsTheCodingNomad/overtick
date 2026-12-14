@@ -6,7 +6,8 @@ use smol_str::SmolStr;
 
 use crate::{
     processor::{
-        harvest::create_dropped_resource, structures::destroy_structure,
+        harvest::create_dropped_resource,
+        structures::{clear_newbie_walls, destroy_structure},
         work::road_terrain_multiplier,
     },
     state::{RoomIdGen, RoomState},
@@ -190,6 +191,14 @@ pub(crate) fn exec_destroy_structure(
     if !s.structure_type().is_constructible() {
         return;
     }
+    if matches!(s.data, StructureData::ConstructedWall { decay_time: Some(_), .. })
+        && s.owner.is_none()
+    {
+        return;
+    }
+    let is_player_newbie_wall =
+        matches!(s.data, StructureData::ConstructedWall { decay_time: Some(_), .. })
+            && s.owner.is_some();
     if room.controller().and_then(|c| c.owner) != Some(user) {
         return;
     }
@@ -199,4 +208,7 @@ pub(crate) fn exec_destroy_structure(
         return;
     }
     destroy_structure(room, id_gen, structure_id, time, false);
+    if is_player_newbie_wall {
+        clear_newbie_walls(room);
+    }
 }

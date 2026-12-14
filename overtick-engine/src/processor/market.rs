@@ -1,19 +1,21 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_types::{
-    EffectId, GlobalIntent, MarketAction, MarketOrder, MarketTransaction, ObjId, OrderType,
-    PowerId, ResourceType, RoomName, StructureType, UserId,
+    EffectId, GlobalIntent, MarketAction, MarketHistoryEntry, MarketOrder, MarketTransaction,
+    ObjId, OrderType, PowerId, ResourceType, RoomName, StructureType, UserId,
     constants::{
-        MARKET_ORDER_LIFE_TIME_TICKS, TERMINAL_COOLDOWN, market_fee_milli, terminal_energy_cost,
+        MARKET_MAX_MODS_PER_TICK, MARKET_ORDER_LIFE_TIME_TICKS, TERMINAL_COOLDOWN,
+        market_fee_milli, terminal_energy_cost,
     },
 };
 
 use crate::state::World;
 
 struct PendingDeal {
+    user: UserId,
     order_id: ObjId,
     amount: u32,
-    target_room: RoomName,
+    target_room: Option<RoomName>,
 }
 
 #[derive(Default)]
@@ -22,6 +24,9 @@ struct MarketTickScratch {
     cancelled_orders: BTreeSet<ObjId>,
     new_orders: Vec<MarketOrder>,
     deals: Vec<PendingDeal>,
+    cancel_counts: BTreeMap<UserId, usize>,
+    price_counts: BTreeMap<UserId, usize>,
+    extend_counts: BTreeMap<UserId, usize>,
 }
 
 pub(crate) fn process_global_market(
@@ -45,7 +50,10 @@ pub(crate) fn process_global_market(
     }
 
     scratch.deals.sort_by_key(|d| {
-        world.orders.get(&d.order_id).map_or(u32::MAX, |o| d.target_room.distance_to(o.room_name))
+        world.orders.get(&d.order_id).map_or(u32::MAX, |o| match (d.target_room, o.room_name) {
+            (Some(tr), Some(or)) => tr.distance_to(or),
+            _ => 0,
+        })
     });
 
     for deal in scratch.deals {
@@ -68,6 +76,15 @@ fn market_action_stage(action: &MarketAction) -> u8 {
         MarketAction::CancelOrder { .. } => 3,
         MarketAction::Deal { .. } => 4,
     }
+}
+
+fn bump_capped(counts: &mut BTreeMap<UserId, usize>, user: UserId) -> bool {
+    let entry = counts.entry(user).or_default();
+    if *entry >= MARKET_MAX_MODS_PER_TICK {
+        return false;
+    }
+    *entry += 1;
+    true
 }
 
 fn dispatch_market_action(
@@ -99,19 +116,24 @@ fn dispatch_market_action(
             }
         }
         MarketAction::ChangeOrderPrice { order_id, new_price_milli } => {
-            exec_change_order_price(
-                world,
-                user,
-                *order_id,
-                *new_price_milli,
-                &mut scratch.skipped_orders,
-            );
+            if bump_capped(&mut scratch.price_counts, user) {
+                exec_change_order_price(
+                    world,
+                    user,
+                    *order_id,
+                    *new_price_milli,
+                    &mut scratch.skipped_orders,
+                );
+            }
         }
         MarketAction::ExtendOrder { order_id, add_amount } => {
-            exec_extend_order(world, user, *order_id, *add_amount);
+            if bump_capped(&mut scratch.extend_counts, user) {
+                exec_extend_order(world, user, *order_id, *add_amount);
+            }
         }
         MarketAction::CancelOrder(order_id) => {
-            if let Some(order) = world.orders.get_mut(order_id)
+            if bump_capped(&mut scratch.cancel_counts, user)
+                && let Some(order) = world.orders.get_mut(order_id)
                 && order.user == Some(user)
             {
                 order.remaining_amount = 0;
@@ -119,12 +141,17 @@ fn dispatch_market_action(
             }
         }
         MarketAction::Deal { order_id, amount, target_room } => {
-            if *amount > 0
-                && !scratch.skipped_orders.contains(order_id)
-                && world.orders.contains_key(order_id)
-                && room_terminal_owner(world, *target_room) == Some(user)
-            {
+            let Some(order) = world.orders.get(order_id) else {
+                return;
+            };
+            let valid_actor = if order.resource_type.is_intershard() {
+                true
+            } else {
+                target_room.is_some_and(|r| room_terminal_owner(world, r) == Some(user))
+            };
+            if *amount > 0 && !scratch.skipped_orders.contains(order_id) && valid_actor {
                 scratch.deals.push(PendingDeal {
+                    user,
                     order_id: *order_id,
                     amount: *amount,
                     target_room: *target_room,
@@ -143,12 +170,20 @@ fn exec_create_order(
     resource_type: ResourceType,
     price_milli: u64,
     total_amount: u32,
-    room_name: RoomName,
+    room_name: Option<RoomName>,
 ) -> Option<MarketOrder> {
-    if price_milli == 0 || total_amount == 0 || room_terminal_owner(world, room_name) != Some(user)
-    {
+    if price_milli == 0 || total_amount == 0 {
         return None;
     }
+    let stored_room = if resource_type.is_intershard() {
+        None
+    } else {
+        let rn = room_name?;
+        if room_terminal_owner(world, rn) != Some(user) {
+            return None;
+        }
+        Some(rn)
+    };
     let fee = market_fee_milli(price_milli, total_amount);
     let u = world.users.get_mut(&user)?;
     if u.credits_milli < fee {
@@ -161,7 +196,7 @@ fn exec_create_order(
         user: Some(user),
         order_type,
         resource_type,
-        room_name,
+        room_name: stored_room,
         price_milli,
         total_amount,
         remaining_amount: total_amount,
@@ -232,6 +267,8 @@ fn exec_extend_order(world: &mut World, user: UserId, order_id: ObjId, add_amoun
 
 struct DealPlan {
     order_id: ObjId,
+    order_type: OrderType,
+    order_price_milli: u64,
     seller_room: RoomName,
     buyer_room: RoomName,
     fee_room: RoomName,
@@ -245,22 +282,86 @@ struct DealPlan {
 }
 
 fn exec_deal(world: &mut World, time: u32, deal: &PendingDeal) {
+    if world.orders.get(&deal.order_id).is_some_and(|o| o.resource_type.is_intershard()) {
+        exec_intershard_deal(world, time, deal);
+        return;
+    }
     let Some(plan) = plan_deal(world, time, deal) else {
         return;
     };
     commit_deal(world, time, &plan);
 }
 
+fn exec_intershard_deal(world: &mut World, time: u32, deal: &PendingDeal) {
+    let Some(order) = world.orders.get(&deal.order_id).cloned() else {
+        return;
+    };
+    let (seller_user, buyer_user) = match order.order_type {
+        OrderType::Sell => (order.user, Some(deal.user)),
+        OrderType::Buy => (Some(deal.user), order.user),
+    };
+    let mut amount = deal.amount.min(order.remaining_amount);
+    if let Some(seller) = seller_user {
+        let stock = world
+            .users
+            .get(&seller)
+            .and_then(|u| u.resources.get(&order.resource_type).copied())
+            .unwrap_or(0);
+        amount = amount.min(stock);
+    }
+    if amount == 0 {
+        return;
+    }
+    let Some((amount, deal_cost)) =
+        clamp_by_buyer_credits(world, buyer_user, amount, order.price_milli)
+    else {
+        return;
+    };
+    if let Some(seller) = seller_user
+        && let Some(u) = world.users.get_mut(&seller)
+    {
+        let entry = u.resources.entry(order.resource_type).or_default();
+        *entry = entry.saturating_sub(amount);
+        u.credits_milli = u.credits_milli.saturating_add(deal_cost);
+    }
+    if let Some(buyer) = buyer_user
+        && let Some(u) = world.users.get_mut(&buyer)
+    {
+        *u.resources.entry(order.resource_type).or_default() += amount;
+        u.credits_milli = u.credits_milli.saturating_sub(deal_cost);
+    }
+    if let Some(order_mut) = world.orders.get_mut(&order.id) {
+        order_mut.amount = order_mut.amount.saturating_sub(amount);
+        order_mut.remaining_amount = order_mut.remaining_amount.saturating_sub(amount);
+    }
+    record_market_history(world, time, order.resource_type, amount, order.price_milli);
+    world.transactions.push(MarketTransaction {
+        time,
+        sender: seller_user,
+        recipient: buyer_user,
+        resource_type: order.resource_type,
+        amount,
+        from: None,
+        to: None,
+        order_id: Some(order.id),
+        order_type: Some(order.order_type),
+        order_price_milli: Some(order.price_milli),
+        description: None,
+    });
+}
+
 fn plan_deal(world: &World, time: u32, deal: &PendingDeal) -> Option<DealPlan> {
     let order = world.orders.get(&deal.order_id)?;
-    let target_term = find_room_terminal(world, deal.target_room)?;
-    let order_term = find_room_terminal(world, order.room_name)?;
+    let target_room = deal.target_room?;
+    let order_room = order.room_name?;
+    let target_term = find_room_terminal(world, target_room)?;
+    let order_term = find_room_terminal(world, order_room)?;
     if terminal_cooldown_time(target_term) > time {
         return None;
     }
     let (seller_room, buyer_room, seller_term, buyer_term) = match order.order_type {
-        OrderType::Sell => (order.room_name, deal.target_room, Some(order_term), Some(target_term)),
-        OrderType::Buy => (deal.target_room, order.room_name, Some(target_term), Some(order_term)),
+        OrderType::Sell => (order_room, target_room, Some(order_term), Some(target_term)),
+        OrderType::Buy => (target_room, order_room, Some(target_term), Some(order_term)),
     };
     if !world.has_terminal_connection(seller_room, buyer_room) {
         return None;
@@ -277,13 +378,13 @@ fn plan_deal(world: &World, time: u32, deal: &PendingDeal) -> Option<DealPlan> {
         return None;
     }
     let (amount, deal_cost) = clamp_by_buyer_credits(world, buyer_user, amount, order.price_milli)?;
-    let mult = operate_terminal_multiplier(world, deal.target_room, target_term.id, time);
+    let mult = operate_terminal_multiplier(world, target_room, target_term.id, time);
     let dist = seller_room.distance_to(buyer_room);
     let base_cost = terminal_energy_cost(amount, dist);
     let transfer_cost = (f64::from(base_cost) * mult).ceil() as u32;
     let cooldown = (f64::from(TERMINAL_COOLDOWN) * mult).round() as u32;
 
-    let fee_is_seller = deal.target_room == seller_room;
+    let fee_is_seller = target_room == seller_room;
     let required_energy = if fee_is_seller && order.resource_type == ResourceType::Energy {
         amount.saturating_add(transfer_cost)
     } else {
@@ -295,9 +396,11 @@ fn plan_deal(world: &World, time: u32, deal: &PendingDeal) -> Option<DealPlan> {
 
     Some(DealPlan {
         order_id: order.id,
+        order_type: order.order_type,
+        order_price_milli: order.price_milli,
         seller_room,
         buyer_room,
-        fee_room: deal.target_room,
+        fee_room: target_room,
         seller_user,
         buyer_user,
         resource: order.resource_type,
@@ -380,16 +483,58 @@ fn commit_deal(world: &mut World, time: u32, plan: &DealPlan) {
     }
     world.active_rooms.insert(plan.seller_room);
     world.active_rooms.insert(plan.buyer_room);
+    record_market_history(world, time, plan.resource, plan.amount, plan.order_price_milli);
     world.transactions.push(MarketTransaction {
         time,
         sender: plan.seller_user,
         recipient: plan.buyer_user,
         resource_type: plan.resource,
         amount: plan.amount,
-        from: plan.seller_room,
-        to: plan.buyer_room,
+        from: Some(plan.seller_room),
+        to: Some(plan.buyer_room),
         order_id: Some(plan.order_id),
+        order_type: Some(plan.order_type),
+        order_price_milli: Some(plan.order_price_milli),
+        description: None,
     });
+}
+
+fn record_market_history(
+    world: &mut World,
+    time: u32,
+    resource_type: ResourceType,
+    amount: u32,
+    price_milli: u64,
+) {
+    // Deterministic day bucket (~28,800 ticks/day at 3s/tick).
+    let day = time / 28_800;
+    let date = smol_str::SmolStr::from(format!("day-{day:04}"));
+    if let Some(entry) =
+        world.market_history.iter_mut().find(|h| h.resource_type == resource_type && h.date == date)
+    {
+        let old_vol = entry.volume;
+        let new_vol = old_vol.saturating_add(u64::from(amount));
+        let weighted = (u128::from(entry.avg_price_milli) * u128::from(old_vol)
+            + u128::from(price_milli) * u128::from(amount))
+            / u128::from(new_vol.max(1));
+        entry.transactions = entry.transactions.saturating_add(1);
+        entry.volume = new_vol;
+        entry.avg_price_milli = weighted as u64;
+        entry.stddev_price_milli = price_milli.abs_diff(entry.avg_price_milli);
+    } else {
+        world.market_history.push(MarketHistoryEntry {
+            resource_type,
+            date,
+            transactions: 1,
+            volume: u64::from(amount),
+            avg_price_milli: price_milli,
+            stddev_price_milli: 0,
+        });
+        if world.market_history.len() > 2048 {
+            let excess = world.market_history.len() - 2048;
+            world.market_history.drain(..excess);
+        }
+    }
 }
 
 fn refresh_existing_orders(world: &mut World, time: u32, cancelled: &BTreeSet<ObjId>) {
@@ -424,7 +569,29 @@ fn refresh_existing_orders(world: &mut World, time: u32, cancelled: &BTreeSet<Ob
 }
 
 fn compute_order_availability(world: &World, owner: UserId, order: &MarketOrder) -> (bool, u32) {
-    let term = find_room_terminal(world, order.room_name);
+    if order.resource_type.is_intershard() {
+        return match order.order_type {
+            OrderType::Sell => {
+                let stock = world
+                    .users
+                    .get(&owner)
+                    .and_then(|u| u.resources.get(&order.resource_type).copied())
+                    .unwrap_or(0);
+                let avail = stock.min(order.remaining_amount);
+                (avail > 0, avail)
+            }
+            OrderType::Buy => {
+                let money = world.users.get(&owner).map_or(0, |u| u.credits_milli);
+                let affordable = (money / order.price_milli).min(u64::from(u32::MAX)) as u32;
+                let avail = affordable.min(order.remaining_amount);
+                (avail > 0, avail)
+            }
+        };
+    }
+    let Some(room_name) = order.room_name else {
+        return (false, 0);
+    };
+    let term = find_room_terminal(world, room_name);
     let owned_term = term.filter(|t| t.owner == Some(owner));
     match order.order_type {
         OrderType::Sell => {

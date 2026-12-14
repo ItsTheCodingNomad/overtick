@@ -228,6 +228,7 @@ pub(crate) enum DispatchEntry {
     Nuker(ObjId),
     Factory(ObjId),
     Rampart(ObjId),
+    InvaderCore(ObjId),
     Room(UserId),
 }
 
@@ -271,7 +272,7 @@ impl ControllerIntentSet {
 
 #[derive(Debug, Default)]
 pub(crate) struct PowerCreepIntentSet {
-    pub move_dir: Option<Direction>,
+    pub mv: Option<MoveTarget>,
     pub use_power: Option<(overtick_types::PowerId, Option<ObjId>)>,
     pub withdraw: Option<(ObjId, ResourceType, Option<u32>)>,
     pub transfer: Option<(ObjId, ResourceType, Option<u32>)>,
@@ -285,7 +286,8 @@ pub(crate) struct PowerCreepIntentSet {
 impl PowerCreepIntentSet {
     pub(crate) fn record(&mut self, action: &PowerCreepAction) {
         match action {
-            PowerCreepAction::Move(dir) => self.move_dir = Some(*dir),
+            PowerCreepAction::Move(dir) => self.mv = Some(MoveTarget::Dir(*dir)),
+            PowerCreepAction::MoveToCreep(id) => self.mv = Some(MoveTarget::Creep(*id)),
             PowerCreepAction::UsePower { power, target } => {
                 self.use_power = Some((*power, *target))
             }
@@ -318,7 +320,8 @@ pub(crate) struct RoomIntentTable {
     pub controllers: FxHashMap<ObjId, ControllerIntentSet>,
     pub room_actions: FxHashMap<UserId, Vec<RoomAction>>,
     pub link_transfers: FxHashMap<ObjId, (ObjId, Option<u32>)>,
-    pub terminal_sends: FxHashMap<ObjId, (ResourceType, u32, overtick_types::RoomName)>,
+    pub terminal_sends:
+        FxHashMap<ObjId, (ResourceType, u32, overtick_types::RoomName, Option<SmolStr>)>,
     pub observe_rooms: FxHashMap<ObjId, overtick_types::RoomName>,
     pub power_spawns: FxHashMap<ObjId, ()>,
     pub nuke_launches: FxHashMap<ObjId, (overtick_types::RoomName, overtick_types::Pos)>,
@@ -406,6 +409,7 @@ impl RoomIntentTable {
         self.link_transfers.insert(actor, (target, amount));
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_terminal_send(
         &mut self,
         user: UserId,
@@ -413,11 +417,12 @@ impl RoomIntentTable {
         resource: ResourceType,
         amount: u32,
         target_room: overtick_types::RoomName,
+        description: Option<SmolStr>,
     ) {
         if !self.terminal_sends.contains_key(&actor) {
             self.push_dispatch(user, DispatchEntry::Terminal(actor));
         }
-        self.terminal_sends.insert(actor, (resource, amount, target_room));
+        self.terminal_sends.insert(actor, (resource, amount, target_room, description));
     }
 
     pub(crate) fn record_observe_room(
@@ -469,6 +474,10 @@ impl RoomIntentTable {
             self.push_dispatch(user, DispatchEntry::Rampart(actor));
         }
         self.rampart_public.insert(actor, is_public);
+    }
+
+    pub(crate) fn record_invader_core(&mut self, user: UserId, actor: ObjId) {
+        self.push_dispatch(user, DispatchEntry::InvaderCore(actor));
     }
 
     pub(crate) fn record_room_action(&mut self, user: UserId, action: RoomAction) {

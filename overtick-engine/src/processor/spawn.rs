@@ -3,7 +3,7 @@ use overtick_types::{
     StructureData, StructureType, TileTerrain, UserId,
     constants::{
         CREEP_LIFE_TIME, MAX_CREEP_SIZE, SPAWN_ENERGY_CAPACITY, body_cost, controller_structures,
-        creep_life_time, creep_spawn_time, renew_creep_cost, renew_creep_effect,
+        creep_spawn_time, renew_creep_cost, renew_creep_effect,
     },
 };
 use smallvec::SmallVec;
@@ -92,9 +92,12 @@ pub(crate) fn exec_spawn_create(
         return;
     }
 
+    if directions.as_ref().is_some_and(|d| d.is_empty()) {
+        return;
+    }
     let trimmed = &body[..body.len().min(MAX_CREEP_SIZE)];
     let cost = body_cost(trimmed);
-    if !charge_energy(room, owner, spawn_pos, cost, energy_structures) {
+    if !charge_energy(room, owner, spawn_pos, cost, energy_structures.as_deref()) {
         return;
     }
 
@@ -106,9 +109,11 @@ pub(crate) fn exec_spawn_create(
         need_time = (f64::from(need_time) * ratio).ceil() as u32;
     }
     let mut uniq_dirs: SmallVec<[Direction; 8]> = SmallVec::new();
-    for &d in directions {
-        if !uniq_dirs.contains(&d) {
-            uniq_dirs.push(d);
+    if let Some(dirs) = directions {
+        for &d in dirs {
+            if !uniq_dirs.contains(&d) {
+                uniq_dirs.push(d);
+            }
         }
     }
 
@@ -132,12 +137,20 @@ pub(crate) fn exec_spawn_cancel(room: &mut RoomState, spawn_id: ObjId) {
         return;
     };
     let spawn_pos = room.structures[s_idx].pos;
-    let cancelled_name = match &mut room.structures[s_idx].data {
-        StructureData::Spawn { spawning, .. } => spawning.take().map(|sp| sp.name),
+    let Some(name) = (match &room.structures[s_idx].data {
+        StructureData::Spawn { spawning: Some(sp), .. } => Some(sp.name.clone()),
         _ => None,
+    }) else {
+        return;
     };
-    if let Some(name) = cancelled_name {
-        room.creeps.retain(|c| !(c.spawning && c.pos == spawn_pos && c.name == name));
+    let Some(c_idx) =
+        room.creeps.iter().position(|c| c.spawning && c.pos == spawn_pos && c.name == name)
+    else {
+        return;
+    };
+    room.creeps.remove(c_idx);
+    if let StructureData::Spawn { spawning, .. } = &mut room.structures[s_idx].data {
+        *spawning = None;
     }
 }
 
@@ -203,7 +216,7 @@ pub(crate) fn exec_spawn_renew(
         return;
     }
     let cost = renew_creep_cost(&body_types);
-    if !charge_energy(room, owner, spawn_pos, cost, &[]) {
+    if !charge_energy(room, owner, spawn_pos, cost, None) {
         return;
     }
     let (creep_pos, overflow) = strip_boosts_and_renew(room, target_id, age + effect, spawn_pos);
@@ -288,10 +301,10 @@ fn charge_energy(
     owner: UserId,
     spawn_pos: Pos,
     cost: u32,
-    explicit: &[ObjId],
+    explicit: Option<&[ObjId]>,
 ) -> bool {
-    if !explicit.is_empty() {
-        return charge_explicit(room, owner, cost, explicit);
+    if let Some(list) = explicit {
+        return charge_explicit(room, owner, cost, list);
     }
     let mut spawn_indices: Vec<usize> = room
         .structures
@@ -611,19 +624,15 @@ fn place_born_creep(
     spawn_pos: Pos,
     creep_name: &str,
     dest: Pos,
-    time: u32,
+    _time: u32,
 ) -> bool {
     if let Some(creep) =
         room.creeps.iter_mut().find(|c| c.spawning && c.pos == spawn_pos && c.name == creep_name)
     {
         creep.pos = dest;
         creep.spawning = false;
-        if creep.age_time.is_none() {
-            let parts: Vec<_> = creep.body.iter().map(|p| p.kind).collect();
-            creep.age_time = Some(time + creep_life_time(&parts));
-        }
     }
-    // Official `_born-creep.js` returns true once a free tile is found even if the spawning
-    // creep object is absent (e.g., stripped in captured snapshots), clearing `spawn.spawning`.
+    // Official `_born-creep.js` leaves `ageTime` unset until `creeps/tick.js` initializes it,
+    // and returns true once a free tile is found even if the spawning creep object is absent.
     true
 }

@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use overtick_types::{
     Effect, EffectId, EventKind, GlobalIntent, ObjId, POWER_CREEP_DELETE_COOLDOWN_TICKS,
     POWER_CREEP_LIFE_TIME, POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN_TICKS, Pos,
-    PowerCreep, PowerCreepAccount, PowerCreepGlobalAction, PowerId, PowerState, ResourceType,
-    RoomEvent, RoomName, Say, Store, Structure, StructureData, StructureType,
-    TOMBSTONE_DECAY_POWER_CREEP, Tombstone, UserId, power_level,
+    PowerCreep, PowerCreepAccount, PowerCreepGlobalAction, PowerCreepTombstone, PowerId,
+    PowerState, ResourceType, RoomEvent, RoomName, Say, Store, Structure, StructureData,
+    StructureType, TOMBSTONE_DECAY_POWER_CREEP, Tombstone, UserId, power_level,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -13,8 +13,9 @@ use smol_str::SmolStr;
 use crate::{
     processor::{
         combat::CombatLedger,
+        controller::truncate_utf16,
         harvest::create_dropped_resource,
-        intents::PowerCreepIntentSet,
+        intents::{MoveTarget, PowerCreepIntentSet},
         logistics::{take_from_target, transfer_into_target},
         movement::{MovementPlanner, execute_power_creep_move},
         room_intents::tile_accepts_site,
@@ -49,7 +50,7 @@ pub(crate) fn process_global_power_creeps(
 
     let mut just_spawned: BTreeSet<ObjId> = BTreeSet::new();
     for (_, user, action) in ordered {
-        dispatch_global_power_action(world, time, user, action, &mut just_spawned);
+        dispatch_global_power_action(world, time, user, action, nuked_pcs, &mut just_spawned);
     }
     sweep_dying_power_creeps(world, time, nuked_pcs);
 }
@@ -70,6 +71,7 @@ fn dispatch_global_power_action(
     time: u32,
     user: UserId,
     action: &PowerCreepGlobalAction,
+    nuked_pcs: &BTreeSet<ObjId>,
     just_spawned: &mut BTreeSet<ObjId>,
 ) {
     match action {
@@ -84,7 +86,7 @@ fn dispatch_global_power_action(
         }
         PowerCreepGlobalAction::Suicide(id) => {
             if world.power_creeps.get(id).is_some_and(|pc| pc.owner == user && pc.room.is_some()) {
-                die_power_creep(world, time, *id, false);
+                die_power_creep(world, time, *id, nuked_pcs.contains(id));
             }
         }
         PowerCreepGlobalAction::Delete { id } => {
@@ -308,6 +310,13 @@ fn die_power_creep(world: &mut World, time: u32, id: ObjId, killed_by_nuke: bool
             }
         }
         let tomb_id = world.alloc_global_id(time);
+        let creep_saying =
+            removed.say.as_ref().and_then(|s| s.is_public.then(|| s.message.clone()));
+        let pc_meta = PowerCreepTombstone {
+            class: removed.class,
+            level: removed.level,
+            powers: removed.powers,
+        };
         if let Some(room_mut) = world.rooms.get_mut(&rname) {
             room_mut.tombstones.push(Tombstone {
                 id: tomb_id,
@@ -317,6 +326,8 @@ fn die_power_creep(world: &mut World, time: u32, id: ObjId, killed_by_nuke: bool
                 creep_owner: removed.owner,
                 creep_body: Vec::new(),
                 creep_ticks_to_live: removed.age_time.saturating_sub(time),
+                creep_saying,
+                power_creep: Some(pc_meta),
                 death_time: time,
                 decay_time: time + TOMBSTONE_DECAY_POWER_CREEP,
                 store: tomb_store,
@@ -336,8 +347,21 @@ pub(crate) fn execute_single_pc_intents(
     actor: ObjId,
     set: &PowerCreepIntentSet,
 ) {
-    if let Some(dir) = set.move_dir {
-        planner.record_power_creep_move(room, actor, dir);
+    match set.mv {
+        Some(MoveTarget::Dir(dir)) => planner.record_power_creep_move(room, actor, dir),
+        Some(MoveTarget::Creep(tid)) => {
+            if let Some(pc_pos) = room.power_creep(actor).map(|p| p.pos)
+                && let Some(tpos) = room
+                    .creep(tid)
+                    .map(|c| c.pos)
+                    .or_else(|| room.power_creep(tid).map(|p| p.pos))
+                && pc_pos.is_near_to(tpos)
+                && let Some(dir) = pc_pos.direction_to(tpos)
+            {
+                planner.record_power_creep_move(room, actor, dir);
+            }
+        }
+        None => {}
     }
     if let Some((power, target)) = set.use_power {
         exec_use_power(room, id_gen, pending_structures, time, actor, power, target);
@@ -351,8 +375,7 @@ pub(crate) fn execute_single_pc_intents(
     if let Some((ref message, is_public)) = set.say
         && let Some(pc) = room.power_creep_mut(actor)
     {
-        let truncated: SmolStr = message.chars().take(10).collect();
-        pc.say = Some(Say { message: truncated, is_public });
+        pc.say = Some(Say { message: truncate_utf16(message, 10), is_public });
     }
     if let Some((resource, amount)) = set.drop {
         exec_pc_drop(room, id_gen, actor, resource, amount);

@@ -42,12 +42,20 @@ impl SectorConfig {
     pub fn multi_sector(sectors_x: u8, sectors_y: u8, seed: u64) -> Self {
         let sx = u16::from(sectors_x.max(1));
         let sy = u16::from(sectors_y.max(1));
+        let width = sx * 10 + 1;
+        let height = sy * 10 + 1;
+        let origin_wx = if sx >= 2 { -i16::try_from((sx / 2) * 10).unwrap_or(10) } else { 0 };
+        let origin_wy = if sy >= 2 {
+            -i16::try_from((sy / 2) * 10).unwrap_or(10)
+        } else {
+            -i16::try_from(height).unwrap_or(11)
+        };
         Self {
             seed,
-            origin_wx: 0,
-            origin_wy: -i16::try_from(sy * 10 + 1).unwrap_or(11),
-            width: sx * 10 + 1,
-            height: sy * 10 + 1,
+            origin_wx,
+            origin_wy,
+            width,
+            height,
             enable_terminal_nodes: false,
             enable_portals: true,
             enable_highway_lairs: false,
@@ -170,6 +178,7 @@ fn place_portal_cluster(world: &mut World, from: RoomName, to: RoomName) {
                     destination_room: to,
                     destination_pos: pos,
                     decay_time: None,
+                    unstable_time: None,
                 },
             });
         }
@@ -424,7 +433,7 @@ fn populate_highway_lair(
         room.structures.push(Structure {
             id: id_gen.alloc(),
             pos,
-            owner: Some(overtick_types::UserId::SOURCE_KEEPER),
+            owner: None,
             hits: 0,
             hits_max: 0,
             store: Store::default(),
@@ -581,7 +590,7 @@ fn spawn_keeper_lair_near(
     room.structures.push(Structure {
         id: id_gen.alloc(),
         pos,
-        owner: Some(overtick_types::UserId::SOURCE_KEEPER),
+        owner: None,
         hits: 0,
         hits_max: 0,
         store: Store::default(),
@@ -602,10 +611,20 @@ fn pick_poi_pos(terrain: &mut Terrain, used: &[Pos], rng: &mut SplitMix64) -> Op
             return Some(pos);
         }
     }
-    let fallback = Pos::new(15, 15)?;
-    clear_neighborhood(terrain, fallback);
-    connect_to_center(terrain, fallback);
-    Some(fallback)
+    for min_dist in [4u8, 2, 1] {
+        for y in 6..44u8 {
+            for x in 6..44u8 {
+                if let Some(pos) = Pos::new(x, y)
+                    && used.iter().all(|&u| u.range_to(pos) >= min_dist)
+                {
+                    clear_neighborhood(terrain, pos);
+                    connect_to_center(terrain, pos);
+                    return Some(pos);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn clear_neighborhood(terrain: &mut Terrain, center: Pos) {

@@ -83,8 +83,8 @@ impl Creep {
         self.body.iter().filter(|p| p.kind == kind && p.hits > 0).count() as u32
     }
 
-    /// Official `utils.calcBodyEffectiveness`: multiplies per part before summing
-    /// to avoid IEEE-754 accumulation drift across boosted parts.
+    /// Official `utils.calcBodyEffectiveness`: separates base sum from boost bonus
+    /// to avoid IEEE-754 accumulation drift (e.g. `25 * 1.8` on `GH2O` `UpgradeController`).
     #[must_use]
     pub fn part_effectiveness(
         &self,
@@ -93,16 +93,20 @@ impl Creep {
         base_power: u32,
         without_old_hits: bool,
     ) -> u32 {
-        let mut total = 0.0_f64;
+        let mut base = 0u32;
+        let mut bonus = 0.0_f64;
         for part in &self.body {
             if part.kind != kind || part.hits == 0 {
                 continue;
             }
             let _ = without_old_hits;
-            total +=
-                f64::from(base_power) * crate::boosts::boost_multiplier(kind, part.boost, action);
+            base = base.saturating_add(base_power);
+            let mult = crate::boosts::boost_multiplier(kind, part.boost, action);
+            if mult > 1.0 {
+                bonus += (mult - 1.0) * f64::from(base_power);
+            }
         }
-        total.floor() as u32
+        (f64::from(base) + bonus).floor() as u32
     }
 
     #[must_use]
@@ -165,6 +169,8 @@ pub struct ControllerSign {
     pub user: UserId,
     pub text: SmolStr,
     pub time: u32,
+    #[serde(default)]
+    pub datetime_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,7 +183,12 @@ pub enum StructureData {
     Road {
         next_decay_time: u32,
     },
-    ConstructedWall,
+    ConstructedWall {
+        #[serde(default)]
+        decay_time: Option<u32>,
+        #[serde(default)]
+        newbie_wall: bool,
+    },
     Rampart {
         is_public: bool,
         next_decay_time: u32,
@@ -239,6 +250,8 @@ pub enum StructureData {
         destination_room: RoomName,
         destination_pos: Pos,
         decay_time: Option<u32>,
+        #[serde(default)]
+        unstable_time: Option<u32>,
     },
     TerminalNode {
         active: bool,
@@ -247,12 +260,17 @@ pub enum StructureData {
 
 impl StructureData {
     #[must_use]
+    pub const fn wall() -> Self {
+        Self::ConstructedWall { decay_time: None, newbie_wall: false }
+    }
+
+    #[must_use]
     pub const fn structure_type(&self) -> StructureType {
         match self {
             Self::Spawn { .. } => StructureType::Spawn,
             Self::Extension => StructureType::Extension,
             Self::Road { .. } => StructureType::Road,
-            Self::ConstructedWall => StructureType::ConstructedWall,
+            Self::ConstructedWall { .. } => StructureType::ConstructedWall,
             Self::Rampart { .. } => StructureType::Rampart,
             Self::Controller { .. } => StructureType::Controller,
             Self::Tower => StructureType::Tower,
@@ -347,6 +365,13 @@ pub struct DroppedResource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerCreepTombstone {
+    pub class: crate::power::PowerClass,
+    pub level: u8,
+    pub powers: std::collections::BTreeMap<crate::power::PowerId, crate::power::PowerState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tombstone {
     pub id: ObjId,
     pub pos: Pos,
@@ -355,6 +380,10 @@ pub struct Tombstone {
     pub creep_owner: UserId,
     pub creep_body: Vec<BodyPartType>,
     pub creep_ticks_to_live: u32,
+    #[serde(default)]
+    pub creep_saying: Option<SmolStr>,
+    #[serde(default)]
+    pub power_creep: Option<PowerCreepTombstone>,
     pub death_time: u32,
     pub decay_time: u32,
     pub store: Store,
@@ -367,6 +396,8 @@ pub struct Ruin {
     pub structure_id: ObjId,
     pub structure_type: StructureType,
     pub structure_owner: Option<UserId>,
+    #[serde(default)]
+    pub structure_hits_max: u32,
     pub destroy_time: u32,
     pub decay_time: u32,
     pub store: Store,

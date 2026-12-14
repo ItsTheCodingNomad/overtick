@@ -34,6 +34,7 @@ pub struct TerminalTransfer {
     pub amount: u32,
     pub energy_cost: u32,
     pub cooldown: u32,
+    pub description: Option<SmolStr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +102,8 @@ pub struct World {
     #[serde(default)]
     pub transactions: Vec<MarketTransaction>,
     #[serde(default)]
+    pub market_history: Vec<overtick_types::MarketHistoryEntry>,
+    #[serde(default)]
     pub power_creeps: BTreeMap<ObjId, PowerCreepAccount>,
     #[serde(default)]
     pub flags: BTreeMap<(UserId, SmolStr), Flag>,
@@ -132,6 +135,7 @@ impl World {
             observed_rooms: BTreeMap::new(),
             orders: BTreeMap::new(),
             transactions: Vec::new(),
+            market_history: Vec::new(),
             power_creeps: BTreeMap::new(),
             flags: BTreeMap::new(),
             terminal_nodes_enabled: false,
@@ -231,6 +235,50 @@ impl World {
         ObjId::from_u128((0x4D4B_u128 << 80) | (u128::from(time) << 32) | u128::from(seq))
     }
 
+    #[must_use]
+    pub fn user_claimed_room_counts(&self) -> BTreeMap<UserId, u32> {
+        let mut counts: BTreeMap<UserId, u32> = BTreeMap::new();
+        for room in self.rooms.values() {
+            if let Some(owner) = room.controller().and_then(|c| c.owner) {
+                *counts.entry(owner).or_default() += 1;
+            }
+        }
+        counts
+    }
+
+    #[must_use]
+    pub fn existing_creep_names(&self) -> BTreeMap<UserId, BTreeSet<SmolStr>> {
+        let mut names: BTreeMap<UserId, BTreeSet<SmolStr>> = BTreeMap::new();
+        for room in self.rooms.values() {
+            for creep in &room.creeps {
+                names.entry(creep.owner).or_default().insert(creep.name.clone());
+            }
+        }
+        names
+    }
+
+    #[must_use]
+    pub fn existing_spawn_names(&self) -> BTreeMap<UserId, BTreeSet<SmolStr>> {
+        let mut names: BTreeMap<UserId, BTreeSet<SmolStr>> = BTreeMap::new();
+        for room in self.rooms.values() {
+            for st in &room.structures {
+                if let (Some(owner), overtick_types::StructureData::Spawn { name, .. }) =
+                    (st.owner, &st.data)
+                {
+                    names.entry(owner).or_default().insert(name.clone());
+                }
+            }
+            for site in &room.sites {
+                if site.structure_type == overtick_types::StructureType::Spawn
+                    && let Some(name) = &site.name
+                {
+                    names.entry(site.owner).or_default().insert(name.clone());
+                }
+            }
+        }
+        names
+    }
+
     pub fn register_user(&mut self, id: UserId, username: impl Into<SmolStr>) {
         self.users.entry(id).or_insert_with(|| UserState {
             id,
@@ -238,6 +286,8 @@ impl World {
             gcl: 0,
             power: 0,
             credits_milli: 0,
+            resources: BTreeMap::new(),
+            cpu_bucket_milli: 10_000_000,
         });
     }
 

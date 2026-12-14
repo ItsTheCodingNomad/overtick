@@ -214,10 +214,10 @@ function invokeIntent(Game, globals, roomName, intent) {
       return actor.say(p.message, p.isPublic);
     case 'spawnCreep': {
       const opts = {};
-      if (p.directions && p.directions.length > 0) {
+      if (Array.isArray(p.directions)) {
         opts.directions = p.directions;
       }
-      if (p.energyStructures && p.energyStructures.length > 0) {
+      if (Array.isArray(p.energyStructures)) {
         opts.energyStructures = p.energyStructures.map((id) => Game.getObjectById(id));
       }
       return actor.spawnCreep(p.body, p.name, opts);
@@ -419,8 +419,8 @@ function stepTick(state, tickIntents) {
     (i) => (i.store ? i.store.energy || 0 : 0),
   );
 
-  for (const obj of Object.values(roomObjects)) {
-    if (!obj || obj._skip) continue;
+  _.forEach(roomObjects, (obj) => {
+    if (!obj || obj._skip) return;
     const handler = tickHandlers[obj.type];
     if (handler) {
       handler(obj, scope);
@@ -433,7 +433,7 @@ function stepTick(state, tickIntents) {
       bulk.remove(obj._id);
       delete roomObjects[obj._id];
     }
-  }
+  });
 
   bulk.execute();
   // Remove temporary build.js keys and strip transient `_`-prefixed fields (DB reloads clean each tick)

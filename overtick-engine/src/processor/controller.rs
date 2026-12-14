@@ -305,6 +305,20 @@ pub(crate) fn exec_generate_safe_mode(room: &mut RoomState, creep_id: ObjId, tar
     room.creeps[c_idx].store.remove(ResourceType::Ghodium, SAFE_MODE_COST);
 }
 
+pub(crate) fn truncate_utf16(s: &str, max_units: usize) -> SmolStr {
+    let mut units = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let len16 = ch.len_utf16();
+        if units + len16 > max_units {
+            break;
+        }
+        units += len16;
+        end = idx + ch.len_utf8();
+    }
+    SmolStr::new(&s[..end])
+}
+
 pub(crate) fn exec_sign_controller(
     room: &mut RoomState,
     time: u32,
@@ -330,12 +344,22 @@ pub(crate) fn exec_sign_controller(
         *sign = if text.is_empty() {
             None
         } else {
-            Some(ControllerSign { user: creep_owner, text: text.clone(), time })
+            Some(ControllerSign {
+                user: creep_owner,
+                text: truncate_utf16(text, 100),
+                time,
+                datetime_ms: u64::from(time).saturating_mul(3000),
+            })
         };
     }
 }
 
-pub(crate) fn exec_controller_unclaim(room: &mut RoomState, time: u32, target_id: ObjId) {
+pub(crate) fn exec_controller_unclaim(
+    room: &mut RoomState,
+    time: u32,
+    target_id: ObjId,
+    is_novice: bool,
+) {
     let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) else {
         return;
     };
@@ -362,7 +386,7 @@ pub(crate) fn exec_controller_unclaim(room: &mut RoomState, time: u32, target_id
     *downgrade_time = None;
     *safe_mode = None;
     *safe_mode_available = 0;
-    *safe_mode_cooldown = Some(time + SAFE_MODE_COOLDOWN);
+    *safe_mode_cooldown = if is_novice { None } else { Some(time + SAFE_MODE_COOLDOWN) };
     room.structures[s_idx].owner = None;
     room.power_enabled = false;
 }

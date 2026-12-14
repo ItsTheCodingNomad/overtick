@@ -31,7 +31,8 @@ pub use coords::{
 pub use effect::{Effect, EffectId};
 pub use entities::{
     BodyPart, ConstructionSite, ControllerSign, Creep, Deposit, DroppedResource, Flag, Mineral,
-    Nuke, Reservation, Ruin, Say, Source, SpawningCreep, Structure, StructureData, Tombstone,
+    Nuke, PowerCreepTombstone, Reservation, Ruin, Say, Source, SpawningCreep, Structure,
+    StructureData, Tombstone,
 };
 pub use ids::{ObjId, ObjIdParseError, UserId};
 pub use intent::{
@@ -39,7 +40,8 @@ pub use intent::{
     LabAction, RoomAction, RoomEvent, SpawnAction, TowerAction,
 };
 pub use market::{
-    FlagAction, GlobalIntent, MarketAction, MarketOrder, MarketTransaction, OrderType,
+    FlagAction, GlobalIntent, MarketAction, MarketHistoryEntry, MarketOrder, MarketTransaction,
+    OrderType,
 };
 pub use power::{
     POWER_CREEP_DELETE_COOLDOWN_TICKS, POWER_CREEP_SPAWN_COOLDOWN_TICKS, POWER_INFO, PowerClass,

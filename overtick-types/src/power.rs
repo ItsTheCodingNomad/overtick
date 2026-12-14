@@ -428,6 +428,7 @@ pub struct PowerCreepAccount {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PowerCreepAction {
     Move(Direction),
+    MoveToCreep(ObjId),
     UsePower { power: PowerId, target: Option<ObjId> },
     EnableRoom(ObjId),
     Renew(ObjId),

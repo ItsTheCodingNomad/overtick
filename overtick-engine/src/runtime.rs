@@ -81,28 +81,40 @@ impl<'a> WorldSnapshot<'a> {
         let rooms = self.visible_rooms.iter().map(|(&name, &room)| (name, room.clone())).collect();
         let power_creeps =
             self.world.power_creeps.values().filter(|pc| pc.owner == self.user).cloned().collect();
-        let transactions = self
-            .world
-            .transactions
-            .iter()
-            .filter(|t| t.sender == Some(self.user) || t.recipient == Some(self.user))
-            .rev()
-            .take(100)
-            .cloned()
-            .collect();
+        let mut transactions: Vec<overtick_types::MarketTransaction> = Vec::new();
+        let mut incoming_count = 0usize;
+        let mut outgoing_count = 0usize;
+        for tx in self.world.transactions.iter().rev() {
+            let is_in = tx.recipient == Some(self.user);
+            let is_out = tx.sender == Some(self.user);
+            if (is_in && incoming_count < 100) || (is_out && outgoing_count < 100) {
+                if is_in {
+                    incoming_count += 1;
+                }
+                if is_out {
+                    outgoing_count += 1;
+                }
+                transactions.push(tx.clone());
+            }
+            if incoming_count >= 100 && outgoing_count >= 100 {
+                break;
+            }
+        }
         let mut usernames: BTreeMap<UserId, smol_str::SmolStr> = BTreeMap::new();
         usernames.insert(UserId::INVADER, "Invader".into());
         usernames.insert(UserId::SOURCE_KEEPER, "Source Keeper".into());
         for (&uid, u) in &self.world.users {
             usernames.insert(uid, u.username.clone());
         }
-        let user_site_count = self
+        let my_construction_sites: Vec<(RoomName, overtick_types::ConstructionSite)> = self
             .world
             .rooms
-            .values()
-            .flat_map(|r| r.sites.iter())
-            .filter(|s| s.owner == self.user)
-            .count();
+            .iter()
+            .flat_map(|(&rname, r)| {
+                r.sites.iter().filter(|s| s.owner == self.user).map(move |s| (rname, s.clone()))
+            })
+            .collect();
+        let user_site_count = my_construction_sites.len();
         TickSnapshot {
             time: self.world.time,
             user: self.user,
@@ -117,6 +129,8 @@ impl<'a> WorldSnapshot<'a> {
             season12_score: self.world.season12_scores.get(&self.user).copied().unwrap_or(0),
             usernames,
             user_site_count,
+            my_construction_sites,
+            market_history: self.world.market_history.clone(),
         }
     }
 

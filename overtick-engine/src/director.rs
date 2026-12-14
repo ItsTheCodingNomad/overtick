@@ -61,78 +61,77 @@ pub enum InvaderSize {
 }
 
 /// Official Screeps Invader body templates (`small`/`big` × `melee`/`ranged`/`healer`,
-/// optionally boosted for high-RCL raids).
+/// optionally boosted for high-RCL / Source Keeper raids).
 #[must_use]
 pub fn invader_body(role: InvaderRole, size: InvaderSize, boosted: bool) -> Vec<BodyPart> {
+    invader_body_tiered(role, size, if boosted { 2 } else { 0 })
+}
+
+fn invader_body_tiered(role: InvaderRole, size: InvaderSize, tier: u8) -> Vec<BodyPart> {
     let mut parts = Vec::new();
     let push =
         |v: &mut Vec<BodyPart>, kind: BodyPartType, n: usize, boost: Option<ResourceType>| {
             v.extend(std::iter::repeat_n(BodyPart { kind, hits: BODYPART_HITS, boost }, n));
         };
+    let tough = match tier {
+        0 => None,
+        1 => Some(ResourceType::GhodiumOxide),
+        2 => Some(ResourceType::GhodiumAlkalide),
+        _ => Some(ResourceType::CatalyzedGhodiumAlkalide),
+    };
+    let atk = match tier {
+        0 => None,
+        1 => Some(ResourceType::UtriumHydride),
+        2 => Some(ResourceType::UtriumAcid),
+        _ => Some(ResourceType::CatalyzedUtriumAcid),
+    };
+    let work = match tier {
+        0 => None,
+        1 => Some(ResourceType::ZynthiumHydride),
+        2 => Some(ResourceType::ZynthiumAcid),
+        _ => Some(ResourceType::CatalyzedZynthiumAcid),
+    };
+    let rng = match tier {
+        0 => None,
+        1 => Some(ResourceType::KeaniumOxide),
+        2 => Some(ResourceType::KeaniumAlkalide),
+        _ => Some(ResourceType::CatalyzedKeaniumAlkalide),
+    };
+    let heal = match tier {
+        0 => None,
+        1 => Some(ResourceType::LemergiumOxide),
+        2 => Some(ResourceType::LemergiumAlkalide),
+        _ => Some(ResourceType::CatalyzedLemergiumAlkalide),
+    };
     match (role, size) {
         (InvaderRole::Melee, InvaderSize::Small) => {
-            push(&mut parts, BodyPartType::Tough, 2, boosted.then_some(ResourceType::GhodiumOxide));
+            push(&mut parts, BodyPartType::Tough, 2, tough);
             push(&mut parts, BodyPartType::Move, 5, None);
-            push(
-                &mut parts,
-                BodyPartType::Attack,
-                3,
-                boosted.then_some(ResourceType::UtriumHydride),
-            );
+            push(&mut parts, BodyPartType::Attack, 3, atk);
         }
         (InvaderRole::Ranged, InvaderSize::Small) => {
-            push(&mut parts, BodyPartType::Tough, 2, boosted.then_some(ResourceType::GhodiumOxide));
+            push(&mut parts, BodyPartType::Tough, 2, tough);
             push(&mut parts, BodyPartType::Move, 5, None);
-            push(
-                &mut parts,
-                BodyPartType::RangedAttack,
-                3,
-                boosted.then_some(ResourceType::KeaniumOxide),
-            );
+            push(&mut parts, BodyPartType::RangedAttack, 3, rng);
         }
         (InvaderRole::Healer, InvaderSize::Small) => {
             push(&mut parts, BodyPartType::Move, 5, None);
-            push(
-                &mut parts,
-                BodyPartType::Heal,
-                5,
-                boosted.then_some(ResourceType::LemergiumOxide),
-            );
+            push(&mut parts, BodyPartType::Heal, 5, heal);
         }
         (InvaderRole::Melee, InvaderSize::Big) => {
-            push(
-                &mut parts,
-                BodyPartType::Tough,
-                5,
-                boosted.then_some(ResourceType::GhodiumAlkalide),
-            );
+            push(&mut parts, BodyPartType::Tough, 5, tough);
             push(&mut parts, BodyPartType::Move, 25, None);
-            push(&mut parts, BodyPartType::Work, 5, boosted.then_some(ResourceType::ZynthiumAcid));
-            push(&mut parts, BodyPartType::Attack, 15, boosted.then_some(ResourceType::UtriumAcid));
+            push(&mut parts, BodyPartType::Work, 5, work);
+            push(&mut parts, BodyPartType::Attack, 15, atk);
         }
         (InvaderRole::Ranged, InvaderSize::Big) => {
-            push(
-                &mut parts,
-                BodyPartType::Tough,
-                5,
-                boosted.then_some(ResourceType::GhodiumAlkalide),
-            );
+            push(&mut parts, BodyPartType::Tough, 5, tough);
             push(&mut parts, BodyPartType::Move, 25, None);
-            push(
-                &mut parts,
-                BodyPartType::RangedAttack,
-                20,
-                boosted.then_some(ResourceType::KeaniumAlkalide),
-            );
+            push(&mut parts, BodyPartType::RangedAttack, 20, rng);
         }
         (InvaderRole::Healer, InvaderSize::Big) => {
             push(&mut parts, BodyPartType::Move, 25, None);
-            push(
-                &mut parts,
-                BodyPartType::Heal,
-                25,
-                boosted.then_some(ResourceType::LemergiumAlkalide),
-            );
+            push(&mut parts, BodyPartType::Heal, 25, heal);
         }
     }
     parts
@@ -145,27 +144,49 @@ pub fn plan_invader_squad(rcl: u8, seed: u64) -> Vec<Vec<BodyPart>> {
     let primary = if h & 1 == 0 { InvaderRole::Melee } else { InvaderRole::Ranged };
     let secondary = if h & 1 == 0 { InvaderRole::Ranged } else { InvaderRole::Melee };
     match rcl {
-        0..=3 => vec![invader_body(primary, InvaderSize::Small, false)],
+        0..=3 => vec![invader_body_tiered(primary, InvaderSize::Small, 0)],
         4..=5 => vec![
-            invader_body(primary, InvaderSize::Small, false),
-            invader_body(secondary, InvaderSize::Small, false),
-            invader_body(InvaderRole::Healer, InvaderSize::Small, false),
+            invader_body_tiered(primary, InvaderSize::Small, 0),
+            invader_body_tiered(secondary, InvaderSize::Small, 0),
+            invader_body_tiered(InvaderRole::Healer, InvaderSize::Small, 0),
         ],
         6 => vec![
-            invader_body(primary, InvaderSize::Big, false),
-            invader_body(secondary, InvaderSize::Small, false),
-            invader_body(InvaderRole::Healer, InvaderSize::Big, false),
+            invader_body_tiered(primary, InvaderSize::Big, 0),
+            invader_body_tiered(secondary, InvaderSize::Small, 0),
+            invader_body_tiered(InvaderRole::Healer, InvaderSize::Big, 0),
         ],
-        _ => {
-            let boosted = rcl >= 7;
-            vec![
-                invader_body(InvaderRole::Melee, InvaderSize::Big, boosted),
-                invader_body(InvaderRole::Ranged, InvaderSize::Big, boosted),
-                invader_body(InvaderRole::Ranged, InvaderSize::Big, boosted),
-                invader_body(InvaderRole::Healer, InvaderSize::Big, boosted),
-            ]
-        }
+        7 => vec![
+            invader_body_tiered(InvaderRole::Melee, InvaderSize::Big, 2),
+            invader_body_tiered(InvaderRole::Ranged, InvaderSize::Big, 2),
+            invader_body_tiered(InvaderRole::Ranged, InvaderSize::Big, 2),
+            invader_body_tiered(InvaderRole::Healer, InvaderSize::Big, 2),
+        ],
+        _ => vec![
+            invader_body_tiered(InvaderRole::Melee, InvaderSize::Big, 3),
+            invader_body_tiered(InvaderRole::Ranged, InvaderSize::Big, 3),
+            invader_body_tiered(InvaderRole::Ranged, InvaderSize::Big, 3),
+            invader_body_tiered(InvaderRole::Healer, InvaderSize::Big, 3),
+        ],
     }
+}
+
+/// Plans an official Source Keeper room harvest-raid squad (3–5 big 50-part boosted invaders).
+#[must_use]
+pub fn plan_sk_invader_squad(seed: u64) -> Vec<Vec<BodyPart>> {
+    let h = mix64(seed);
+    let tier = if h & 1 == 0 { 2 } else { 3 };
+    let mut squad = vec![
+        invader_body_tiered(InvaderRole::Melee, InvaderSize::Big, tier),
+        invader_body_tiered(InvaderRole::Ranged, InvaderSize::Big, tier),
+        invader_body_tiered(InvaderRole::Healer, InvaderSize::Big, tier),
+    ];
+    if (h >> 2) % 3 >= 1 {
+        squad.push(invader_body_tiered(InvaderRole::Ranged, InvaderSize::Big, tier));
+    }
+    if (h >> 4) % 3 == 2 {
+        squad.push(invader_body_tiered(InvaderRole::Healer, InvaderSize::Big, tier));
+    }
+    squad
 }
 
 /// Spawns an Invader squad on adjacent open exit tiles in `room_name`.
@@ -346,7 +367,7 @@ fn restock_npc_side(
     let existing = world
         .orders
         .values()
-        .filter(|o| o.user.is_none() && o.room_name == room_name && o.order_type == order_type)
+        .filter(|o| o.user.is_none() && o.room_name == Some(room_name) && o.order_type == order_type)
         .count();
     if existing >= MAX_NPC_ORDERS_PER_SIDE || catalog.is_empty() {
         return 0;
@@ -367,7 +388,7 @@ fn restock_npc_side(
                 user: None,
                 order_type,
                 resource_type,
-                room_name,
+                room_name: Some(room_name),
                 price_milli,
                 total_amount: amount,
                 remaining_amount: amount,
@@ -382,11 +403,12 @@ fn restock_npc_side(
 }
 
 fn trigger_harvest_invader_raids(world: &mut World, threshold: u32, seed: u64, time: u32) {
-    let triggered: Vec<(RoomName, u8)> = world
+    let triggered: Vec<(RoomName, RoomKind, u8)> = world
         .rooms
         .iter()
         .filter_map(|(&rname, room)| {
-            if classify_room(rname) == RoomKind::Highway
+            let kind = classify_room(rname);
+            if kind == RoomKind::Highway
                 || room.safe_mode_owner(time).is_some()
                 || room.creeps.iter().any(|c| c.owner == UserId::INVADER)
             {
@@ -397,17 +419,21 @@ fn trigger_harvest_invader_raids(world: &mut World, threshold: u32, seed: u64, t
                 return None;
             }
             let rcl = room_controller_level(room);
-            Some((rname, rcl))
+            Some((rname, kind, rcl))
         })
         .collect();
 
-    for (rname, rcl) in triggered {
+    for (rname, kind, rcl) in triggered {
         if let Some(room) = world.rooms.get_mut(&rname) {
             for src in &mut room.sources {
                 src.invader_harvested = 0;
             }
         }
-        let bodies = plan_invader_squad(rcl, seed ^ u64::from(time));
+        let bodies = if kind == RoomKind::SourceKeeper {
+            plan_sk_invader_squad(seed ^ u64::from(time))
+        } else {
+            plan_invader_squad(rcl, seed ^ u64::from(time))
+        };
         let _ = spawn_invader_wave(world, rname, &bodies, seed ^ 0x4445);
     }
 }
@@ -516,7 +542,8 @@ fn spawn_sk_stronghold(world: &mut World, seed: u64, time: u32) {
     }) else {
         return;
     };
-    let level = 1 + (mix64(seed ^ u64::from(time)) % 5) as u8;
+    const STRONGHOLD_LEVEL_WEIGHTS: [u8; 10] = [1, 1, 1, 2, 2, 2, 3, 3, 4, 5];
+    let level = STRONGHOLD_LEVEL_WEIGHTS[(mix64(seed ^ u64::from(time)) as usize) % 10];
     // Official `genStrongholds` spawns strongholds with a 5000-tick deploy countdown.
     let _ = spawn_stronghold(world, rname, level, Some(5_000), seed ^ 0x3334);
 }
@@ -558,6 +585,8 @@ fn find_open_interior_tile(room: &overtick_types::RoomState, seed: u64, time: u3
             && !room.sources.iter().any(|s| s.pos == pos)
             && !room.minerals.iter().any(|m| m.pos == pos)
             && !room.deposits.iter().any(|d| d.pos == pos)
+            && !room.creeps.iter().any(|c| c.pos == pos)
+            && !room.power_creeps.iter().any(|pc| pc.pos == pos)
         {
             return Some(pos);
         }
@@ -772,7 +801,7 @@ mod tests {
         let deal = GlobalIntent::Market(MarketAction::Deal {
             order_id: sell_order.id,
             amount: 100,
-            target_room: normal_room,
+            target_room: Some(normal_room),
         });
         let report = world.step_with_global_and_mod(&BTreeMap::new(), &[(u1, deal)], &director);
         assert_eq!(report.global_codes, vec![overtick_types::ErrorCode::Ok]);

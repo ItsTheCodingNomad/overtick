@@ -162,6 +162,7 @@ pub const PORTAL_MAX_TIMEOUT: u64 = 1_900_800_000;
 pub const MARKET_FEE: f64 = 0.05;
 pub const MARKET_MAX_ORDERS: usize = 300;
 pub const MARKET_MAX_DEALS_PER_TICK: usize = 10;
+pub const MARKET_MAX_MODS_PER_TICK: usize = 50;
 pub const MARKET_ORDER_LIFE_TIME: u64 = 2_592_000_000;
 /// Deterministic tick equivalent of official 30-day `MARKET_ORDER_LIFE_TIME` (at ~3s/tick).
 pub const MARKET_ORDER_LIFE_TIME_TICKS: u32 = 864_000;
@@ -174,6 +175,8 @@ pub const POWER_CREEP_MAX_LEVEL: u8 = 25;
 pub const POWER_CREEP_LIFE_TIME: u32 = 5000;
 pub const WORLD_WIDTH: u32 = 202;
 pub const WORLD_HEIGHT: u32 = 202;
+pub const TERRAIN_MASK_WALL: u8 = 1;
+pub const TERRAIN_MASK_SWAMP: u8 = 2;
 pub const TERRAIN_MASK_LAVA: u8 = 4;
 pub const SYSTEM_USERNAME: &str = "Screeps";
 pub const SIGN_PLANNED_AREA: &str = "A new Novice or Respawn Area is being planned somewhere in this sector. Please make sure all important rooms are reserved.";
@@ -509,8 +512,30 @@ pub enum ResourceType {
     Emanation,
     #[serde(rename = "essence")]
     Essence,
+    #[serde(rename = "token")]
+    SubscriptionToken,
+    #[serde(rename = "cpuUnlock")]
+    CpuUnlock,
+    #[serde(rename = "pixel")]
+    Pixel,
+    #[serde(rename = "accessKey")]
+    AccessKey,
     /// Escape hatch for Season / RuleMod custom resources.
     Custom(u16),
+}
+
+pub const INTERSHARD_RESOURCES: [ResourceType; 4] = [
+    ResourceType::SubscriptionToken,
+    ResourceType::CpuUnlock,
+    ResourceType::Pixel,
+    ResourceType::AccessKey,
+];
+
+impl ResourceType {
+    #[must_use]
+    pub const fn is_intershard(self) -> bool {
+        matches!(self, Self::SubscriptionToken | Self::CpuUnlock | Self::Pixel | Self::AccessKey)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

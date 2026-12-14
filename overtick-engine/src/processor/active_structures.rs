@@ -25,49 +25,56 @@ pub(crate) fn exec_tower_action(
     };
     if room.structures[t_idx].structure_type() != StructureType::Tower
         || room.structures[t_idx].store.amount(ResourceType::Energy) < TOWER_ENERGY_COST
-        || (room.structures[t_idx].owner != Some(UserId::INVADER)
-            && !room.is_structure_active(&room.structures[t_idx]))
     {
         return;
     }
     let tower_pos = room.structures[t_idx].pos;
-    let mult = tower_power_multiplier(room, tower_id, time);
+    let tower_owner = room.structures[t_idx].owner;
     let spent = match *action {
         TowerAction::Heal(target_id) => {
-            exec_tower_heal(room, ledger, tower_id, tower_pos, target_id, mult)
+            exec_tower_heal(room, ledger, time, tower_id, tower_pos, target_id)
         }
         TowerAction::Repair(target_id) => {
-            exec_tower_repair(room, tower_id, tower_pos, target_id, mult)
+            exec_tower_repair(room, time, tower_id, tower_pos, target_id)
         }
-        TowerAction::Attack(target_id) => {
-            exec_tower_attack(room, id_gen, ledger, time, tower_id, tower_pos, target_id, mult)
-        }
+        TowerAction::Attack(target_id) => exec_tower_attack(
+            room,
+            id_gen,
+            ledger,
+            time,
+            tower_id,
+            tower_owner,
+            tower_pos,
+            target_id,
+        ),
     };
     if spent && let Some(tower) = room.structure_mut(tower_id) {
         tower.store.remove(ResourceType::Energy, TOWER_ENERGY_COST);
     }
 }
 
-fn tower_power_multiplier(room: &RoomState, tower_id: ObjId, time: u32) -> f64 {
-    let Some(list) = room.effects.get(&tower_id) else {
-        return 1.0;
-    };
-    let mut mult = 1.0;
-    for power in [PowerId::OperateTower, PowerId::DisruptTower] {
-        if let Some(eff) = list.iter().find(|e| e.id == power.effect_id() && e.end_time > time) {
-            mult *= power.info().effect_for(eff.level);
+/// Official `towers/{attack,heal,repair}.js` applies operate then disrupt sequentially
+/// (`amount *= op; amount *= disrupt; Math.floor(amount)`), avoiding IEEE-754 reassociation drift.
+fn apply_tower_power_effects(base: u32, room: &RoomState, tower_id: ObjId, time: u32) -> u32 {
+    let mut amount = f64::from(base);
+    if let Some(list) = room.effects.get(&tower_id) {
+        for power in [PowerId::OperateTower, PowerId::DisruptTower] {
+            if let Some(eff) = list.iter().find(|e| e.id == power.effect_id() && e.end_time > time)
+            {
+                amount *= power.info().effect_for(eff.level);
+            }
         }
     }
-    mult
+    amount.floor() as u32
 }
 
 fn exec_tower_heal(
     room: &mut RoomState,
     ledger: &mut CombatLedger,
+    time: u32,
     tower_id: ObjId,
     tower_pos: overtick_types::Pos,
     target_id: ObjId,
-    mult: f64,
 ) -> bool {
     let target_pos = if let Some(target) = room.creep(target_id) {
         if target.spawning {
@@ -80,7 +87,7 @@ fn exec_tower_heal(
         return false;
     };
     let base = tower_effectiveness(TOWER_POWER_HEAL, tower_pos.range_to(target_pos));
-    let amount = (f64::from(base) * mult).floor() as u32;
+    let amount = apply_tower_power_effects(base, room, tower_id, time);
     if amount == 0 {
         return false;
     }
@@ -94,10 +101,10 @@ fn exec_tower_heal(
 
 fn exec_tower_repair(
     room: &mut RoomState,
+    time: u32,
     tower_id: ObjId,
     tower_pos: overtick_types::Pos,
     target_id: ObjId,
-    mult: f64,
 ) -> bool {
     let Some(s_idx) = room.structures.iter().position(|s| s.id == target_id) else {
         return false;
@@ -107,7 +114,7 @@ fn exec_tower_repair(
         return false;
     }
     let base = tower_effectiveness(TOWER_POWER_REPAIR, tower_pos.range_to(target.pos));
-    let amount = (f64::from(base) * mult).floor() as u32;
+    let amount = apply_tower_power_effects(base, room, tower_id, time);
     if amount == 0 {
         return false;
     }
@@ -127,9 +134,9 @@ fn exec_tower_attack(
     ledger: &mut CombatLedger,
     time: u32,
     tower_id: ObjId,
+    tower_owner: Option<UserId>,
     tower_pos: overtick_types::Pos,
     target_id: ObjId,
-    mult: f64,
 ) -> bool {
     if target_id == tower_id {
         return false;
@@ -138,7 +145,7 @@ fn exec_tower_attack(
         return false;
     };
     let base = tower_effectiveness(TOWER_POWER_ATTACK, tower_pos.range_to(target_pos));
-    let amount = (f64::from(base) * mult).floor() as u32;
+    let amount = apply_tower_power_effects(base, room, tower_id, time);
     if amount == 0 {
         return false;
     }
@@ -148,6 +155,7 @@ fn exec_tower_attack(
         ledger,
         time,
         tower_id,
+        tower_owner,
         resolved_id,
         is_creep,
         amount,
@@ -257,6 +265,7 @@ pub(crate) fn exec_rampart_set_public(room: &mut RoomState, actor_id: ObjId, is_
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_terminal_send(
     room: &RoomState,
     outbox: &mut Outbox,
@@ -265,6 +274,7 @@ pub(crate) fn exec_terminal_send(
     resource: ResourceType,
     amount: u32,
     target_room: RoomName,
+    description: Option<smol_str::SmolStr>,
 ) {
     let Some(term) = room.structure(actor_id) else {
         return;
@@ -301,6 +311,7 @@ pub(crate) fn exec_terminal_send(
         amount,
         energy_cost,
         cooldown,
+        description,
     });
 }
 
