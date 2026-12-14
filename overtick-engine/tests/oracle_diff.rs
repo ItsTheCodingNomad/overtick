@@ -915,6 +915,131 @@ fn diff_work_build_complete_repair_dismantle_and_trample() {
 }
 
 #[test]
+fn diff_structures_built_this_tick_first_tick_the_next() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 2, None));
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(21, 20).unwrap(),
+        owner: U1,
+        structure_type: StructureType::Extension,
+        progress: 2999,
+        progress_total: 3000,
+        name: None,
+    });
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(3),
+        pos: Pos::new(19, 20).unwrap(),
+        owner: U1,
+        structure_type: StructureType::Spawn,
+        progress: 14_999,
+        progress_total: 15_000,
+        name: Some("Spawn2".into()),
+    });
+    let body = [BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move];
+    let mut builder = Creep::new(ObjId::from_u64(10), "b", U1, Pos::new(20, 20).unwrap(), &body);
+    builder.age_time = Some(1500);
+    builder.store.add_unchecked(ResourceType::Energy, 50);
+    room.creeps.push(builder);
+    let build = (
+        U1,
+        Intent::Creep {
+            actor: ObjId::from_u64(10),
+            action: CreepAction::Build(ObjId::from_u64(2)),
+        },
+    );
+    let mut second = Creep::new(ObjId::from_u64(11), "s", U1, Pos::new(20, 21).unwrap(), &body);
+    second.age_time = Some(1500);
+    second.store.add_unchecked(ResourceType::Energy, 50);
+    room.creeps.push(second);
+    let build_spawn = (
+        U1,
+        Intent::Creep {
+            actor: ObjId::from_u64(11),
+            action: CreepAction::Build(ObjId::from_u64(3)),
+        },
+    );
+    // U2's creep finishes U1's rampart: built by a stranger to the controller, it caps at 0.
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(4),
+        pos: Pos::new(22, 21).unwrap(),
+        owner: U1,
+        structure_type: StructureType::Rampart,
+        progress: 0,
+        progress_total: 1,
+        name: None,
+    });
+    let mut stranger = Creep::new(ObjId::from_u64(12), "x", U2, Pos::new(22, 22).unwrap(), &body);
+    stranger.age_time = Some(1500);
+    stranger.store.add_unchecked(ResourceType::Energy, 50);
+    room.creeps.push(stranger);
+    let build_rampart = (
+        U2,
+        Intent::Creep {
+            actor: ObjId::from_u64(12),
+            action: CreepAction::Build(ObjId::from_u64(4)),
+        },
+    );
+    // A storage, too early for RCL 2, keeps its capacity until its first tick.
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(6),
+        pos: Pos::new(20, 23).unwrap(),
+        owner: U1,
+        structure_type: StructureType::Storage,
+        progress: 29_999,
+        progress_total: 30_000,
+        name: None,
+    });
+    let mut keeper = Creep::new(ObjId::from_u64(15), "k", U1, Pos::new(20, 22).unwrap(), &body);
+    keeper.age_time = Some(1500);
+    keeper.store.add_unchecked(ResourceType::Energy, 50);
+    room.creeps.push(keeper);
+    let build_storage = (
+        U1,
+        Intent::Creep {
+            actor: ObjId::from_u64(15),
+            action: CreepAction::Build(ObjId::from_u64(6)),
+        },
+    );
+    // One creep finishes a container while another, standing on it, drops energy there.
+    room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(5),
+        pos: Pos::new(24, 20).unwrap(),
+        owner: U1,
+        structure_type: StructureType::Container,
+        progress: 4999,
+        progress_total: 5000,
+        name: None,
+    });
+    for (id, x) in [(13, 25), (14, 24)] {
+        let mut c =
+            Creep::new(ObjId::from_u64(id), format!("d{id}"), U1, Pos::new(x, 20).unwrap(), &body);
+        c.age_time = Some(1500);
+        c.store.add_unchecked(ResourceType::Energy, 50);
+        room.creeps.push(c);
+    }
+    let build_container = (
+        U1,
+        Intent::Creep {
+            actor: ObjId::from_u64(13),
+            action: CreepAction::Build(ObjId::from_u64(5)),
+        },
+    );
+    let drop = (
+        U1,
+        Intent::Creep {
+            actor: ObjId::from_u64(14),
+            action: CreepAction::Drop { resource: ResourceType::Energy, amount: Some(20) },
+        },
+    );
+    // Official saves what it built as built: the extension unsized, the spawn unfilled, the
+    // stranger's rampart capped at 0, the storage sized, the container without the energy
+    // dropped into it.
+    let ticks = [vec![build, build_spawn, build_rampart, build_storage, build_container, drop]];
+    assert_parity(&room, 1000, &ticks);
+}
+
+#[test]
 fn diff_hostile_creep_spares_site_placed_the_same_tick() {
     let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
     room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 4, None));

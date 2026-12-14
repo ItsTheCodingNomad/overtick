@@ -695,11 +695,7 @@ fn distribute_corpse_store(
 ) -> Store {
     let mut tomb_store = Store::default();
     for (res, mut amt) in items {
-        if let Some(container) = room
-            .structures
-            .iter_mut()
-            .find(|s| s.pos == pos && s.structure_type() == StructureType::Container && s.hits > 0)
-        {
+        if let Some(container) = crate::processor::harvest::container_at(room, pos) {
             amt -= container.store.add(res, amt);
         }
         if amt > 0 {

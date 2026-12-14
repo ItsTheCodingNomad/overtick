@@ -17,13 +17,14 @@ use overtick_types::{
     COMMODITIES, CommodityRecipe, SpawningCreep,
     boosts::REACTIONS,
     constants::{
-        CONTAINER_DECAY, CREEP_SPAWN_TIME, DEPOSIT_DECAY_TIME, EXTENSION_HITS, INVADER_CORE_HITS,
-        LAB_ENERGY_CAPACITY, LAB_MINERAL_CAPACITY, MINERAL_DENSITY, MINERAL_REGEN_TIME,
-        NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS,
-        POWER_BANK_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_DECAY_AMOUNT,
-        RAMPART_DECAY_TIME, RAMPART_HITS_MAX, ROAD_HITS, SOURCE_ENERGY_CAPACITY,
-        SOURCE_ENERGY_KEEPER_CAPACITY, SPAWN_ENERGY_CAPACITY, STRONGHOLD_RAMPART_HITS,
-        TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_ENERGY_COST, WALL_HITS_MAX, controller_structures,
+        CARRY_CAPACITY, CONTAINER_DECAY, CREEP_SPAWN_TIME, DEPOSIT_DECAY_TIME, EXTENSION_HITS,
+        INVADER_CORE_HITS, LAB_ENERGY_CAPACITY, LAB_MINERAL_CAPACITY, MINERAL_DENSITY,
+        MINERAL_REGEN_TIME, NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY,
+        NUKER_HITS, OBSERVER_HITS, POWER_BANK_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS,
+        RAMPART_DECAY_AMOUNT, RAMPART_DECAY_TIME, RAMPART_HITS_MAX, ROAD_DECAY_AMOUNT,
+        ROAD_DECAY_TIME, ROAD_HITS, SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_KEEPER_CAPACITY,
+        SPAWN_ENERGY_CAPACITY, STRONGHOLD_RAMPART_HITS, TERMINAL_CAPACITY, TERMINAL_HITS,
+        TOWER_ENERGY_COST, WALL_HITS_MAX, controller_structures,
     },
 };
 
@@ -463,6 +464,137 @@ fn gen_labs(g: &mut Gen) -> Vec<Structure> {
     out
 }
 
+/// Roads, tunnels through walls among them; returns the bare road tiles creeps may stand on.
+fn gen_roads(g: &mut Gen, room: &mut RoomState, mut walls: Vec<Pos>) -> Vec<Pos> {
+    let mut trails = Vec::new();
+    for _ in 0..g.rng.range(0, 5) {
+        let pos = match g.rng.below(10) {
+            0 if !walls.is_empty() => walls.swap_remove(g.rng.below(walls.len() as u64) as usize),
+            1..4 => match room.structures.iter().find(|s| {
+                matches!(s.data, StructureData::Rampart { .. } | StructureData::Container { .. })
+                    && !room
+                        .structures
+                        .iter()
+                        .any(|o| o.pos == s.pos && o.structure_type() == StructureType::Road)
+            }) {
+                Some(s) => s.pos,
+                None => continue,
+            },
+            _ => {
+                let pos = g.tile();
+                trails.push(pos);
+                pos
+            }
+        };
+        let hits_max = ROAD_HITS * room.terrain.road_multiplier(pos);
+        let hits = if g.rng.chance(20) {
+            g.rng.range(1, 2 * ROAD_DECAY_AMOUNT)
+        } else {
+            g.rng.range(1, hits_max)
+        };
+        let next_decay_time = if g.rng.chance(20) {
+            START + g.rng.range(0, 3)
+        } else {
+            START + g.rng.range(1, ROAD_DECAY_TIME)
+        };
+        let data = StructureData::Road { next_decay_time };
+        room.structures.push(plain_structure(
+            g.id(),
+            pos,
+            None,
+            hits.min(hits_max),
+            hits_max,
+            data,
+        ));
+    }
+    trails
+}
+
+/// Sites the room allows: anything in an owned room, roads and containers elsewhere.
+fn gen_sites(g: &mut Gen, room: &mut RoomState, kind: RoomKind, owned: bool) {
+    let types: &[StructureType] = if owned {
+        &[
+            StructureType::Road,
+            StructureType::Extension,
+            StructureType::Rampart,
+            StructureType::Container,
+            StructureType::Tower,
+            StructureType::Spawn,
+            StructureType::ConstructedWall,
+            StructureType::Link,
+            StructureType::Storage,
+        ]
+    } else {
+        &[StructureType::Road, StructureType::Container]
+    };
+    let max = if kind == RoomKind::Highway || kind == RoomKind::Center { 1 } else { 3 };
+    for i in 0..g.rng.range(0, max) {
+        let structure_type = g.rng.pick(types);
+        let owner = if owned && g.rng.chance(85) { U1 } else { g.rng.pick(&[U1, U2]) };
+        let covered = room
+            .structures
+            .iter()
+            .filter(|s| s.owner == Some(owner) && s.structure_type() != StructureType::Rampart)
+            .map(|s| s.pos)
+            .find(|p| {
+                !room
+                    .structures
+                    .iter()
+                    .any(|o| o.pos == *p && o.structure_type() == StructureType::Rampart)
+            });
+        let pos = match covered {
+            Some(p) if structure_type == StructureType::Rampart && g.rng.chance(50) => p,
+            _ => g.tile(),
+        };
+        let multiplier = if structure_type == StructureType::Road {
+            room.terrain.road_multiplier(pos)
+        } else {
+            1
+        };
+        let progress_total = structure_type.construction_cost() * multiplier;
+        let progress = match g.rng.chance(30) {
+            true => progress_total - g.rng.range(0, 10).min(progress_total - 1) - 1,
+            false => g.rng.range(0, progress_total),
+        };
+        let name = (structure_type == StructureType::Spawn).then(|| format!("Site{i}").into());
+        let id = g.id();
+        room.sites.push(ConstructionSite {
+            id,
+            pos,
+            owner,
+            structure_type,
+            progress,
+            progress_total,
+            name,
+        });
+    }
+}
+
+/// Gives the creep a `kind` part in place of one that is neither that nor a carry, so the store
+/// it holds still fits; a new carry widens the store.
+fn fit_part(c: &mut Creep, kind: BodyPartType) {
+    if c.body.iter().any(|p| p.kind == kind) {
+        return;
+    }
+    let spare =
+        c.body.iter_mut().find(|p| !matches!(p.kind, BodyPartType::Work | BodyPartType::Carry));
+    if let Some(part) = spare {
+        part.kind = kind;
+        part.boost = None;
+    }
+    let carries = c.body.iter().filter(|p| p.kind == BodyPartType::Carry).count() as u32;
+    c.store.set_general_capacity(carries * CARRY_CAPACITY);
+}
+
+/// A builder carries a working part and the energy to use it.
+fn make_builder(g: &mut Gen, c: &mut Creep) {
+    fit_part(c, BodyPartType::Work);
+    fit_part(c, BodyPartType::Carry);
+    let cap = c.store.capacity_for(ResourceType::Energy).unwrap_or(0);
+    let free = cap.saturating_sub(c.store.used());
+    c.store.add_unchecked(ResourceType::Energy, g.rng.range(0, free));
+}
+
 /// Some spawns are mid-spawn: the creep sits on its spawn until born.
 fn gen_spawning(g: &mut Gen, room: &mut RoomState) {
     let spawns: Vec<(ObjId, Pos)> = room
@@ -692,18 +824,6 @@ fn gen_structures(g: &mut Gen, level: u8) -> Vec<Structure> {
             StructureData::ConstructedWall { decay_time: None, newbie_wall: false },
         ));
     }
-    for _ in 0..n(g, 2) {
-        let (id, pos) = (g.id(), g.tile());
-        let hits = g.rng.range(1, ROAD_HITS);
-        out.push(plain_structure(
-            id,
-            pos,
-            None,
-            hits,
-            ROAD_HITS,
-            StructureData::Road { next_decay_time: START + g.rng.range(1, 1000) },
-        ));
-    }
     // Ramparts cover structures or stand alone; a hostile one outlived its builder's claim.
     let covered: Vec<Pos> = out
         .iter()
@@ -769,6 +889,10 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             }
         }
     }
+    let walls: Vec<Pos> = ARENA
+        .flat_map(|x| ARENA.map(move |y| Pos::new(x, y).unwrap()))
+        .filter(|&p| terrain.get(p) == TileTerrain::Wall)
+        .collect();
     let mut g = Gen { rng, free, next_id: 0 };
     let owned = g.rng.chance(60);
     let kind = match g.rng.below(100) {
@@ -976,6 +1100,8 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         }
     }
     gen_containers(&mut g, &mut room);
+    let trails = gen_roads(&mut g, &mut room, walls);
+    gen_sites(&mut g, &mut room, kind, owned);
 
     // Like every structure here a core predates the room's other creeps: overtick ticks
     // structures first (docs/DIVERGENCES.md).
@@ -1007,6 +1133,7 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
     }
     gen_stronghold_defenders(&mut g, &mut room);
     gen_spawning(&mut g, &mut room);
+    let mut trails = trails;
     let spots = harvest_spots(&room);
     let spawns: Vec<Pos> = room
         .structures
@@ -1043,6 +1170,7 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             .map(|s| s.pos)
             .collect();
         let bastion = bastions.iter().position(|&(_, o, public)| public || o == Some(owner));
+        let site = room.sites.iter().filter(|s| s.owner == owner).map(|s| s.pos).next();
         if !labs.is_empty() && g.rng.chance(40) {
             let lab = g.rng.pick(&labs);
             c.pos = g.tile_near(lab, 1);
@@ -1050,6 +1178,14 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             && g.rng.chance(40)
         {
             c.pos = bastions.swap_remove(b).0;
+        } else if !trails.is_empty() && g.rng.chance(25) {
+            let i = g.rng.below(trails.len() as u64) as usize;
+            c.pos = trails.swap_remove(i);
+        } else if let Some(site) = site
+            && g.rng.chance(40)
+        {
+            c.pos = g.tile_near(site, 3);
+            make_builder(&mut g, &mut c);
         } else if !spawns.is_empty() && g.rng.chance(30) {
             let spawn = g.rng.pick(&spawns);
             c.pos = g.tile_near(spawn, 1);
@@ -1061,10 +1197,7 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
                 Some(i) if g.rng.chance(60) => c.pos = seats.swap_remove(i),
                 _ => c.pos = g.tile_near(spot, 1),
             }
-            if !c.body.iter().any(|p| p.kind == BodyPartType::Work) {
-                c.body[0].kind = BodyPartType::Work;
-                c.body[0].boost = None;
-            }
+            fit_part(&mut c, BodyPartType::Work);
             if g.rng.chance(40) {
                 let cap = c.store.capacity_for(ResourceType::Energy).unwrap_or(0);
                 let free = cap.saturating_sub(c.store.used());
@@ -1072,20 +1205,6 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             }
         }
         room.creeps.push(c);
-    }
-    for _ in 0..g.rng.range(0, 2) {
-        let (id, pos) = (g.id(), g.tile());
-        let structure_type =
-            g.rng.pick(&[StructureType::Road, StructureType::Extension, StructureType::Rampart]);
-        room.sites.push(ConstructionSite {
-            id,
-            pos,
-            owner: U1,
-            structure_type,
-            progress: g.rng.range(0, 250),
-            progress_total: 300,
-            name: None,
-        });
     }
     for _ in 0..g.rng.range(0, 2) {
         let (id, pos) = (g.id(), g.tile());
@@ -1338,6 +1457,18 @@ fn room_action(rng: &mut Rng, room: &RoomState) -> RoomAction {
         0 => {
             let x = rng.range(u32::from(*ARENA.start()), u32::from(*ARENA.end())) as u8;
             let y = rng.range(u32::from(*ARENA.start()), u32::from(*ARENA.end())) as u8;
+            // Often on something already there: a structure, a site or a creep.
+            let taken: Vec<Pos> = room
+                .structures
+                .iter()
+                .map(|s| s.pos)
+                .chain(room.sites.iter().map(|s| s.pos))
+                .chain(room.creeps.iter().map(|c| c.pos))
+                .collect();
+            let pos = match taken.is_empty() || rng.chance(50) {
+                true => Pos::new(x, y).unwrap(),
+                false => rng.pick(&taken),
+            };
             let structure_type = rng.pick(&[
                 StructureType::Road,
                 StructureType::Extension,
@@ -1345,13 +1476,13 @@ fn room_action(rng: &mut Rng, room: &RoomState) -> RoomAction {
                 StructureType::Tower,
                 StructureType::Container,
                 StructureType::Spawn,
+                StructureType::ConstructedWall,
+                StructureType::Link,
+                StructureType::Extractor,
+                StructureType::Storage,
             ]);
             let name = (structure_type == StructureType::Spawn).then(|| "Fuzz".into());
-            RoomAction::CreateConstructionSite {
-                pos: Pos::new(x, y).unwrap(),
-                structure_type,
-                name,
-            }
+            RoomAction::CreateConstructionSite { pos, structure_type, name }
         }
         1 if !room.sites.is_empty() => {
             RoomAction::RemoveConstructionSite(rng.pick_ref(&room.sites).id)
@@ -1409,6 +1540,15 @@ fn gen_case(seed: u64) -> Case {
                     && rng.chance(50)
                 {
                     action = CreepAction::Harvest(id);
+                } else if let Some(site) = room.sites.iter().find(|s| s.pos.in_range_to(c.pos, 3))
+                    && rng.chance(50)
+                {
+                    action = CreepAction::Build(site.id);
+                } else if let Some(road) = room.structures.iter().find(|s| {
+                    s.structure_type() == StructureType::Road && s.pos.in_range_to(c.pos, 3)
+                }) && rng.chance(30)
+                {
+                    action = CreepAction::Repair(road.id);
                 }
                 batch.push((c.owner, Intent::Creep { actor: c.id, action }));
             }
@@ -1421,7 +1561,16 @@ fn gen_case(seed: u64) -> Case {
                     Intent::PowerCreep { actor: pc.id, action: PowerCreepAction::Move(dir) },
                 ));
             }
-            let action = power_creep_action(&mut rng, pc, &targets);
+            let mut action = power_creep_action(&mut rng, pc, &targets);
+            // A shield is newer than its creep, so official's object loop spares the creep from a
+            // mass attack that breaks it; overtick hits by type (docs/DIVERGENCES.md §2).
+            let volley = room.creeps.iter().any(|c| {
+                c.owner != pc.owner && c.body.iter().any(|p| p.kind == BodyPartType::RangedAttack)
+            });
+            if volley && matches!(action, PowerCreepAction::UsePower { power: PowerId::Shield, .. })
+            {
+                action = PowerCreepAction::UsePower { power: PowerId::GenerateOps, target: None };
+            }
             batch.push((pc.owner, Intent::PowerCreep { actor: pc.id, action }));
         }
         for s in room.structures.iter().filter(|s| matches!(s.owner, None | Some(U1 | U2))) {

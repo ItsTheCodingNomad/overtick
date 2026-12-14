@@ -111,6 +111,12 @@ pub(crate) fn tick_structures_decay(
     ledger: &CombatLedger,
     time: u32,
 ) {
+    // Official loses every update to a structure built this tick (it has no `_id` yet), so those
+    // sit this phase out; built last, they rejoin at the end in the same order.
+    let (fresh, old): (Vec<_>, Vec<_>) = std::mem::take(&mut room.structures)
+        .into_iter()
+        .partition(|s| id_gen.allocated_this_tick(s.id));
+    room.structures = old;
     tick_roads(room, time);
     tick_ramparts(room, time);
     tick_extensions_terminals_factories_walls(room, time);
@@ -120,6 +126,7 @@ pub(crate) fn tick_structures_decay(
     tick_power_banks(room, time);
     tick_invader_cores(room, id_gen, planner, ledger, time);
     tick_effects(room, time);
+    room.structures.extend(fresh);
 }
 
 pub(crate) fn reset_controller_after_core(room: &mut RoomState) {

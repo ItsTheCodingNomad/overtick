@@ -11,6 +11,16 @@ use overtick_types::{
 
 use crate::state::{RoomIdGen, RoomState};
 
+/// The container catching what lands on `pos`.
+pub(crate) fn container_at(
+    room: &mut RoomState,
+    pos: Pos,
+) -> Option<&mut overtick_types::Structure> {
+    room.structures
+        .iter_mut()
+        .find(|s| s.pos == pos && s.structure_type() == StructureType::Container && s.hits > 0)
+}
+
 pub(crate) fn create_dropped_resource(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
@@ -21,11 +31,7 @@ pub(crate) fn create_dropped_resource(
     if amount == 0 {
         return;
     }
-    if let Some(container) = room
-        .structures
-        .iter_mut()
-        .find(|s| s.pos == pos && s.structure_type() == StructureType::Container && s.hits > 0)
-    {
+    if let Some(container) = container_at(room, pos) {
         let added = container.store.add(resource, amount);
         amount -= added;
     }

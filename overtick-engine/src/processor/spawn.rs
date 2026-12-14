@@ -391,10 +391,11 @@ pub(crate) fn tick_spawns(
     energy_available_snapshot: u32,
     time: u32,
 ) {
+    // Official loses updates to a spawn built this tick (it has no `_id` yet).
     let spawn_ids: Vec<ObjId> = room
         .structures
         .iter()
-        .filter(|s| s.structure_type() == StructureType::Spawn)
+        .filter(|s| s.structure_type() == StructureType::Spawn && !id_gen.allocated_this_tick(s.id))
         .map(|s| s.id)
         .collect();
 

@@ -21,29 +21,26 @@ use crate::{
     state::{RoomIdGen, RoomState},
 };
 
+/// Returns the structure the build completed, if any.
 pub(crate) fn exec_build(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
     time: u32,
     creep_id: ObjId,
     site_id: ObjId,
-) {
-    let Some(c_idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
-        return;
-    };
+) -> Option<ObjId> {
+    let c_idx = room.creeps.iter().position(|c| c.id == creep_id)?;
     let energy = room.creeps[c_idx].store.amount(ResourceType::Energy);
     if room.creeps[c_idx].spawning || energy == 0 {
-        return;
+        return None;
     }
-    let Some(s_idx) = room.sites.iter().position(|s| s.id == site_id) else {
-        return;
-    };
+    let s_idx = room.sites.iter().position(|s| s.id == site_id)?;
     let site_pos = room.sites[s_idx].pos;
     let stype = room.sites[s_idx].structure_type;
     let creep_pos = room.creeps[c_idx].pos;
     let creep_owner = room.creeps[c_idx].owner;
     if !can_build_site(room, creep_pos, creep_owner, site_pos, stype, time) {
-        return;
+        return None;
     }
 
     let power = room.creeps[c_idx].active_parts(BodyPartType::Work) * BUILD_POWER;
@@ -68,21 +65,24 @@ pub(crate) fn exec_build(
         },
     });
 
-    if !incomplete {
-        let site = room.sites.remove(s_idx);
-        let built = create_built_structure(
-            room,
-            id_gen,
-            site.pos,
-            site.owner,
-            creep_owner,
-            site.structure_type,
-            site.name,
-            time,
-        );
-        // Official `creeps/build.js:289` inserts completed structures directly into `roomObjects`.
-        room.structures.push(built);
+    if incomplete {
+        return None;
     }
+    let site = room.sites.remove(s_idx);
+    let built = create_built_structure(
+        room,
+        id_gen,
+        site.pos,
+        site.owner,
+        creep_owner,
+        site.structure_type,
+        site.name,
+        time,
+    );
+    // Official `creeps/build.js:289` inserts completed structures directly into `roomObjects`.
+    let id = built.id;
+    room.structures.push(built);
+    Some(id)
 }
 
 fn can_build_site(

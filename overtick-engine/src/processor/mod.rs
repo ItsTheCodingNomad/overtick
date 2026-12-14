@@ -767,6 +767,7 @@ struct RoomExecCtx {
     pending_creeps: Vec<overtick_types::Creep>,
     expired_keepers: Vec<ObjId>,
     pending_structures: Vec<Structure>,
+    built: Vec<ObjId>,
     pending_exits: Vec<(ObjId, RoomName, Pos)>,
     pending_pc_exits: Vec<(ObjId, RoomName, Pos)>,
     core_just_deployed: Option<ObjId>,
@@ -841,6 +842,7 @@ fn process_room_with_context(
         pending_creeps: Vec::new(),
         expired_keepers: Vec::new(),
         pending_structures: Vec::new(),
+        built: Vec::new(),
         pending_exits: Vec::new(),
         pending_pc_exits: Vec::new(),
         core_just_deployed: None,
@@ -938,6 +940,11 @@ fn process_room_with_context(
     }
     room.creeps.extend(exec.pending_creeps);
     room.structures.extend(exec.pending_structures);
+    // Official loses updates to a structure built this tick (it has no `_id` yet), so what was
+    // dropped into a new container is gone.
+    for s in room.structures.iter_mut().filter(|s| exec.built.contains(&s.id)) {
+        s.store.clear();
+    }
     apply_spawn_and_extension_off(room, &spawn_off);
 
     if controller_owner_and_level(room) != pre_ctrl_owner_level {
@@ -1559,7 +1566,7 @@ fn exec_creep_work_and_ranged(
     if set.allow_build()
         && let Some(target) = set.build
     {
-        exec_build(room, &mut exec.id_gen, time, creep_id, target);
+        exec.built.extend(exec_build(room, &mut exec.id_gen, time, creep_id, target));
     }
     if set.allow_ranged_mass_attack() {
         exec_ranged_mass_attack(room, &mut exec.id_gen, &mut exec.ledger, time, creep_id);
