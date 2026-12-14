@@ -1,5 +1,5 @@
 target/
-oracle/node_modules/
+oracle/node_modules
 .scratch/
 .env
 *.profraw

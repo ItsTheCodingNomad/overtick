@@ -242,6 +242,13 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
             self.room_map.insert((rx, ry), BLOCKED_ROOM);
             return 0;
         };
+        let Some(terrain) = self.terrains.terrain(name) else {
+            if self.abort_on_missing_terrain {
+                self.abort = Some(SearchAbort::MissingTerrain(name));
+            }
+            self.room_map.insert((rx, ry), BLOCKED_ROOM);
+            return 0;
+        };
         let matrix = match (self.room_callback)(name) {
             RoomDecision::Blocked => {
                 self.room_map.insert((rx, ry), BLOCKED_ROOM);
@@ -254,13 +261,6 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
             }
             RoomDecision::Default => None,
             RoomDecision::Matrix(m) => Some(m),
-        };
-        let Some(terrain) = self.terrains.terrain(name) else {
-            if self.abort_on_missing_terrain {
-                self.abort = Some(SearchAbort::MissingTerrain(name));
-            }
-            self.room_map.insert((rx, ry), BLOCKED_ROOM);
-            return 0;
         };
 
         let idx = self.costs.len();
@@ -396,7 +396,7 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
         let dx = sign_diff(pos.x, parent.x);
         let dy = sign_diff(pos.y, parent.y);
 
-        if let Some((neighbors, count)) = border_neighbors(pos, dx, dy) {
+        if let Some((neighbors, count)) = border_neighbors(pos, dx, dy).filter(|(_, c)| *c != 0) {
             for &n in &neighbors[..count] {
                 let n_cost = self.look(n);
                 if n_cost != OBSTACLE {
@@ -1033,39 +1033,57 @@ mod tests {
         assert!(res.cost < 150, "must route through the cheap road, got cost={}", res.cost);
     }
 
+    fn assert_native(res: &super::SearchResult, ops: u32, cost: u32, len: usize, last: (u8, u8)) {
+        assert_eq!((res.ops, res.cost, res.incomplete, res.path.len()), (ops, cost, false, len));
+        assert_eq!(res.path.last().map(|wp| (wp.pos.x(), wp.pos.y())), Some(last));
+    }
+
+    // Expected values are from driver native pf.cc.
     #[test]
-    fn border_zero_neighbors_never_slides_along_exit_edge_and_callback_runs_before_terrain() {
+    fn border_tile_with_zero_border_neighbors_falls_through_to_jps() {
         let r = room("E0N0");
-        let north = room("E0N1");
         let mut terrains = BTreeMap::new();
         terrains.insert(r, Terrain::plain());
-        terrains.insert(north, Terrain::plain());
+        terrains.insert(room("E0N1"), Terrain::plain());
+        let one_room = SearchOpts { max_rooms: 1, ..SearchOpts::default() };
+        let run = |goals: &[(u8, u8)], from: (u8, u8), opts: &SearchOpts| {
+            let goals: Vec<_> = goals
+                .iter()
+                .map(|&(x, y)| Goal { pos: WorldPos::new(r, pos(x, y)), range: 0 })
+                .collect();
+            search(WorldPos::new(r, pos(from.0, from.1)), &goals, opts, &terrains, |_| {
+                RoomDecision::Default
+            })
+        };
 
-        // Starting at corner (0,0) and moving right onto (1,0) produces dx=1, dy=0 on y==0 border.
-        // Official pf.cc stops expansion on border tiles with 0 valid border neighbors instead of
-        // falling through into interior JPS and sliding along y==0 to (10,0).
-        let res = search(
-            WorldPos::new(r, pos(0, 0)),
-            &[Goal { pos: WorldPos::new(r, pos(10, 0)), range: 0 }],
-            &SearchOpts { max_rooms: 1, ..SearchOpts::default() },
-            &terrains,
-            |rn| if rn == r { RoomDecision::Default } else { RoomDecision::Blocked },
-        );
-        // Must dip inside (y >= 1) rather than sliding across consecutive y==0 exit tiles.
-        let consecutive_top_edge = res
-            .path
-            .windows(2)
-            .any(|w| w[0].room == r && w[1].room == r && w[0].pos.y() == 0 && w[1].pos.y() == 0);
-        assert!(!consecutive_top_edge, "must not slide along exit border y==0: {:?}", res.path);
+        let res = run(&[(10, 0)], (0, 0), &one_room);
+        assert_native(&res, 20, 10, 10, (10, 0));
+        assert!(res.path[..9].iter().all(|wp| wp.pos.y() == 1));
 
-        // Blocking an out-of-world room via roomCallback must NOT trigger MissingTerrain abort.
-        let blocked_res = super::search_checked(
+        let res = run(&[(13, 33), (34, 38)], (0, 0), &SearchOpts { plain_cost: 246, ..one_room });
+        assert_native(&res, 156, 8118, 33, (13, 33));
+
+        let res = run(&[(20, 30)], (49, 49), &SearchOpts { plain_cost: 3, ..one_room });
+        assert_native(&res, 100, 87, 29, (20, 30));
+    }
+
+    #[test]
+    fn missing_terrain_aborts_before_room_callback() {
+        let r = room("E0N0");
+        let mut terrains = BTreeMap::new();
+        terrains.insert(r, Terrain::plain());
+        let mut calls = Vec::new();
+        let res = super::search_checked(
             WorldPos::new(r, pos(48, 25)),
             &[Goal { pos: WorldPos::new(room("E1N0"), pos(2, 25)), range: 0 }],
             &SearchOpts::default(),
             &terrains,
-            |rn| if rn == r { RoomDecision::Default } else { RoomDecision::Blocked },
+            |rn| {
+                calls.push(rn);
+                if rn == r { RoomDecision::Default } else { RoomDecision::Blocked }
+            },
         );
-        assert!(blocked_res.is_ok(), "explicitly blocked missing room should not abort");
+        assert_eq!(res, Err(super::SearchAbort::MissingTerrain(room("E1N0"))));
+        assert_eq!(calls, [r]);
     }
 }

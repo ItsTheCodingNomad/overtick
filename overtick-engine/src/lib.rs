@@ -28,7 +28,7 @@ pub use season12::{
 pub use state::{CreepExit, Outbox, RoomState, TerminalTransfer, TickReport, UserState, World};
 pub use stronghold::{
     STRONGHOLD_TEMPLATES, StrongholdError, StrongholdTemplate, StrongholdTile, calc_reward_store,
-    core_reward_store, expand_strongholds, sector_deposit_type, spawn_satellite_core,
+    core_reward_store, expand_strongholds, highway_deposit_type, spawn_satellite_core,
     spawn_stronghold, stronghold_template, stronghold_template_for_level,
 };
 pub use validate::{

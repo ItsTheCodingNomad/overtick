@@ -425,7 +425,7 @@ fn populate_highway_lair(
             hits_max: 0,
             store: Store::default(),
             off: false,
-            data: StructureData::KeeperLair { next_spawn_time: Some(1) },
+            data: StructureData::KeeperLair { next_spawn_time: None },
         });
     }
 }
@@ -490,7 +490,7 @@ fn populate_sk_room(
             hits_max: 0,
             store: Store::default(),
             off: false,
-            data: StructureData::KeeperLair { next_spawn_time: Some(1) },
+            data: StructureData::KeeperLair { next_spawn_time: None },
         });
     }
 }
@@ -869,12 +869,17 @@ mod tests {
                 RoomKind::SourceKeeper => {
                     sks += 1;
                     assert_eq!(room.sources.len(), 3);
-                    let lairs = room
+                    let lairs: Vec<_> = room
                         .structures
                         .iter()
                         .filter(|s| s.structure_type() == StructureType::KeeperLair)
-                        .count();
-                    assert_eq!(lairs, 4);
+                        .collect();
+                    assert_eq!(lairs.len(), 4);
+                    // cli/map.js omits nextSpawnTime; the first keeper comes ENERGY_REGEN_TIME later.
+                    assert!(lairs.iter().all(|s| matches!(
+                        s.data,
+                        StructureData::KeeperLair { next_spawn_time: None }
+                    )));
                 }
                 RoomKind::Normal => {
                     normals += 1;

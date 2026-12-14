@@ -14,7 +14,7 @@ use overtick_types::{
 use crate::{
     meter::RuleMod,
     state::World,
-    stronghold::{expand_strongholds, sector_deposit_type, spawn_random_stronghold},
+    stronghold::{expand_strongholds, highway_deposit_type, spawn_random_stronghold},
     worldgen::{RoomKind, SplitMix64, classify_room, mix64},
 };
 
@@ -540,7 +540,7 @@ fn spawn_highway_deposit(world: &mut World, seed: u64, time: u32) {
         return;
     };
     let id = world.alloc_global_id(time);
-    let deposit_type = sector_deposit_type(rname);
+    let deposit_type = highway_deposit_type(rname);
     if let Some(room) = world.rooms.get_mut(&rname) {
         room.deposits.push(Deposit {
             id,

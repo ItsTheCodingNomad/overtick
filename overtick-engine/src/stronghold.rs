@@ -4,9 +4,10 @@ use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchOpts, TerrainProvider, WorldPos, search,
 };
 use overtick_types::{
-    BodyPart, BodyPartType, BoostAction, Creep, CreepAction, Effect, EffectId, EventKind, ObjId,
-    Pos, PowerId, ResourceType, RoomEvent, RoomName, RoomStatusKind, SpawningCreep, Store,
-    Structure, StructureData, StructureType, Terrain, TileTerrain, TowerAction, UserId,
+    BodyPart, BodyPartType, BoostAction, Creep, CreepAction, Direction, Effect, EffectId,
+    EventKind, ObjId, Pos, PowerId, ResourceType, RoomEvent, RoomName, RoomStatusKind,
+    SpawningCreep, Store, Structure, StructureData, StructureType, Terrain, TileTerrain,
+    TowerAction, UserId,
     constants::{
         ATTACK_POWER, BODYPART_HITS, CARRY_CAPACITY, CONTAINER_HITS, INVADER_CORE_CREEP_SPAWN_TIME,
         INVADER_CORE_EXPAND_TIME, INVADER_CORE_HITS, NUKE_DAMAGE_CENTER, NUKE_DAMAGE_SPLASH,
@@ -20,8 +21,9 @@ use smallvec::SmallVec;
 use crate::{
     processor::{
         combat::CombatLedger,
-        intents::RoomIntentTable,
+        intents::{CreepIntentSet, RoomIntentTable},
         movement::MovementPlanner,
+        npc::{default_npc_matrix, flee_direction},
         spawn::try_born_orphaned_creep,
         structures::{destroy_structure, reset_controller_after_core},
     },
@@ -316,15 +318,14 @@ pub fn stronghold_template_for_level(level: u8) -> Option<&'static StrongholdTem
 const DEPOSIT_TYPES: [ResourceType; 4] =
     [ResourceType::Silicon, ResourceType::Metal, ResourceType::Biomass, ResourceType::Mist];
 
-/// Highway deposit type by world quadrant.
+/// `@screeps/storage` `db.js`: `depositTypes[(longitude+latitude)%4]` on the regex's string
+/// captures, so the numbers are concatenated ("10"+"9" = 109), not added.
 #[must_use]
-pub fn sector_deposit_type(room: RoomName) -> ResourceType {
-    match (room.wx >= 0, room.wy >= 0) {
-        (true, false) => ResourceType::Metal,
-        (false, false) => ResourceType::Silicon,
-        (true, true) => ResourceType::Biomass,
-        (false, true) => ResourceType::Mist,
-    }
+pub fn highway_deposit_type(room: RoomName) -> ResourceType {
+    let axis = |v: i16| u64::from((if v < 0 { -(v + 1) } else { v }).unsigned_abs());
+    let (lon, lat) = (axis(room.wx), axis(room.wy));
+    let concatenated = lon * 10u64.pow(lat.checked_ilog10().unwrap_or(0) + 1) + lat;
+    DEPOSIT_TYPES[(concatenated % 4) as usize]
 }
 
 /// Port of `@screeps/engine/src/utils.js::calcReward` with a seeded `Math.random`.
@@ -420,6 +421,18 @@ pub enum StrongholdError {
     RoomNotFound(RoomName),
     #[error("no valid footprint for {template} in {room}")]
     NoValidFootprint { template: &'static str, room: RoomName },
+    #[error("room {0} is occupied")]
+    RoomOccupied(RoomName),
+}
+
+/// Official `spawnStronghold` rejects rooms whose controller is owned or reserved by another user.
+fn check_room_free(room: &RoomState) -> Result<(), StrongholdError> {
+    let occupied = room.controller().is_some_and(|c| {
+        c.owner.is_some()
+            || matches!(&c.data, StructureData::Controller { reservation: Some(r), .. }
+                if r.user != UserId::INVADER)
+    });
+    if occupied { Err(StrongholdError::RoomOccupied(room.name)) } else { Ok(()) }
 }
 
 /// Spawns a Stronghold (`bunker1..5`) in `room` at a valid open footprint.
@@ -434,6 +447,7 @@ pub fn spawn_stronghold(
 ) -> Result<ObjId, StrongholdError> {
     let tpl = stronghold_template_for_level(level).ok_or(StrongholdError::InvalidLevel(level))?;
     let room = world.rooms.get(&room_name).ok_or(StrongholdError::RoomNotFound(room_name))?;
+    check_room_free(room)?;
     let center = find_stronghold_center(room, tpl, seed ^ u64::from(world.time))
         .ok_or(StrongholdError::NoValidFootprint { template: tpl.name, room: room_name })?;
     place_stronghold(world, room_name, tpl, center, deploy_delay, seed)
@@ -447,6 +461,7 @@ pub fn spawn_random_stronghold(
     seed: u64,
 ) -> Result<ObjId, StrongholdError> {
     let room = world.rooms.get(&room_name).ok_or(StrongholdError::RoomNotFound(room_name))?;
+    check_room_free(room)?;
     let fits: Vec<(&'static StrongholdTemplate, Pos)> = STRONGHOLD_TEMPLATES
         .iter()
         .filter_map(|tpl| {
@@ -476,6 +491,16 @@ fn place_stronghold(
     let next_expand_time = deploy_time.unwrap_or(time + 1)
         + INVADER_CORE_EXPAND_TIME.get(usize::from(level)).copied().unwrap_or(0);
 
+    let deploy_ramparts: Vec<(ObjId, Pos)> = match deploy_time {
+        Some(_) => tpl
+            .structures
+            .iter()
+            .filter(|t| t.structure_type == StructureType::Rampart)
+            .filter_map(|t| offset_pos(center, t.dx, t.dy))
+            .map(|pos| (world.alloc_global_id(time), pos))
+            .collect(),
+        None => Vec::new(),
+    };
     let Some(room) = world.rooms.get_mut(&room_name) else {
         return Err(StrongholdError::RoomNotFound(room_name));
     };
@@ -497,15 +522,20 @@ fn place_stronghold(
             next_expand_time: Some(next_expand_time),
         },
     });
+    take_over_controller(room, deploy_time.unwrap_or(time + 1));
     if let Some(dt) = deploy_time {
-        room.effects.insert(
-            core_id,
-            SmallVec::from_slice(&[Effect {
-                id: EffectId::INVULNERABILITY,
-                level: 0,
-                end_time: dt,
-            }]),
-        );
+        let invulnerable = Effect { id: EffectId::INVULNERABILITY, level: 0, end_time: dt };
+        room.effects.insert(core_id, SmallVec::from_slice(&[invulnerable]));
+        room.structures.extend(deploy_ramparts.into_iter().map(|(id, pos)| Structure {
+            id,
+            pos,
+            owner: Some(UserId::INVADER),
+            hits: 1,
+            hits_max: 1,
+            store: Store::default(),
+            off: false,
+            data: StructureData::Rampart { is_public: true, next_decay_time: dt },
+        }));
     } else {
         let mut id_gen = RoomIdGen::new(room_name, time);
         deploy_stronghold_structures(room, &mut id_gen, core_id, center, tpl, time, seed);
@@ -514,20 +544,38 @@ fn place_stronghold(
     Ok(core_id)
 }
 
+/// Official `spawnStronghold` controller takeover, invulnerable until the deploy tick.
+fn take_over_controller(room: &mut RoomState, deploy_time: u32) {
+    let Some(ctrl) =
+        room.structures.iter_mut().find(|s| s.structure_type() == StructureType::Controller)
+    else {
+        return;
+    };
+    ctrl.owner = Some(UserId::INVADER);
+    if let StructureData::Controller { level, progress, downgrade_time, .. } = &mut ctrl.data {
+        *level = 8;
+        *progress = 0;
+        *downgrade_time = Some(deploy_time);
+    }
+    let invulnerable = Effect { id: EffectId::INVULNERABILITY, level: 0, end_time: deploy_time };
+    room.effects.insert(ctrl.id, SmallVec::from_slice(&[invulnerable]));
+}
+
+/// Official centres span 4..=44; the seeded probe order replaces `_.sample` over all valid spots.
 fn find_stronghold_center(room: &RoomState, tpl: &StrongholdTemplate, seed: u64) -> Option<Pos> {
     let mut h = mix64(seed);
     for _ in 0..128 {
         h = mix64(h);
-        let x = 7 + (h % 36) as u8;
-        let y = 7 + ((h >> 8) % 36) as u8;
+        let x = 4 + (h % 41) as u8;
+        let y = 4 + ((h >> 8) % 41) as u8;
         if let Some(pos) = Pos::new(x, y)
             && footprint_clear(room, pos, tpl)
         {
             return Some(pos);
         }
     }
-    for y in 7..43 {
-        for x in 7..43 {
+    for y in 4..45 {
+        for x in 4..45 {
             if let Some(pos) = Pos::new(x, y)
                 && footprint_clear(room, pos, tpl)
             {
@@ -543,28 +591,23 @@ fn footprint_clear(room: &RoomState, center: Pos, tpl: &StrongholdTemplate) -> b
         let Some(pos) = offset_pos(center, tile.dx, tile.dy) else {
             return false;
         };
-        if room.terrain.get(pos) == TileTerrain::Wall {
-            return false;
-        }
-        if room.sources.iter().any(|s| s.pos.range_to(pos) <= 1)
-            || room.minerals.iter().any(|m| m.pos.range_to(pos) <= 1)
-        {
-            return false;
-        }
-        if room.structures.iter().any(|s| {
-            s.pos == pos
-                && matches!(
-                    s.structure_type(),
-                    StructureType::Controller
-                        | StructureType::KeeperLair
-                        | StructureType::Portal
-                        | StructureType::InvaderCore
-                )
-        }) {
+        if room.terrain.get(pos) == TileTerrain::Wall || holds_obstacle_or_rampart(room, pos) {
             return false;
         }
     }
     true
+}
+
+/// Official `spawnStronghold` rejects tiles holding a `rampart` or any `OBSTACLE_OBJECT_TYPES` object.
+fn holds_obstacle_or_rampart(room: &RoomState, pos: Pos) -> bool {
+    room.structures.iter().any(|s| {
+        s.pos == pos
+            && (s.structure_type().is_obstacle() || s.structure_type() == StructureType::Rampart)
+    }) || room.creeps.iter().any(|c| c.pos == pos)
+        || room.power_creeps.iter().any(|c| c.pos == pos)
+        || room.sources.iter().any(|c| c.pos == pos)
+        || room.minerals.iter().any(|c| c.pos == pos)
+        || room.deposits.iter().any(|c| c.pos == pos)
 }
 
 fn offset_pos(center: Pos, dx: i8, dy: i8) -> Option<Pos> {
@@ -1084,9 +1127,90 @@ fn emit_core_transfer(room: &mut RoomState, core_id: ObjId, target_id: ObjId, am
     });
 }
 
+/// Bits of the creep intent slots the core can fill.
+fn core_slot(action: &CreepAction) -> u8 {
+    match action {
+        CreepAction::Attack(_) => 1,
+        CreepAction::RangedAttack(_) => 2,
+        CreepAction::RangedMassAttack => 4,
+        CreepAction::Move(_) => 8,
+        CreepAction::Repair(_) => 16,
+        _ => 0,
+    }
+}
+
+fn filled_core_slots(set: &CreepIntentSet) -> u8 {
+    u8::from(set.attack.is_some())
+        | u8::from(set.ranged_attack.is_some()) << 1
+        | u8::from(set.ranged_mass_attack) << 2
+        | u8::from(set.mv.is_some()) << 3
+        | u8::from(set.repair.is_some()) << 4
+}
+
+/// Core-issued intents. Official `processor.js` merges them under a raid invader's own
+/// (`_.assign(core, own)`), so the slots its AI already filled stay.
+struct CoreIntents<'a> {
+    room: &'a RoomState,
+    time: u32,
+    table: &'a mut RoomIntentTable,
+    raid_slots: BTreeMap<ObjId, u8>,
+    walked: &'a mut Vec<ObjId>,
+}
+
+impl<'a> CoreIntents<'a> {
+    fn new(
+        room: &'a RoomState,
+        time: u32,
+        table: &'a mut RoomIntentTable,
+        walked: &'a mut Vec<ObjId>,
+    ) -> Self {
+        let raid_slots = room
+            .creeps
+            .iter()
+            .filter(|c| c.owner == UserId::INVADER && c.stronghold_id.is_none())
+            .filter_map(|c| table.creeps.get(&c.id).map(|set| (c.id, filled_core_slots(set))))
+            .collect();
+        Self { room, time, table, raid_slots, walked }
+    }
+
+    fn creep(&mut self, id: ObjId, action: &CreepAction) {
+        if self.raid_slots.get(&id).is_some_and(|&m| m & core_slot(action) != 0) {
+            return;
+        }
+        self.table.record_creep(UserId::INVADER, id, action, false);
+    }
+
+    fn tower(&mut self, id: ObjId, action: &TowerAction) {
+        self.table.record_tower(UserId::INVADER, id, action);
+    }
+
+    /// Official `fake-runtime.js` `walkTo`: a same-owner creep ahead that has not moved since the
+    /// previous tick is ordered back into the walker's tile.
+    fn walk(&mut self, creep: &Creep, dir: Direction) {
+        self.walked.push(creep.id);
+        let ahead = creep
+            .pos
+            .step(dir)
+            .and_then(|p| self.room.creeps.iter().find(|c| c.owner == creep.owner && c.pos == p));
+        if let Some(ahead) = ahead
+            && !self.walked.contains(&ahead.id)
+            && self.room.npc_last_move.get(&ahead.id).is_none_or(|&t| t + 1 < self.time)
+        {
+            self.creep(ahead.id, &CreepAction::Move(dir.opposite()));
+            self.walked.push(ahead.id);
+        }
+        self.creep(creep.id, &CreepAction::Move(dir));
+    }
+}
+
 /// Official `invader-core/pretick.js` + `stronghold.js` behaviours. `defenders` are all
 /// non-spawning Invader creeps in the room, so raid invaders are commanded too.
-pub(crate) fn run_stronghold_ai(room: &RoomState, time: u32, table: &mut RoomIntentTable) {
+pub(crate) fn run_stronghold_ai(
+    room: &RoomState,
+    time: u32,
+    table: &mut RoomIntentTable,
+    walked: &mut Vec<ObjId>,
+) {
     let Some((core_id, core_pos, level, core_spawning)) =
         room.structures.iter().find_map(|s| match &s.data {
             StructureData::InvaderCore { level, deploy_time: None, spawning, .. } => {
@@ -1126,32 +1250,25 @@ pub(crate) fn run_stronghold_ai(room: &RoomState, time: u32, table: &mut RoomInt
         })
         .collect();
 
+    let out = &mut CoreIntents::new(room, time, table, walked);
     if level < 4 {
         if (2..=3).contains(&level) && !hostiles.is_empty() {
-            let safe_cm = build_defender_matrix(room, &ramparts, true);
+            let safe_cm = path_matrix(room, &ramparts, true);
             for &creep in &population {
-                run_simple_melee(room, creep, &hostiles, &safe_cm, table);
+                run_simple_melee(creep, &hostiles, &safe_cm, out);
             }
         }
-        focus_closest(core_pos, &hostiles, &defenders, &towers, table);
+        focus_closest(core_pos, &hostiles, &defenders, &towers, out);
         return;
     }
     let spots = assign_defenders(&hostiles, &ramparts, &defenders);
-    run_fortifiers(room, level, time, &population, &ramparts, !hostiles.is_empty(), table);
+    run_fortifiers(level, &population, &ramparts, !hostiles.is_empty(), out);
     if population.iter().any(|c| !c.body.iter().any(|p| p.kind == BodyPartType::Work)) {
-        run_coordinated(
-            room,
-            core_pos,
-            core_spawning,
-            &spots,
-            &defenders,
-            &ramparts,
-            &hostiles,
-            table,
-        );
+        let cm = path_matrix(room, &ramparts, !hostiles.is_empty());
+        run_coordinated(core_pos, core_spawning, &spots, &defenders, &cm, out);
     }
-    let busy_tower = run_towers_maintenance(room, &towers, &defenders, &ramparts, table);
-    focus_max(room, time, &hostiles, &defenders, &towers, busy_tower, table);
+    let busy_tower = run_towers_maintenance(&towers, &defenders, &ramparts, out);
+    focus_max(&hostiles, &defenders, &towers, busy_tower, out);
 }
 
 fn has_part(creep: &Creep, kind: BodyPartType) -> bool {
@@ -1161,20 +1278,19 @@ fn has_part(creep: &Creep, kind: BodyPartType) -> bool {
 /// Official `creeps.js` `simple-melee`; the closest hostile by range stands in for
 /// `findClosestByPath`.
 fn run_simple_melee(
-    room: &RoomState,
     creep: &Creep,
     hostiles: &[(ObjId, Pos)],
     safe_cm: &CostMatrix,
-    table: &mut RoomIntentTable,
+    out: &mut CoreIntents<'_>,
 ) {
     let Some(&(target_id, target_pos)) = hostiles.iter().min_by_key(|(_, p)| p.range_to(creep.pos))
     else {
         return;
     };
     if creep.pos.range_to(target_pos) <= 1 {
-        table.record_creep(UserId::INVADER, creep.id, &CreepAction::Attack(target_id), false);
-    } else if let Some(dir) = step_inside_ramparts(room, creep.pos, target_pos, 1, safe_cm) {
-        table.record_creep(UserId::INVADER, creep.id, &CreepAction::Move(dir), false);
+        out.creep(creep.id, &CreepAction::Attack(target_id));
+    } else if let Some(dir) = path_step(out.room, creep.pos, target_pos, 0, safe_cm) {
+        out.walk(creep, dir);
     }
 }
 
@@ -1182,11 +1298,11 @@ fn attack_with_defenders(
     defenders: &[&Creep],
     target_id: ObjId,
     target_pos: Pos,
-    table: &mut RoomIntentTable,
+    out: &mut CoreIntents<'_>,
 ) {
     for d in defenders {
         if d.pos.range_to(target_pos) == 1 && has_part(d, BodyPartType::Attack) {
-            table.record_creep(UserId::INVADER, d.id, &CreepAction::Attack(target_id), false);
+            out.creep(d.id, &CreepAction::Attack(target_id));
         }
     }
     for d in defenders {
@@ -1197,7 +1313,7 @@ fn attack_with_defenders(
             } else {
                 CreepAction::RangedAttack(target_id)
             };
-            table.record_creep(UserId::INVADER, d.id, &act, false);
+            out.creep(d.id, &act);
         }
     }
 }
@@ -1208,27 +1324,25 @@ fn focus_closest(
     hostiles: &[(ObjId, Pos)],
     defenders: &[&Creep],
     towers: &[&Structure],
-    table: &mut RoomIntentTable,
+    out: &mut CoreIntents<'_>,
 ) {
     let Some(&(target_id, target_pos)) = hostiles.iter().min_by_key(|(_, p)| p.range_to(core_pos))
     else {
         return;
     };
     for t in towers {
-        table.record_tower(UserId::INVADER, t.id, &TowerAction::Attack(target_id));
+        out.tower(t.id, &TowerAction::Attack(target_id));
     }
-    attack_with_defenders(defenders, target_id, target_pos, table);
+    attack_with_defenders(defenders, target_id, target_pos, out);
 }
 
 /// Official `focusMax`: the hostile taking the most potential damage is focused.
 fn focus_max(
-    room: &RoomState,
-    time: u32,
     hostiles: &[(ObjId, Pos)],
     defenders: &[&Creep],
     towers: &[&Structure],
     busy_tower: Option<ObjId>,
-    table: &mut RoomIntentTable,
+    out: &mut CoreIntents<'_>,
 ) {
     let active: Vec<(ObjId, Pos)> = towers
         .iter()
@@ -1240,7 +1354,7 @@ fn focus_max(
     // Official `_.max` keeps the first element on equal-damage ties (unlike Rust `max_by_key`).
     let mut best: Option<((ObjId, Pos), u32)> = None;
     for &(hid, hpos) in hostiles {
-        let total = hostile_potential_damage(room, &active, defenders, hpos, time);
+        let total = hostile_potential_damage(out.room, &active, defenders, hpos, out.time);
         if best.is_none_or(|(_, cur)| total > cur) {
             best = Some(((hid, hpos), total));
         }
@@ -1248,9 +1362,9 @@ fn focus_max(
     let Some(((target_id, target_pos), _)) = best else {
         return;
     };
-    attack_with_defenders(defenders, target_id, target_pos, table);
+    attack_with_defenders(defenders, target_id, target_pos, out);
     for (tid, _) in active {
-        table.record_tower(UserId::INVADER, tid, &TowerAction::Attack(target_id));
+        out.tower(tid, &TowerAction::Attack(target_id));
     }
 }
 
@@ -1258,16 +1372,16 @@ fn focus_max(
 /// rampart, else repairs the first damaged stronghold road once any of them sits under a rampart
 /// (official `stronghold.js` picks `_.first(damagedRoads)` where `protectedRoads` was meant).
 fn run_towers_maintenance(
-    room: &RoomState,
     towers: &[&Structure],
     defenders: &[&Creep],
     ramparts: &[&Structure],
-    table: &mut RoomIntentTable,
+    out: &mut CoreIntents<'_>,
 ) -> Option<ObjId> {
+    let room = out.room;
     let tower = towers.first()?;
     let on_rampart = |pos: Pos| ramparts.iter().any(|r| r.pos == pos);
     if let Some(creep) = defenders.iter().find(|d| d.hits < d.hits_max && on_rampart(d.pos)) {
-        table.record_tower(UserId::INVADER, tower.id, &TowerAction::Heal(creep.id));
+        out.tower(tower.id, &TowerAction::Heal(creep.id));
         return Some(tower.id);
     }
     // Deployed stronghold structures are the only roads carrying a collapse timer.
@@ -1284,7 +1398,7 @@ fn run_towers_maintenance(
         })
         .collect();
     if damaged_roads.iter().any(|r| on_rampart(r.pos)) {
-        table.record_tower(UserId::INVADER, tower.id, &TowerAction::Repair(damaged_roads[0].id));
+        out.tower(tower.id, &TowerAction::Repair(damaged_roads[0].id));
         return Some(tower.id);
     }
     None
@@ -1340,18 +1454,15 @@ fn distribute(positions: &[Pos], agents: &[ObjId]) -> BTreeMap<u16, ObjId> {
 
 /// Official `creeps.js` `coordinated`: assigned defenders walk onto their spots; while the core
 /// spawns, the first unassigned defender next to it steps away.
-#[allow(clippy::too_many_arguments)]
 fn run_coordinated(
-    room: &RoomState,
     core_pos: Pos,
     core_spawning: bool,
     spots: &BTreeMap<u16, ObjId>,
     defenders: &[&Creep],
-    ramparts: &[&Structure],
-    hostiles: &[(ObjId, Pos)],
-    table: &mut RoomIntentTable,
+    cm: &CostMatrix,
+    out: &mut CoreIntents<'_>,
 ) {
-    let cm = build_defender_matrix(room, ramparts, !hostiles.is_empty());
+    let room = out.room;
     let mut unassigned: Vec<&Creep> = defenders.to_vec();
     for (&key, &id) in spots {
         unassigned.retain(|c| c.id != id);
@@ -1362,19 +1473,20 @@ fn run_coordinated(
             continue;
         };
         if creep.pos != spot
-            && let Some(dir) = step_inside_ramparts(room, creep.pos, spot, 0, &cm)
+            && let Some(dir) = path_step(room, creep.pos, spot, 0, cm)
         {
-            table.record_creep(UserId::INVADER, id, &CreepAction::Move(dir), false);
+            out.walk(creep, dir);
         }
     }
     if !core_spawning {
         return;
     }
+    // Official `fakeRuntime.flee` drops its options, so the safe-matrix callback is never used.
     for creep in unassigned {
         if creep.pos.range_to(core_pos) == 1
-            && let Some(dir) = step_away_from_core(room, creep.pos, core_pos, &cm)
+            && let Some(dir) = flee_direction(room, UserId::INVADER, creep.pos, &[core_pos], 2)
         {
-            table.record_creep(UserId::INVADER, creep.id, &CreepAction::Move(dir), false);
+            out.creep(creep.id, &CreepAction::Move(dir));
             return;
         }
     }
@@ -1430,21 +1542,6 @@ fn hostile_potential_damage(
     tower_dmg + def_dmg
 }
 
-fn step_away_from_core(
-    room: &RoomState,
-    from: Pos,
-    core_pos: Pos,
-    cm: &CostMatrix,
-) -> Option<overtick_types::Direction> {
-    let goal = Goal { pos: WorldPos::new(room.name, core_pos), range: 2 };
-    let opts = SearchOpts { flee: true, max_rooms: 1, ..SearchOpts::default() };
-    let res = search(WorldPos::new(room.name, from), &[goal], &opts, &SingleTerrain(room), |r| {
-        if r == room.name { RoomDecision::Matrix(cm.clone()) } else { RoomDecision::Blocked }
-    });
-    let first = res.path.first()?;
-    from.direction_to(first.pos)
-}
-
 /// Official `antinuke` refreshes level-5 `hitsTarget` only on ticks divisible by 10, so the
 /// goal reflects the nukes present at that tick.
 fn rampart_hits_goal(room: &RoomState, level: u8, time: u32, pos: Pos) -> u32 {
@@ -1474,42 +1571,36 @@ fn rampart_hits_goal(room: &RoomState, level: u8, time: u32, pos: Pos) -> u32 {
 
 /// Official `creeps.js` `fortifier`.
 fn run_fortifiers(
-    room: &RoomState,
     level: u8,
-    time: u32,
     population: &[&Creep],
     ramparts: &[&Structure],
     has_hostiles: bool,
-    table: &mut RoomIntentTable,
+    out: &mut CoreIntents<'_>,
 ) {
+    let room = out.room;
     let repair_ramparts: Vec<&Structure> = ramparts
         .iter()
         .copied()
-        .filter(|r| r.hits < rampart_hits_goal(room, level, time, r.pos))
+        .filter(|r| r.hits < rampart_hits_goal(room, level, out.time, r.pos))
         .collect();
     let Some(&repair_target) = repair_ramparts.first() else {
         return;
     };
-    let safe_cm = build_defender_matrix(room, ramparts, has_hostiles);
+    let cm = path_matrix(room, ramparts, has_hostiles);
     for &def in population {
         if !has_part(def, BodyPartType::Work) || def.store.amount(ResourceType::Energy) == 0 {
             continue;
         }
         if def.pos.range_to(repair_target.pos) <= 3 {
-            table.record_creep(
-                UserId::INVADER,
-                def.id,
-                &CreepAction::Repair(repair_target.id),
-                false,
-            );
+            out.creep(def.id, &CreepAction::Repair(repair_target.id));
             continue;
         }
-        if let Some(dir) = step_inside_ramparts(room, def.pos, repair_target.pos, 3, &safe_cm) {
-            table.record_creep(UserId::INVADER, def.id, &CreepAction::Move(dir), false);
+        if let Some(dir) = path_step(room, def.pos, repair_target.pos, 3, &cm) {
+            out.walk(def, dir);
         }
         // Official `stronghold/creeps.js:89-92` repairs any damaged rampart in range while walking.
         if let Some(&near) = repair_ramparts.iter().find(|r| def.pos.range_to(r.pos) <= 3) {
-            table.record_creep(UserId::INVADER, def.id, &CreepAction::Repair(near.id), false);
+            out.creep(def.id, &CreepAction::Repair(near.id));
         }
     }
 }
@@ -1522,7 +1613,18 @@ impl TerrainProvider for SingleTerrain<'_> {
     }
 }
 
-fn fill_impassable_outside_ramparts(cm: &mut CostMatrix, ramparts: &[&Structure]) {
+/// Official `defence.createSafeMatrixCallback` returns no callback without hostiles, leaving
+/// `fake-runtime` on its default matrix.
+fn path_matrix(room: &RoomState, ramparts: &[&Structure], has_hostiles: bool) -> CostMatrix {
+    if has_hostiles {
+        safe_matrix(room, ramparts)
+    } else {
+        default_npc_matrix(room, UserId::INVADER)
+    }
+}
+
+fn safe_matrix(room: &RoomState, ramparts: &[&Structure]) -> CostMatrix {
+    let mut cm = CostMatrix::new();
     for y in 0..50u8 {
         for x in 0..50u8 {
             if let Some(p) = Pos::new(x, y) {
@@ -1532,17 +1634,6 @@ fn fill_impassable_outside_ramparts(cm: &mut CostMatrix, ramparts: &[&Structure]
     }
     for r in ramparts {
         cm.set(r.pos, 1);
-    }
-}
-
-fn build_defender_matrix(
-    room: &RoomState,
-    ramparts: &[&Structure],
-    restrict_to_ramparts: bool,
-) -> CostMatrix {
-    let mut cm = CostMatrix::new();
-    if restrict_to_ramparts {
-        fill_impassable_outside_ramparts(&mut cm, ramparts);
     }
     for s in &room.structures {
         if s.structure_type().is_obstacle() {
@@ -1562,15 +1653,16 @@ fn build_defender_matrix(
     cm
 }
 
-fn step_inside_ramparts(
+/// Official `fake-runtime.js` `findPath` (roads not ignored: plain 2, swamp 10).
+fn path_step(
     room: &RoomState,
     from: Pos,
     goal_pos: Pos,
     range: u32,
     cm: &CostMatrix,
-) -> Option<overtick_types::Direction> {
+) -> Option<Direction> {
     let goal = Goal { pos: WorldPos::new(room.name, goal_pos), range };
-    let opts = SearchOpts { max_rooms: 1, ..SearchOpts::default() };
+    let opts = SearchOpts { plain_cost: 2, swamp_cost: 10, max_rooms: 1, ..SearchOpts::default() };
     let res = search(WorldPos::new(room.name, from), &[goal], &opts, &SingleTerrain(room), |r| {
         if r == room.name { RoomDecision::Matrix(cm.clone()) } else { RoomDecision::Blocked }
     });
@@ -1808,7 +1900,15 @@ mod tests {
         world.rooms.get_mut(&sk_room).unwrap().creeps.clear();
 
         let core_id = spawn_stronghold(&mut world, sk_room, 2, Some(2), 42).expect("spawn");
-        assert_eq!(world.rooms[&sk_room].structures.len(), 1);
+        let ramparts = STRONGHOLD_TEMPLATES[1]
+            .structures
+            .iter()
+            .filter(|t| t.structure_type == StructureType::Rampart)
+            .count();
+        let placed = &world.rooms[&sk_room].structures;
+        assert_eq!(placed.len(), 1 + ramparts);
+        assert!(placed.iter().skip(1).all(|r| r.hits == 1
+            && matches!(r.data, StructureData::Rampart { is_public: true, next_decay_time: 3 })));
         assert!(world.rooms[&sk_room].effects.contains_key(&core_id));
 
         let empty = BTreeMap::new();
@@ -1871,11 +1971,112 @@ mod tests {
             STRONGHOLD_TEMPLATES.iter().map(|t| t.reward_level).collect::<Vec<_>>(),
             vec![1, 2, 3, 4, 5]
         );
-        assert_eq!(sector_deposit_type("E5N5".parse::<RoomName>().unwrap()), ResourceType::Metal);
+        let deposit = |name: &str| highway_deposit_type(name.parse::<RoomName>().unwrap());
+        // Values from running the official db.js expression in node.
+        assert_eq!(deposit("W10N10"), ResourceType::Biomass);
+        assert_eq!(deposit("W10N9"), ResourceType::Metal);
+        assert_eq!(deposit("W10N8"), ResourceType::Silicon);
+        assert_eq!(deposit("W10N7"), ResourceType::Mist);
+        assert_eq!(deposit("W0N5"), ResourceType::Metal);
+        assert_eq!(deposit("E10S3"), ResourceType::Mist);
+        assert_eq!(deposit("E123S0"), ResourceType::Biomass);
+        assert_eq!(deposit("W5N130"), ResourceType::Biomass);
     }
 
     fn sk_room(world: &World) -> RoomName {
         *world.rooms.keys().find(|&&r| classify_room(r) == RoomKind::SourceKeeper).expect("sk room")
+    }
+
+    fn cramped_world(controller: Option<Structure>) -> (World, RoomName) {
+        let name: RoomName = "W5N5".parse().unwrap();
+        let mut terrain = Terrain::plain();
+        for x in 8..50u8 {
+            for y in 0..50u8 {
+                terrain.set(Pos::new(x, y).unwrap(), TileTerrain::Wall);
+            }
+        }
+        let mut room = RoomState::empty(name, terrain);
+        // Lairs are not obstacles; a keeper creep is.
+        for y in 1..49u8 {
+            room.structures.push(Structure {
+                id: ObjId::from_u64(500 + u64::from(y)),
+                pos: Pos::new(1, y).unwrap(),
+                owner: None,
+                hits: 0,
+                hits_max: 0,
+                store: Store::default(),
+                off: false,
+                data: StructureData::KeeperLair { next_spawn_time: None },
+            });
+        }
+        room.creeps.push(Creep::new(
+            ObjId::from_u64(600),
+            "Keeper",
+            UserId::SOURCE_KEEPER,
+            Pos::new(4, 10).unwrap(),
+            &[BodyPartType::Move],
+        ));
+        room.structures.extend(controller);
+        let mut world = World::default();
+        world.rooms.insert(name, room);
+        (world, name)
+    }
+
+    fn controller(owner: Option<UserId>, reservation: Option<UserId>) -> Structure {
+        Structure {
+            id: ObjId::from_u64(700),
+            pos: Pos::new(6, 45).unwrap(),
+            owner,
+            hits: 0,
+            hits_max: 0,
+            store: Store::default(),
+            off: false,
+            data: StructureData::Controller {
+                level: u8::from(owner.is_some()),
+                progress: 0,
+                downgrade_time: None,
+                safe_mode: None,
+                safe_mode_available: 0,
+                safe_mode_cooldown: None,
+                upgrade_blocked: None,
+                reservation: reservation
+                    .map(|user| overtick_types::Reservation { user, end_time: 5000 }),
+                sign: None,
+            },
+        }
+    }
+
+    #[test]
+    fn placement_follows_backend_spot_rules_and_takes_over_the_controller() {
+        let (mut world, name) = cramped_world(Some(controller(None, None)));
+        world.time = 10;
+        let core_id = spawn_stronghold(&mut world, name, 5, Some(5000), 7).expect("fits at x=4");
+        let room = &world.rooms[&name];
+        let center = room.structure(core_id).unwrap().pos;
+        assert_eq!(center.x(), 4, "only x=4 fits west of the wall");
+        let footprint: Vec<Pos> = STRONGHOLD_TEMPLATES[4]
+            .structures
+            .iter()
+            .filter_map(|t| offset_pos(center, t.dx, t.dy))
+            .collect();
+        assert!(!footprint.contains(&Pos::new(4, 10).unwrap()), "keeper creep tile is rejected");
+        let ctrl = room.controller().unwrap();
+        assert_eq!(ctrl.owner, Some(UserId::INVADER));
+        assert!(matches!(
+            ctrl.data,
+            StructureData::Controller { level: 8, downgrade_time: Some(5010), .. }
+        ));
+        assert!(room.effects[&ctrl.id].iter().any(|e| e.id == EffectId::INVULNERABILITY));
+
+        for (owner, reservation) in [(Some(UserId(10)), None), (None, Some(UserId(10)))] {
+            let (mut world, name) = cramped_world(Some(controller(owner, reservation)));
+            assert_eq!(
+                spawn_stronghold(&mut world, name, 5, Some(5000), 7),
+                Err(StrongholdError::RoomOccupied(name))
+            );
+        }
+        let (mut world, name) = cramped_world(Some(controller(None, Some(UserId::INVADER))));
+        assert!(spawn_stronghold(&mut world, name, 5, Some(5000), 7).is_ok());
     }
 
     #[test]
@@ -2015,7 +2216,7 @@ mod tests {
             Creep::new(ObjId::from_u64(3), "h", UserId(10), p(11, 10), &[BodyPartType::Move]);
         room.creeps.extend([raider, hostile]);
         let mut table = RoomIntentTable::default();
-        run_stronghold_ai(&room, 1, &mut table);
+        run_stronghold_ai(&room, 1, &mut table, &mut Vec::new());
         assert_eq!(table.creeps[&ObjId::from_u64(2)].attack, Some(ObjId::from_u64(3)));
 
         // bunker4-level core: the first tower heals even when it has no energy.
@@ -2045,7 +2246,7 @@ mod tests {
         });
         room.creeps[0].hits -= 1;
         let mut table = RoomIntentTable::default();
-        run_stronghold_ai(&room, 1, &mut table);
+        run_stronghold_ai(&room, 1, &mut table, &mut Vec::new());
         assert_eq!(table.towers[&tower_id].heal, Some(ObjId::from_u64(2)));
     }
 }

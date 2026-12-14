@@ -33,6 +33,9 @@ pub struct RoomState {
     #[serde(default)]
     pub power_enabled: bool,
     pub events: Vec<RoomEvent>,
+    /// Official NPC creep `memory_move.lastMove` tick, keyed by creep.
+    #[serde(default)]
+    pub npc_last_move: BTreeMap<ObjId, u32>,
 }
 
 impl RoomState {
@@ -55,6 +58,7 @@ impl RoomState {
             effects: BTreeMap::new(),
             power_enabled: false,
             events: Vec::new(),
+            npc_last_move: BTreeMap::new(),
         }
     }
 

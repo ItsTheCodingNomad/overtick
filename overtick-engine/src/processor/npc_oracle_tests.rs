@@ -1,0 +1,278 @@
+//! NPC pretick intents against official `@screeps/engine` (`oracle/npc_pretick.cjs`).
+//! The oracle's stub pathfinder walks straight lines, so scenarios keep paths straight.
+
+use std::{
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+
+use overtick_types::{
+    BodyPartType, Creep, ObjId, Pos, ResourceType, Structure, StructureData, Terrain, UserId,
+    constants::{INVADER_CORE_HITS, RAMPART_HITS_MAX, STRONGHOLD_RAMPART_HITS},
+};
+use simd_json::{OwnedValue as Value, json, prelude::*};
+
+use super::gather_npc_intents;
+use crate::{
+    processor::intents::{MoveTarget, RoomIntentTable},
+    state::RoomState,
+};
+
+const TIME: u32 = 100;
+const HOSTILE: UserId = UserId(10);
+const CORE: u64 = 1;
+
+fn p(x: u8, y: u8) -> Pos {
+    Pos::new(x, y).unwrap()
+}
+
+fn uid(u: UserId) -> String {
+    if u == UserId::INVADER { "2".to_owned() } else { format!("u{}", u.0) }
+}
+
+struct Scene {
+    room: RoomState,
+    objects: Vec<Value>,
+}
+
+impl Scene {
+    fn new() -> Self {
+        Self { room: RoomState::empty("W5N5".parse().unwrap(), Terrain::plain()), objects: vec![] }
+    }
+
+    fn core(&mut self, level: u8, behavior: &str, population: &[(&str, &str)]) {
+        self.room.structures.push(Structure {
+            id: ObjId::from_u64(CORE),
+            pos: p(25, 25),
+            owner: Some(UserId::INVADER),
+            hits: INVADER_CORE_HITS,
+            hits_max: INVADER_CORE_HITS,
+            store: overtick_types::Store::default(),
+            off: false,
+            data: StructureData::InvaderCore {
+                level,
+                deploy_time: None,
+                template_name: None,
+                deposit_type: None,
+                spawning: None,
+                stronghold_id: Some(ObjId::from_u64(CORE)),
+                next_expand_time: None,
+            },
+        });
+        let population: Vec<Value> =
+            population.iter().map(|(b, h)| json!({"body": *b, "behavior": *h})).collect();
+        self.objects.push(json!({
+            "_id": ObjId::from_u64(CORE).to_string(), "type": "invaderCore", "room": "W5N5",
+            "x": 25, "y": 25, "user": "2", "level": level, "hits": INVADER_CORE_HITS,
+            "hitsMax": INVADER_CORE_HITS, "strongholdBehavior": behavior, "population": population,
+            "strongholdId": "sh", "effects": [], "store": {},
+        }));
+    }
+
+    fn creep(
+        &mut self,
+        id: u64,
+        name: &str,
+        owner: UserId,
+        pos: Pos,
+        parts: &[BodyPartType],
+    ) -> &mut Value {
+        let mut creep = Creep::new(ObjId::from_u64(id), name, owner, pos, parts);
+        let capacity = creep.store.capacity_for(ResourceType::Energy).unwrap_or(0);
+        creep.store.add(ResourceType::Energy, capacity);
+        self.objects.push(json!({
+            "_id": creep.id.to_string(), "type": "creep", "room": "W5N5", "name": name,
+            "user": uid(owner), "x": pos.x(), "y": pos.y(), "hits": creep.hits,
+            "hitsMax": creep.hits_max, "fatigue": 0, "spawning": false, "ageTime": TIME + 1000,
+            "store": {"energy": capacity}, "storeCapacity": capacity,
+            "body": parts.iter().map(|k| json!({"type": k.screeps_name(), "hits": 100}))
+                .collect::<Vec<_>>(),
+        }));
+        self.room.creeps.push(creep);
+        self.objects.last_mut().unwrap()
+    }
+
+    fn defender(&mut self, id: u64, name: &str, pos: Pos, parts: &[BodyPartType]) -> &mut Value {
+        self.creep(id, name, UserId::INVADER, pos, parts).insert("strongholdId", "sh").unwrap();
+        if let Some(creep) = self.room.creeps.last_mut() {
+            creep.stronghold_id = Some(ObjId::from_u64(CORE));
+        }
+        self.objects.last_mut().unwrap()
+    }
+
+    fn rampart(&mut self, id: u64, pos: Pos, hits: u32) {
+        let target = STRONGHOLD_RAMPART_HITS[4];
+        self.room.structures.push(Structure {
+            id: ObjId::from_u64(id),
+            pos,
+            owner: Some(UserId::INVADER),
+            hits,
+            hits_max: RAMPART_HITS_MAX[8],
+            store: overtick_types::Store::default(),
+            off: false,
+            data: StructureData::Rampart { is_public: false, next_decay_time: TIME + 1000 },
+        });
+        self.objects.push(json!({
+            "_id": ObjId::from_u64(id).to_string(), "type": "rampart", "room": "W5N5",
+            "x": pos.x(), "y": pos.y(), "user": "2", "hits": hits, "hitsMax": RAMPART_HITS_MAX[8],
+            "hitsTarget": target, "isPublic": false,
+        }));
+    }
+
+    fn rust_intents(&self) -> RoomIntentTable {
+        let mut table = RoomIntentTable::default();
+        gather_npc_intents(&self.room, TIME, &mut table);
+        table
+    }
+
+    fn oracle_intents(&self) -> Value {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/npc_pretick.cjs");
+        let payload = json!({
+            "time": TIME, "terrain": self.room.terrain.to_screeps_str(),
+            "objects": self.objects.clone(),
+        });
+        let mut child = Command::new("node")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn node oracle");
+        child.stdin.as_mut().unwrap().write_all(payload.encode().as_bytes()).unwrap();
+        let mut out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "oracle failed: {}", String::from_utf8_lossy(&out.stderr));
+        simd_json::to_owned_value(&mut out.stdout).unwrap()
+    }
+
+    /// Compares every creep's move/attack/rangedAttack/rangedMassAttack/repair intents.
+    fn assert_parity(&self) -> RoomIntentTable {
+        let table = self.rust_intents();
+        let oracle = self.oracle_intents();
+        for creep in &self.room.creeps {
+            let id = creep.id.to_string();
+            let set = table.creeps.get(&creep.id);
+            let mv = set.and_then(|s| s.mv).map(|m| match m {
+                MoveTarget::Dir(d) => json!(d.as_u8()),
+                MoveTarget::Creep(c) => json!(c.to_string()),
+            });
+            let target = |id: Option<ObjId>| id.map(|i| json!(i.to_string()));
+            let rust = json!({
+                "move": mv,
+                "attack": target(set.and_then(|s| s.attack)),
+                "rangedAttack": target(set.and_then(|s| s.ranged_attack)),
+                "rangedMassAttack": set.is_some_and(|s| s.ranged_mass_attack),
+                "repair": target(set.and_then(|s| s.repair)),
+            });
+            let o = oracle.get(id.as_str());
+            let field = |name: &str, key: &str| {
+                o.and_then(|v| v.get(name)).and_then(|v| v.get(key)).cloned()
+            };
+            let official = json!({
+                "move": field("move", "direction"),
+                "attack": field("attack", "id"),
+                "rangedAttack": field("rangedAttack", "id"),
+                "rangedMassAttack": o.and_then(|v| v.get("rangedMassAttack")).is_some(),
+                "repair": field("repair", "id"),
+            });
+            assert_eq!(rust, official, "creep {} intents diverged", creep.name);
+        }
+        table
+    }
+}
+
+#[test]
+fn raid_invader_intents_win_over_core_focus() {
+    let mut s = Scene::new();
+    s.core(1, "bunker1", &[]);
+    s.creep(
+        10,
+        "raider",
+        UserId::INVADER,
+        p(10, 10),
+        &[BodyPartType::Attack, BodyPartType::RangedAttack, BodyPartType::Move],
+    );
+    // The core focuses the hostile nearest to it; the raider's own AI picks the other one.
+    s.creep(20, "nearCore", HOSTILE, p(11, 11), &[BodyPartType::Move, BodyPartType::Move]);
+    s.creep(21, "farCore", HOSTILE, p(9, 10), &[BodyPartType::Move]);
+    let table = s.assert_parity();
+    let raider = &table.creeps[&ObjId::from_u64(10)];
+    assert_eq!(raider.attack, Some(ObjId::from_u64(21)));
+    assert!(raider.ranged_mass_attack, "core-only intent names are still added");
+}
+
+/// bunker4 fortifier walking east along a rampart corridor with a coordinated defender ahead.
+fn corridor_scene(ahead_last_move: Option<u32>) -> Scene {
+    let mut s = Scene::new();
+    s.core(4, "bunker4", &[("fortifier", "fortifier"), ("boostedDefender", "coordinated")]);
+    s.defender(
+        10,
+        "defender0",
+        p(20, 20),
+        &[BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
+    );
+    let ahead = s.defender(11, "defender1", p(21, 20), &[BodyPartType::Attack, BodyPartType::Move]);
+    if let Some(t) = ahead_last_move {
+        ahead.insert("memory_move", json!({"lastMove": t})).unwrap();
+        s.room.npc_last_move.insert(ObjId::from_u64(11), t);
+    }
+    for x in 20..=31u8 {
+        let hits = if x == 31 { 1 } else { STRONGHOLD_RAMPART_HITS[4] };
+        s.rampart(100 + u64::from(x), p(x, 20), hits);
+    }
+    s.creep(30, "hostile", HOSTILE, p(25, 23), &[BodyPartType::Move]);
+    s
+}
+
+#[test]
+fn defender_walk_swaps_with_idle_creep_ahead() {
+    let right = overtick_types::Direction::Right;
+    let left = overtick_types::Direction::Left;
+    for (last_move, swaps) in [(None, true), (Some(TIME - 1), false), (Some(TIME - 2), true)] {
+        let s = corridor_scene(last_move);
+        let table = s.assert_parity();
+        let mv = |id| table.creeps.get(&ObjId::from_u64(id)).and_then(|c| c.mv);
+        assert!(matches!(mv(10), Some(MoveTarget::Dir(d)) if d == right));
+        assert_eq!(matches!(mv(11), Some(MoveTarget::Dir(d)) if d == left), swaps, "{last_move:?}");
+    }
+}
+
+#[test]
+fn walk_and_swap_stamp_last_move() {
+    let mut s = corridor_scene(None);
+    let mut table = RoomIntentTable::default();
+    super::run_npc_pretick(&mut s.room, TIME, &mut table);
+    assert_eq!(s.room.npc_last_move.get(&ObjId::from_u64(10)), Some(&TIME));
+    assert_eq!(s.room.npc_last_move.get(&ObjId::from_u64(11)), Some(&TIME));
+}
+
+#[test]
+fn peacetime_fortifier_paths_around_creeps_on_the_default_matrix() {
+    let mut s = corridor_scene(None);
+    s.room.creeps.retain(|c| c.owner != HOSTILE);
+    let table = s.rust_intents();
+    let mv = |id| table.creeps.get(&ObjId::from_u64(id)).and_then(|c| c.mv);
+    // Without hostiles the creep ahead is an obstacle, so there is no swap.
+    assert!(matches!(mv(10), Some(MoveTarget::Dir(d)) if d != overtick_types::Direction::Right));
+    assert!(mv(11).is_none());
+}
+
+#[test]
+fn spawning_core_neighbour_flees_off_the_ramparts() {
+    let mut s = corridor_scene(None);
+    s.room.creeps.retain(|c| c.id != ObjId::from_u64(10));
+    s.room.creeps[0].pos = p(26, 25);
+    if let StructureData::InvaderCore { spawning, .. } = &mut s.room.structures[0].data {
+        *spawning = Some(overtick_types::SpawningCreep {
+            name: "defender0".into(),
+            need_time: 10,
+            spawn_time: TIME + 5,
+            directions: Default::default(),
+        });
+    }
+    s.rampart(200, p(26, 25), STRONGHOLD_RAMPART_HITS[4]);
+    let table = s.rust_intents();
+    let fled = table.creeps.get(&ObjId::from_u64(11)).and_then(|c| c.mv);
+    let away = |d| p(26, 25).step(d).is_some_and(|to| to.range_to(p(25, 25)) >= 2);
+    assert!(matches!(fled, Some(MoveTarget::Dir(d)) if away(d)), "must flee the core: {fled:?}");
+}
