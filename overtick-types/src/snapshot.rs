@@ -33,9 +33,24 @@ pub struct RoomState {
     #[serde(default)]
     pub power_enabled: bool,
     pub events: Vec<RoomEvent>,
-    /// Official NPC creep `memory_move.lastMove` tick, keyed by creep.
+    /// Official NPC creep `memory_move`, keyed by creep.
     #[serde(default)]
-    pub npc_last_move: BTreeMap<ObjId, u32>,
+    pub npc_move: BTreeMap<ObjId, NpcMoveMemory>,
+}
+
+/// Official NPC `memory_move`: the `fake-runtime.js` `moveTo` path cache.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NpcMoveMemory {
+    /// `dest`/`time`/`path`; `walkTo` clears it when it pushes this creep back.
+    pub route: Option<NpcRoute>,
+    pub last_move: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NpcRoute {
+    pub dest: Pos,
+    pub time: u32,
+    pub path: Vec<Pos>,
 }
 
 impl RoomState {
@@ -58,7 +73,7 @@ impl RoomState {
             effects: BTreeMap::new(),
             power_enabled: false,
             events: Vec::new(),
-            npc_last_move: BTreeMap::new(),
+            npc_move: BTreeMap::new(),
         }
     }
 

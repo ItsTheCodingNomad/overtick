@@ -21,7 +21,7 @@ pub type RoomIntentsMap = BTreeMap<RoomName, Vec<(UserId, Intent)>>;
 
 fn sanitize_room_for_user(room: &RoomState, user: UserId) -> RoomState {
     let mut r = room.clone();
-    r.npc_last_move.clear();
+    r.npc_move.clear();
     for c in &mut r.creeps {
         if c.owner != user && c.say.as_ref().is_some_and(|s| !s.is_public) {
             c.say = None;

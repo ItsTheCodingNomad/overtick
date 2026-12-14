@@ -212,27 +212,9 @@ function invokeIntent(Game, globals, roomName, intent) {
   }
 }
 
-// overtick paths NPCs live each tick and keeps only `lastMove` (docs/DIVERGENCES.md §2,
-// NPC pathing and `walkTo` swap rows), so the cached path is dropped before every tick.
-async function dropNpcPathCache(roomName) {
-  const cached = Object.values(await loadRoomObjects(roomName))
-    .filter((o) => o.memory_move && (o.memory_move.path || o.memory_move.dest))
-    .map((o) => [o, o.memory_move.lastMove]);
-  if (!cached.length) return;
-  const clear = driver.bulkObjectsWrite();
-  for (const [o] of cached) clear.update(o, { memory_move: null });
-  await clear.execute();
-  const keep = driver.bulkObjectsWrite();
-  for (const [o, lastMove] of cached) {
-    if (lastMove) keep.update(o, { memory_move: { lastMove } });
-  }
-  await keep.execute();
-}
-
 async function stepTick(state, tickIntents) {
   const { roomName, roomTerrain } = state;
   const gameTime = state.time;
-  await dropNpcPathCache(roomName);
   const roomObjects = await loadRoomObjects(roomName);
   const users = await usersById();
   const powerCreeps = await find('users.power_creeps', {});

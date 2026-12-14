@@ -4,10 +4,9 @@ use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchOpts, TerrainProvider, WorldPos, search,
 };
 use overtick_types::{
-    BodyPart, BodyPartType, BoostAction, Creep, CreepAction, Direction, Effect, EffectId,
-    EventKind, ObjId, Pos, PowerId, ResourceType, RoomEvent, RoomName, RoomStatusKind,
-    SpawningCreep, Store, Structure, StructureData, StructureType, Terrain, TileTerrain,
-    TowerAction, UserId,
+    BodyPart, BodyPartType, BoostAction, Creep, CreepAction, Effect, EffectId, EventKind, ObjId,
+    Pos, PowerId, ResourceType, RoomEvent, RoomName, RoomStatusKind, SpawningCreep, Store,
+    Structure, StructureData, StructureType, Terrain, TileTerrain, TowerAction, UserId,
     constants::{
         ATTACK_POWER, BODYPART_HITS, CARRY_CAPACITY, CONTAINER_HITS, INVADER_CORE_CREEP_SPAWN_TIME,
         INVADER_CORE_EXPAND_TIME, INVADER_CORE_HITS, NUKE_DAMAGE_CENTER, NUKE_DAMAGE_SPLASH,
@@ -23,7 +22,7 @@ use crate::{
         combat::CombatLedger,
         intents::{CreepIntentSet, RoomIntentTable},
         movement::MovementPlanner,
-        npc::{default_npc_matrix, flee_direction},
+        npc::{NPC_REUSE_PATH, NpcMoves, default_npc_matrix, flee_direction},
         spawn::try_born_orphaned_creep,
         structures::{destroy_structure, reset_controller_after_core},
     },
@@ -1154,23 +1153,18 @@ struct CoreIntents<'a> {
     time: u32,
     table: &'a mut RoomIntentTable,
     raid_slots: BTreeMap<ObjId, u8>,
-    walked: &'a mut Vec<ObjId>,
+    moves: &'a mut NpcMoves,
 }
 
 impl<'a> CoreIntents<'a> {
-    fn new(
-        room: &'a RoomState,
-        time: u32,
-        table: &'a mut RoomIntentTable,
-        walked: &'a mut Vec<ObjId>,
-    ) -> Self {
+    fn new(room: &'a RoomState, moves: &'a mut NpcMoves, table: &'a mut RoomIntentTable) -> Self {
         let raid_slots = room
             .creeps
             .iter()
             .filter(|c| c.owner == UserId::INVADER && c.stronghold_id.is_none())
             .filter_map(|c| table.creeps.get(&c.id).map(|set| (c.id, filled_core_slots(set))))
             .collect();
-        Self { room, time, table, raid_slots, walked }
+        Self { room, time: moves.time, table, raid_slots, moves }
     }
 
     fn creep(&mut self, id: ObjId, action: &CreepAction) {
@@ -1184,20 +1178,23 @@ impl<'a> CoreIntents<'a> {
         self.table.record_tower(UserId::INVADER, id, action);
     }
 
-    /// Official `fake-runtime.js` `walkTo`: a same-owner creep ahead that has not moved since the
-    /// previous tick is ordered back into the walker's tile.
-    fn walk(&mut self, creep: &Creep, dir: Direction) {
-        self.walked.push(creep.id);
+    /// Official `fake-runtime.js` `walkTo`: `moveTo`, then an idle same-owner creep ahead is
+    /// ordered back into the walker's tile.
+    fn walk_to(&mut self, creep: &Creep, target: Pos, range: u32, cm: &CostMatrix) {
+        let room = self.room;
+        let find = || find_path(room, creep.pos, target, range, cm);
+        let Some(dir) = self.moves.move_to(creep, target, range, NPC_REUSE_PATH, find) else {
+            return;
+        };
         let ahead = creep
             .pos
             .step(dir)
-            .and_then(|p| self.room.creeps.iter().find(|c| c.owner == creep.owner && c.pos == p));
+            .and_then(|p| room.creeps.iter().find(|c| c.owner == creep.owner && c.pos == p));
         if let Some(ahead) = ahead
-            && !self.walked.contains(&ahead.id)
-            && self.room.npc_last_move.get(&ahead.id).is_none_or(|&t| t + 1 < self.time)
+            && self.moves.is_idle(ahead.id)
         {
             self.creep(ahead.id, &CreepAction::Move(dir.opposite()));
-            self.walked.push(ahead.id);
+            self.moves.pushed_back(ahead.id);
         }
         self.creep(creep.id, &CreepAction::Move(dir));
     }
@@ -1207,9 +1204,8 @@ impl<'a> CoreIntents<'a> {
 /// non-spawning Invader creeps in the room, so raid invaders are commanded too.
 pub(crate) fn run_stronghold_ai(
     room: &RoomState,
-    time: u32,
+    moves: &mut NpcMoves,
     table: &mut RoomIntentTable,
-    walked: &mut Vec<ObjId>,
 ) {
     let Some((core_id, core_pos, level, core_spawning)) =
         room.structures.iter().find_map(|s| match &s.data {
@@ -1250,7 +1246,7 @@ pub(crate) fn run_stronghold_ai(
         })
         .collect();
 
-    let out = &mut CoreIntents::new(room, time, table, walked);
+    let out = &mut CoreIntents::new(room, moves, table);
     if level < 4 {
         if (2..=3).contains(&level) && !hostiles.is_empty() {
             let safe_cm = path_matrix(room, &ramparts, true);
@@ -1289,8 +1285,8 @@ fn run_simple_melee(
     };
     if creep.pos.range_to(target_pos) <= 1 {
         out.creep(creep.id, &CreepAction::Attack(target_id));
-    } else if let Some(dir) = path_step(out.room, creep.pos, target_pos, 0, safe_cm) {
-        out.walk(creep, dir);
+    } else {
+        out.walk_to(creep, target_pos, 0, safe_cm);
     }
 }
 
@@ -1472,11 +1468,7 @@ fn run_coordinated(
         let Some(spot) = Pos::new((key / 50) as u8, (key % 50) as u8) else {
             continue;
         };
-        if creep.pos != spot
-            && let Some(dir) = path_step(room, creep.pos, spot, 0, cm)
-        {
-            out.walk(creep, dir);
-        }
+        out.walk_to(creep, spot, 0, cm);
     }
     if !core_spawning {
         return;
@@ -1595,9 +1587,7 @@ fn run_fortifiers(
             out.creep(def.id, &CreepAction::Repair(repair_target.id));
             continue;
         }
-        if let Some(dir) = path_step(room, def.pos, repair_target.pos, 3, &cm) {
-            out.walk(def, dir);
-        }
+        out.walk_to(def, repair_target.pos, 3, &cm);
         // Official `stronghold/creeps.js:89-92` repairs any damaged rampart in range while walking.
         if let Some(&near) = repair_ramparts.iter().find(|r| def.pos.range_to(r.pos) <= 3) {
             out.creep(def.id, &CreepAction::Repair(near.id));
@@ -1654,20 +1644,13 @@ fn safe_matrix(room: &RoomState, ramparts: &[&Structure]) -> CostMatrix {
 }
 
 /// Official `fake-runtime.js` `findPath` (roads not ignored: plain 2, swamp 10).
-fn path_step(
-    room: &RoomState,
-    from: Pos,
-    goal_pos: Pos,
-    range: u32,
-    cm: &CostMatrix,
-) -> Option<Direction> {
+fn find_path(room: &RoomState, from: Pos, goal_pos: Pos, range: u32, cm: &CostMatrix) -> Vec<Pos> {
     let goal = Goal { pos: WorldPos::new(room.name, goal_pos), range };
     let opts = SearchOpts { plain_cost: 2, swamp_cost: 10, max_rooms: 1, ..SearchOpts::default() };
     let res = search(WorldPos::new(room.name, from), &[goal], &opts, &SingleTerrain(room), |r| {
         if r == room.name { RoomDecision::Matrix(cm.clone()) } else { RoomDecision::Blocked }
     });
-    let first = res.path.first()?;
-    from.direction_to(first.pos)
+    res.path.into_iter().map(|wp| wp.pos).collect()
 }
 
 /// Spawns a level-0 satellite `InvaderCore` near `room_name`'s controller (official
@@ -2216,7 +2199,7 @@ mod tests {
             Creep::new(ObjId::from_u64(3), "h", UserId(10), p(11, 10), &[BodyPartType::Move]);
         room.creeps.extend([raider, hostile]);
         let mut table = RoomIntentTable::default();
-        run_stronghold_ai(&room, 1, &mut table, &mut Vec::new());
+        run_stronghold_ai(&room, &mut NpcMoves { time: 1, mem: BTreeMap::new() }, &mut table);
         assert_eq!(table.creeps[&ObjId::from_u64(2)].attack, Some(ObjId::from_u64(3)));
 
         // bunker4-level core: the first tower heals even when it has no energy.
@@ -2246,7 +2229,7 @@ mod tests {
         });
         room.creeps[0].hits -= 1;
         let mut table = RoomIntentTable::default();
-        run_stronghold_ai(&room, 1, &mut table, &mut Vec::new());
+        run_stronghold_ai(&room, &mut NpcMoves { time: 1, mem: BTreeMap::new() }, &mut table);
         assert_eq!(table.towers[&tower_id].heal, Some(ObjId::from_u64(2)));
     }
 }

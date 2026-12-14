@@ -13,10 +13,10 @@ pub(crate) use overtick_engine::{RoomState, World, processor::process_room};
 pub(crate) use overtick_types::{
     BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, Deposit,
     DestroyedObjectType, Direction, DroppedResource, Effect, EffectId, ErrorCode, EventKind,
-    Intent, LabAction, Mineral, Nuke, ObjId, Pos, PowerClass, PowerCreep, PowerCreepAccount,
-    PowerCreepAction, PowerId, PowerState, Reservation, ResourceType, RoomAction, RoomEvent,
-    RoomName, Ruin, Source, SpawnAction, Store, Structure, StructureData, StructureType, Terrain,
-    TileTerrain, Tombstone, TowerAction, UserId,
+    Intent, LabAction, Mineral, NpcMoveMemory, Nuke, ObjId, Pos, PowerClass, PowerCreep,
+    PowerCreepAccount, PowerCreepAction, PowerId, PowerState, Reservation, ResourceType,
+    RoomAction, RoomEvent, RoomName, Ruin, Source, SpawnAction, Store, Structure, StructureData,
+    StructureType, Terrain, TileTerrain, Tombstone, TowerAction, UserId,
     constants::{
         CONTAINER_CAPACITY, CONTAINER_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
         LAB_ENERGY_CAPACITY, LAB_HITS, LAB_MINERAL_CAPACITY, LINK_CAPACITY, LINK_HITS,
@@ -445,6 +445,9 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
         }
         if let Some(u) = c.user_summoned {
             obj.insert("userSummoned", uid_str(u)).unwrap();
+        }
+        if let Some(mem) = room.npc_move.get(&c.id) {
+            obj.insert("memory_move", memory_move_to_json(mem)).unwrap();
         }
         objs.push(obj);
     }
@@ -1138,10 +1141,29 @@ pub(crate) fn object_identity(o: &Value) -> String {
     )
 }
 
+/// Official `fake-runtime.js` `packLocal`.
+fn pack_local(p: Pos) -> char {
+    char::from_u32(32 + (u32::from(p.x()) << 6 | u32::from(p.y()))).unwrap()
+}
+
+fn memory_move_to_json(mem: &NpcMoveMemory) -> Value {
+    let mut out = json!({});
+    if let Some(r) = &mem.route {
+        out.insert("dest", pack_local(r.dest).to_string()).unwrap();
+        out.insert("time", r.time).unwrap();
+        out.insert("path", r.path.iter().copied().map(pack_local).collect::<String>()).unwrap();
+    }
+    if let Some(t) = mem.last_move {
+        out.insert("lastMove", t).unwrap();
+    }
+    out
+}
+
 /// Keys that differ by design (`docs/DIVERGENCES.md`) and are therefore not compared:
-/// `notifyWhenAttacked` is validated but not stored; NPC `memory_*` path caches are not kept.
+/// `notifyWhenAttacked` is validated but not stored; a keeper's `memory_sourceId` is derived
+/// from its lair instead.
 pub(crate) fn ignored_key(key: &str) -> bool {
-    key == "notifyWhenAttacked" || key.starts_with("memory_")
+    key == "notifyWhenAttacked" || (key.starts_with("memory_") && key != "memory_move")
 }
 
 /// Official storage keeps `null` fields, zero store entries and expired effects; overtick
@@ -1154,6 +1176,16 @@ pub(crate) fn normalize_object(o: &Value, time: u64, known: &[Value]) -> Map {
             continue;
         }
         let v = match k {
+            "memory_move" => {
+                let kept: Map = v
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, f)| !f.is_null())
+                    .map(|(f, x)| (f.clone(), x.clone()))
+                    .collect();
+                Value::from(kept)
+            }
             "off" | "isPowerEnabled" | "isPublic" if v.as_bool() == Some(false) => continue,
             "store" => {
                 let kept: Map = v

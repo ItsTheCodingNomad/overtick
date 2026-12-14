@@ -7,13 +7,13 @@ use std::{
 };
 
 use overtick_types::{
-    BodyPartType, Creep, Direction, ObjId, Pos, ResourceType, Structure, StructureData, Terrain,
-    TileTerrain, UserId,
+    BodyPartType, Creep, Direction, NpcMoveMemory, ObjId, Pos, ResourceType, Structure,
+    StructureData, Terrain, TileTerrain, UserId,
     constants::{INVADER_CORE_HITS, RAMPART_HITS_MAX, STRONGHOLD_RAMPART_HITS},
 };
 use simd_json::{OwnedValue as Value, json, prelude::*};
 
-use super::gather_npc_intents;
+use super::{NpcMoves, gather_npc_intents};
 use crate::{
     processor::intents::{MoveTarget, RoomIntentTable},
     state::RoomState,
@@ -145,7 +145,8 @@ impl Scene {
 
     fn rust_intents(&self) -> RoomIntentTable {
         let mut table = RoomIntentTable::default();
-        gather_npc_intents(&self.room, TIME, &mut table);
+        let mut moves = NpcMoves { time: TIME, mem: self.room.npc_move.clone() };
+        gather_npc_intents(&self.room, &mut moves, &mut table);
         table
     }
 
@@ -237,7 +238,9 @@ fn corridor_scene(ahead_last_move: Option<u32>) -> Scene {
     let ahead = s.defender(11, "defender1", p(21, 20), &[BodyPartType::Attack, BodyPartType::Move]);
     if let Some(t) = ahead_last_move {
         ahead.insert("memory_move", json!({"lastMove": t})).unwrap();
-        s.room.npc_last_move.insert(ObjId::from_u64(11), t);
+        s.room
+            .npc_move
+            .insert(ObjId::from_u64(11), NpcMoveMemory { route: None, last_move: Some(t) });
     }
     for x in 20..=31u8 {
         let hits = if x == 31 { 1 } else { STRONGHOLD_RAMPART_HITS[4] };
@@ -265,8 +268,9 @@ fn walk_and_swap_stamp_last_move() {
     let mut s = corridor_scene(None);
     let mut table = RoomIntentTable::default();
     super::run_npc_pretick(&mut s.room, TIME, &mut table);
-    assert_eq!(s.room.npc_last_move.get(&ObjId::from_u64(10)), Some(&TIME));
-    assert_eq!(s.room.npc_last_move.get(&ObjId::from_u64(11)), Some(&TIME));
+    let last_move = |id| s.room.npc_move.get(&ObjId::from_u64(id)).and_then(|m| m.last_move);
+    assert_eq!(last_move(10), Some(TIME));
+    assert_eq!(last_move(11), Some(TIME));
 }
 
 #[test]
