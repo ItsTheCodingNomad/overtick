@@ -23,7 +23,7 @@ use overtick_types::{
         TOWER_HITS,
     },
 };
-use simd_json::{OwnedValue as Value, StaticNode, json, owned::Object as Map, prelude::*};
+use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 use smallvec::SmallVec;
 
 const U1: UserId = UserId(10);
@@ -91,6 +91,9 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
         });
         if let Some(regen) = s.next_regeneration_time {
             obj.insert("nextRegenerationTime", regen).unwrap();
+        }
+        if s.invader_harvested > 0 {
+            obj.insert("invaderHarvested", s.invader_harvested).unwrap();
         }
         if let Some(effects) = room.effects.get(&s.id) {
             obj.insert(
@@ -472,7 +475,7 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             "id": ruin.structure_id.to_string(),
             "type": ruin.structure_type.screeps_name(),
             "hits": 0,
-            "hitsMax": 0,
+            "hitsMax": ruin.structure_hits_max,
         });
         if let Some(owner) = ruin.structure_owner {
             s.insert("user", uid_str(owner)).unwrap();
@@ -871,29 +874,6 @@ fn normalize_event(ev: &RoomEvent) -> Value {
     }
 }
 
-fn rust_store(store: &Store) -> Value {
-    let mut map = Map::new();
-    for (r, a) in store.iter().filter(|&(_, a)| a > 0) {
-        let k = simd_json::serde::to_owned_value(r).unwrap().as_str().unwrap().to_owned();
-        map.insert(k, json!(a));
-    }
-    Value::from(map)
-}
-
-fn oracle_store(obj: &Value) -> Value {
-    let mut map = Map::new();
-    for (k, val) in obj.get("store").and_then(Value::as_object).into_iter().flatten() {
-        if val.as_u64().unwrap_or(0) > 0 {
-            map.insert(k.clone(), val.clone());
-        }
-    }
-    Value::from(map)
-}
-
-fn oracle_store_energy(obj: &Value) -> u64 {
-    obj.get("store").and_then(|s| s.get("energy")).and_then(Value::as_u64).unwrap_or(0)
-}
-
 fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(UserId, Intent)>]) {
     let oracle = run_oracle(initial, start_time, tick_intents);
     let mut room = initial.clone();
@@ -929,619 +909,112 @@ fn assert_parity(initial: &RoomState, start_time: u32, tick_intents: &[Vec<(User
     }
 
     let oracle_objs = oracle["objects"].as_array().unwrap();
+    assert_full_state(&room, oracle_objs, oracle["time"].as_u64().unwrap());
+}
 
-    // 1. Compare creeps by name (covers newly spawned creeps whose generated _id differs)
-    let mut rust_creeps: Vec<Value> = room
-        .creeps
-        .iter()
-        .map(|c| {
-            json!({
-                "name": c.name,
-                "user": uid_str(c.owner),
-                "x": c.pos.x(),
-                "y": c.pos.y(),
-                "hits": c.hits,
-                "hitsMax": c.hits_max,
-                "fatigue": c.fatigue,
-                "spawning": c.spawning,
-                "ageTime": c.age_time,
-                "energy": c.store.amount(ResourceType::Energy),
-                "store": rust_store(&c.store),
-                "body": c.body.iter().map(|p| match p.boost {
-                    Some(b) => json!({"type": p.kind.screeps_name(), "hits": p.hits, "boost": simd_json::serde::to_owned_value(b).unwrap()}),
-                    None => json!({"type": p.kind.screeps_name(), "hits": p.hits}),
-                }).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    let mut oracle_creeps: Vec<Value> = oracle_objs
-        .iter()
-        .filter(|o| o["type"] == "creep")
-        .map(|o| {
-            json!({
-                "name": o["name"].clone(),
-                "user": o["user"].clone(),
-                "x": o["x"].clone(),
-                "y": o["y"].clone(),
-                "hits": o["hits"].clone(),
-                "hitsMax": o["hitsMax"].clone(),
-                "fatigue": o["fatigue"].clone(),
-                "spawning": o["spawning"].clone(),
-                "ageTime": o.get("ageTime").cloned().unwrap_or(Value::Static(StaticNode::Null)),
-                "energy": oracle_store_energy(o),
-                "store": oracle_store(o),
-                "body": o["body"].clone(),
-            })
-        })
-        .collect();
-    rust_creeps.sort_by_key(|v| v["name"].as_str().unwrap().to_owned());
-    oracle_creeps.sort_by_key(|v| v["name"].as_str().unwrap().to_owned());
-    assert_eq!(rust_creeps, oracle_creeps, "creeps state diverged");
+/// Objects created during the run get different ids on each side.
+fn object_identity(o: &Value) -> String {
+    let field = |k: &str| o.get(k).map_or_else(String::new, canonical_json);
+    format!(
+        "{}@{},{}#{}{}{}{}",
+        field("type"),
+        field("x"),
+        field("y"),
+        field("name"),
+        field("creepName"),
+        field("structureType"),
+        field("resourceType")
+    )
+}
 
-    // 2. Compare sources
-    let mut rust_sources: Vec<Value> = room
-        .sources
-        .iter()
-        .map(|s| {
-            json!({
-                "_id": s.id.to_string(),
-                "energy": s.energy,
-                "energyCapacity": s.energy_capacity,
-                "nextRegenerationTime": s.next_regeneration_time,
-            })
-        })
-        .collect();
-    let mut oracle_sources: Vec<Value> = oracle_objs
-        .iter()
-        .filter(|o| o["type"] == "source")
-        .map(|o| {
-            json!({
-                "_id": o["_id"].clone(),
-                "energy": o["energy"].clone(),
-                "energyCapacity": o["energyCapacity"].clone(),
-                "nextRegenerationTime": o.get("nextRegenerationTime").cloned().unwrap_or(Value::Static(StaticNode::Null)),
-            })
-        })
-        .collect();
-    rust_sources.sort_by_key(|v| v["_id"].as_str().unwrap().to_owned());
-    oracle_sources.sort_by_key(|v| v["_id"].as_str().unwrap().to_owned());
-    assert_eq!(rust_sources, oracle_sources, "sources state diverged");
+/// Keys that differ by design (`docs/DIVERGENCES.md`) and are therefore not compared:
+/// `notifyWhenAttacked` is validated but not stored; NPC `memory_*` path caches are not kept.
+fn ignored_key(key: &str) -> bool {
+    key == "notifyWhenAttacked" || key.starts_with("memory_")
+}
 
-    // 3. Compare structures (keyed by (type, x, y) so newly built structures match too)
-    let mut rust_structs: Vec<Value> = room
-        .structures
-        .iter()
-        .map(|s| {
-            let mut v = json!({
-                "type": s.structure_type().screeps_name(),
-                "x": s.pos.x(),
-                "y": s.pos.y(),
-                "hits": s.hits,
-                "hitsMax": s.hits_max,
-                "energy": s.store.amount(ResourceType::Energy),
-                "off": s.off,
-            });
-            match &s.data {
-                StructureData::Spawn { spawning, .. } => {
-                    let spv = match spawning {
-                        Some(sp) => json!({
-                            "name": sp.name,
-                            "needTime": sp.need_time,
-                            "spawnTime": sp.spawn_time,
-                            "directions": sp.directions.iter().map(|d| d.as_u8()).collect::<Vec<_>>(),
-                        }),
-                        None => Value::Static(StaticNode::Null),
-                    };
-                    v.insert("spawning", spv).unwrap();
-                }
-                StructureData::Road { next_decay_time } => {
-                    v.insert("nextDecayTime", *next_decay_time).unwrap();
-                }
-                StructureData::Container { next_decay_time } => {
-                    v.insert("nextDecayTime", *next_decay_time).unwrap();
-                    v.insert("store", rust_store(&s.store)).unwrap();
-                }
-                StructureData::Storage | StructureData::Terminal { .. } => {
-                    v.insert("store", rust_store(&s.store)).unwrap();
-                }
-                StructureData::Rampart { is_public, next_decay_time } => {
-                    v.insert("nextDecayTime", *next_decay_time).unwrap();
-                    v.insert("isPublic", *is_public).unwrap();
-                }
-                StructureData::Link { cooldown } | StructureData::Extractor { cooldown } => {
-                    v.insert("cooldown", *cooldown).unwrap();
-                }
-                StructureData::Lab { cooldown_time } => {
-                    v.insert("cooldownTime", *cooldown_time).unwrap();
-                    let mut min_map = Map::new();
-                    for (r, a) in s.store.iter() {
-                        if r != ResourceType::Energy && a > 0 {
-                            let k = simd_json::serde::to_owned_value(r).unwrap().as_str().unwrap().to_owned();
-                            min_map.insert(k, json!(a));
-                        }
-                    }
-                    v.insert("minerals", Value::from(min_map)).unwrap();
-                }
-                StructureData::PowerSpawn => {
-                    v.insert("power", s.store.amount(ResourceType::Power)).unwrap();
-                }
-                StructureData::Nuker { cooldown_time } => {
-                    v.insert("cooldownTime", *cooldown_time).unwrap();
-                    v.insert("ghodium", s.store.amount(ResourceType::Ghodium)).unwrap();
-                }
-                StructureData::Factory { level, cooldown_time } => {
-                    v.insert("level", *level).unwrap();
-                    v.insert("cooldownTime", *cooldown_time).unwrap();
-                    let mut non_energy = Map::new();
-                    for (r, a) in s.store.iter() {
-                        if r != ResourceType::Energy && a > 0 {
-                            let k = simd_json::serde::to_owned_value(r).unwrap().as_str().unwrap().to_owned();
-                            non_energy.insert(k, json!(a));
-                        }
-                    }
-                    v.insert("nonEnergy", Value::from(non_energy)).unwrap();
-                }
-                StructureData::KeeperLair { next_spawn_time } => {
-                    v.insert("nextSpawnTime", json!(next_spawn_time)).unwrap();
-                }
-                StructureData::PowerBank { decay_time } => {
-                    v.insert("power", s.store.amount(ResourceType::Power)).unwrap();
-                    v.insert("decayTime", *decay_time).unwrap();
-                }
-                StructureData::Portal { decay_time, .. } => {
-                    v.insert("decayTime", json!(decay_time)).unwrap();
-                }
-                StructureData::Controller {
-                    level,
-                    progress,
-                    downgrade_time,
-                    safe_mode,
-                    safe_mode_available,
-                    upgrade_blocked,
-                    reservation,
-                    sign,
-                    ..
-                } => {
-                    v.insert("level", *level).unwrap();
-                    v.insert("progress", *progress).unwrap();
-                    v.insert("downgradeTime", json!(downgrade_time)).unwrap();
-                    v.insert("safeMode", json!(safe_mode)).unwrap();
-                    v.insert("safeModeAvailable", *safe_mode_available).unwrap();
-                    v.insert("upgradeBlocked", json!(upgrade_blocked)).unwrap();
-                    let resv = match reservation {
-                        Some(r) => json!({ "user": uid_str(r.user), "endTime": r.end_time }),
-                        None => Value::Static(StaticNode::Null),
-                    };
-                    v.insert("reservation", resv).unwrap();
-                    let sigv = match sign {
-                        Some(sg) => json!(sg.text),
-                        None => Value::Static(StaticNode::Null),
-                    };
-                    v.insert("signText", sigv).unwrap();
-                }
-                _ => {}
+/// Official storage keeps `null` fields, zero store entries and expired effects; overtick
+/// drops them. Sign `datetime` is wall-clock in official code.
+fn normalize_object(o: &Value, time: u64) -> Map {
+    let mut out = Map::new();
+    for (k, v) in o.as_object().unwrap() {
+        let k = k.as_str();
+        if matches!(k, "_id" | "room") || ignored_key(k) || v.is_null() {
+            continue;
+        }
+        let v = match k {
+            "off" | "isPowerEnabled" if v.as_bool() == Some(false) => continue,
+            "store" => {
+                let kept: Map = v
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, a)| a.as_u64() != Some(0))
+                    .map(|(r, a)| (r.clone(), a.clone()))
+                    .collect();
+                Value::from(kept)
             }
-            v
-        })
-        .collect();
-    let mut oracle_structs: Vec<Value> = oracle_objs
-        .iter()
-        .filter(|o| {
-            matches!(
-                o["type"].as_str().unwrap_or(""),
-                "spawn"
-                    | "extension"
-                    | "road"
-                    | "rampart"
-                    | "controller"
-                    | "constructedWall"
-                    | "container"
-                    | "storage"
-                    | "terminal"
-                    | "observer"
-                    | "tower"
-                    | "link"
-                    | "lab"
-                    | "extractor"
-                    | "powerSpawn"
-                    | "nuker"
-                    | "factory"
-                    | "keeperLair"
-                    | "powerBank"
-                    | "portal"
-            )
-        })
-        .map(|o| {
-            let mut v = json!({
-                "type": o["type"].clone(),
-                "x": o["x"].clone(),
-                "y": o["y"].clone(),
-                "hits": o.get("hits").and_then(Value::as_u64).unwrap_or(0),
-                "hitsMax": o.get("hitsMax").and_then(Value::as_u64).unwrap_or(0),
-                "energy": oracle_store_energy(o),
-                "off": o.get("off").and_then(Value::as_bool).unwrap_or(false),
-            });
-            match o["type"].as_str().unwrap_or("") {
-                "spawn" => {
-                    let spv = match o.get("spawning") {
-                        Some(sp) if !sp.is_null() => json!({
-                            "name": sp["name"].clone(),
-                            "needTime": sp["needTime"].clone(),
-                            "spawnTime": sp["spawnTime"].clone(),
-                            "directions": sp.get("directions").and_then(Value::as_array).cloned().unwrap_or_default(),
-                        }),
-                        _ => Value::Static(StaticNode::Null),
-                    };
-                    v.insert("spawning", spv).unwrap();
+            "effects" => {
+                let live: Vec<Value> = v
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e["endTime"].as_u64().is_some_and(|t| t > time))
+                    .cloned()
+                    .collect();
+                if live.is_empty() {
+                    continue;
                 }
-                "road" => {
-                    v.insert("nextDecayTime", o["nextDecayTime"].clone()).unwrap();
-                }
-                "container" => {
-                    v.insert("nextDecayTime", o["nextDecayTime"].clone()).unwrap();
-                    v.insert("store", oracle_store(o)).unwrap();
-                }
-                "storage" | "terminal" => {
-                    v.insert("store", oracle_store(o)).unwrap();
-                }
-                "rampart" => {
-                    v.insert("nextDecayTime", o["nextDecayTime"].clone()).unwrap();
-                    v.insert("isPublic", o.get("isPublic").and_then(Value::as_bool).unwrap_or(false))
-                        .unwrap();
-                }
-                "link" | "extractor" => {
-                    v.insert("cooldown", o.get("cooldown").and_then(Value::as_u64).unwrap_or(0))
-                        .unwrap();
-                }
-                "lab" => {
-                    v.insert(
-                        "cooldownTime",
-                        o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0),
-                    )
-                    .unwrap();
-                    let mut min_map = Map::new();
-                    if let Some(st) = o.get("store").and_then(Value::as_object) {
-                        for (k, val) in st {
-                            if k != "energy" && val.as_u64().unwrap_or(0) > 0 {
-                                min_map.insert(k.clone(), val.clone());
-                            }
-                        }
-                    }
-                    v.insert("minerals", Value::from(min_map)).unwrap();
-                }
-                "powerSpawn" => {
-                    v.insert(
-                        "power",
-                        o.get("store")
-                            .and_then(|s| s.get("power"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    )
-                    .unwrap();
-                }
-                "nuker" => {
-                    v.insert(
-                        "cooldownTime",
-                        o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0),
-                    )
-                    .unwrap();
-                    v.insert(
-                        "ghodium",
-                        o.get("store")
-                            .and_then(|s| s.get("G"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    )
-                    .unwrap();
-                }
-                "factory" => {
-                    v.insert("level", o.get("level").and_then(Value::as_u64).unwrap_or(0))
-                        .unwrap();
-                    v.insert(
-                        "cooldownTime",
-                        o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0),
-                    )
-                    .unwrap();
-                    let mut non_energy = Map::new();
-                    if let Some(st) = o.get("store").and_then(Value::as_object) {
-                        for (k, val) in st {
-                            if k != "energy" && val.as_u64().unwrap_or(0) > 0 {
-                                non_energy.insert(k.clone(), val.clone());
-                            }
-                        }
-                    }
-                    v.insert("nonEnergy", Value::from(non_energy)).unwrap();
-                }
-                "keeperLair" => {
-                    v.insert(
-                        "nextSpawnTime",
-                        o.get("nextSpawnTime").cloned().unwrap_or(Value::Static(StaticNode::Null)),
-                    )
-                    .unwrap();
-                }
-                "powerBank" => {
-                    v.insert(
-                        "power",
-                        o.get("store")
-                            .and_then(|s| s.get("power"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    )
-                    .unwrap();
-                    v.insert("decayTime", o["decayTime"].clone()).unwrap();
-                }
-                "portal" => {
-                    v.insert(
-                        "decayTime",
-                        o.get("decayTime").cloned().unwrap_or(Value::Static(StaticNode::Null)),
-                    )
-                    .unwrap();
-                }
-                "controller" => {
-                    v.insert("level", o["level"].clone()).unwrap();
-                    v.insert("progress", o["progress"].clone()).unwrap();
-                    v.insert(
-                        "downgradeTime",
-                        o.get("downgradeTime").cloned().unwrap_or(Value::Static(StaticNode::Null)),
-                    )
-                    .unwrap();
-                    v.insert(
-                        "safeMode",
-                        o.get("safeMode").cloned().unwrap_or(Value::Static(StaticNode::Null)),
-                    )
-                    .unwrap();
-                    v.insert(
-                        "safeModeAvailable",
-                        o.get("safeModeAvailable").and_then(Value::as_u64).unwrap_or(0),
-                    )
-                    .unwrap();
-                    v.insert(
-                        "upgradeBlocked",
-                        o.get("upgradeBlocked").cloned().unwrap_or(Value::Static(StaticNode::Null)),
-                    )
-                    .unwrap();
-                    v.insert(
-                        "reservation",
-                        o.get("reservation").cloned().unwrap_or(Value::Static(StaticNode::Null)),
-                    )
-                    .unwrap();
-                    v.insert(
-                        "signText",
-                        o.get("sign")
-                            .and_then(|sg| sg.get("text"))
-                            .cloned()
-                            .unwrap_or(Value::Static(StaticNode::Null)),
-                    )
-                    .unwrap();
-                }
-                _ => {}
+                Value::from(live)
             }
-            v
-        })
-        .collect();
-    rust_structs.sort_by_key(canonical_json);
-    oracle_structs.sort_by_key(canonical_json);
-    assert_eq!(rust_structs, oracle_structs, "structures state diverged");
+            "sign" => {
+                let mut sign = v.clone();
+                sign.as_object_mut().unwrap().remove("datetime");
+                sign
+            }
+            _ => v.clone(),
+        };
+        out.insert(k.to_owned(), v);
+    }
+    out
+}
 
-    // 3b. Compare construction sites (keyed by (structureType, x, y) so newly created sites match)
-    let mut rust_sites: Vec<Value> = room
-        .sites
-        .iter()
-        .map(|s| {
-            json!({
-                "structureType": s.structure_type.screeps_name(),
-                "x": s.pos.x(),
-                "y": s.pos.y(),
-                "progress": s.progress,
-                "progressTotal": s.progress_total,
-            })
-        })
-        .collect();
-    let mut oracle_sites: Vec<Value> = oracle_objs
-        .iter()
-        .filter(|o| o["type"] == "constructionSite")
-        .map(|o| {
-            json!({
-                "structureType": o["structureType"].clone(),
-                "x": o["x"].clone(),
-                "y": o["y"].clone(),
-                "progress": o["progress"].clone(),
-                "progressTotal": o["progressTotal"].clone(),
-            })
-        })
-        .collect();
-    rust_sites.sort_by_key(canonical_json);
-    oracle_sites.sort_by_key(canonical_json);
-    assert_eq!(rust_sites, oracle_sites, "construction sites diverged");
-
-    // 3b2. Compare deposits
-    let mut rust_deposits: Vec<Value> = room
-        .deposits
-        .iter()
-        .map(|d| {
-            json!({
-                "_id": d.id.to_string(),
-                "depositType": simd_json::serde::to_owned_value(d.deposit_type).unwrap(),
-                "harvested": d.harvested,
-                "cooldownTime": d.cooldown_time,
-                "decayTime": d.decay_time,
-            })
-        })
-        .collect();
-    let mut oracle_deposits: Vec<Value> = oracle_objs
-        .iter()
-        .filter(|o| o["type"] == "deposit")
-        .map(|o| {
-            json!({
-                "_id": o["_id"].clone(),
-                "depositType": o["depositType"].clone(),
-                "harvested": o.get("harvested").and_then(Value::as_u64).unwrap_or(0),
-                "cooldownTime": o.get("cooldownTime").and_then(Value::as_u64).unwrap_or(0),
-                "decayTime": o.get("decayTime").and_then(Value::as_u64).unwrap_or(0),
-            })
-        })
-        .collect();
-    rust_deposits.sort_by_key(|v| v["_id"].as_str().unwrap().to_owned());
-    oracle_deposits.sort_by_key(|v| v["_id"].as_str().unwrap().to_owned());
-    assert_eq!(rust_deposits, oracle_deposits, "deposits state diverged");
-
-    // 3c. Compare nukes
-    let mut rust_nukes: Vec<Value> = room
-        .nukes
-        .iter()
-        .map(|n| {
-            json!({
-                "x": n.pos.x(),
-                "y": n.pos.y(),
-                "launchRoomName": n.launch_room.to_string(),
-                "landTime": n.land_time,
-            })
-        })
-        .collect();
-    let mut oracle_nukes: Vec<Value> = oracle_objs
-        .iter()
-        .filter(|o| o["type"] == "nuke")
-        .map(|o| {
-            json!({
-                "x": o["x"].clone(),
-                "y": o["y"].clone(),
-                "launchRoomName": o["launchRoomName"].clone(),
-                "landTime": o["landTime"].clone(),
-            })
-        })
-        .collect();
-    rust_nukes.sort_by_key(canonical_json);
-    oracle_nukes.sort_by_key(canonical_json);
-    assert_eq!(rust_nukes, oracle_nukes, "nukes diverged");
-
-    // 3b2. Compare minerals
-    let mut rust_minerals: Vec<Value> = room
-        .minerals
-        .iter()
-        .map(|m| {
-            json!({
-                "_id": m.id.to_string(),
-                "mineralAmount": m.amount,
-                "nextRegenerationTime": m.next_regeneration_time,
-            })
-        })
-        .collect();
-    let mut oracle_minerals: Vec<Value> = oracle_objs
-        .iter()
-        .filter(|o| o["type"] == "mineral")
-        .map(|o| {
-            json!({
-                "_id": o["_id"].clone(),
-                "mineralAmount": o["mineralAmount"].clone(),
-                "nextRegenerationTime": o.get("nextRegenerationTime").cloned().unwrap_or(Value::Static(StaticNode::Null)),
-            })
-        })
-        .collect();
-    rust_minerals.sort_by_key(canonical_json);
-    oracle_minerals.sort_by_key(canonical_json);
-    assert_eq!(rust_minerals, oracle_minerals, "minerals state diverged");
-
-    // 3c. Compare ruins
-    let mut rust_ruins: Vec<Value> = room
-        .ruins
-        .iter()
-        .map(|r| {
-            json!({
-                "x": r.pos.x(),
-                "y": r.pos.y(),
-                "structureId": r.structure_id.to_string(),
-                "structureType": r.structure_type.screeps_name(),
-                "destroyTime": r.destroy_time,
-                "decayTime": r.decay_time,
-                "store": rust_store(&r.store),
-            })
-        })
-        .collect();
-    let mut oracle_ruins: Vec<Value> = oracle_objs
-        .iter()
-        .filter(|o| o["type"] == "ruin")
-        .map(|o| {
-            json!({
-                "x": o["x"].clone(),
-                "y": o["y"].clone(),
-                "structureId": o["structure"]["id"].clone(),
-                "structureType": o["structure"]["type"].clone(),
-                "destroyTime": o["destroyTime"].clone(),
-                "decayTime": o["decayTime"].clone(),
-                "store": oracle_store(o),
-            })
-        })
-        .collect();
-    rust_ruins.sort_by_key(canonical_json);
-    oracle_ruins.sort_by_key(canonical_json);
-    assert_eq!(rust_ruins, oracle_ruins, "ruins state diverged");
-
-    // 4. Compare dropped resources
-    let mut rust_drops: Vec<Value> = room
-        .resources
-        .iter()
-        .map(|r| {
-            json!({
-                "x": r.pos.x(),
-                "y": r.pos.y(),
-                "resourceType": simd_json::serde::to_owned_value(r.resource_type).unwrap(),
-                "amount": r.amount,
-            })
-        })
-        .collect();
-    let mut oracle_drops: Vec<Value> = oracle_objs
-        .iter()
-        .filter(|o| o["type"] == "energy")
-        .map(|o| {
-            let rt = o["resourceType"].as_str().unwrap_or("energy");
-            json!({
-                "x": o["x"].clone(),
-                "y": o["y"].clone(),
-                "resourceType": rt,
-                "amount": o[rt].clone(),
-            })
-        })
-        .collect();
-    rust_drops.sort_by_key(canonical_json);
-    oracle_drops.sort_by_key(canonical_json);
-    assert_eq!(rust_drops, oracle_drops, "dropped resources diverged");
-
-    // 5. Compare tombstones
-    let mut rust_tombs: Vec<Value> = room
-        .tombstones
-        .iter()
-        .map(|t| {
-            json!({
-                "x": t.pos.x(),
-                "y": t.pos.y(),
-                "creepId": t.creep_id.to_string(),
-                "creepName": t.creep_name,
-                "deathTime": t.death_time,
-                "decayTime": t.decay_time,
-                "store": rust_store(&t.store),
-                "creepBody": t.creep_body.iter().map(|p| p.screeps_name()).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    let mut oracle_tombs: Vec<Value> = oracle_objs
-        .iter()
-        .filter(|o| o["type"] == "tombstone")
-        .map(|o| {
-            json!({
-                "x": o["x"].clone(),
-                "y": o["y"].clone(),
-                "creepId": o["creepId"].clone(),
-                "creepName": o["creepName"].clone(),
-                "deathTime": o["deathTime"].clone(),
-                "decayTime": o["decayTime"].clone(),
-                "store": oracle_store(o),
-                "creepBody": o["creepBody"].clone(),
-            })
-        })
-        .collect();
-    rust_tombs.sort_by_key(|v| v["creepId"].as_str().unwrap().to_owned());
-    oracle_tombs.sort_by_key(|v| v["creepId"].as_str().unwrap().to_owned());
-    assert_eq!(rust_tombs, oracle_tombs, "tombstones state diverged");
+/// Every field of every object must match, not only the ones a test looks at.
+fn assert_full_state(room: &RoomState, oracle_objs: &[Value], time: u64) {
+    let rust = room_to_oracle_objects(room);
+    // Terminal nodes are opt-in in overtick (`docs/DIVERGENCES.md` §5).
+    let mut oracle_left: Vec<&Value> =
+        oracle_objs.iter().filter(|o| o["type"] != "terminalNode").collect();
+    let mut diffs = Vec::new();
+    for r in &rust {
+        let pos = oracle_left
+            .iter()
+            .position(|o| o["_id"] == r["_id"])
+            .or_else(|| oracle_left.iter().position(|o| object_identity(o) == object_identity(r)));
+        let Some(i) = pos else {
+            diffs.push(format!("rust-only {}", canonical_json(r)));
+            continue;
+        };
+        let o = oracle_left.remove(i);
+        let (ro, oo) = (normalize_object(r, time), normalize_object(o, time));
+        let mut keys: Vec<&String> = ro.keys().chain(oo.keys()).collect();
+        keys.sort();
+        keys.dedup();
+        for k in keys {
+            let (a, b) =
+                (ro.get(k.as_str()).map(canonical_json), oo.get(k.as_str()).map(canonical_json));
+            if a != b {
+                diffs.push(format!(
+                    "{} {k}: rust={} oracle={}",
+                    object_identity(r),
+                    a.unwrap_or_else(|| "-".into()),
+                    b.unwrap_or_else(|| "-".into())
+                ));
+            }
+        }
+    }
+    diffs.extend(oracle_left.into_iter().map(|o| format!("oracle-only {}", canonical_json(o))));
+    assert!(diffs.is_empty(), "full state diverged:\n{}", diffs.join("\n"));
 }
 
 fn make_controller(
