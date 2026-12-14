@@ -1,6 +1,6 @@
 use overtick_types::{
-    BodyPartType, BoostAction, COMMODITIES, ErrorCode, POWER_INFO, REACTIONS, ResourceType,
-    StructureType, boost_multiplier, can_boost_part,
+    BodyPartType, BoostAction, COMMODITIES, EffectId, ErrorCode, POWER_INFO, REACTIONS,
+    ResourceType, StructureType, boost_multiplier, can_boost_part,
     constants::{
         ATTACK_POWER, BUILD_POWER, CARRY_CAPACITY, CONSTRUCTION_COST_ROAD_SWAMP_RATIO,
         CONSTRUCTION_COST_ROAD_WALL_RATIO, CONTAINER_CAPACITY, CONTAINER_DECAY,
@@ -15,12 +15,12 @@ use overtick_types::{
         EXTENSION_ENERGY_CAPACITY, EXTENSION_HITS, EXTRACTOR_COOLDOWN, EXTRACTOR_HITS,
         FACTORY_CAPACITY, FACTORY_HITS, FLAGS_LIMIT, GCL_MULTIPLY, GCL_NOVICE, GCL_POW,
         HARVEST_DEPOSIT_POWER, HARVEST_MINERAL_POWER, HARVEST_POWER, HEAL_POWER,
-        INVADER_CORE_CONTROLLER_DOWNGRADE, INVADER_CORE_CONTROLLER_POWER,
+        INTERSHARD_RESOURCES, INVADER_CORE_CONTROLLER_DOWNGRADE, INVADER_CORE_CONTROLLER_POWER,
         INVADER_CORE_CREEP_SPAWN_TIME, INVADER_CORE_EXPAND_TIME, INVADER_CORE_HITS,
         INVADERS_ENERGY_GOAL, LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, LAB_COOLDOWN,
         LAB_ENERGY_CAPACITY, LAB_HITS, LAB_MINERAL_CAPACITY, LAB_REACTION_AMOUNT,
         LAB_UNBOOST_ENERGY, LAB_UNBOOST_MINERAL, LINK_CAPACITY, LINK_COOLDOWN, LINK_HITS,
-        LINK_HITS_MAX, LINK_LOSS_RATIO, MARKET_MAX_ORDERS, MARKET_ORDER_LIFE_TIME,
+        LINK_HITS_MAX, LINK_LOSS_RATIO, MARKET_FEE, MARKET_MAX_ORDERS, MARKET_ORDER_LIFE_TIME,
         MAX_CONSTRUCTION_SITES, MAX_CREEP_SIZE, MINERAL_DENSITY, MINERAL_DENSITY_CHANGE,
         MINERAL_DENSITY_PROBABILITY, MINERAL_MIN_AMOUNT_VALUE, MINERAL_RANDOM_FACTOR,
         MINERAL_REGEN_TIME, NUKE_DAMAGE_CENTER, NUKE_DAMAGE_SPLASH, NUKE_LAND_TIME, NUKE_RANGE,
@@ -39,7 +39,8 @@ use overtick_types::{
         SOURCE_ENERGY_NEUTRAL_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_ENERGY_START, SPAWN_HITS,
         SPAWN_RENEW_RATIO, STORAGE_CAPACITY, STORAGE_HITS, STRONGHOLD_DECAY_TICKS,
         STRONGHOLD_RAMPART_HITS, SYSTEM_USERNAME, TERMINAL_CAPACITY, TERMINAL_COOLDOWN,
-        TERMINAL_HITS, TERMINAL_MIN_SEND, TERMINAL_SEND_COST, TERRAIN_MASK_LAVA,
+        TERMINAL_HITS, TERMINAL_MIN_SEND, TERMINAL_NODE_HITS, TERMINAL_NODE_REPAIR_PER_TICK,
+        TERMINAL_SEND_COST, TERRAIN_MASK_LAVA, TERRAIN_MASK_SWAMP, TERRAIN_MASK_WALL,
         TOMBSTONE_DECAY_PER_PART, TOMBSTONE_DECAY_POWER_CREEP, TOWER_CAPACITY, TOWER_ENERGY_COST,
         TOWER_FALLOFF, TOWER_FALLOFF_RANGE, TOWER_HITS, TOWER_OPTIMAL_RANGE, TOWER_POWER_ATTACK,
         TOWER_POWER_HEAL, TOWER_POWER_REPAIR, UPGRADE_CONTROLLER_POWER, WALL_HITS, WALL_HITS_MAX,
@@ -254,7 +255,11 @@ fn insert_world_and_npc_constants(map: &mut Map) {
     let u32_entries: &[(&str, u32)] = &[
         ("WORLD_WIDTH", WORLD_WIDTH),
         ("WORLD_HEIGHT", WORLD_HEIGHT),
+        ("TERRAIN_MASK_WALL", u32::from(TERRAIN_MASK_WALL)),
+        ("TERRAIN_MASK_SWAMP", u32::from(TERRAIN_MASK_SWAMP)),
         ("TERRAIN_MASK_LAVA", u32::from(TERRAIN_MASK_LAVA)),
+        ("TERMINAL_NODE_HITS", TERMINAL_NODE_HITS),
+        ("TERMINAL_NODE_REPAIR_PER_TICK", TERMINAL_NODE_REPAIR_PER_TICK),
         ("ENERGY_REGEN_TIME", ENERGY_REGEN_TIME),
         ("ENERGY_DECAY", ENERGY_DECAY),
         ("SOURCE_ENERGY_CAPACITY", SOURCE_ENERGY_CAPACITY),
@@ -314,14 +319,21 @@ fn insert_world_misc_constants(map: &mut Map) {
     map.insert("SIGN_NOVICE_AREA".to_owned(), json!(SIGN_PLANNED_AREA));
     map.insert("SIGN_RESPAWN_AREA".to_owned(), json!(SIGN_PLANNED_AREA));
     map.insert("SIGN_PLANNED_AREA".to_owned(), json!(SIGN_PLANNED_AREA));
-    map.insert("SUBSCRIPTION_TOKEN".to_owned(), json!("token"));
-    map.insert("CPU_UNLOCK".to_owned(), json!("cpuUnlock"));
-    map.insert("PIXEL".to_owned(), json!("pixel"));
-    map.insert("ACCESS_KEY".to_owned(), json!("accessKey"));
+    map.insert("MARKET_FEE".to_owned(), json!(MARKET_FEE));
+    map.insert("ORDER_BUY".to_owned(), json!("buy"));
+    map.insert("ORDER_SELL".to_owned(), json!("sell"));
     map.insert(
-        "INTERSHARD_RESOURCES".to_owned(),
-        json!(["token", "cpuUnlock", "pixel", "accessKey"]),
+        "STRUCTURE_TERMINAL_NODE".to_owned(),
+        json!(StructureType::TerminalNode.screeps_name()),
     );
+    map.insert("SUBSCRIPTION_TOKEN".to_owned(), json!(res_str(ResourceType::SubscriptionToken)));
+    map.insert("CPU_UNLOCK".to_owned(), json!(res_str(ResourceType::CpuUnlock)));
+    map.insert("PIXEL".to_owned(), json!(res_str(ResourceType::Pixel)));
+    map.insert("ACCESS_KEY".to_owned(), json!(res_str(ResourceType::AccessKey)));
+    let intershard: Vec<Value> =
+        INTERSHARD_RESOURCES.iter().map(|&r| Value::String(res_str(r))).collect();
+    map.insert("INTERSHARD_RESOURCES".to_owned(), Value::from(intershard));
+    insert_power_id_constants(map);
     map.insert("MINERAL_DENSITY".to_owned(), Value::from(slice_index_map(&MINERAL_DENSITY, 1)));
     map.insert(
         "MINERAL_DENSITY_PROBABILITY".to_owned(),
@@ -531,6 +543,35 @@ fn part_boost_effects(part: BodyPartType, mineral: ResourceType) -> Map {
         }
     }
     effects
+}
+
+fn insert_power_id_constants(map: &mut Map) {
+    let entries: &[(&str, EffectId)] = &[
+        ("PWR_GENERATE_OPS", EffectId::PWR_GENERATE_OPS),
+        ("PWR_OPERATE_SPAWN", EffectId::PWR_OPERATE_SPAWN),
+        ("PWR_OPERATE_TOWER", EffectId::PWR_OPERATE_TOWER),
+        ("PWR_OPERATE_STORAGE", EffectId::PWR_OPERATE_STORAGE),
+        ("PWR_OPERATE_LAB", EffectId::PWR_OPERATE_LAB),
+        ("PWR_OPERATE_EXTENSION", EffectId::PWR_OPERATE_EXTENSION),
+        ("PWR_OPERATE_OBSERVER", EffectId::PWR_OPERATE_OBSERVER),
+        ("PWR_OPERATE_TERMINAL", EffectId::PWR_OPERATE_TERMINAL),
+        ("PWR_DISRUPT_SPAWN", EffectId::PWR_DISRUPT_SPAWN),
+        ("PWR_DISRUPT_TOWER", EffectId::PWR_DISRUPT_TOWER),
+        ("PWR_DISRUPT_SOURCE", EffectId::PWR_DISRUPT_SOURCE),
+        ("PWR_SHIELD", EffectId::PWR_SHIELD),
+        ("PWR_REGEN_SOURCE", EffectId::PWR_REGEN_SOURCE),
+        ("PWR_REGEN_MINERAL", EffectId::PWR_REGEN_MINERAL),
+        ("PWR_DISRUPT_TERMINAL", EffectId::PWR_DISRUPT_TERMINAL),
+        ("PWR_OPERATE_POWER", EffectId::PWR_OPERATE_POWER),
+        ("PWR_FORTIFY", EffectId::PWR_FORTIFY),
+        ("PWR_OPERATE_CONTROLLER", EffectId::PWR_OPERATE_CONTROLLER),
+        ("PWR_OPERATE_FACTORY", EffectId::PWR_OPERATE_FACTORY),
+        ("EFFECT_INVULNERABILITY", EffectId::INVULNERABILITY),
+        ("EFFECT_COLLAPSE_TIMER", EffectId::COLLAPSE_TIMER),
+    ];
+    for &(k, v) in entries {
+        map.insert(k.to_owned(), json!(v.0));
+    }
 }
 
 fn insert_event_constants(map: &mut Map) {

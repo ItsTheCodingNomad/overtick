@@ -426,7 +426,7 @@ fn js_terminal_node_api_and_connectivity_filter() {
             active: true,
             order_type: OrderType::Sell,
             resource_type: ResourceType::Energy,
-            room_name: r2,
+            room_name: Some(r2),
             price_milli: 1000,
             total_amount: 100,
             remaining_amount: 100,
@@ -442,7 +442,7 @@ fn js_terminal_node_api_and_connectivity_filter() {
             active: true,
             order_type: OrderType::Sell,
             resource_type: ResourceType::Energy,
-            room_name: r3,
+            room_name: Some(r3),
             price_milli: 1000,
             total_amount: 100,
             remaining_amount: 100,
@@ -544,7 +544,9 @@ fn js_power_creep_flag_visual_look_and_map_apis_end_to_end() {
     assert_eq!(r_t1.logs, vec!["Rally|0|true|1|0|3|2|2|2"]);
     world.step_with_global(&r_t1.intents, &r_t1.global_intents);
 
-    let r_t2 = bot.run_tick(&world, user).unwrap();
+    let mem1 = r_t1.updated_raw_memory.unwrap_or_default();
+    let snap2 = overtick_engine::WorldSnapshot::for_user_with_memory(&world, user, &mem1);
+    let r_t2 = bot.run_snapshot(&snap2).unwrap();
     assert_eq!(r_t2.outcome, V8TickOutcome::Ok, "tick 2 logs: {:?}", r_t2.logs);
     assert_eq!(r_t2.logs, vec!["true|1|true|0|true"]);
     world.step_with_global(&r_t2.intents, &r_t2.global_intents);
@@ -702,7 +704,7 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
         hits_max: 300_000_000,
         store: Store::default(),
         off: false,
-        data: StructureData::ConstructedWall,
+        data: StructureData::wall(),
     });
     room.structures.push(Structure {
         id: ObjId::from_u64(613),
@@ -710,10 +712,7 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
         owner: Some(user),
         hits: 5000,
         hits_max: 5000,
-        store: Store::with_resource_capacity(
-            ResourceType::Energy,
-            overtick_types::constants::LAB_ENERGY_CAPACITY,
-        ),
+        store: Store::for_empty_lab(),
         off: false,
         data: StructureData::Lab { cooldown_time: 0 },
     });
@@ -786,6 +785,9 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
           plainCost: 1.9, swampCost: 999, heuristicWeight: 15, maxOps: 100
         });
         const pfClamped = PathFinder.search(p0, { pos: new RoomPosition(12, 10, 'W0N0'), range: 0 }, {
+          maxOps: -1
+        });
+        const pfZeroFallback = PathFinder.search(p0, { pos: new RoomPosition(12, 10, 'W0N0'), range: 0 }, {
           maxOps: 0
         });
         const spCode = sp.spawnCreep([MOVE], 'instant1', { memory: { tag: 'new' } });
@@ -793,6 +795,7 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
         const evLog = r.getEventLog();
         const miscOk = !pf.incomplete
           && pfClamped.incomplete && pfClamped.ops <= 1
+          && !pfZeroFallback.incomplete
           && OBSTACLE_OBJECT_TYPES.includes('creep')
           && OBSTACLE_OBJECT_TYPES.includes('source')
           && REACTIONS.H.O === 'OH' && REACTIONS.O.H === 'OH' && REACTION_TIME.OH === 20
@@ -935,10 +938,7 @@ fn js_game_api_matches_official_engine_oracle() {
         owner: Some(user),
         hits: 5000,
         hits_max: 5000,
-        store: Store::with_resource_capacity(
-            ResourceType::Energy,
-            overtick_types::constants::LAB_ENERGY_CAPACITY,
-        ),
+        store: Store::for_empty_lab(),
         off: false,
         data: StructureData::Lab { cooldown_time: 0 },
     });
@@ -1193,11 +1193,13 @@ fn js_runtime_global_constants_memhack_segments_and_lodash_parity() {
             const sp = Game.spawns['Spawn100'];
             r.visual.circle(new RoomPosition(5, 6, 'W0N0'), {{ fill: '#f00' }});
             Game.map.visual.circle(new RoomPosition(5, 6, 'W0N0'), {{ fill: '#0f0' }});
+            const lazyBefore = RawMemory._parsed === undefined;
+            const memObj = Memory;
             console.log(JSON.stringify({{
               missing,
               mismatches,
               globalAlias: global === globalThis,
-              memParsed: RawMemory._parsed === Memory,
+              memParsed: lazyBefore && RawMemory._parsed === memObj,
               interShardNull: InterShardMemory.getLocal() === null,
               heapLimitOk: typeof heap.heap_size_limit === 'number' && heap.heap_size_limit > 0,
               escaped: _.escape('<a>&"b"'),
@@ -1511,4 +1513,214 @@ fn js_phase2_pathfinder_callback_terrain_events_cpu_and_api_parity() {
         res.intents.get(&r0).is_none_or(Vec::is_empty),
         "cancelOrder must remove queued move intent"
     );
+}
+
+#[test]
+fn js_audit_v8_parity_memory_isactive_proto_spawn_pathfinder_and_visuals() {
+    use overtick_types::{ConstructionSite, Ruin, StructureType, Tombstone};
+
+    let user = UserId(1);
+    let r0: RoomName = "W0N0".parse().unwrap();
+    let r_hidden: RoomName = "W1N0".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(user, "audit_js");
+    let mut room = make_colony_room(r0, 100, user);
+    // RCL 1 controller -> tower and lab must report isActive() === false!
+    room.structures.push(Structure {
+        id: ObjId::from_u64(801),
+        pos: Pos::new(26, 20).unwrap(),
+        owner: Some(user),
+        hits: 3000,
+        hits_max: 3000,
+        store: Store::with_resource_capacity(ResourceType::Energy, 1000),
+        off: false,
+        data: StructureData::Tower,
+    });
+    room.structures.push(Structure {
+        id: ObjId::from_u64(802),
+        pos: Pos::new(27, 20).unwrap(),
+        owner: Some(user),
+        hits: 5000,
+        hits_max: 5000,
+        store: Store::for_empty_lab(),
+        off: false,
+        data: StructureData::Lab { cooldown_time: 0 },
+    });
+    let mut creep = Creep::new(
+        ObjId::from_u64(803),
+        "mover",
+        user,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Move, BodyPartType::Carry],
+    );
+    creep.store.add(ResourceType::Energy, 30);
+    room.creeps.push(creep);
+    room.tombstones.push(Tombstone {
+        id: ObjId::from_u64(804),
+        pos: Pos::new(12, 12).unwrap(),
+        creep_id: ObjId::from_u64(805),
+        creep_name: "dead1".into(),
+        creep_owner: user,
+        creep_body: vec![BodyPartType::Move],
+        creep_ticks_to_live: 100,
+        creep_saying: Some("bye".into()),
+        power_creep: None,
+        death_time: 99,
+        decay_time: 104,
+        store: Store::with_general_capacity(50),
+    });
+    room.ruins.push(Ruin {
+        id: ObjId::from_u64(806),
+        pos: Pos::new(13, 12).unwrap(),
+        structure_id: ObjId::from_u64(807),
+        structure_type: StructureType::Tower,
+        structure_owner: Some(user),
+        structure_hits_max: 3000,
+        destroy_time: 99,
+        decay_time: 599,
+        store: Store::with_general_capacity(1000),
+    });
+    world.insert_room(room);
+
+    // Hidden room with player's construction site -> must appear in Game.constructionSites & getObjectById
+    let mut hidden_room = RoomState::empty(r_hidden, Terrain::plain());
+    hidden_room.sites.push(ConstructionSite {
+        id: ObjId::from_u64(808),
+        pos: Pos::new(15, 15).unwrap(),
+        owner: user,
+        structure_type: StructureType::Road,
+        progress: 0,
+        progress_total: 300,
+        name: None,
+    });
+    world.insert_room(hidden_room);
+
+    // 1. Pure RawMemory bot (never accesses Memory) must NOT overwrite RawMemory
+    {
+        let raw_bot_src = r#"
+        module.exports.loop = function() {
+          const raw = RawMemory.get();
+          console.log('raw=' + raw + '|parsed=' + (RawMemory._parsed === undefined));
+        };
+        "#;
+        let mut raw_bot =
+            V8BotInstance::from_main_js(raw_bot_src, V8SandboxConfig::default()).unwrap();
+        let snap_raw =
+            overtick_engine::WorldSnapshot::for_user_with_memory(&world, user, b"NON_JSON_RAW_DATA");
+        let raw_res = raw_bot.run_snapshot(&snap_raw).unwrap();
+        assert_eq!(raw_res.outcome, V8TickOutcome::Ok);
+        assert_eq!(raw_res.logs, vec!["raw=NON_JSON_RAW_DATA|parsed=true"]);
+        assert!(
+            raw_res.updated_raw_memory.is_none(),
+            "pure RawMemory bot must not overwrite RawMemory"
+        );
+    }
+
+    // 2. Comprehensive API audit assertions
+    {
+        let audit_src = r#"
+        module.exports.loop = function() {
+          const r = Game.rooms['W0N0'];
+          const sp = Game.spawns['Spawn100'];
+          const c = Game.creeps['mover'];
+          const tower = Game.getObjectById('000000000000000000000321');
+          const lab = Game.getObjectById('000000000000000000000322');
+          const tomb = Game.getObjectById('000000000000000000000324');
+          const ruin = Game.getObjectById('000000000000000000000326');
+          const hiddenSite = Game.getObjectById('000000000000000000000328');
+
+          // C3: Structure.isActive()
+          const activeOk = sp.isActive() === true && tower.isActive() === false && lab.isActive() === false;
+          // H1: Empty lab hybrid store
+          const labStoreOk = lab.store.getUsedCapacity() === 0 && lab.store.getFreeCapacity(RESOURCE_HYDROGEN) === 3000;
+          // C4: prototype non-enumerable memory
+          const protoMemOk = !Object.prototype.hasOwnProperty.call(c, 'memory')
+            && !Object.prototype.hasOwnProperty.call(r, 'memory')
+            && !Object.keys(c).includes('memory');
+          // C5: 2-arg createCreep(body, memory) deterministic + C6: empty energyStructures
+          const emptyDry = sp.spawnCreep([MOVE], 'e1', { dryRun: true, energyStructures: [] });
+          const emptyLive = sp.spawnCreep([MOVE], 'e1', { energyStructures: [] });
+          const createdName = sp.createCreep([MOVE], { tag: 'legacy' });
+          const spawnOk = emptyDry === ERR_NOT_ENOUGH_ENERGY
+            && emptyLive === ERR_NOT_ENOUGH_ENERGY
+            && typeof createdName === 'string' && Game.creeps[createdName].memory.tag === 'legacy';
+          // H11: string dir coercion & float drop amount
+          const coerceOk = c.move('3') === OK && c.drop(RESOURCE_ENERGY, 12.9) === OK;
+          // H12: RoomPosition validation & getDirectionTo(samePos) === undefined
+          let badPosThrew = false;
+          try { new RoomPosition(-1, 50, 'bad'); } catch (_) { badPosThrew = true; }
+          const posOk = badPosThrew && c.pos.getDirectionTo(c.pos) === undefined && !c.pos.inRangeTo({ x: 10, y: 10 }, 5);
+          // H13: cpuLimit === tickLimit & unlock
+          const cpuOk = Game.cpuLimit === Game.cpu.tickLimit && typeof Game.cpu.unlock === 'function';
+          // H14: Tombstone.creep & Ruin.structure prototypes
+          const tombRuinOk = (tomb.creep instanceof Creep) && tomb.creep.saying === 'bye'
+            && (ruin.structure instanceof StructureTower) && ruin.structure.hitsMax === 3000;
+          // H15: hidden constructionSites
+          const hiddenSiteOk = !!hiddenSite && !!Game.constructionSites[hiddenSite.id] && hiddenSite.room === undefined;
+          // H9: UTF-16 RawMemory & defaultPublicSegment & publicSegments > 10 & foreign null
+          RawMemory.setDefaultPublicSegment(7);
+          RawMemory.setPublicSegments([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+          RawMemory.setActiveForeignSegment('bob', null);
+          // M19: roomCallback exception aborts immediately
+          let cbCalls = 0;
+          let pfThrew = false;
+          try {
+            PathFinder.search(new RoomPosition(10, 10, 'W0N0'), { pos: new RoomPosition(12, 10, 'W0N0'), range: 0 }, {
+              roomCallback() { cbCalls++; throw new Error('boom'); }
+            });
+          } catch (e) { pfThrew = String(e).includes('boom'); }
+          const pfAbortOk = pfThrew && cbCalls === 1;
+          // M21: official MapVisual JSON format
+          Game.map.visual.circle(new RoomPosition(10, 10, 'W0N0'), { fill: '#f00' });
+          const mvJson = JSON.parse(Game.map.visual.export());
+          const mvOk = mvJson.t === 'c' && mvJson.x === 10 && mvJson.y === 10 && mvJson.n === 'W0N0';
+
+          console.log(JSON.stringify({
+            activeOk, labStoreOk, protoMemOk, spawnOk, coerceOk, posOk, cpuOk,
+            tombRuinOk, hiddenSiteOk, pfAbortOk, mvOk,
+          }));
+        };
+        "#;
+        let mut bot = V8BotInstance::from_main_js(audit_src, V8SandboxConfig::default()).unwrap();
+        let res = bot.run_tick(&world, user).unwrap();
+        assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.logs);
+        assert_eq!(res.default_public_segment, Some(Some(7)));
+        assert_eq!(res.public_segments.as_ref().map(Vec::len), Some(12));
+        assert_eq!(res.active_foreign_segment, Some(("bob".to_owned(), None)));
+        let mut raw = res.logs[0].as_bytes().to_vec();
+        let val = simd_json::to_owned_value(&mut raw).unwrap();
+        assert_eq!(
+            val,
+            simd_json::json!({
+                "activeOk": true,
+                "labStoreOk": true,
+                "protoMemOk": true,
+                "spawnOk": true,
+                "coerceOk": true,
+                "posOk": true,
+                "cpuOk": true,
+                "tombRuinOk": true,
+                "hiddenSiteOk": true,
+                "pfAbortOk": true,
+                "mvOk": true,
+            })
+        );
+    }
+
+    // 3. H13: Game.cpu.halt() terminates immediately, resets isolate cleanly, and skips Memory save
+    {
+        let halt_src = r#"
+        module.exports.loop = function() {
+          Memory.shouldNotSave = true;
+          Game.cpu.halt();
+          console.log('unreachable');
+        };
+        "#;
+        let mut halt_bot =
+            V8BotInstance::from_main_js(halt_src, V8SandboxConfig::default()).unwrap();
+        let halt_res = halt_bot.run_tick(&world, user).unwrap();
+        assert_eq!(halt_res.outcome, V8TickOutcome::Ok);
+        assert!(halt_res.logs.is_empty(), "halt must stop before unreachable log");
+        assert!(halt_res.updated_raw_memory.is_none(), "halt must skip Memory writeback");
+    }
 }

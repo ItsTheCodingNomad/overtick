@@ -70,6 +70,7 @@ pub enum V8TickOutcome {
 pub struct V8TickResult {
     pub outcome: V8TickOutcome,
     pub cpu_used: f64,
+    pub cpu_bucket: f64,
     pub accepted_intents: u32,
     pub intents: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     pub global_intents: Vec<(UserId, GlobalIntent)>,
@@ -81,5 +82,6 @@ pub struct V8TickResult {
     pub updated_segments: BTreeMap<u8, String>,
     pub active_segments: Option<Vec<u8>>,
     pub public_segments: Option<Vec<u8>>,
+    pub default_public_segment: Option<Option<u8>>,
     pub active_foreign_segment: Option<(String, Option<u8>)>,
 }

@@ -1855,7 +1855,7 @@ fn validate_spawn_creep(
     if body.is_empty() || body.len() > MAX_CREEP_SIZE {
         return Err(ErrorCode::InvalidArgs);
     }
-    if directions.is_some_and(|d| d.is_empty()) {
+    if directions.is_some_and(<[_]>::is_empty) {
         return Err(ErrorCode::InvalidArgs);
     }
     let available = match energy_structures {

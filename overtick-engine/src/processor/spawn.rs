@@ -92,7 +92,7 @@ pub(crate) fn exec_spawn_create(
         return;
     }
 
-    if directions.as_ref().is_some_and(|d| d.is_empty()) {
+    if directions.as_ref().is_some_and(SmallVec::is_empty) {
         return;
     }
     let trimmed = &body[..body.len().min(MAX_CREEP_SIZE)];

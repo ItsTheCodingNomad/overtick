@@ -389,42 +389,45 @@ function getOfficialDirection(dx, dy) {
   if (dx > 0 && dy < 0) return TOP_RIGHT;
   if (dx < 0 && dy > 0) return BOTTOM_LEFT;
   if (dx < 0 && dy < 0) return TOP_LEFT;
-  return 0;
+  return undefined;
 }
 
-function bindEntityMemory(obj, bucket, key, enforceOwner) {
-  Object.defineProperty(obj, 'memory', {
-    enumerable: true,
+function definePrototypeMemory(proto, bucket, keyProp, enforceOwner) {
+  Object.defineProperty(proto, 'memory', {
+    enumerable: false,
     configurable: true,
     get() {
       if (enforceOwner && !this.my) return undefined;
-      if (!globalThis.Memory || typeof globalThis.Memory !== 'object') globalThis.Memory = {};
-      if (!globalThis.Memory[bucket] || typeof globalThis.Memory[bucket] !== 'object') {
-        globalThis.Memory[bucket] = {};
-      }
-      if (globalThis.Memory[bucket][key] === undefined) {
-        globalThis.Memory[bucket][key] = {};
-      }
-      return globalThis.Memory[bucket][key];
+      const mem = globalThis.Memory;
+      if (!mem || typeof mem !== 'object') return undefined;
+      if (mem[bucket] === undefined) mem[bucket] = {};
+      if (!mem[bucket] || typeof mem[bucket] !== 'object') return undefined;
+      const key = this[keyProp];
+      if (mem[bucket][key] === undefined) mem[bucket][key] = {};
+      return mem[bucket][key];
     },
     set(val) {
       if (enforceOwner && !this.my) {
         throw new Error(`Could not set memory of non-owned ${bucket}`);
       }
-      if (!globalThis.Memory || typeof globalThis.Memory !== 'object') globalThis.Memory = {};
-      if (!globalThis.Memory[bucket] || typeof globalThis.Memory[bucket] !== 'object') {
-        globalThis.Memory[bucket] = {};
+      const mem = globalThis.Memory;
+      if (!mem || typeof mem !== 'object') {
+        throw new Error(`Could not set memory of ${bucket}`);
       }
-      globalThis.Memory[bucket][key] = val;
+      if (mem[bucket] === undefined) mem[bucket] = {};
+      if (!mem[bucket] || typeof mem[bucket] !== 'object') {
+        throw new Error(`Could not set memory of ${bucket}`);
+      }
+      mem[bucket][this[keyProp]] = val;
     },
   });
 }
 
 function hydrateEffects(rawEffects, id) {
   const list = rawEffects && rawEffects[id];
-  if (!Array.isArray(list) || list.length === 0) return [];
+  if (!Array.isArray(list) || list.length === 0) return undefined;
   const now = globalThis.Game.time;
-  return list
+  const active = list
     .filter((e) => e.end_time > now)
     .map((e) => {
       const out = { effect: e.id, ticksRemaining: Math.max(0, e.end_time - now) };
@@ -434,7 +437,29 @@ function hydrateEffects(rawEffects, id) {
       }
       return out;
     });
+  return active.length > 0 ? active : undefined;
 }
+
+function toJSONGameObject() {
+  const result = {};
+  for (const k in this) {
+    if (k[0] === '_' || k === 'toJSON' || k === 'toString' || typeof this[k] === 'function') {
+      continue;
+    }
+    result[k] = this[k];
+  }
+  return result;
+}
+RoomObject.prototype.toJSON = toJSONGameObject;
+
+function toUintOpt(v) {
+  if (v === undefined || v === null) return null;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) return -1;
+  return Math.floor(n);
+}
+
+let __defaultCostMatrixCache = Object.create(null);
 
 const INDESTRUCTIBLE_OBSTACLES = new Set([
   'controller', 'nuker', 'factory', 'invaderCore', 'portal',
@@ -442,12 +467,15 @@ const INDESTRUCTIBLE_OBSTACLES = new Set([
 const WALKABLE_STRUCTS = new Set(['road', 'container', 'rampart']);
 
 function buildDefaultCostMatrix(roomName, opts) {
-  const cm = new CostMatrix();
-  const room = globalThis.Game && globalThis.Game.rooms && globalThis.Game.rooms[roomName];
-  if (!room) return cm;
   const ignoreRoads = !!(opts && opts.ignoreRoads);
   const ignoreDestructible = !!(opts && opts.ignoreDestructibleStructures);
   const ignoreCreeps = !!(opts && opts.ignoreCreeps);
+  const cacheKey = `${roomName}:${ignoreRoads ? 1 : 0}:${ignoreDestructible ? 1 : 0}:${ignoreCreeps ? 1 : 0}`;
+  const cached = __defaultCostMatrixCache[cacheKey];
+  if (cached) return cached.clone();
+  const cm = new CostMatrix();
+  const room = globalThis.Game && globalThis.Game.rooms && globalThis.Game.rooms[roomName];
+  if (!room) return cm;
   const mySafeMode = !!(room.controller && room.controller.my && room.controller.safeMode);
   for (const s of room.find(FIND_SOURCES)) cm.set(s.pos.x, s.pos.y, 255);
   for (const m of room.find(FIND_MINERALS)) cm.set(m.pos.x, m.pos.y, 255);
@@ -485,14 +513,43 @@ function buildDefaultCostMatrix(roomName, opts) {
       if (!mySafeMode || pc.my) cm.set(pc.pos.x, pc.pos.y, 255);
     }
   }
-  return cm;
+  __defaultCostMatrixCache[cacheKey] = cm;
+  return cm.clone();
+}
+
+function validateCoord(v, label) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0 || n > 49) {
+    throw new Error(label);
+  }
+  return n | 0;
+}
+
+function validateRoomName(rn, label) {
+  const s = String(rn);
+  if (s !== 'sim' && !parseRoomXY(s)) {
+    throw new Error(label);
+  }
+  return s;
 }
 
 class RoomPosition {
   constructor(x, y, roomName) {
-    this.x = x | 0;
-    this.y = y | 0;
-    this.roomName = String(roomName);
+    const xi = validateCoord(x, 'Invalid arguments in RoomPosition constructor');
+    const yi = validateCoord(y, 'Invalid arguments in RoomPosition constructor');
+    const rn = validateRoomName(roomName, 'Invalid arguments in RoomPosition constructor');
+    Object.defineProperty(this, '_x', { value: xi, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(this, '_y', { value: yi, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(this, '_roomName', { value: rn, writable: true, enumerable: false, configurable: true });
+  }
+  get x() { return this._x; }
+  set x(v) { this._x = validateCoord(v, 'Invalid coordinate'); }
+  get y() { return this._y; }
+  set y(v) { this._y = validateCoord(v, 'Invalid coordinate'); }
+  get roomName() { return this._roomName; }
+  set roomName(v) { this._roomName = validateRoomName(v, 'Invalid room name'); }
+  toJSON() {
+    return { x: this._x, y: this._y, roomName: this._roomName };
   }
   toString() {
     return `[room ${this.roomName} pos ${this.x},${this.y}]`;
@@ -505,9 +562,14 @@ class RoomPosition {
   inRangeTo(first, second, third) {
     const isXY = typeof first === 'number' && typeof second === 'number';
     const range = isXY ? third : second;
-    const p = resolveXY(first, isXY ? second : undefined, this.roomName);
-    if (!p || p.roomName !== this.roomName) return false;
-    return Math.max(Math.abs(this.x - p.x), Math.abs(this.y - p.y)) <= range;
+    if (!isXY) {
+      const raw = first && first.pos ? first.pos : first;
+      if (!raw || typeof raw.x !== 'number' || typeof raw.y !== 'number' || raw.roomName !== this.roomName) {
+        return false;
+      }
+      return Math.max(Math.abs(this.x - raw.x), Math.abs(this.y - raw.y)) <= range;
+    }
+    return Math.max(Math.abs(this.x - first), Math.abs(this.y - second)) <= range;
   }
   isNearTo(first, second) {
     return this.getRangeTo(first, second) <= 1;
@@ -518,21 +580,24 @@ class RoomPosition {
   }
   getDirectionTo(first, second) {
     const p = resolveXY(first, second, this.roomName);
-    if (!p) return 0;
+    if (!p) return undefined;
     if (p.roomName === this.roomName) {
       return getOfficialDirection(p.x - this.x, p.y - this.y);
     }
     const a = parseRoomXY(this.roomName);
     const b = parseRoomXY(p.roomName);
-    if (!a || !b) return 0;
+    if (!a || !b) return undefined;
     return getOfficialDirection(b[0] * 50 + p.x - (a[0] * 50 + this.x), b[1] * 50 + p.y - (a[1] * 50 + this.y));
   }
+  _requireRoom() {
+    const room = globalThis.Game && globalThis.Game.rooms && globalThis.Game.rooms[this.roomName];
+    if (!room) throw new Error(`Could not access room ${this.roomName}`);
+    return room;
+  }
   findClosestByRange(objects, opts) {
-    let list = Array.isArray(objects)
+    const list = Array.isArray(objects)
       ? (opts && opts.filter ? globalThis._.filter(objects, opts.filter) : objects)
-      : globalThis.Game && globalThis.Game.rooms[this.roomName]
-        ? globalThis.Game.rooms[this.roomName].find(objects, opts)
-        : [];
+      : this._requireRoom().find(objects, opts);
     let best = null;
     let bestD = Infinity;
     for (const o of list) {
@@ -548,9 +613,7 @@ class RoomPosition {
     if (objects === undefined || objects === null) return null;
     const list = Array.isArray(objects)
       ? (opts && opts.filter ? globalThis._.filter(objects, opts.filter) : objects)
-      : globalThis.Game && globalThis.Game.rooms[this.roomName]
-        ? globalThis.Game.rooms[this.roomName].find(objects, opts)
-        : [];
+      : this._requireRoom().find(objects, opts);
     if (!list.length) return null;
     const onSquare = list.find((o) => this.isEqualTo(o));
     if (onSquare) return onSquare;
@@ -580,41 +643,30 @@ class RoomPosition {
     return result;
   }
   findInRange(objects, range, opts) {
-    let list = Array.isArray(objects)
+    const list = Array.isArray(objects)
       ? (opts && opts.filter ? globalThis._.filter(objects, opts.filter) : objects)
-      : globalThis.Game && globalThis.Game.rooms[this.roomName]
-        ? globalThis.Game.rooms[this.roomName].find(objects, opts)
-        : [];
+      : this._requireRoom().find(objects, opts);
     return list.filter((o) => this.inRangeTo(o, range));
   }
   findPathTo(first, second, third) {
-    const room = globalThis.Game && globalThis.Game.rooms[this.roomName];
-    if (!room) return [];
+    const room = this._requireRoom();
     const isXY = typeof first === 'number' && typeof second === 'number';
     const target = isXY ? new RoomPosition(first, second, this.roomName) : first;
     const opts = isXY ? third : second;
     return room.findPath(this, target, opts);
   }
   look() {
-    const room = globalThis.Game && globalThis.Game.rooms[this.roomName];
-    return room ? room.lookAt(this) : [];
+    return this._requireRoom().lookAt(this);
   }
   lookFor(type) {
-    const room = globalThis.Game && globalThis.Game.rooms[this.roomName];
-    if (room) return room.lookForAt(type, this);
-    if (type === LOOK_TERRAIN) {
-      const tVal = globalThis.Game.map.getRoomTerrain(this.roomName).get(this.x, this.y);
-      return [tVal === 1 ? 'wall' : tVal === 2 ? 'swamp' : 'plain'];
-    }
-    return [];
+    return this._requireRoom().lookForAt(type, this);
   }
   createConstructionSite(structureType, name) {
-    const room = globalThis.Game && globalThis.Game.rooms[this.roomName];
-    return room ? room.createConstructionSite(this.x, this.y, structureType, name) : ERR_INVALID_TARGET;
+    return this._requireRoom().createConstructionSite(this.x, this.y, structureType, name);
   }
   createFlag(name, color, secondaryColor) {
-    const c = color === undefined ? COLOR_WHITE : color;
-    const sc = secondaryColor === undefined ? c : secondaryColor;
+    const c = color === undefined || color === null ? COLOR_WHITE : color;
+    const sc = secondaryColor === undefined || secondaryColor === null ? c : secondaryColor;
     const ce = COLOR_TO_ENUM[c];
     const sce = COLOR_TO_ENUM[sc];
     if (!ce || !sce) return ERR_INVALID_ARGS;
@@ -661,17 +713,28 @@ function makeStore(raw, isLab) {
   }
   const capMode = raw ? raw.capacity : { General: 0 };
   const isGeneral = !!(capMode && typeof capMode.General === 'number');
-  const perRes = capMode && Array.isArray(capMode.PerResource) ? capMode.PerResource : null;
+  const isHybrid = !!(capMode && capMode.Hybrid && typeof capMode.Hybrid.total === 'number');
+  const perRes = capMode && Array.isArray(capMode.PerResource)
+    ? capMode.PerResource
+    : isHybrid && Array.isArray(capMode.Hybrid.per_resource)
+      ? capMode.Hybrid.per_resource
+      : null;
+  const hybridTotal = isHybrid ? capMode.Hybrid.total : 0;
+  const hybridReserved = isHybrid && perRes ? perRes.reduce((acc, [, cap]) => acc + cap, 0) : 0;
+  const hybridRemaining = isHybrid ? Math.max(0, hybridTotal - hybridReserved) : 0;
   const labMineralKey = isLab ? Object.keys(held).find((k) => k !== RESOURCE_ENERGY) : undefined;
   const target = Object.assign(Object.create(Store.prototype), held);
   Object.defineProperties(target, {
     getCapacity: {
       value(res) {
+        if (!res) return isGeneral && capMode.General > 0 ? capMode.General : null;
         if (isGeneral) return capMode.General > 0 ? capMode.General : null;
         if (perRes) {
-          if (res === undefined) return null;
           const entry = perRes.find(([r]) => r === res);
           if (entry) return entry[1] > 0 ? entry[1] : null;
+          if (isHybrid && RESOURCES_SET.has(res)) {
+            return hybridRemaining > 0 ? hybridRemaining : null;
+          }
           if (isLab && res !== RESOURCE_ENERGY && !labMineralKey && RESOURCES_SET.has(res)) {
             return LAB_MINERAL_CAPACITY || 3000;
           }
@@ -682,10 +745,14 @@ function makeStore(raw, isLab) {
     },
     getUsedCapacity: {
       value(res) {
-        if (res === undefined) return isGeneral ? total : null;
-        if (isGeneral) return held[res] || 0;
-        if (target.getCapacity(res) === null && held[res] === undefined) return null;
-        return held[res] || 0;
+        if (!res) {
+          if (isGeneral) return total;
+          if (isHybrid && hybridRemaining > 0) return total;
+          return null;
+        }
+        if (held[res] !== undefined) return held[res];
+        if (isGeneral) return 0;
+        return target.getCapacity(res) === null ? null : 0;
       },
     },
     getFreeCapacity: {
@@ -735,12 +802,13 @@ class CostMatrix {
   }
 }
 
-function sanitizeNumOpt(val, upperBound) {
-  if (val === undefined || val === null) return undefined;
+function coercePfInt(val, def, max) {
+  if (val === undefined || val === null) return def;
   const n = Number(val);
-  if (Number.isNaN(n)) return undefined;
-  if (!Number.isFinite(n)) return n > 0 ? upperBound : undefined;
-  return n;
+  if (!Number.isFinite(n)) return def;
+  const t = Math.trunc(n);
+  if (t === 0) return def;
+  return Math.min(max, Math.max(1, t));
 }
 
 globalThis.PathFinder = {
@@ -754,33 +822,37 @@ globalThis.PathFinder = {
       .filter(Boolean)
       .map((g) => {
         const p = g.pos || g;
-        return { room: p.roomName, x: p.x | 0, y: p.y | 0, range: Number(g.range) || 0 };
+        const r = Number(g.range);
+        return {
+          room: p.roomName,
+          x: p.x | 0,
+          y: p.y | 0,
+          range: Number.isFinite(r) ? Math.max(0, Math.trunc(r)) : 0,
+        };
       });
     if (!goalList.length) return { path: [], ops: 0, cost: 0, incomplete: false };
     const cleanOpts = {};
     let roomCb;
     if (opts && typeof opts === 'object') {
       if (typeof opts.roomCallback === 'function') roomCb = opts.roomCallback;
-      const pc = sanitizeNumOpt(opts.plainCost, 254);
-      const sc = sanitizeNumOpt(opts.swampCost, 254);
-      const mo = sanitizeNumOpt(opts.maxOps, 0xffffffff);
-      const mr = sanitizeNumOpt(opts.maxRooms, 64);
-      const mc = sanitizeNumOpt(opts.maxCost, 0xffffffff);
-      const hw = sanitizeNumOpt(opts.heuristicWeight, 9.0);
-      if (pc !== undefined) cleanOpts.plainCost = pc;
-      if (sc !== undefined) cleanOpts.swampCost = sc;
+      cleanOpts.plainCost = coercePfInt(opts.plainCost, 1, 254);
+      cleanOpts.swampCost = coercePfInt(opts.swampCost, 5, 254);
       if (opts.flee !== undefined) cleanOpts.flee = !!opts.flee;
-      if (mo !== undefined) cleanOpts.maxOps = mo;
-      if (mr !== undefined) cleanOpts.maxRooms = mr;
-      if (mc !== undefined) cleanOpts.maxCost = mc;
-      if (hw !== undefined) cleanOpts.heuristicWeight = hw;
+      cleanOpts.maxOps = coercePfInt(opts.maxOps, 2000, 0xffffffff);
+      cleanOpts.maxRooms = coercePfInt(opts.maxRooms, 16, 64);
+      cleanOpts.maxCost = coercePfInt(opts.maxCost, 0xffffffff, 0xffffffff);
+      const hw = Number(opts.heuristicWeight);
+      if (Number.isFinite(hw) && hw !== 0) {
+        cleanOpts.heuristicWeight = Math.min(9.0, Math.max(1.0, hw));
+      }
     }
     const req = {
       origin: { room: origin.roomName, x: origin.x | 0, y: origin.y | 0 },
       goals: goalList,
       opts: cleanOpts,
     };
-    const res = JSON.parse(__overtick_pathfind(JSON.stringify(req), roomCb));
+    const rawRes = __overtick_pathfind(JSON.stringify(req), roomCb);
+    const res = JSON.parse(rawRes);
     res.path = res.path.map((p) => new RoomPosition(p.x, p.y, p.room));
     return res;
   },
@@ -824,46 +896,55 @@ function drawMoveVisual(actor, pathSteps, style) {
 function actorMoveTo(actor, firstArg, secondArg, thirdArg) {
   if (!actor.my) return ERR_NOT_OWNER;
   if (actor.spawning) return ERR_BUSY;
-  if (actor instanceof Creep && actor.getActiveBodyparts(MOVE) === 0) return ERR_NO_BODYPART;
   const isXY = typeof firstArg === 'number' && typeof secondArg === 'number';
+  const opts = isXY ? thirdArg : secondArg;
+  if (actor.fatigue > 0 && !(opts && opts.visualizePathStyle)) return ERR_TIRED;
+  if (actor instanceof Creep && actor.getActiveBodyparts(MOVE) === 0) return ERR_NO_BODYPART;
   const targetPos = isXY
     ? new RoomPosition(firstArg, secondArg, actor.pos.roomName)
     : firstArg && firstArg.pos
       ? firstArg.pos
       : firstArg;
-  const opts = isXY ? thirdArg : secondArg;
   if (!targetPos || typeof targetPos.x !== 'number' || typeof targetPos.y !== 'number') {
     return ERR_INVALID_TARGET;
   }
   const destRoom = targetPos.roomName || actor.pos.roomName;
   const dest = new RoomPosition(targetPos.x, targetPos.y, destRoom);
+  if (dest.x === actor.pos.x && dest.y === actor.pos.y && dest.roomName === actor.pos.roomName) {
+    return OK;
+  }
   const range = opts && opts.range !== undefined ? Math.max(0, Number(opts.range) || 0) : 0;
-  if (actor.pos.getRangeTo(dest) <= range) return OK;
 
   const reuse = opts && opts.reusePath !== undefined ? Number(opts.reusePath) : 5;
   const serializeMem = !(opts && opts.serializeMemory === false);
   const mem = reuse > 0 && actor.my && actor.memory && typeof actor.memory === 'object' ? actor.memory : null;
   if (mem && mem._move) {
     const mv = mem._move;
-    const validCache =
-      mv.dest
-      && mv.dest.x === dest.x
-      && mv.dest.y === dest.y
-      && mv.dest.room === dest.roomName
-      && mv.room === actor.pos.roomName
-      && globalThis.Game.time <= mv.time + reuse;
-    if (validCache) {
-      const steps = typeof mv.path === 'string' ? Room.deserializePath(mv.path) : Array.isArray(mv.path) ? mv.path : [];
+    const expired = globalThis.Game.time > mv.time + reuse || mv.room !== actor.pos.roomName;
+    if (expired) {
+      delete mem._move;
+    } else if (mv.dest && mv.dest.x === dest.x && mv.dest.y === dest.y && mv.dest.room === dest.roomName) {
+      const steps = typeof mv.path === 'string'
+        ? Room.deserializePath(mv.path)
+        : Array.isArray(mv.path)
+          ? mv.path.slice()
+          : [];
+      const curIdx = steps.findIndex((s) => s.x === actor.pos.x && s.y === actor.pos.y);
+      if (curIdx !== -1) {
+        steps.splice(0, curIdx + 1);
+        mv.path = serializeMem ? Room.serializePath(steps) : steps;
+      }
       if (steps.length) {
         if (opts && opts.visualizePathStyle) drawMoveVisual(actor, steps, opts.visualizePathStyle);
         if (actor.fatigue > 0) return ERR_TIRED;
         const code = actorMoveByPath(actor, steps);
         if (code === OK) return OK;
       }
+      delete mem._move;
+    } else {
+      delete mem._move;
     }
-    delete mem._move;
   }
-  if (actor.fatigue > 0) return ERR_TIRED;
   if (opts && opts.noPathFinding) return ERR_NOT_FOUND;
 
   const searchOpts = {
@@ -921,6 +1002,7 @@ function actorMoveTo(actor, firstArg, secondArg, thirdArg) {
       };
     }
   }
+  if (actor.fatigue > 0) return ERR_TIRED;
   return actor.move(actor.pos.getDirectionTo(res.path[0]));
 }
 
@@ -928,6 +1010,13 @@ function creepAct(creep, action) {
   return submitIntent(creep.room.name, { Creep: { actor: creep.id, action } });
 }
 
+function checkCreepActor(c) {
+  if (!c.my) return ERR_NOT_OWNER;
+  if (c.spawning) return ERR_BUSY;
+  return OK;
+}
+
+definePrototypeMemory(Creep.prototype, 'creeps', 'name', true);
 Object.assign(Creep.prototype, {
   getActiveBodyparts(type) {
     let n = 0;
@@ -937,65 +1026,104 @@ Object.assign(Creep.prototype, {
     return n;
   },
   notifyWhenAttacked(enabled) {
-    if (!this.my) return ERR_NOT_OWNER;
-    if (this.spawning) return ERR_BUSY;
+    const pre = checkCreepActor(this);
+    if (pre !== OK) return pre;
     if (typeof enabled !== 'boolean') return ERR_INVALID_ARGS;
     return OK;
   },
   cancelOrder(methodName) {
+    if (!this.my) return ERR_NOT_OWNER;
     return this.room ? __overtick_cancel_order(this.room.name, this.id, String(methodName)) : ERR_NOT_FOUND;
   },
   toString() { return `[creep ${this.name}]`; },
   move(target) {
-    if (typeof target === 'number') {
-      const d = DIR_TO_ENUM[target];
-      return d ? creepAct(this, { Move: d }) : ERR_INVALID_ARGS;
+    const pre = checkCreepActor(this);
+    if (pre !== OK) return pre;
+    if (target && typeof target === 'object') {
+      if (target instanceof Creep) return creepAct(this, { MoveToCreep: target.id });
+      return ERR_INVALID_ARGS;
     }
-    if (target && target.id) return creepAct(this, { MoveToCreep: target.id });
-    return ERR_INVALID_ARGS;
+    const d = DIR_TO_ENUM[+target];
+    return d ? creepAct(this, { Move: d }) : ERR_INVALID_ARGS;
   },
   moveTo(first, second, third) { return actorMoveTo(this, first, second, third); },
   moveByPath(path) { return actorMoveByPath(this, path); },
-  pull(t) { return t && t.id ? creepAct(this, { Pull: t.id }) : ERR_INVALID_TARGET; },
-  harvest(t) { return t && t.id ? creepAct(this, { Harvest: t.id }) : ERR_INVALID_TARGET; },
-  attack(t) { return t && t.id ? creepAct(this, { Attack: t.id }) : ERR_INVALID_TARGET; },
-  rangedAttack(t) { return t && t.id ? creepAct(this, { RangedAttack: t.id }) : ERR_INVALID_TARGET; },
-  rangedMassAttack() { return creepAct(this, 'RangedMassAttack'); },
-  heal(t) { return t && t.id ? creepAct(this, { Heal: t.id }) : ERR_INVALID_TARGET; },
-  rangedHeal(t) { return t && t.id ? creepAct(this, { RangedHeal: t.id }) : ERR_INVALID_TARGET; },
-  build(t) { return t && t.id ? creepAct(this, { Build: t.id }) : ERR_INVALID_TARGET; },
-  repair(t) { return t && t.id ? creepAct(this, { Repair: t.id }) : ERR_INVALID_TARGET; },
-  dismantle(t) { return t && t.id ? creepAct(this, { Dismantle: t.id }) : ERR_INVALID_TARGET; },
-  claimController(t) { return t && t.id ? creepAct(this, { ClaimController: t.id }) : ERR_INVALID_TARGET; },
-  upgradeController(t) { return t && t.id ? creepAct(this, { UpgradeController: t.id }) : ERR_INVALID_TARGET; },
-  reserveController(t) { return t && t.id ? creepAct(this, { ReserveController: t.id }) : ERR_INVALID_TARGET; },
-  attackController(t) { return t && t.id ? creepAct(this, { AttackController: t.id }) : ERR_INVALID_TARGET; },
-  generateSafeMode(t) { return t && t.id ? creepAct(this, { GenerateSafeMode: t.id }) : ERR_INVALID_TARGET; },
+  pull(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { Pull: t.id }) : ERR_INVALID_TARGET); },
+  harvest(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { Harvest: t.id }) : ERR_INVALID_TARGET); },
+  attack(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { Attack: t.id }) : ERR_INVALID_TARGET); },
+  rangedAttack(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { RangedAttack: t.id }) : ERR_INVALID_TARGET); },
+  rangedMassAttack() { const p = checkCreepActor(this); return p !== OK ? p : creepAct(this, 'RangedMassAttack'); },
+  heal(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { Heal: t.id }) : ERR_INVALID_TARGET); },
+  rangedHeal(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { RangedHeal: t.id }) : ERR_INVALID_TARGET); },
+  build(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { Build: t.id }) : ERR_INVALID_TARGET); },
+  repair(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { Repair: t.id }) : ERR_INVALID_TARGET); },
+  dismantle(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { Dismantle: t.id }) : ERR_INVALID_TARGET); },
+  claimController(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { ClaimController: t.id }) : ERR_INVALID_TARGET); },
+  upgradeController(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { UpgradeController: t.id }) : ERR_INVALID_TARGET); },
+  reserveController(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { ReserveController: t.id }) : ERR_INVALID_TARGET); },
+  attackController(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { AttackController: t.id }) : ERR_INVALID_TARGET); },
+  generateSafeMode(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { GenerateSafeMode: t.id }) : ERR_INVALID_TARGET); },
   signController(t, text) {
+    if (this.spawning) return ERR_BUSY;
     return t && t.id
       ? creepAct(this, { SignController: { target: t.id, text: String(text) } })
       : ERR_INVALID_TARGET;
   },
   drop(resource, amount) {
-    return creepAct(this, { Drop: { resource, amount: amount === undefined ? null : amount } });
+    const p = checkCreepActor(this);
+    if (p !== OK) return p;
+    return creepAct(this, { Drop: { resource, amount: toUintOpt(amount) } });
   },
-  pickup(t) { return t && t.id ? creepAct(this, { Pickup: t.id }) : ERR_INVALID_TARGET; },
+  pickup(t) { const p = checkCreepActor(this); return p !== OK ? p : (t && t.id ? creepAct(this, { Pickup: t.id }) : ERR_INVALID_TARGET); },
   transfer(t, resource, amount) {
+    const p = checkCreepActor(this);
+    if (p !== OK) return p;
     return t && t.id
-      ? creepAct(this, { Transfer: { target: t.id, resource, amount: amount === undefined ? null : amount } })
+      ? creepAct(this, { Transfer: { target: t.id, resource, amount: toUintOpt(amount) } })
       : ERR_INVALID_TARGET;
   },
   withdraw(t, resource, amount) {
+    const p = checkCreepActor(this);
+    if (p !== OK) return p;
     return t && t.id
-      ? creepAct(this, { Withdraw: { target: t.id, resource, amount: amount === undefined ? null : amount } })
+      ? creepAct(this, { Withdraw: { target: t.id, resource, amount: toUintOpt(amount) } })
       : ERR_INVALID_TARGET;
   },
-  say(msg, isPublic) { return creepAct(this, { Say: { message: String(msg), is_public: !!isPublic } }); },
-  suicide() { return creepAct(this, 'Suicide'); },
+  say(msg, isPublic) { const p = checkCreepActor(this); return p !== OK ? p : creepAct(this, { Say: { message: String(msg), is_public: !!isPublic } }); },
+  suicide() { const p = checkCreepActor(this); return p !== OK ? p : creepAct(this, 'Suicide'); },
 });
 
 Object.assign(Structure.prototype, {
-  isActive() { return !this._off; },
+  isActive() {
+    if (!this.owner) return true;
+    const ctrl = this.room && this.room.controller;
+    if (!ctrl || ctrl.level < 1 || !ctrl.owner || ctrl.owner.username !== this.owner.username) {
+      return false;
+    }
+    const table = globalThis.CONTROLLER_STRUCTURES && globalThis.CONTROLLER_STRUCTURES[this.structureType];
+    if (!table) return true;
+    let allowed = table[ctrl.level] || 0;
+    if (allowed === 0) return false;
+    if (table[8] === 1) return allowed !== 0;
+    if (this.structureType === STRUCTURE_SPAWN || this.structureType === STRUCTURE_EXTENSION) {
+      return !this._off;
+    }
+    const myDist = Math.max(Math.abs(this.pos.x - ctrl.pos.x), Math.abs(this.pos.y - ctrl.pos.y));
+    const structs = (this.room._data && this.room._data.structures) || [];
+    let foundSelf = false;
+    for (const s of structs) {
+      if (s.structureType === this.structureType && s.owner && s.owner.username === this.owner.username) {
+        const d = Math.max(Math.abs(s.pos.x - ctrl.pos.x), Math.abs(s.pos.y - ctrl.pos.y));
+        if (d < myDist) {
+          if (--allowed === 0) return false;
+        } else if (!foundSelf && d === myDist) {
+          if (s === this) foundSelf = true;
+          else if (--allowed === 0) return false;
+        }
+      }
+    }
+    return true;
+  },
   notifyWhenAttacked(enabled) {
     if (this.my === false) return ERR_NOT_OWNER;
     if (typeof enabled !== 'boolean') return ERR_INVALID_ARGS;
@@ -1021,7 +1149,7 @@ Spawning.prototype.setDirections = function (directions) {
   if (!Array.isArray(directions) || !directions.length) return ERR_INVALID_ARGS;
   const dirs = [];
   for (const d of directions) {
-    const mapped = DIR_TO_ENUM[d];
+    const mapped = DIR_TO_ENUM[+d];
     if (!mapped) return ERR_INVALID_ARGS;
     dirs.push(mapped);
   }
@@ -1029,11 +1157,13 @@ Spawning.prototype.setDirections = function (directions) {
 };
 StructureSpawn.Spawning = Spawning;
 
+definePrototypeMemory(StructureSpawn.prototype, 'spawns', 'name', true);
 Object.assign(StructureSpawn.prototype, {
   toString() { return `[spawn ${this.name}]`; },
   spawnCreep(body, name, opts) {
+    if (!this.my) return ERR_NOT_OWNER;
+    if (typeof name === 'number') name = String(name);
     if (!Array.isArray(body) || !body.length || body.length > 50 || typeof name !== 'string' || !name || name.length > 100) {
-      if (!this.my) return ERR_NOT_OWNER;
       return ERR_INVALID_ARGS;
     }
     const mapped = [];
@@ -1042,22 +1172,22 @@ Object.assign(StructureSpawn.prototype, {
       if (!m) return ERR_INVALID_ARGS;
       mapped.push(m);
     }
-    const dirs = [];
+    let dirs = null;
     if (opts && opts.directions !== undefined) {
       if (!Array.isArray(opts.directions) || !opts.directions.length) return ERR_INVALID_ARGS;
+      dirs = [];
       for (const d of opts.directions) {
-        const m = DIR_TO_ENUM[d];
+        const m = DIR_TO_ENUM[+d];
         if (!m) return ERR_INVALID_ARGS;
         dirs.push(m);
       }
     }
-    let structs = [];
+    let structs = null;
     if (opts && opts.energyStructures !== undefined) {
       if (!Array.isArray(opts.energyStructures)) return ERR_INVALID_ARGS;
-      structs = opts.energyStructures.map((e) => (e && e.id ? e.id : e)).filter(Boolean);
+      structs = opts.energyStructures.map((e) => (e && e.id ? e.id : e)).filter((id) => typeof id === 'string');
     }
     if (opts && opts.dryRun) {
-      if (!this.my) return ERR_NOT_OWNER;
       if (this.spawning) return ERR_BUSY;
       if (!this.isActive()) return ERR_RCL_NOT_ENOUGH;
       if (globalThis.Game.creeps[name]) return ERR_NAME_EXISTS;
@@ -1067,7 +1197,11 @@ Object.assign(StructureSpawn.prototype, {
         avail = 0;
         const seen = new Set();
         for (const e of opts.energyStructures) {
-          if (e && e.id && !seen.has(e.id) && e.store) {
+          if (
+            e && e.id && !seen.has(e.id) && e.my && !e._off && e.room === this.room
+            && (e.structureType === STRUCTURE_SPAWN || e.structureType === STRUCTURE_EXTENSION)
+            && e.store
+          ) {
             seen.add(e.id);
             avail += e.store[RESOURCE_ENERGY] || 0;
           }
@@ -1084,11 +1218,12 @@ Object.assign(StructureSpawn.prototype, {
       },
     });
     if (code === OK) {
-      if (!globalThis.Memory.creeps) globalThis.Memory.creeps = {};
-      if (opts && opts.memory && typeof opts.memory === 'object') {
-        globalThis.Memory.creeps[name] = opts.memory;
-      } else if (!globalThis.Memory.creeps[name]) {
-        globalThis.Memory.creeps[name] = {};
+      const mem = globalThis.Memory;
+      if (mem && typeof mem === 'object') {
+        if (mem.creeps === undefined) mem.creeps = {};
+        if (mem.creeps && typeof mem.creeps === 'object') {
+          mem.creeps[name] = (opts && opts.memory) || mem.creeps[name] || {};
+        }
       }
       const placeholder = Object.create(Creep.prototype);
       const cap = mapped.filter((p) => p === CARRY).length * 50;
@@ -1109,9 +1244,7 @@ Object.assign(StructureSpawn.prototype, {
         carry: pStore,
         carryCapacity: cap,
         saying: undefined,
-        effects: [],
       });
-      bindEntityMemory(placeholder, 'creeps', name, true);
       globalThis.Game.creeps[name] = placeholder;
     }
     return code;
@@ -1120,16 +1253,27 @@ Object.assign(StructureSpawn.prototype, {
     return this.spawnCreep(body, name || `Creep_${globalThis.Game.time}`, { dryRun: true });
   },
   createCreep(body, name, memory) {
-    const cname = name || `Creep_${globalThis.Game.time}_${Math.floor(Math.random() * 10000)}`;
-    const code = this.spawnCreep(body, cname, { memory });
-    return code === OK ? cname : code;
+    if (name && typeof name === 'object' && memory === undefined) {
+      memory = name;
+      name = undefined;
+    }
+    if (!name) {
+      const base = `${this.name}_${globalThis.Game.time}_`;
+      let seq = 1;
+      while (globalThis.Game.creeps[base + seq]) seq++;
+      name = base + seq;
+    }
+    const code = this.spawnCreep(body, name, memory !== undefined ? { memory } : undefined);
+    return code === OK ? name : code;
   },
   renewCreep(t) {
+    if (!this.my) return ERR_NOT_OWNER;
     return t && t.id
       ? submitIntent(this.room.name, { Spawn: { actor: this.id, action: { RenewCreep: t.id } } })
       : ERR_INVALID_TARGET;
   },
   recycleCreep(t) {
+    if (!this.my) return ERR_NOT_OWNER;
     return t && t.id
       ? submitIntent(this.room.name, { Spawn: { actor: this.id, action: { RecycleCreep: t.id } } })
       : ERR_INVALID_TARGET;
@@ -1141,34 +1285,47 @@ Object.assign(StructureController.prototype, {
   activateSafeMode() { return submitIntent(this.room.name, { Controller: { actor: this.id, action: 'ActivateSafeMode' } }); },
 });
 Object.assign(StructureTower.prototype, {
-  attack(t) { return t && t.id ? submitIntent(this.room.name, { Tower: { actor: this.id, action: { Attack: t.id } } }) : ERR_INVALID_TARGET; },
-  heal(t) { return t && t.id ? submitIntent(this.room.name, { Tower: { actor: this.id, action: { Heal: t.id } } }) : ERR_INVALID_TARGET; },
-  repair(t) { return t && t.id ? submitIntent(this.room.name, { Tower: { actor: this.id, action: { Repair: t.id } } }) : ERR_INVALID_TARGET; },
+  attack(t) { if (!this.my) return ERR_NOT_OWNER; return t && t.id ? submitIntent(this.room.name, { Tower: { actor: this.id, action: { Attack: t.id } } }) : ERR_INVALID_TARGET; },
+  heal(t) { if (!this.my) return ERR_NOT_OWNER; return t && t.id ? submitIntent(this.room.name, { Tower: { actor: this.id, action: { Heal: t.id } } }) : ERR_INVALID_TARGET; },
+  repair(t) { if (!this.my) return ERR_NOT_OWNER; return t && t.id ? submitIntent(this.room.name, { Tower: { actor: this.id, action: { Repair: t.id } } }) : ERR_INVALID_TARGET; },
 });
 Object.assign(StructureLink.prototype, {
   transferEnergy(t, amount) {
+    if (!this.my) return ERR_NOT_OWNER;
     return t && t.id
-      ? submitIntent(this.room.name, { LinkTransfer: { actor: this.id, target: t.id, amount: amount === undefined ? null : amount } })
+      ? submitIntent(this.room.name, { LinkTransfer: { actor: this.id, target: t.id, amount: toUintOpt(amount) } })
       : ERR_INVALID_TARGET;
   },
 });
 Object.assign(StructureRampart.prototype, {
-  setPublic(isPublic) { return submitIntent(this.room.name, { SetPublic: { actor: this.id, is_public: !!isPublic } }); },
+  setPublic(isPublic) { if (!this.my) return ERR_NOT_OWNER; return submitIntent(this.room.name, { SetPublic: { actor: this.id, is_public: !!isPublic } }); },
 });
 Object.assign(StructureTerminal.prototype, {
   send(resource, amount, targetRoom, description) {
-    if (description !== undefined && (typeof description !== 'string' || description.length > 100)) return ERR_INVALID_ARGS;
-    return submitIntent(this.room.name, { TerminalSend: { actor: this.id, resource, amount, target_room: String(targetRoom) } });
+    if (!this.my) return ERR_NOT_OWNER;
+    if (description !== undefined && description !== null && (typeof description !== 'string' || description.length > 100)) {
+      return ERR_INVALID_ARGS;
+    }
+    return submitIntent(this.room.name, {
+      TerminalSend: {
+        actor: this.id,
+        resource,
+        amount: toUintOpt(amount),
+        target_room: String(targetRoom),
+        description: description == null ? null : description,
+      },
+    });
   },
 });
 Object.assign(StructureObserver.prototype, {
-  observeRoom(targetRoom) { return submitIntent(this.room.name, { ObserveRoom: { actor: this.id, target_room: String(targetRoom) } }); },
+  observeRoom(targetRoom) { if (!this.my) return ERR_NOT_OWNER; return submitIntent(this.room.name, { ObserveRoom: { actor: this.id, target_room: String(targetRoom) } }); },
 });
 Object.assign(StructurePowerSpawn.prototype, {
-  processPower() { return submitIntent(this.room.name, { ProcessPower: { actor: this.id } }); },
+  processPower() { if (!this.my) return ERR_NOT_OWNER; return submitIntent(this.room.name, { ProcessPower: { actor: this.id } }); },
 });
 Object.assign(StructureNuker.prototype, {
   launchNuke(pos) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!pos) return ERR_INVALID_ARGS;
     const encoded = encodePos(pos.x, pos.y);
     if (encoded === null) return ERR_INVALID_ARGS;
@@ -1177,34 +1334,41 @@ Object.assign(StructureNuker.prototype, {
 });
 Object.assign(StructureLab.prototype, {
   runReaction(l1, l2) {
+    if (!this.my) return ERR_NOT_OWNER;
     return l1 && l1.id && l2 && l2.id
       ? submitIntent(this.room.name, { Lab: { actor: this.id, action: { RunReaction: { lab1: l1.id, lab2: l2.id } } } })
       : ERR_INVALID_TARGET;
   },
   reverseReaction(l1, l2) {
+    if (!this.my) return ERR_NOT_OWNER;
     return l1 && l1.id && l2 && l2.id
       ? submitIntent(this.room.name, { Lab: { actor: this.id, action: { ReverseReaction: { lab1: l1.id, lab2: l2.id } } } })
       : ERR_INVALID_TARGET;
   },
   boostCreep(creep, bodyPartsCount) {
+    if (!this.my) return ERR_NOT_OWNER;
     return creep && creep.id
-      ? submitIntent(this.room.name, { Lab: { actor: this.id, action: { BoostCreep: { target: creep.id, body_parts_count: bodyPartsCount === undefined ? null : bodyPartsCount } } } })
+      ? submitIntent(this.room.name, { Lab: { actor: this.id, action: { BoostCreep: { target: creep.id, body_parts_count: toUintOpt(bodyPartsCount) } } } })
       : ERR_INVALID_TARGET;
   },
   unboostCreep(creep) {
+    if (!this.my) return ERR_NOT_OWNER;
     return creep && creep.id
       ? submitIntent(this.room.name, { Lab: { actor: this.id, action: { UnboostCreep: creep.id } } })
       : ERR_INVALID_TARGET;
   },
 });
 Object.assign(StructureFactory.prototype, {
-  produce(resource) { return submitIntent(this.room.name, { FactoryProduce: { actor: this.id, resource } }); },
+  produce(resource) { if (!this.my) return ERR_NOT_OWNER; return submitIntent(this.room.name, { FactoryProduce: { actor: this.id, resource } }); },
 });
 Object.assign(StructureTerminalNode.prototype, {
   isActive() { return !!this._nodeActive; },
 });
 Object.assign(ConstructionSite.prototype, {
-  remove() { return submitIntent(this.room.name, { Room: { RemoveConstructionSite: this.id } }); },
+  remove() {
+    const rn = this.room ? this.room.name : this.pos.roomName;
+    return submitIntent(rn, { Room: { RemoveConstructionSite: this.id } });
+  },
   toString() { return `[construction site (${this.structureType}) #${this.id}]`; },
 });
 Object.assign(Source.prototype, { toString() { return `[source #${this.id}]`; } });
@@ -1215,18 +1379,27 @@ Object.assign(Tombstone.prototype, { toString() { return `[tombstone #${this.id}
 Object.assign(Ruin.prototype, { toString() { return `[ruin (${this.structure && this.structure.structureType}) #${this.id}]`; } });
 Object.assign(Nuke.prototype, { toString() { return `[nuke #${this.id}]`; } });
 Object.assign(Store.prototype, { toString() { return '[store]'; } });
+definePrototypeMemory(Flag.prototype, 'flags', 'name', false);
 Object.assign(Flag.prototype, {
   toString() { return `[flag ${this.name}]`; },
   remove() { return submitGlobalIntent({ Flag: { Remove: { name: this.name } } }); },
   setPosition(first, second) {
-    const p = typeof first === 'object' ? (first.pos || first) : new RoomPosition(first, second, this.pos.roomName);
+    if (first === null || first === undefined) return ERR_INVALID_ARGS;
+    let p;
+    if (typeof first === 'object') {
+      p = first.pos || first;
+    } else {
+      if (encodePos(first, second) === null) return ERR_INVALID_ARGS;
+      p = new RoomPosition(first, second, this.pos.roomName);
+    }
+    if (!p || !p.roomName) return ERR_INVALID_ARGS;
     const encoded = encodePos(p.x, p.y);
     if (encoded === null) return ERR_INVALID_ARGS;
     return submitGlobalIntent({ Flag: { SetPosition: { name: this.name, room: p.roomName, pos: encoded } } });
   },
   setColor(c, sc) {
     const ce = COLOR_TO_ENUM[c];
-    const sce = COLOR_TO_ENUM[sc === undefined ? c : sc];
+    const sce = COLOR_TO_ENUM[sc === undefined || sc === null ? c : sc];
     if (!ce || !sce) return ERR_INVALID_ARGS;
     return submitGlobalIntent({ Flag: { SetColor: { name: this.name, color: ce, secondary_color: sce } } });
   },
@@ -1244,6 +1417,7 @@ function wrapCreep(raw, room, myUserId, rawEffects) {
     if (p.boost != null) part.boost = p.boost;
     return part;
   });
+  const eff = hydrateEffects(rawEffects, raw.id);
   Object.assign(c, {
     id: raw.id,
     name: raw.name,
@@ -1260,10 +1434,9 @@ function wrapCreep(raw, room, myUserId, rawEffects) {
     carry: store,
     carryCapacity: store.getCapacity() || 0,
     saying: raw.say && (raw.say.is_public || raw.owner === myUserId) ? raw.say.message : undefined,
-    effects: hydrateEffects(rawEffects, raw.id),
     ticksToLive: raw.age_time != null ? raw.age_time - globalThis.Game.time : undefined,
   });
-  bindEntityMemory(c, 'creeps', raw.name, true);
+  if (eff) c.effects = eff;
   return c;
 }
 
@@ -1283,6 +1456,7 @@ function structureTypeFromData(data) {
   const map = {
     Spawn: 'spawn',
     Road: 'road',
+    ConstructedWall: 'constructedWall',
     Rampart: 'rampart',
     Controller: 'controller',
     Link: 'link',
@@ -1308,6 +1482,7 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
   const store = makeStore(raw.store, stype === 'lab');
   const now = globalThis.Game.time;
   const indestructible = stype === 'controller' || stype === 'keeperLair' || stype === 'portal';
+  const eff = hydrateEffects(rawEffects, raw.id);
   Object.assign(s, {
     id: raw.id,
     structureType: stype,
@@ -1317,15 +1492,14 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
     room,
     hits: indestructible ? undefined : raw.hits,
     hitsMax: indestructible ? undefined : raw.hits_max,
-    effects: hydrateEffects(rawEffects, raw.id),
   });
+  if (eff) s.effects = eff;
   if (hasStore) s.store = store;
   Object.defineProperty(s, '_off', { value: !!raw.off, enumerable: false, configurable: true });
   if (raw.data && raw.data.Spawn) {
     s.name = raw.data.Spawn.name;
     s.energy = store[RESOURCE_ENERGY] || 0;
     s.energyCapacity = store.getCapacity(RESOURCE_ENERGY) || 0;
-    bindEntityMemory(s, 'spawns', s.name, true);
     s.spawning = raw.data.Spawn.spawning ? new Spawning(s, raw.data.Spawn.spawning, now) : null;
   } else if (raw.data && raw.data.Controller) {
     const c = raw.data.Controller;
@@ -1341,9 +1515,18 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
       ? { username: usernameOf(c.reservation.user), ticksToEnd: Math.max(0, c.reservation.end_time - now) }
       : undefined;
     s.sign = c.sign
-      ? { username: usernameOf(c.sign.user), text: c.sign.text, time: c.sign.time, datetime: new Date(c.sign.time * 1000) }
+      ? {
+          username: usernameOf(c.sign.user),
+          text: c.sign.text,
+          time: c.sign.time,
+          datetime: new Date(c.sign.datetime_ms || c.sign.time * 1000),
+        }
       : undefined;
     s.isPowerEnabled = !!powerEnabled;
+  } else if (raw.data && raw.data.ConstructedWall) {
+    if (raw.data.ConstructedWall.decay_time != null) {
+      s.ticksToLive = Math.max(0, raw.data.ConstructedWall.decay_time - now);
+    }
   } else if (stype === 'tower') {
     s.energy = store[RESOURCE_ENERGY] || 0;
     s.energyCapacity = store.getCapacity(RESOURCE_ENERGY) || 0;
@@ -1545,7 +1728,6 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
     energyAvailable: 0,
     energyCapacityAvailable: 0,
   });
-  bindEntityMemory(room, 'rooms', roomName);
   const sources = (raw.sources || []).map((src) => {
     const o = Object.assign(Object.create(Source.prototype), {
       id: src.id,
@@ -1554,8 +1736,9 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
       energy: src.energy,
       energyCapacity: src.energy_capacity,
       ticksToRegeneration: src.next_regeneration_time != null ? Math.max(0, src.next_regeneration_time - now) : undefined,
-      effects: hydrateEffects(rawEffects, src.id),
     });
+    const eff = hydrateEffects(rawEffects, src.id);
+    if (eff) o.effects = eff;
     objById[o.id] = o;
     return o;
   });
@@ -1608,38 +1791,77 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
     return o;
   });
   const tombstones = (raw.tombstones || []).map((t) => {
-    const o = Object.assign(Object.create(Tombstone.prototype), {
-      id: t.id,
-      pos: posFromPacked(t.pos, roomName),
-      room,
-      deathTime: t.death_time,
-      ticksToDecay: Math.max(0, t.decay_time - now),
-      creep: {
+    const tPos = posFromPacked(t.pos, roomName);
+    let deadCreep;
+    if (t.power_creep) {
+      const pc = t.power_creep;
+      deadCreep = Object.assign(Object.create(PowerCreep.prototype), {
+        id: t.creep_id,
+        name: t.creep_name,
+        className: pc.class,
+        my: t.creep_owner === myUserId,
+        owner: { username: usernameOf(t.creep_owner) },
+        pos: tPos,
+        room,
+        level: pc.level,
+        hits: 0,
+        hitsMax: pc.hits_max,
+        ticksToLive: t.creep_ticks_to_live,
+        saying: t.creep_saying || undefined,
+        powers: hydratePowerMap(pc.powers),
+        store: makeStore({ held: [], capacity: { General: pc.store_capacity || 0 } }, false),
+      });
+    } else {
+      const body = (t.creep_body || []).map((kind) => ({ type: kind, hits: 0 }));
+      deadCreep = Object.assign(Object.create(Creep.prototype), {
         id: t.creep_id,
         name: t.creep_name,
         my: t.creep_owner === myUserId,
         owner: { username: usernameOf(t.creep_owner) },
+        pos: tPos,
+        room,
+        hits: 0,
+        hitsMax: body.length * 100,
         ticksToLive: t.creep_ticks_to_live,
-        body: (t.creep_body || []).map((kind) => ({ type: kind, hits: 0 })),
-      },
+        saying: t.creep_saying || undefined,
+        body,
+        store: makeStore({ held: [], capacity: { General: 0 } }, false),
+      });
+    }
+    const o = Object.assign(Object.create(Tombstone.prototype), {
+      id: t.id,
+      pos: tPos,
+      room,
+      deathTime: t.death_time,
+      ticksToDecay: Math.max(0, t.decay_time - now),
+      creep: deadCreep,
       store: makeStore(t.store, false),
     });
     objById[o.id] = o;
     return o;
   });
   const ruins = (raw.ruins || []).map((r) => {
-    const o = Object.assign(Object.create(Ruin.prototype), {
-      id: r.id,
-      pos: posFromPacked(r.pos, roomName),
-      room,
-      destroyTime: r.destroy_time,
-      ticksToDecay: Math.max(0, r.decay_time - now),
-      structure: {
+    const rPos = posFromPacked(r.pos, roomName);
+    const deadStruct = Object.assign(
+      Object.create(STRUCTURE_PROTOTYPES[r.structure_type] || Structure.prototype),
+      {
         id: r.structure_id,
         structureType: r.structure_type,
         my: r.structure_owner == null ? undefined : r.structure_owner === myUserId,
         owner: r.structure_owner != null ? { username: usernameOf(r.structure_owner) } : undefined,
+        hits: 0,
+        hitsMax: r.structure_hits_max || 0,
+        pos: rPos,
+        room,
       },
+    );
+    const o = Object.assign(Object.create(Ruin.prototype), {
+      id: r.id,
+      pos: rPos,
+      room,
+      destroyTime: r.destroy_time,
+      ticksToDecay: Math.max(0, r.decay_time - now),
+      structure: deadStruct,
       store: makeStore(r.store, false),
     });
     objById[o.id] = o;
@@ -1654,8 +1876,9 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
       mineralAmount: m.amount,
       density: m.density,
       ticksToRegeneration: m.next_regeneration_time != null ? Math.max(0, m.next_regeneration_time - now) : undefined,
-      effects: hydrateEffects(rawEffects, m.id),
     });
+    const eff = hydrateEffects(rawEffects, m.id);
+    if (eff) o.effects = eff;
     objById[o.id] = o;
     return o;
   });
@@ -1715,14 +1938,18 @@ const VALID_LOOK_TYPES = new Set([
   'constructionSite', 'terrain', 'tombstone', 'powerCreep', 'ruin', 'nuke', 'energy',
 ]);
 
+definePrototypeMemory(Room.prototype, 'rooms', 'name', false);
 Object.assign(Room.prototype, {
   toString() { return `[room ${this.name}]`; },
   toJSON() {
-    return {
-      name: this.name,
-      energyAvailable: this.energyAvailable,
-      energyCapacityAvailable: this.energyCapacityAvailable,
-    };
+    const result = {};
+    for (const k in this) {
+      if (k[0] === '_' || k === 'toJSON' || k === 'toString' || typeof this[k] === 'function') {
+        continue;
+      }
+      result[k] = this[k];
+    }
+    return result;
   },
   getEventLog(asRaw) {
     const ev = (this._data && this._data.events) || [];
@@ -1769,12 +1996,26 @@ Object.assign(Room.prototype, {
     else if (type === FIND_DEPOSITS) list = (d.deposits || []).slice();
     else if (type === FIND_NUKES) list = (d.nukes || []).slice();
     else if (type === FIND_FLAGS) list = Object.values(globalThis.Game.flags || {}).filter((f) => f.pos.roomName === roomName);
-    if (opts && opts.filter !== undefined) return globalThis._.filter(list, opts.filter);
+    if (opts && opts.filter) return globalThis._.filter(list, opts.filter);
     return list;
   },
   lookAt(first, second) {
-    const x = typeof first === 'object' ? (first.pos ? first.pos.x : first.x) : first;
-    const y = typeof first === 'object' ? (first.pos ? first.pos.y : first.y) : second;
+    if (first === null || first === undefined) {
+      throw new Error('Invalid arguments in Room.lookAt');
+    }
+    let x;
+    let y;
+    if (typeof first === 'object') {
+      const p = first.pos || first;
+      x = p.x;
+      y = p.y;
+    } else {
+      x = first;
+      y = second;
+    }
+    if (typeof x !== 'number' || typeof y !== 'number' || x < 0 || x > 49 || y < 0 || y > 49) {
+      throw new Error('Invalid coordinates in Room.lookAt');
+    }
     const d = this._data || {};
     const out = [];
     const at = (o) => o.pos.x === x && o.pos.y === y;
@@ -1787,7 +2028,7 @@ Object.assign(Room.prototype, {
     for (const r of d.resources || []) {
       if (at(r)) {
         out.push({ type: LOOK_RESOURCES, resource: r });
-        if (r.resourceType === RESOURCE_ENERGY) out.push({ type: LOOK_ENERGY, energy: r });
+        out.push({ type: LOOK_ENERGY, energy: r });
       }
     }
     for (const si of d.sites || []) if (at(si)) out.push({ type: LOOK_CONSTRUCTION_SITES, constructionSite: si });
@@ -1908,7 +2149,7 @@ Object.assign(Room.prototype, {
         CreateConstructionSite: {
           pos: encoded,
           structure_type: st,
-          name: name === undefined ? null : String(name),
+          name: name === undefined || name === null ? null : String(name),
         },
       },
     });
@@ -1916,22 +2157,31 @@ Object.assign(Room.prototype, {
 });
 
 Room.serializePath = function (path) {
-  if (!Array.isArray(path) || !path.length) return '';
+  if (!Array.isArray(path)) throw new Error('path is not an array');
+  if (!path.length) return '';
+  if (path[0].x < 0 || path[0].y < 0) throw new Error('path coordinates cannot be negative');
   let out = String(path[0].x).padStart(2, '0') + String(path[0].y).padStart(2, '0');
   for (const step of path) out += String(step.direction);
   return out;
 };
 Room.deserializePath = function (str) {
-  if (typeof str !== 'string' || str.length < 5) return [];
+  if (typeof str !== 'string') throw new Error('`path` is not a string');
+  if (!str.length) return [];
   const DX = [0, 0, 1, 1, 1, 0, -1, -1, -1];
   const DY = [0, -1, -1, 0, 1, 1, 1, 0, -1];
   let x = parseInt(str.slice(0, 2), 10);
   let y = parseInt(str.slice(2, 4), 10);
+  if (Number.isNaN(x) || Number.isNaN(y)) {
+    throw new Error('`path` is not a valid serialized path string');
+  }
   const out = [];
   for (let i = 4; i < str.length; i++) {
     const dir = parseInt(str[i], 10);
-    const dx = DX[dir] || 0;
-    const dy = DY[dir] || 0;
+    if (!Number.isInteger(dir) || dir < 1 || dir > 8) {
+      throw new Error('`path` is not a valid serialized path string');
+    }
+    const dx = DX[dir];
+    const dy = DY[dir];
     if (i > 4) {
       x += dx;
       y += dy;
@@ -1941,12 +2191,9 @@ Room.deserializePath = function (str) {
   return out;
 };
 
-// Persistent JS heap state + official RawMemory bridge + CommonJS module loader
-let __lastIncomingRawMemory = null;
-let __lastSavedRawMemory = null;
+// Official lazy Memory getter + RawMemory bridge + CommonJS module loader
 let __rawMemoryWrittenThisTick = false;
 
-globalThis.Memory = { creeps: {}, rooms: {}, spawns: {}, flags: {} };
 globalThis.InterShardMemory = {
   _local: null,
   getLocal() { return this._local; },
@@ -1959,7 +2206,7 @@ globalThis.InterShardMemory = {
   getRemote() { return null; },
 };
 globalThis.RawMemory = {
-  _parsed: globalThis.Memory,
+  _parsed: undefined,
   segments: {},
   foreignSegment: undefined,
   get() {
@@ -1983,7 +2230,7 @@ globalThis.RawMemory = {
     __overtick_set_active_segments(JSON.stringify(parsed));
   },
   setPublicSegments(ids) {
-    if (!Array.isArray(ids) || ids.length > 10) throw new Error('At most 10 public segments allowed');
+    if (!Array.isArray(ids) || ids.length > 100) throw new Error('At most 100 public segments allowed');
     const parsed = ids.map((n) => {
       const num = Number(n);
       if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${n}`);
@@ -1992,17 +2239,25 @@ globalThis.RawMemory = {
     __overtick_set_public_segments(JSON.stringify(parsed));
   },
   setDefaultPublicSegment(id) {
-    if (id === null || id === undefined) return;
+    if (id === null || id === undefined) {
+      __overtick_set_default_public_segment(null);
+      return;
+    }
     const num = Number(id);
     if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${id}`);
+    __overtick_set_default_public_segment(num);
   },
   get interShardSegment() { return globalThis.InterShardMemory.getLocal(); },
   set interShardSegment(v) { globalThis.InterShardMemory.setLocal(v); },
   setActiveForeignSegment(username, id) {
     if (username === null || username === undefined) {
-      __overtick_set_active_foreign_segment('', undefined);
+      __overtick_set_active_foreign_segment(null, null);
+    } else if (id === undefined || id === null) {
+      __overtick_set_active_foreign_segment(String(username), null);
     } else {
-      __overtick_set_active_foreign_segment(String(username), id === undefined ? undefined : Number(id));
+      const num = Number(id);
+      if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${id}`);
+      __overtick_set_active_foreign_segment(String(username), num);
     }
   },
 };
@@ -2030,7 +2285,8 @@ globalThis.console = {
 const __modules = Object.create(null);
 const __binaryModules = Object.create(null);
 const __moduleCache = Object.create(null);
-__moduleCache['lodash'] = { exports: globalThis._ };
+const __loadingModules = new Set();
+__moduleCache['lodash'] = globalThis._;
 
 globalThis.__overtick_register_module = function (name, source) {
   __modules[name] = source;
@@ -2049,28 +2305,24 @@ globalThis.require = function (name) {
     ? name
     : name.replace(/^\.\//, '').replace(/\.js$/, '');
   if (__binaryModules[clean]) return __binaryModules[clean];
-  if (__moduleCache[clean]) return __moduleCache[clean].exports;
+  if (clean in __moduleCache) return __moduleCache[clean];
+  if (__loadingModules.has(clean)) {
+    throw new Error(`Circular dependency detected while requiring module "${clean}"`);
+  }
   const src = __modules[clean];
   if (typeof src !== 'string') throw new Error(`Unknown module: ${name}`);
   const mod = { exports: {} };
-  __moduleCache[clean] = mod;
+  __loadingModules.add(clean);
   try {
-    const fn = new Function('require', 'module', 'exports', src);
+    const fn = new Function('require', 'module', 'exports', `${src}\n//# sourceURL=${clean}`);
     fn(globalThis.require, mod, mod.exports);
-  } catch (err) {
-    delete __moduleCache[clean];
-    throw err;
+    __moduleCache[clean] = mod.exports;
+  } finally {
+    __loadingModules.delete(clean);
   }
   return mod.exports;
 };
 globalThis.require.cache = __moduleCache;
-
-globalThis.STRUCTURE_TERMINAL_NODE = 'terminalNode';
-globalThis.TERMINAL_NODE_HITS = 2000000;
-globalThis.TERMINAL_NODE_REPAIR_PER_TICK = 400;
-globalThis.ORDER_BUY = 'buy';
-globalThis.ORDER_SELL = 'sell';
-globalThis.MARKET_FEE = 0.05;
 
 globalThis.COLOR_RED = 1;
 globalThis.COLOR_PURPLE = 2;
@@ -2109,29 +2361,8 @@ globalThis.LOOK_POWER_CREEPS = 'powerCreep';
 globalThis.LOOK_RUINS = 'ruin';
 globalThis.LOOK_NUKES = 'nuke';
 globalThis.LOOK_ENERGY = 'energy';
-globalThis.TERRAIN_MASK_WALL = 1;
-globalThis.TERRAIN_MASK_SWAMP = 2;
 
 globalThis.POWER_CLASS = { OPERATOR: 'operator' };
-globalThis.PWR_GENERATE_OPS = 1;
-globalThis.PWR_OPERATE_SPAWN = 2;
-globalThis.PWR_OPERATE_TOWER = 3;
-globalThis.PWR_OPERATE_STORAGE = 4;
-globalThis.PWR_OPERATE_LAB = 5;
-globalThis.PWR_OPERATE_EXTENSION = 6;
-globalThis.PWR_OPERATE_OBSERVER = 7;
-globalThis.PWR_OPERATE_TERMINAL = 8;
-globalThis.PWR_DISRUPT_SPAWN = 9;
-globalThis.PWR_DISRUPT_TOWER = 10;
-globalThis.PWR_DISRUPT_SOURCE = 11;
-globalThis.PWR_SHIELD = 12;
-globalThis.PWR_REGEN_SOURCE = 13;
-globalThis.PWR_REGEN_MINERAL = 14;
-globalThis.PWR_DISRUPT_TERMINAL = 15;
-globalThis.PWR_OPERATE_POWER = 16;
-globalThis.PWR_FORTIFY = 17;
-globalThis.PWR_OPERATE_CONTROLLER = 18;
-globalThis.PWR_OPERATE_FACTORY = 19;
 
 const POWER_TO_ENUM = {
   1: 'GenerateOps', 2: 'OperateSpawn', 3: 'OperateTower', 4: 'OperateStorage',
@@ -2144,8 +2375,10 @@ const ENUM_TO_POWER = Object.fromEntries(Object.entries(POWER_TO_ENUM).map(([k, 
 
 class RoomTerrain {
   constructor(roomName) {
-    this.roomName = String(roomName);
-    this._raw = __overtick_get_room_terrain(this.roomName) || '0'.repeat(2500);
+    const rn = String(roomName);
+    if (!parseRoomXY(rn)) throw new Error(`Invalid room name: ${rn}`);
+    this.roomName = rn;
+    this._raw = __overtick_get_room_terrain(rn) || '0'.repeat(2500);
   }
   get(x, y) {
     if (x < 0 || x > 49 || y < 0 || y > 49) return 0;
@@ -2162,14 +2395,22 @@ globalThis.RoomTerrain = RoomTerrain;
 Room.Terrain = RoomTerrain;
 
 const __visualStore = Object.create(null);
+const __visualSize = Object.create(null);
 let __mapVisualStore = [];
+let __mapVisualSize = 0;
 class RoomVisual {
   constructor(roomName) {
     this.roomName = roomName ? String(roomName) : '';
   }
   _push(obj) {
+    const line = JSON.stringify(obj);
+    const nextSize = (__visualSize[this.roomName] || 0) + line.length + 1;
+    if (nextSize > 500 * 1024) {
+      throw new Error('RoomVisual size has exceeded 500 KB limit');
+    }
     if (!__visualStore[this.roomName]) __visualStore[this.roomName] = [];
-    __visualStore[this.roomName].push(obj);
+    __visualStore[this.roomName].push(line);
+    __visualSize[this.roomName] = nextSize;
     return this;
   }
   circle(x, y, style) {
@@ -2194,8 +2435,8 @@ class RoomVisual {
     if (x && typeof x === 'object') return this._push({ t: 't', text: String(text), x: x.x, y: x.y, s: y });
     return this._push({ t: 't', text: String(text), x, y, s: style });
   }
-  clear() { __visualStore[this.roomName] = []; return this; }
-  export() { return (__visualStore[this.roomName] || []).map((v) => JSON.stringify(v)).join('\n'); }
+  clear() { __visualStore[this.roomName] = []; __visualSize[this.roomName] = 0; return this; }
+  export() { return (__visualStore[this.roomName] || []).join('\n'); }
   import(val) {
     if (typeof val === 'string' && val.length) {
       for (const line of val.split('\n')) if (line) this._push(JSON.parse(line));
@@ -2207,17 +2448,53 @@ class RoomVisual {
 globalThis.RoomVisual = RoomVisual;
 
 const MapVisual = {
-  _push(obj) { __mapVisualStore.push(obj); return this; },
-  circle(pos, style) { return this._push({ t: 'c', p: pos, s: style }); },
-  line(pos1, pos2, style) { return this._push({ t: 'l', p1: pos1, p2: pos2, s: style }); },
-  rect(topLeftPos, width, height, style) { return this._push({ t: 'r', p: topLeftPos, w: width, h: height, s: style }); },
-  poly(points, style) { return this._push({ t: 'p', points, s: style }); },
-  text(text, pos, style) { return this._push({ t: 't', text: String(text), p: pos, s: style }); },
-  clear() { __mapVisualStore = []; return this; },
-  export() { return __mapVisualStore.map((v) => JSON.stringify(v)).join('\n'); },
+  _push(obj) {
+    const line = JSON.stringify(obj);
+    const nextSize = __mapVisualSize + line.length + 1;
+    if (nextSize > 1000 * 1024) {
+      throw new Error('MapVisual size has exceeded 1000 KB limit');
+    }
+    __mapVisualStore.push(line);
+    __mapVisualSize = nextSize;
+    return this;
+  },
+  circle(pos, style) {
+    if (!(pos instanceof RoomPosition)) throw new Error('Invalid pos, RoomPosition expected');
+    return this._push({ t: 'c', x: pos.x, y: pos.y, n: pos.roomName, s: style || {} });
+  },
+  line(pos1, pos2, style) {
+    if (!(pos1 instanceof RoomPosition)) throw new Error('Invalid pos1, RoomPosition expected');
+    if (!(pos2 instanceof RoomPosition)) throw new Error('Invalid pos2, RoomPosition expected');
+    return this._push({
+      t: 'l',
+      x1: pos1.x, y1: pos1.y, n1: pos1.roomName,
+      x2: pos2.x, y2: pos2.y, n2: pos2.roomName,
+      s: style || {},
+    });
+  },
+  rect(pos, w, h, style) {
+    if (!(pos instanceof RoomPosition)) throw new Error('Invalid pos, RoomPosition expected');
+    return this._push({ t: 'r', x: pos.x, y: pos.y, n: pos.roomName, w, h, s: style || {} });
+  },
+  poly(points, style) {
+    if (Array.isArray(points) && points.length) {
+      const pts = points.map((i) => {
+        const p = i.pos || i;
+        return { x: p.x, y: p.y, n: p.roomName };
+      });
+      this._push({ t: 'p', points: pts, s: style || {} });
+    }
+    return this;
+  },
+  text(text, pos, style) {
+    if (!(pos instanceof RoomPosition)) throw new Error('Invalid pos, RoomPosition expected');
+    return this._push({ t: 't', text: String(text), x: pos.x, y: pos.y, n: pos.roomName, s: style || {} });
+  },
+  clear() { __mapVisualStore = []; __mapVisualSize = 0; return this; },
+  export() { return __mapVisualStore.join('\n'); },
   import(val) {
     if (typeof val === 'string' && val.length) {
-      for (const line of val.split('\n')) if (line) __mapVisualStore.push(JSON.parse(line));
+      for (const line of val.split('\n')) if (line) this._push(JSON.parse(line));
     }
     return this;
   },
@@ -2241,6 +2518,7 @@ function hydratePowerMap(rawPowers) {
   return out;
 }
 
+definePrototypeMemory(PowerCreep.prototype, 'powerCreeps', 'name', true);
 Object.assign(PowerCreep.prototype, {
   toString() { return `[powerCreep ${this.name}]`; },
   notifyWhenAttacked(enabled) {
@@ -2250,87 +2528,127 @@ Object.assign(PowerCreep.prototype, {
     return OK;
   },
   cancelOrder(methodName) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
     return __overtick_cancel_order(this.room.name, this.id, String(methodName));
   },
-  move(dir) {
+  move(target) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
-    const d = DIR_TO_ENUM[dir];
+    if (target && typeof target === 'object') {
+      if (target instanceof Creep) {
+        return submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { MoveToCreep: target.id } } });
+      }
+      return ERR_INVALID_ARGS;
+    }
+    const d = DIR_TO_ENUM[+target];
     return d ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Move: d } } }) : ERR_INVALID_ARGS;
   },
   moveTo(first, second, third) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
     return actorMoveTo(this, first, second, third);
   },
   moveByPath(path) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
     return actorMoveByPath(this, path);
   },
   enableRoom(ctrl) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
     return ctrl && ctrl.id
       ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { EnableRoom: ctrl.id } } })
       : ERR_INVALID_TARGET;
   },
   renew(target) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
     return target && target.id
       ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Renew: target.id } } })
       : ERR_INVALID_TARGET;
   },
   usePower(power, target) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
     const pEnum = POWER_TO_ENUM[power];
-    if (!pEnum) return ERR_INVALID_ARGS;
+    if (!pEnum) return ERR_NO_BODYPART;
     return submitIntent(this.room.name, {
       PowerCreep: { actor: this.id, action: { UsePower: { power: pEnum, target: target && target.id ? target.id : null } } },
     });
   },
   transfer(t, resource, amount) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
     return t && t.id
-      ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Transfer: { target: t.id, resource, amount: amount === undefined ? null : amount } } } })
+      ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Transfer: { target: t.id, resource, amount: toUintOpt(amount) } } } })
       : ERR_INVALID_TARGET;
   },
   withdraw(t, resource, amount) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
     return t && t.id
-      ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Withdraw: { target: t.id, resource, amount: amount === undefined ? null : amount } } } })
+      ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Withdraw: { target: t.id, resource, amount: toUintOpt(amount) } } } })
       : ERR_INVALID_TARGET;
   },
   pickup(t) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
     return t && t.id
       ? submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Pickup: t.id } } })
       : ERR_INVALID_TARGET;
   },
   drop(resource, amount) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
-    return submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Drop: { resource, amount: amount === undefined ? null : amount } } } });
+    return submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Drop: { resource, amount: toUintOpt(amount) } } } });
   },
   say(msg, isPublic) {
+    if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
     return submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Say: { message: String(msg), is_public: !!isPublic } } } });
   },
   upgrade(power) {
+    if (!this.my) return ERR_NOT_OWNER;
     const pEnum = POWER_TO_ENUM[power];
     if (!pEnum) return ERR_INVALID_ARGS;
     return submitGlobalIntent({ PowerCreep: { Upgrade: { id: this.id, power: pEnum } } });
   },
   spawn(powerSpawn) {
-    return powerSpawn && powerSpawn.id && powerSpawn.pos
-      ? submitGlobalIntent({ PowerCreep: { Spawn: { name: this.name, power_spawn_id: powerSpawn.id, room: powerSpawn.pos.roomName } } })
-      : ERR_INVALID_TARGET;
+    if (!this.my) return ERR_NOT_OWNER;
+    if (!(powerSpawn && powerSpawn.id && powerSpawn.pos)) return ERR_INVALID_TARGET;
+    const code = submitGlobalIntent({
+      PowerCreep: { Spawn: { name: this.name, power_spawn_id: powerSpawn.id, room: powerSpawn.pos.roomName } },
+    });
+    if (code === OK) {
+      const mem = globalThis.Memory;
+      if (mem && typeof mem === 'object') {
+        if (mem.powerCreeps === undefined) mem.powerCreeps = {};
+        if (mem.powerCreeps && typeof mem.powerCreeps === 'object' && !mem.powerCreeps[this.name]) {
+          mem.powerCreeps[this.name] = {};
+        }
+      }
+    }
+    return code;
   },
-  suicide() { return submitGlobalIntent({ PowerCreep: { Suicide: this.id } }); },
+  suicide() {
+    if (!this.my) return ERR_NOT_OWNER;
+    return submitGlobalIntent({ PowerCreep: { Suicide: this.id } });
+  },
   delete(cancel) {
+    if (!this.my) return ERR_NOT_OWNER;
     return submitGlobalIntent({ PowerCreep: cancel ? { CancelDelete: { id: this.id } } : { Delete: { id: this.id } } });
   },
-  rename(name) { return submitGlobalIntent({ PowerCreep: { Rename: { id: this.id, name: String(name) } } }); },
+  rename(name) {
+    if (!this.my) return ERR_NOT_OWNER;
+    if (typeof name !== 'string' || !name) return ERR_INVALID_ARGS;
+    return submitGlobalIntent({ PowerCreep: { Rename: { id: this.id, name } } });
+  },
 });
 
 function wrapRoomPowerCreep(raw, room, myUserId, rawEffects) {
   const store = makeStore(raw.store, false);
+  const eff = hydrateEffects(rawEffects, raw.id);
   const pc = Object.assign(Object.create(PowerCreep.prototype), {
     id: raw.id,
     name: raw.name,
@@ -2348,16 +2666,17 @@ function wrapRoomPowerCreep(raw, room, myUserId, rawEffects) {
     carry: store,
     carryCapacity: store.getCapacity() || 0,
     saying: raw.say && (raw.say.is_public || raw.owner === myUserId) ? raw.say.message : undefined,
-    effects: hydrateEffects(rawEffects, raw.id),
     powers: hydratePowerMap(raw.powers),
   });
-  bindEntityMemory(pc, 'powerCreeps', raw.name, true);
+  if (eff) pc.effects = eff;
   return pc;
 }
 
 PowerCreep.create = function (name, className) {
+  if (typeof name !== 'string' || !name) return ERR_INVALID_ARGS;
+  if (className !== POWER_CLASS.OPERATOR) return ERR_INVALID_ARGS;
   return submitGlobalIntent({
-    PowerCreep: { Create: { name: String(name), class: String(className || 'operator') } },
+    PowerCreep: { Create: { name, class: className } },
   });
 };
 
@@ -2365,15 +2684,13 @@ function wrapFlag(raw, rooms) {
   const color = ENUM_TO_COLOR[raw.color] || COLOR_WHITE;
   const secondaryColor = ENUM_TO_COLOR[raw.secondary_color] || color;
   const pos = posFromPacked(raw.pos, raw.room);
-  const f = Object.assign(Object.create(Flag.prototype), {
+  return Object.assign(Object.create(Flag.prototype), {
     name: raw.name,
     color,
     secondaryColor,
     pos,
     room: rooms[raw.room],
   });
-  bindEntityMemory(f, 'flags', raw.name, false);
-  return f;
 }
 
 function findRoomRoute(fromRoom, toRoom, opts) {
@@ -2441,13 +2758,14 @@ function submitGlobalIntent(intent) {
 
 function hydrateMarket(snap) {
   const rawOrders = snap.orders || [];
+  const rawHistory = snap.market_history || [];
   const cloneOrder = (o) => ({
     id: o.id,
     created: o.created,
     active: o.active,
     type: o.order_type,
     resourceType: o.resource_type,
-    roomName: o.room_name,
+    roomName: o.room_name || undefined,
     amount: o.amount,
     remainingAmount: o.remaining_amount,
     totalAmount: o.total_amount,
@@ -2464,9 +2782,16 @@ function hydrateMarket(snap) {
     recipient: t.recipient != null ? { username: usernameOf(t.recipient) } : undefined,
     resourceType: t.resource_type,
     amount: t.amount,
-    from: t.from,
-    to: t.to,
-    order: t.order_id ? { id: t.order_id } : undefined,
+    from: t.from || undefined,
+    to: t.to || undefined,
+    description: t.description || undefined,
+    order: t.order_id
+      ? {
+          id: t.order_id,
+          type: t.order_type || undefined,
+          price: t.order_price_milli != null ? t.order_price_milli / 1000 : undefined,
+        }
+      : undefined,
   }));
   const myUsername = usernameOf(snap.user);
   const incomingTransactions = txs.filter((t) => t.recipient && t.recipient.username === myUsername);
@@ -2477,27 +2802,21 @@ function hydrateMarket(snap) {
     incomingTransactions,
     outgoingTransactions,
     calcTransactionCost(amount, roomName1, roomName2) {
-      const dist = globalThis.Game.map.getRoomLinearDistance(roomName1, roomName2, true);
+      const dist = globalThis.Game.map.getRoomLinearDistance(roomName1, roomName2, false);
       if (!Number.isFinite(dist)) return Infinity;
       return Math.ceil(amount * (1 - Math.exp(-dist / 30)));
     },
     getHistory(resourceType) {
-      const grouped = Object.create(null);
-      for (const o of rawOrders) {
-        if (!o.active || (resourceType && o.resource_type !== resourceType)) continue;
-        const entry = grouped[o.resource_type] || (grouped[o.resource_type] = { sum: 0, count: 0, vol: 0 });
-        entry.sum += o.price_milli / 1000;
-        entry.count += 1;
-        entry.vol += o.remaining_amount;
-      }
-      return Object.entries(grouped).map(([res, g]) => ({
-        resourceType: res,
-        date: '1970-01-01',
-        transactions: g.count,
-        volume: g.vol,
-        avgPrice: g.count > 0 ? g.sum / g.count : 0,
-        stddevPrice: 0,
-      }));
+      return rawHistory
+        .filter((h) => !resourceType || h.resource_type === resourceType)
+        .map((h) => ({
+          resourceType: h.resource_type,
+          date: h.date,
+          transactions: h.transactions,
+          volume: h.volume,
+          avgPrice: h.avg_price,
+          stddevPrice: h.stddev_price,
+        }));
     },
     getAllOrders(filter, roomName) {
       let active = rawOrders.filter((o) => o.active).map(cloneOrder);
@@ -2530,7 +2849,7 @@ function hydrateMarket(snap) {
             resource_type: p.resourceType,
             price_milli: priceMilli,
             total_amount: total,
-            room_name: String(p.roomName || ''),
+            room_name: p.roomName ? String(p.roomName) : null,
           },
         },
       });
@@ -2560,7 +2879,7 @@ function hydrateMarket(snap) {
           Deal: {
             order_id: String(orderId),
             amount: amt,
-            target_room: String(targetRoomName || ''),
+            target_room: targetRoomName ? String(targetRoomName) : null,
           },
         },
       });
@@ -2570,28 +2889,42 @@ function hydrateMarket(snap) {
 
 globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) {
   __rawMemoryWrittenThisTick = false;
-  globalThis.RawMemory.segments = JSON.parse(__overtick_get_segments() || '{}');
+  __defaultCostMatrixCache = Object.create(null);
+  const initialSegments = JSON.parse(__overtick_get_segments() || '{}');
+  globalThis.RawMemory.segments = Object.assign({}, initialSegments);
   const rawForeign = __overtick_get_foreign_segment();
   globalThis.RawMemory.foreignSegment = rawForeign ? JSON.parse(rawForeign) : undefined;
-  const rawMemNow = __overtick_get_raw_memory();
-  if (
-    __lastIncomingRawMemory === null
-    || (rawMemNow !== __lastSavedRawMemory && rawMemNow !== __lastIncomingRawMemory)
-  ) {
-    if (rawMemNow && rawMemNow.length > 0) {
+  delete globalThis.RawMemory._parsed;
+  Object.defineProperty(globalThis, 'Memory', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      let parsed;
       try {
-        const parsed = JSON.parse(rawMemNow);
-        if (parsed && typeof parsed === 'object') {
-          if (!parsed.creeps) parsed.creeps = {};
-          globalThis.Memory = parsed;
-        }
-      } catch (_) {}
-    } else {
-      globalThis.Memory = { creeps: {}, rooms: {}, spawns: {}, flags: {} };
-    }
-  }
-  globalThis.RawMemory._parsed = globalThis.Memory;
-  __lastIncomingRawMemory = rawMemNow;
+        parsed = JSON.parse(__overtick_get_raw_memory() || '{}');
+        if (parsed && typeof parsed === 'object') Object.setPrototypeOf(parsed, null);
+      } catch (_) {
+        parsed = null;
+      }
+      globalThis.RawMemory._parsed = parsed;
+      Object.defineProperty(globalThis, 'Memory', {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: parsed,
+      });
+      return parsed;
+    },
+    set(val) {
+      globalThis.RawMemory._parsed = val;
+      Object.defineProperty(globalThis, 'Memory', {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: val,
+      });
+    },
+  });
 
   const snap = JSON.parse(snapshotJson);
   __usernames = snap.usernames || Object.create(null);
@@ -2603,9 +2936,14 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
   const constructionSites = {};
   const flags = {};
   const powerCreeps = {};
-  for (const k of Object.keys(__visualStore)) delete __visualStore[k];
+  for (const k of Object.keys(__visualStore)) {
+    delete __visualStore[k];
+    delete __visualSize[k];
+  }
   __mapVisualStore = [];
+  __mapVisualSize = 0;
 
+  let notifyCount = 0;
   const cpuInfo = JSON.parse(__overtick_cpu_info());
   const gclTotal = snap.user_state ? snap.user_state.gcl || 0 : 0;
   const gclLevel = Math.floor(Math.pow(gclTotal / 1000000, 1 / 2.4)) + 1;
@@ -2618,7 +2956,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
   globalThis.Game = {
     time: snap.time,
     shard: { name: 'shard0', type: 'normal', ptr: false },
-    cpuLimit: cpuInfo.limit,
+    cpuLimit: cpuInfo.tickLimit,
     cpu: {
       limit: cpuInfo.limit,
       tickLimit: cpuInfo.tickLimit,
@@ -2629,6 +2967,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
       getUsed: () => __overtick_cpu_used(),
       getHeapStatistics: () => JSON.parse(__overtick_heap_stats()),
       halt: () => __overtick_cpu_halt(),
+      unlock: () => ERR_NOT_ENOUGH_RESOURCES,
       setShardLimits: () => OK,
       generatePixel: () => ERR_NOT_ENOUGH_RESOURCES,
     },
@@ -2642,7 +2981,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
       progress: gplTotal - gplBase,
       progressTotal: gplNext - gplBase,
     },
-    resources: {},
+    resources: Object.assign({}, (snap.user_state && snap.user_state.resources) || {}),
     rooms,
     creeps,
     powerCreeps,
@@ -2650,12 +2989,19 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
     structures,
     constructionSites,
     flags,
-    notify: () => OK,
+    notify() {
+      if (notifyCount < 20) notifyCount++;
+      return OK;
+    },
     map: {
       hasTerminalConnection: (r1, r2) => __overtick_has_terminal_connection(String(r1), String(r2)),
       getRoomTerrain: (roomName) => new RoomTerrain(roomName),
       getTerrainAt(x, y, roomName) {
-        const p = typeof x === 'object' ? (x.pos || x) : { x, y, roomName };
+        const p = typeof x === 'object' && x !== null ? (x.pos || x) : { x, y, roomName };
+        if (typeof p.x !== 'number' || typeof p.y !== 'number' || p.x < 0 || p.x > 49 || p.y < 0 || p.y > 49) {
+          return undefined;
+        }
+        if (!__overtick_room_exists(String(p.roomName))) return undefined;
         const v = new RoomTerrain(p.roomName).get(p.x, p.y);
         return v === 1 ? 'wall' : v === 2 ? 'swamp' : 'plain';
       },
@@ -2676,10 +3022,20 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
         if (!Array.isArray(route)) return route;
         return route.length ? route[0].exit : ERR_NO_PATH;
       },
-      getRoomLinearDistance: (r1, r2) => {
+      getRoomLinearDistance: (r1, r2, continuous) => {
         const a = parseRoomXY(r1);
         const b = parseRoomXY(r2);
-        return a && b ? Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])) : Infinity;
+        if (!a || !b) return Infinity;
+        let dx = Math.abs(a[0] - b[0]);
+        let dy = Math.abs(a[1] - b[1]);
+        if (continuous) {
+          const ws = __overtick_world_size();
+          if (ws > 0) {
+            if (dx <= ws) dx = Math.min(ws - dx, dx);
+            if (dy <= ws) dy = Math.min(ws - dy, dy);
+          }
+        }
+        return Math.max(dx, dy);
       },
       getRoomStatus: (roomName) => {
         const rn = String(roomName);
@@ -2712,6 +3068,23 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
       constructionSites,
     );
   }
+  for (const [roomName, si] of snap.my_construction_sites || []) {
+    if (!constructionSites[si.id]) {
+      const o = Object.assign(Object.create(ConstructionSite.prototype), {
+        id: si.id,
+        pos: posFromPacked(si.pos, roomName),
+        room: rooms[roomName],
+        my: true,
+        owner: { username: usernameOf(si.owner) },
+        structureType: si.structure_type,
+        progress: si.progress,
+        progressTotal: si.progress_total,
+        name: si.name || undefined,
+      });
+      objById[o.id] = o;
+      constructionSites[o.id] = o;
+    }
+  }
   for (const f of snap.flags || []) {
     flags[f.name] = wrapFlag(f, rooms);
   }
@@ -2740,7 +3113,6 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
         room: undefined,
         pos: undefined,
       });
-      bindEntityMemory(unspawned, 'powerCreeps', acc.name, true);
       powerCreeps[acc.name] = unspawned;
     }
   }
@@ -2770,38 +3142,43 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
     const visOut = {};
     for (const [rn, list] of Object.entries(__visualStore)) {
       if (Array.isArray(list) && list.length > 0) {
-        visOut[rn] = list.map((v) => JSON.stringify(v)).join('\n');
+        visOut[rn] = list.join('\n');
       }
     }
     if (Object.keys(visOut).length > 0) {
       __overtick_save_visuals(JSON.stringify(visOut));
     }
     if (__mapVisualStore.length > 0) {
-      __overtick_save_map_visual(__mapVisualStore.map((v) => JSON.stringify(v)).join('\n'));
+      __overtick_save_map_visual(__mapVisualStore.join('\n'));
     }
 
-    const segsOut = {};
-    for (const [k, v] of Object.entries(globalThis.RawMemory.segments || {})) {
-      if (typeof v === 'string') {
-        if (v.length > 100 * 1024) throw new RangeError(`RawMemory segment ${k} exceeds 100 KB limit`);
-        segsOut[k] = v;
-      }
-    }
-    if (Object.keys(segsOut).length > 0) {
-      __overtick_save_segments(JSON.stringify(segsOut));
-    }
-
-    if (!__rawMemoryWrittenThisTick) {
+    if (!__rawMemoryWrittenThisTick && globalThis.RawMemory._parsed !== undefined) {
       try {
-        const targetMem = globalThis.RawMemory._parsed !== undefined ? globalThis.RawMemory._parsed : globalThis.Memory;
-        const serialized = JSON.stringify(targetMem);
-        if (serialized !== undefined && __overtick_set_raw_memory(serialized) === 0) {
-          __lastSavedRawMemory = serialized;
+        const serialized = JSON.stringify(globalThis.RawMemory._parsed);
+        if (serialized !== undefined) {
+          __overtick_set_raw_memory(serialized);
         }
       } catch (_) {}
-    } else {
-      __lastSavedRawMemory = __overtick_get_raw_memory();
     }
+
+    let segErr;
+    try {
+      const segsOut = {};
+      let modifiedCount = 0;
+      for (const [k, v] of Object.entries(globalThis.RawMemory.segments || {})) {
+        if (typeof v === 'string' && v !== initialSegments[k]) {
+          if (v.length > 100 * 1024) throw new RangeError(`RawMemory segment ${k} exceeds 100 KB limit`);
+          if (++modifiedCount > 10) throw new Error('Cannot save more than 10 memory segments on the same tick');
+          segsOut[k] = v;
+        }
+      }
+      if (modifiedCount > 0) {
+        __overtick_save_segments(JSON.stringify(segsOut));
+      }
+    } catch (e) {
+      segErr = e;
+    }
+    if (loopErr === undefined && segErr !== undefined) loopErr = segErr;
   }
   if (loopErr !== undefined) throw loopErr;
 };
