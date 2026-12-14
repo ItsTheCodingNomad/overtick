@@ -1040,6 +1040,33 @@ fn diff_structures_built_this_tick_first_tick_the_next() {
 }
 
 #[test]
+fn diff_mass_attack_spares_a_creep_older_than_the_rampart_it_breaks() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U2), 4, None));
+    let tile = Pos::new(21, 20).unwrap();
+    let mut sheltered = Creep::new(ObjId::from_u64(20), "old", U2, tile, &[BodyPartType::Move]);
+    sheltered.age_time = Some(1500);
+    room.creeps.push(sheltered);
+    room.structures.push(Structure {
+        id: ObjId::from_u64(30),
+        pos: tile,
+        owner: Some(U2),
+        hits: 5,
+        hits_max: RAMPART_HITS_MAX[4],
+        store: Store::default(),
+        off: false,
+        data: StructureData::Rampart { is_public: false, next_decay_time: 1100 },
+    });
+    let body = [BodyPartType::RangedAttack, BodyPartType::Move];
+    let mut gunner = Creep::new(ObjId::from_u64(40), "g", U1, Pos::new(20, 20).unwrap(), &body);
+    gunner.age_time = Some(1500);
+    room.creeps.push(gunner);
+    let volley =
+        (U1, Intent::Creep { actor: ObjId::from_u64(40), action: CreepAction::RangedMassAttack });
+    assert_parity(&room, 1000, &[vec![volley]]);
+}
+
+#[test]
 fn diff_hostile_creep_spares_site_placed_the_same_tick() {
     let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
     room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 4, None));

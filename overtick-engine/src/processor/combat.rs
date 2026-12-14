@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     processor::structures::{clear_newbie_walls, destroy_structure},
-    state::{RoomIdGen, RoomState},
+    state::{RoomIdGen, RoomState, creation_order},
 };
 
 #[derive(Debug, Default)]
@@ -195,7 +195,11 @@ pub(crate) fn exec_ranged_mass_attack(
         return;
     }
 
-    let targets = collect_mass_attack_targets(room, time, attacker_pos, attacker_owner, base_power);
+    let mut targets =
+        collect_mass_attack_targets(room, time, attacker_pos, attacker_owner, base_power);
+    // Official walks `roomObjects` in creation order, so a creep older than the rampart over it is
+    // spared even when the same volley then breaks the rampart.
+    targets.sort_by_key(|t| creation_order(t.0));
     for (tid, tpos, is_creep, is_rampart, dmg) in targets {
         if !is_rampart && room.rampart_at(tpos).is_some() {
             continue;

@@ -86,6 +86,24 @@ impl RoomIdGen {
     }
 }
 
+/// Sorts objects as official `_id`s do, by creation: ids from [`RoomIdGen`] and
+/// [`World::alloc_global_id`] by their tick and sequence; imported official ids, whose high bits
+/// are a timestamp no room coordinate reaches, come first in their own order.
+pub(crate) fn creation_order(id: ObjId) -> (u32, u32, u128) {
+    let raw = id.raw();
+    let high = (raw >> 64) as u32;
+    let room_x = (high >> 16) as u16 as i16;
+    let room_y = high as u16 as i16;
+    let from_room = room_x.unsigned_abs() < 1024 && room_y.unsigned_abs() < 1024;
+    if from_room || high == GLOBAL_ID_TAG << 16 {
+        ((raw >> 32) as u32, raw as u32, raw)
+    } else {
+        (0, 0, raw)
+    }
+}
+
+const GLOBAL_ID_TAG: u32 = 0x4D4B;
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TickReport {
     pub codes: BTreeMap<RoomName, Vec<ErrorCode>>,
@@ -240,7 +258,9 @@ impl World {
     pub fn alloc_global_id(&mut self, time: u32) -> ObjId {
         let seq = self.next_global_seq.max(1);
         self.next_global_seq = seq.wrapping_add(1);
-        ObjId::from_u128((0x4D4B_u128 << 80) | (u128::from(time) << 32) | u128::from(seq))
+        ObjId::from_u128(
+            (u128::from(GLOBAL_ID_TAG) << 80) | (u128::from(time) << 32) | u128::from(seq),
+        )
     }
 
     #[must_use]
@@ -359,6 +379,19 @@ mod tests {
     use overtick_types::{Ruin, Store, StructureType, Terrain, Tombstone};
 
     use super::*;
+
+    #[test]
+    fn creation_order_follows_creation_across_id_sources() {
+        let mut world = World::new(0);
+        let imported: ObjId = "5f1e8a3c9b2d4e0012345678".parse().unwrap();
+        let mut early = RoomIdGen::new("E0S0".parse().unwrap(), 7);
+        let first = early.alloc();
+        let second = early.alloc();
+        let global = world.alloc_global_id(8);
+        let later = RoomIdGen::new("W5N5".parse().unwrap(), 9).alloc();
+        let ids = [imported, ObjId::from_u64(3), first, second, global, later];
+        assert!(ids.windows(2).all(|w| creation_order(w[0]) < creation_order(w[1])));
+    }
 
     #[test]
     fn tombstones_and_ruins_grant_vision_to_their_owner() {

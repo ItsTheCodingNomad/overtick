@@ -1561,16 +1561,7 @@ fn gen_case(seed: u64) -> Case {
                     Intent::PowerCreep { actor: pc.id, action: PowerCreepAction::Move(dir) },
                 ));
             }
-            let mut action = power_creep_action(&mut rng, pc, &targets);
-            // A shield is newer than its creep, so official's object loop spares the creep from a
-            // mass attack that breaks it; overtick hits by type (docs/DIVERGENCES.md §2).
-            let volley = room.creeps.iter().any(|c| {
-                c.owner != pc.owner && c.body.iter().any(|p| p.kind == BodyPartType::RangedAttack)
-            });
-            if volley && matches!(action, PowerCreepAction::UsePower { power: PowerId::Shield, .. })
-            {
-                action = PowerCreepAction::UsePower { power: PowerId::GenerateOps, target: None };
-            }
+            let action = power_creep_action(&mut rng, pc, &targets);
             batch.push((pc.owner, Intent::PowerCreep { actor: pc.id, action }));
         }
         for s in room.structures.iter().filter(|s| matches!(s.owner, None | Some(U1 | U2))) {
