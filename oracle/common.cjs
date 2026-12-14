@@ -125,6 +125,8 @@ function invokeIntent(Game, globals, roomName, intent) {
       return actor.produce(p.resourceType);
     case 'setPublic':
       return actor.setPublic(p.isPublic);
+    case 'observeRoom':
+      return actor.observeRoom(p.roomName);
     case 'terminalSend':
       return actor.send(p.resourceType, p.amount, p.targetRoomName, p.description);
     default:

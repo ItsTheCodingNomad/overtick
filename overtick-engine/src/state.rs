@@ -51,7 +51,8 @@ pub struct Outbox {
     pub power_creep_exits: Vec<PowerCreepExit>,
     pub terminal_sends: Vec<TerminalTransfer>,
     pub nuke_launches: Vec<NukeLaunch>,
-    pub observed_rooms: Vec<(UserId, RoomName)>,
+    /// `(observer, owner, room)`; vision needs the observer to outlive the tick.
+    pub observed_rooms: Vec<(ObjId, UserId, RoomName)>,
     pub gcl_gains: Vec<(UserId, u64)>,
     pub power_gains: Vec<(UserId, u64)>,
     pub nuked_power_creeps: Vec<ObjId>,

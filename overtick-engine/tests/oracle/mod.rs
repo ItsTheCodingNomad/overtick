@@ -4,7 +4,7 @@
 #![allow(dead_code, unused_imports)]
 
 pub(crate) use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
@@ -25,7 +25,7 @@ pub(crate) use overtick_types::{
     constants::{
         CONTAINER_CAPACITY, CONTAINER_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
         LAB_ENERGY_CAPACITY, LAB_HITS, LAB_MINERAL_CAPACITY, LINK_CAPACITY, LINK_HITS,
-        NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, POWER_BANK_HITS,
+        NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS, POWER_BANK_HITS,
         POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY,
         SPAWN_ENERGY_CAPACITY, SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS, TOWER_CAPACITY,
         TOWER_HITS,
@@ -1192,15 +1192,43 @@ pub(crate) fn parity_diff(
                 canonical_json(&Value::from(oracle_events))
             ));
         }
+
+        let rust_observed: BTreeSet<(String, String)> = world
+            .observed_rooms
+            .iter()
+            .flat_map(|(&u, rooms)| rooms.iter().map(move |r| (uid_str(u), r.to_string())))
+            .collect();
+        let oracle_observed: BTreeSet<(String, String)> = oracle["ticks"][tick_idx]["observed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| {
+                (pair[0].as_str().unwrap().to_owned(), pair[1].as_str().unwrap().to_owned())
+            })
+            .collect();
+        if rust_observed != oracle_observed {
+            return Some(format!(
+                "tick {tick_idx} observed rooms diverged: rust={rust_observed:?} oracle={oracle_observed:?}"
+            ));
+        }
     }
 
     let oracle_objs = oracle["objects"].as_array().unwrap();
-    let diffs = full_state_diffs(
+    let mut diffs = full_state_diffs(
         &world.rooms[&name],
         oracle_objs,
         oracle["time"].as_u64().unwrap(),
         &known,
     );
+    for user in [U1, U2] {
+        let (rust, official) = (&world.users[&user], &oracle["users"][uid_str(user).as_str()]);
+        for (key, value) in [("power", rust.power), ("gcl", rust.gcl)] {
+            let official = official.get(key).and_then(ValueAsScalar::cast_f64).unwrap_or(0.0);
+            if official != value as f64 {
+                diffs.push(format!("{} {key}: rust={value} oracle={official}", uid_str(user)));
+            }
+        }
+    }
     (!diffs.is_empty()).then(|| format!("full state diverged:\n{}", diffs.join("\n")))
 }
 
@@ -1279,7 +1307,8 @@ fn memory_move_to_json(mem: &NpcMoveMemory) -> Value {
 /// a keeper's `memory_sourceId` is derived
 /// from its lair instead.
 pub(crate) fn ignored_key(key: &str) -> bool {
-    matches!(key, "notifyWhenAttacked" | "hitsTarget")
+    // `observeRoom`: overtick's vision lives in `World::observed_rooms`, compared per tick.
+    matches!(key, "notifyWhenAttacked" | "hitsTarget" | "observeRoom")
         || (key.starts_with("memory_") && key != "memory_move")
 }
 

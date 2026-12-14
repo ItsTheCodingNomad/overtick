@@ -136,7 +136,11 @@ async function stepTick(state, tickIntents) {
   const eventLog = await runRoom(roomName, gameTime, intents, roomObjects);
   await runGlobal(gameTime);
   state.time += 1;
-  return { codes, eventLog };
+  // overtick grants observer vision through its outbox rather than an object field.
+  const observed = Object.values(await loadRoomObjects(roomName))
+    .filter((o) => o.type === 'observer' && o.observeRoom)
+    .map((o) => [o.user, o.observeRoom]);
+  return { codes, eventLog, observed };
 }
 
 async function run(input) {
@@ -159,7 +163,7 @@ async function run(input) {
     .map(cleanObject)
     .sort((a, b) => a._id.localeCompare(b._id));
 
-  return { time: state.time, objects, ticks: tickResults };
+  return { time: state.time, objects, users: await usersById(), ticks: tickResults };
 }
 
 let buf = '';

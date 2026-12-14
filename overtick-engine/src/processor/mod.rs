@@ -573,8 +573,11 @@ fn drain_outbox(
             deliver_terminal_send(world, time, &send);
         }
     }
-    for (user, room_name) in outbox.observed_rooms {
-        world.observed_rooms.entry(user).or_default().insert(room_name);
+    // Official vision comes from the observer's `observeRoom` field, gone with the observer.
+    for (observer, user, room_name) in outbox.observed_rooms {
+        if world.rooms.get(&from_room).is_some_and(|r| r.structure(observer).is_some()) {
+            world.observed_rooms.entry(user).or_default().insert(room_name);
+        }
     }
     for (user, gcl_delta) in outbox.gcl_gains {
         if let Some(u) = world.users.get_mut(&user) {
@@ -1713,7 +1716,7 @@ fn dispatch_endgame_structure_intent(
         }
         DispatchEntry::Observer(id) => {
             if let Some(&target_room) = table.observe_rooms.get(&id) {
-                exec_observe_room(room, outbox, time, id, target_room);
+                exec_observe_room(room, outbox, id, target_room);
             }
         }
         DispatchEntry::PowerSpawn(id) => {

@@ -5942,3 +5942,37 @@ fn diff_npc_paths_over_a_road_newer_than_the_wall_under_it() {
     room.creeps.push(keeper);
     assert_parity(&room, 1000, &[vec![]]);
 }
+
+fn observer_room() -> RoomState {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(22, 27).unwrap(), Some(U1), 8, None));
+    room.structures.push(Structure {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(26, 21).unwrap(),
+        owner: Some(U1),
+        hits: OBSERVER_HITS,
+        hits_max: OBSERVER_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Observer,
+    });
+    room
+}
+
+fn observe(room: &str) -> (UserId, Intent) {
+    (U1, Intent::ObserveRoom { actor: ObjId::from_u64(2), target_room: room.parse().unwrap() })
+}
+
+#[test]
+fn diff_observer_destroyed_by_a_landing_nuke_grants_no_vision() {
+    let mut room = observer_room();
+    room.nukes.push(incoming_nuke(10, Pos::new(26, 21).unwrap(), 1001));
+    assert_parity(&room, 1000, &[vec![observe("W3N1")]]);
+}
+
+#[test]
+fn diff_observer_sees_the_tick_its_room_is_unclaimed() {
+    let unclaim =
+        Intent::Controller { actor: ObjId::from_u64(1), action: ControllerAction::Unclaim };
+    assert_parity(&observer_room(), 1000, &[vec![(U1, unclaim), observe("W3N1")]]);
+}

@@ -18,9 +18,10 @@ use overtick_types::{
     boosts::REACTIONS,
     constants::{
         EXTENSION_HITS, INVADER_CORE_HITS, LAB_ENERGY_CAPACITY, LAB_MINERAL_CAPACITY,
-        NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, POWER_BANK_HITS,
-        POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_HITS_MAX, ROAD_HITS, STRONGHOLD_RAMPART_HITS,
-        TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_ENERGY_COST, WALL_HITS_MAX,
+        NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS,
+        POWER_BANK_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_HITS_MAX, ROAD_HITS,
+        STRONGHOLD_RAMPART_HITS, TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_ENERGY_COST,
+        WALL_HITS_MAX,
     },
 };
 
@@ -577,7 +578,12 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
     let mut room = RoomState::empty("W1N1".parse().unwrap(), terrain);
 
     let owned = g.rng.chance(80);
-    let level = if owned { g.rng.range(1, 8) as u8 } else { 0 };
+    // Power spawns and observers work only at RCL 8.
+    let level = match owned {
+        true if g.rng.chance(40) => 8,
+        true => g.rng.range(1, 8) as u8,
+        false => 0,
+    };
     let (cid, cpos) = (g.raw_id(), g.tile());
     let mut controller = make_controller(cid, cpos, owned.then_some(U1), level, None);
     if let StructureData::Controller {
@@ -627,11 +633,29 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
     if owned && g.rng.chance(40) {
         gen_factory(&mut g, &mut room);
     }
+    if owned && g.rng.chance(40) {
+        let (id, pos) = (g.id(), g.tile());
+        let data = StructureData::Observer;
+        room.structures.push(plain_structure(
+            id,
+            pos,
+            Some(U1),
+            OBSERVER_HITS,
+            OBSERVER_HITS,
+            data,
+        ));
+    }
     for s in &room.structures {
-        if matches!(s.data, StructureData::Lab { .. }) && g.rng.chance(20) {
+        let operated = match s.data {
+            StructureData::Lab { .. } => EffectId::PWR_OPERATE_LAB,
+            StructureData::PowerSpawn => EffectId::PWR_OPERATE_POWER,
+            StructureData::Observer => EffectId::PWR_OPERATE_OBSERVER,
+            _ => continue,
+        };
+        if g.rng.chance(20) {
             let level = g.rng.range(1, 5) as u8;
-            let end_time = START + g.rng.range(1, 1000);
-            let effect = Effect { id: EffectId::PWR_OPERATE_LAB, level, end_time };
+            let end_time = START + g.rng.range(0, 10);
+            let effect = Effect { id: operated, level, end_time };
             room.effects.insert(s.id, SmallVec::from_elem(effect, 1));
         }
     }
@@ -905,6 +929,15 @@ fn structure_intent(
             actor,
             target,
             amount: rng.chance(50).then(|| rng.range(1, 400)),
+        },
+        StructureData::PowerSpawn => Intent::ProcessPower { actor },
+        // W1N1's observer reaches ten rooms out; W12N1 and E9N1 lie eleven away.
+        StructureData::Observer => Intent::ObserveRoom {
+            actor,
+            target_room: rng
+                .pick(&["W1N1", "W5N3", "W11N1", "W12N1", "W1N11", "E8S8", "E9N1", "W40N40"])
+                .parse()
+                .unwrap(),
         },
         StructureData::Nuker { .. } => Intent::LaunchNuke {
             actor,

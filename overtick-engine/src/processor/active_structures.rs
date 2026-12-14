@@ -2,8 +2,8 @@ use overtick_types::{
     AttackType, EventKind, HealType, ObjId, PowerId, ResourceType, RoomEvent, RoomName,
     StructureData, StructureType, TowerAction, UserId,
     constants::{
-        LINK_COOLDOWN, LINK_LOSS_RATIO, OBSERVER_RANGE, TOWER_ENERGY_COST, TOWER_POWER_ATTACK,
-        TOWER_POWER_HEAL, TOWER_POWER_REPAIR, terminal_energy_cost, tower_effectiveness,
+        LINK_COOLDOWN, LINK_LOSS_RATIO, TOWER_ENERGY_COST, TOWER_POWER_ATTACK, TOWER_POWER_HEAL,
+        TOWER_POWER_REPAIR, terminal_energy_cost, tower_effectiveness,
     },
 };
 
@@ -309,27 +309,18 @@ pub(crate) fn exec_terminal_send(
     });
 }
 
+/// Official `processor.js` takes a validated `observeRoom` as is: no activity or range recheck.
 pub(crate) fn exec_observe_room(
     room: &RoomState,
     outbox: &mut Outbox,
-    time: u32,
     actor_id: ObjId,
     target_room: RoomName,
 ) {
     let Some(obs) = room.structure(actor_id) else {
         return;
     };
-    let Some(owner) = obs.owner else {
+    let Some(owner) = obs.owner.filter(|_| obs.structure_type() == StructureType::Observer) else {
         return;
     };
-    let unlimited_range = room.effects.get(&actor_id).is_some_and(|list| {
-        list.iter().any(|e| e.id == PowerId::OperateObserver.effect_id() && e.end_time > time)
-    });
-    if obs.structure_type() != StructureType::Observer
-        || !room.is_structure_active(obs)
-        || (!unlimited_range && room.name.distance_to(target_room) > OBSERVER_RANGE)
-    {
-        return;
-    }
-    outbox.observed_rooms.push((owner, target_room));
+    outbox.observed_rooms.push((actor_id, owner, target_room));
 }
