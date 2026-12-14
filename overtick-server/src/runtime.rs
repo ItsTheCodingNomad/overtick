@@ -28,8 +28,9 @@ use thiserror::Error;
 use crate::{
     auth,
     diff::{
-        RoomDiffTracker, collect_room_users, private_says_for_user, serialize_room_flags_for_user,
-        serialize_room_map2, serialize_room_objects, serialize_room_objects_for_viewer,
+        ObjectMap, RoomDiffTracker, collect_room_users, compute_object_diff, private_says_for_user,
+        serialize_room_flags_for_user, serialize_room_map2, serialize_room_objects,
+        serialize_room_objects_for_viewer, serialize_room_objects_public,
     },
     hub::{ClientTx, SubscriptionHub, UserRoomOverlay},
     persistence::{PersistedUserSegments, StorageError, UserCodeBranches, WorldStore},
@@ -169,6 +170,12 @@ struct UserTickLogs {
 
 type RoomIntentsMap = BTreeMap<RoomName, Vec<(UserId, Intent)>>;
 type GlobalIntentsVec = Vec<(UserId, GlobalIntent)>;
+
+#[derive(Default)]
+struct RoomHistoryChunk {
+    last_snapshot: ObjectMap,
+    ticks: BTreeMap<u32, Value>,
+}
 #[derive(Default)]
 struct BotTickBatch {
     room_intents: RoomIntentsMap,
@@ -212,7 +219,7 @@ struct ServerInner {
     branch_timestamps: RwLock<BTreeMap<(UserId, String), u64>>,
     messages: Mutex<Vec<UserMessage>>,
     next_message_seq: AtomicU64,
-    room_history: Mutex<BTreeMap<(RoomName, u32), BTreeMap<u32, Value>>>,
+    room_history: Mutex<BTreeMap<(u32, RoomName), RoomHistoryChunk>>,
     hub: Mutex<SubscriptionHub>,
     diffs: Mutex<RoomDiffTracker>,
     recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
@@ -725,19 +732,55 @@ impl ServerState {
         };
         let record = auth::hash_password(password);
         let token = auth::generate_token();
-        if let Some(ref db_lock) = self.inner.store
-            && let Ok(db) = db_lock.lock()
-        {
-            db.save_new_user_atomic(
-                &world_snap,
-                user_id,
-                Some(&record),
-                email_norm.as_deref(),
-                &token,
-            )?;
-        }
+        self.persist_new_user_atomic(
+            &world_snap,
+            user_id,
+            Some(&record),
+            email_norm.as_deref(),
+            &token,
+        )?;
         self.store_registered_credentials(user_id, record, email_norm, token.clone());
         Ok((user_id, token))
+    }
+
+    fn persist_new_user_atomic(
+        &self,
+        world_snap: &World,
+        user_id: UserId,
+        password_record: Option<&[u8; 48]>,
+        email_lower: Option<&str>,
+        token: &str,
+    ) -> Result<(), ServerError> {
+        let Some(ref db_lock) = self.inner.store else {
+            return Ok(());
+        };
+        let Ok(db) = db_lock.lock() else {
+            return Err(ServerError::LockPoisoned);
+        };
+        let already_persisted = self.inner.persisted_once.load(Ordering::Acquire);
+        let dirty = if already_persisted {
+            Some(take_set(&self.inner.dirty_rooms))
+        } else {
+            if let Ok(mut d) = self.inner.dirty_rooms.lock() {
+                d.clear();
+            }
+            None
+        };
+        if let Err(err) = db.save_new_user_atomic(
+            world_snap,
+            dirty.as_ref(),
+            user_id,
+            password_record,
+            email_lower,
+            token,
+        ) {
+            if let Some(d) = dirty {
+                extend_set(&self.inner.dirty_rooms, d);
+            }
+            return Err(err.into());
+        }
+        self.inner.persisted_once.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn store_registered_credentials(
@@ -853,11 +896,7 @@ impl ServerState {
         }
         if let Some(world_snap) = created_snap {
             let token = auth::generate_token();
-            if let Some(ref db_lock) = self.inner.store
-                && let Ok(db) = db_lock.lock()
-            {
-                db.save_new_user_atomic(&world_snap, user_id, None, None, &token)?;
-            }
+            self.persist_new_user_atomic(&world_snap, user_id, None, None, &token)?;
             if let Ok(mut tokens) = self.inner.tokens.write() {
                 tokens.insert(token.clone(), user_id);
             }
@@ -1647,7 +1686,12 @@ impl ServerState {
                 .filter(|&(_, &wake_at)| wake_at <= old_time)
                 .map(|(&r, _)| r),
         );
-        let track_all_changes = self.inner.config.enable_director || !global_intents.is_empty();
+        let track_all_changes = self.inner.config.enable_director
+            || self.inner.config.enable_season12
+            || !global_intents.is_empty();
+        if !global_intents.is_empty() {
+            collect_global_intent_rooms(&world, global_intents, &mut touched);
+        }
         let before_sigs = track_all_changes.then(|| snapshot_room_sigs(&world));
         step_world_with_configured_mods(
             &mut world,
@@ -2042,12 +2086,19 @@ impl ServerState {
             let Some(room) = world.rooms.get(&rn) else {
                 continue;
             };
-            let objs = serialize_room_objects(room);
-            let mut map = Map::new();
-            for (k, v) in objs {
-                map.insert(k, v);
-            }
-            hist.entry((rn, base)).or_default().insert(time, Value::from(map));
+            let objs = serialize_room_objects_public(room);
+            let chunk = hist.entry((base, rn)).or_default();
+            let entry_val = if chunk.ticks.is_empty() {
+                let mut map = Map::new();
+                for (k, v) in &objs {
+                    map.insert(k.clone(), v.clone());
+                }
+                Value::from(map)
+            } else {
+                Value::from(compute_object_diff(&chunk.last_snapshot, &objs))
+            };
+            chunk.last_snapshot = objs;
+            chunk.ticks.insert(time, entry_val);
         }
         while hist.len() > 256 {
             let _ = hist.pop_first();
@@ -2057,7 +2108,7 @@ impl ServerState {
     #[must_use]
     pub fn room_history_chunk(&self, room: RoomName, base_tick: u32) -> Option<Value> {
         let base = (base_tick / 20) * 20;
-        let ticks = self.inner.room_history.lock().ok()?.get(&(room, base))?.clone();
+        let ticks = self.inner.room_history.lock().ok()?.get(&(base, room))?.ticks.clone();
         let mut ticks_obj = Map::new();
         for (t, objs) in ticks {
             ticks_obj.insert(t.to_string(), objs);
@@ -2567,7 +2618,7 @@ struct V8TickInput {
     foreign: Option<ForeignSegment>,
 }
 
-type RoomSig = (usize, usize, usize, usize, usize, usize);
+type RoomSig = (usize, usize, usize, usize, usize, usize, u64);
 
 fn take_set<T: Ord>(lock: &Mutex<BTreeSet<T>>) -> BTreeSet<T> {
     lock.lock().map_or_else(|_| BTreeSet::new(), |mut d| std::mem::take(&mut *d))
@@ -2585,6 +2636,81 @@ fn extend_keys<V>(lock: &RwLock<BTreeMap<UserId, V>>, out: &mut BTreeSet<UserId>
     }
 }
 
+fn collect_global_intent_rooms(
+    world: &World,
+    global_intents: &GlobalIntentsVec,
+    touched: &mut BTreeSet<RoomName>,
+) {
+    for (_, gi) in global_intents {
+        match gi {
+            GlobalIntent::Market(overtick_types::MarketAction::Deal {
+                order_id,
+                target_room,
+                ..
+            }) => {
+                if let Some(rn) = target_room {
+                    touched.insert(*rn);
+                }
+                if let Some(rn) = world.orders.get(order_id).and_then(|o| o.room_name) {
+                    touched.insert(rn);
+                }
+            }
+            GlobalIntent::PowerCreep(overtick_types::PowerCreepGlobalAction::Spawn {
+                room,
+                ..
+            }) => {
+                touched.insert(*room);
+            }
+            GlobalIntent::PowerCreep(
+                overtick_types::PowerCreepGlobalAction::Suicide(id)
+                | overtick_types::PowerCreepGlobalAction::Upgrade { id, .. },
+            ) => {
+                if let Some(rn) = world.power_creeps.get(id).and_then(|pc| pc.room) {
+                    touched.insert(rn);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn room_content_hash(r: &overtick_engine::RoomState) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    struct Fnv(u64);
+    impl Hasher for Fnv {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    for s in &r.structures {
+        s.id.raw().hash(&mut h);
+        s.hits.hash(&mut h);
+        if let StructureData::Terminal { cooldown_time } = s.data {
+            cooldown_time.hash(&mut h);
+        }
+        for (res, amt) in s.store.iter() {
+            res.hash(&mut h);
+            amt.hash(&mut h);
+        }
+    }
+    for pc in &r.power_creeps {
+        pc.id.raw().hash(&mut h);
+        pc.level.hash(&mut h);
+        pc.hits.hash(&mut h);
+    }
+    h.finish()
+}
+
 fn snapshot_room_sigs(world: &World) -> BTreeMap<RoomName, RoomSig> {
     world
         .rooms
@@ -2599,6 +2725,7 @@ fn snapshot_room_sigs(world: &World) -> BTreeMap<RoomName, RoomSig> {
                     r.deposits.len(),
                     r.resources.len(),
                     r.sites.len(),
+                    room_content_hash(r),
                 ),
             )
         })

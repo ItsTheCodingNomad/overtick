@@ -96,12 +96,17 @@ struct HostState {
 
 /// Persistent sandboxed Wasmtime instance for a single player bot.
 pub struct WasmBotInstance {
+    engine: Engine,
+    module: Module,
     store: Store<HostState>,
     memory: Memory,
     alloc_fn: TypedFunc<i32, i32>,
     tick_fn: TypedFunc<(i32, i32), i32>,
     last_result: Option<WasmTickResult>,
 }
+
+type InstantiatedGuest =
+    (Store<HostState>, Memory, TypedFunc<i32, i32>, TypedFunc<(i32, i32), i32>);
 
 impl std::fmt::Debug for WasmBotInstance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -113,7 +118,11 @@ impl std::fmt::Debug for WasmBotInstance {
 }
 
 impl WasmBotInstance {
-    fn new(engine: &Engine, module: &Module, config: SandboxConfig) -> Result<Self, WasmError> {
+    fn instantiate_guest(
+        engine: &Engine,
+        module: &Module,
+        config: SandboxConfig,
+    ) -> Result<InstantiatedGuest, WasmError> {
         let limits = StoreLimitsBuilder::new().memory_size(config.max_memory_bytes).build();
         let state = HostState { config, limits, terrains: BTreeMap::new(), active: None };
         let mut store = Store::new(engine, state);
@@ -140,7 +149,31 @@ impl WasmBotInstance {
             .get_typed_func::<(i32, i32), i32>(&mut store, EXPORT_TICK)
             .map_err(|_| WasmError::MissingExport(EXPORT_TICK))?;
 
-        Ok(Self { store, memory, alloc_fn, tick_fn, last_result: None })
+        Ok((store, memory, alloc_fn, tick_fn))
+    }
+
+    fn new(engine: &Engine, module: &Module, config: SandboxConfig) -> Result<Self, WasmError> {
+        let (store, memory, alloc_fn, tick_fn) = Self::instantiate_guest(engine, module, config)?;
+        Ok(Self {
+            engine: engine.clone(),
+            module: module.clone(),
+            store,
+            memory,
+            alloc_fn,
+            tick_fn,
+            last_result: None,
+        })
+    }
+
+    fn reset_after_trap(&mut self, config: SandboxConfig) -> Result<(), WasmError> {
+        // Wasm traps bypass Rust Drop, leaving guest RefCells (BOT_INSTANCE/TERRAIN_CACHE) borrowed.
+        let (store, memory, alloc_fn, tick_fn) =
+            Self::instantiate_guest(&self.engine, &self.module, config)?;
+        self.store = store;
+        self.memory = memory;
+        self.alloc_fn = alloc_fn;
+        self.tick_fn = tick_fn;
+        Ok(())
     }
 
     #[must_use]
@@ -187,7 +220,7 @@ impl WasmBotInstance {
         let fuel_consumed = fuel_budget.saturating_sub(remaining_fuel);
         let cpu_used = config.fuel_to_cpu(fuel_consumed);
 
-        let discarded = matches!(outcome, TickOutcome::OutOfFuel | TickOutcome::EpochTimeout);
+        let discarded = !matches!(outcome, TickOutcome::Ok | TickOutcome::GuestError(_));
         let (intents, global_intents, accepted_intents, logs, updated_raw_memory) =
             match self.store.data_mut().active.take() {
                 Some(active) if discarded => (BTreeMap::new(), Vec::new(), 0, active.logs, None),
@@ -200,6 +233,9 @@ impl WasmBotInstance {
                 ),
                 None => (BTreeMap::new(), Vec::new(), 0, Vec::new(), None),
             };
+        if !matches!(outcome, TickOutcome::Ok | TickOutcome::GuestError(_)) {
+            self.reset_after_trap(config)?;
+        }
 
         let result = WasmTickResult {
             outcome,

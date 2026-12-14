@@ -1,5 +1,7 @@
 'use strict';
 
+const _JSON_parse = JSON.parse;
+
 // Official Screeps/Node alias: bots store isolate caches on `global.*`
 globalThis.global = globalThis;
 
@@ -2922,8 +2924,8 @@ function hydrateMarket(snap) {
           date: h.date,
           transactions: h.transactions,
           volume: h.volume,
-          avgPrice: h.avg_price,
-          stddevPrice: h.stddev_price,
+          avgPrice: (h.avg_price_milli || 0) / 1000,
+          stddevPrice: (h.stddev_price_milli || 0) / 1000,
         }));
     },
     getAllOrders(filter, roomName) {
@@ -3038,7 +3040,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, cpuLimit, consoleJson) 
     },
   });
 
-  const snap = JSON.parse(snapshotJson);
+  const snap = _JSON_parse(snapshotJson);
   __usernames = snap.usernames || Object.create(null);
   const objById = Object.create(null);
   const rooms = {};

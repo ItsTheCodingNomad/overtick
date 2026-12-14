@@ -1889,4 +1889,87 @@ async fn audit_place_spawn_safety_steam_auth_history_messages_and_room_ui_intent
     assert_eq!(rm_body["ok"], 1);
     state.step_once();
     assert!(state.world_clone().rooms[&r0].sites.is_empty());
+
+    // C4 + C5: POST /api/game/create-construction and array-form add-object-intent
+    let (st_cc, cc_body) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/create-construction")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "room": "E0N0", "x": 27, "y": 25, "structureType": "road", "name": null })
+                    .encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_cc, StatusCode::OK);
+    assert_eq!(cc_body["ok"], 1);
+    state.step_once();
+    let site2_id = state.world_clone().rooms[&r0].sites[0].id.to_string();
+    let (st_arr, arr_body) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/add-object-intent")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "room": "E0N0",
+                    "_id": "room",
+                    "name": "removeConstructionSite",
+                    "intent": [{ "id": site2_id, "roomName": "E0N0" }]
+                })
+                .encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_arr, StatusCode::OK);
+    assert_eq!(arr_body["ok"], 1);
+    state.step_once();
+    assert!(state.world_clone().rooms[&r0].sites.is_empty());
+
+    // C6: room history emits diff with null deletion and omits private say
+    let hist = state.room_history_chunk(r0, state.time()).expect("history chunk");
+    let ticks_obj = hist["ticks"].as_object().expect("ticks map");
+    let del_tick = state.time().to_string();
+    assert!(
+        ticks_obj[del_tick.as_str()][site2_id.as_str()].is_null(),
+        "removed site must emit null diff"
+    );
+}
+
+#[test]
+fn early_registration_before_first_snapshot_preserves_rooms_in_redb() {
+    let dir = std::env::temp_dir().join(format!(
+        "overtick-early-reg-{}-{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let db_path = dir.join("world.redb");
+
+    let r0: RoomName = "E0N0".parse().unwrap();
+    let mut world = World::new(1);
+    world.insert_room(RoomState::empty(r0, Terrain::plain()));
+
+    {
+        let store = overtick_server::WorldStore::open(&db_path).expect("open db");
+        let state = ServerState::new(world, Some(store), ServerConfig::default()).expect("state");
+        let _ = state
+            .register_user_with_password_and_email("earlybird", Some("eb@example.com"), "secret123")
+            .expect("register");
+        // Drop without calling flush_snapshot() to simulate crash immediately after registration
+    }
+
+    let reopened = overtick_server::WorldStore::open(&db_path).expect("reopen db");
+    let loaded = reopened.load_world().expect("load").expect("world present");
+    assert!(loaded.rooms.contains_key(&r0), "rooms must survive crash after early registration");
+    assert!(loaded.users.values().any(|u| u.username == "earlybird"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

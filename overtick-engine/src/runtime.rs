@@ -20,6 +20,21 @@ use crate::{
 
 pub type RoomIntentsMap = BTreeMap<RoomName, Vec<(UserId, Intent)>>;
 
+fn sanitize_room_for_user(room: &RoomState, user: UserId) -> RoomState {
+    let mut r = room.clone();
+    for c in &mut r.creeps {
+        if c.owner != user && c.say.as_ref().is_some_and(|s| !s.is_public) {
+            c.say = None;
+        }
+    }
+    for pc in &mut r.power_creeps {
+        if pc.owner != user && pc.say.as_ref().is_some_and(|s| !s.is_public) {
+            pc.say = None;
+        }
+    }
+    r
+}
+
 /// Zero-copy read-only world snapshot scoped strictly to one user's visible rooms.
 #[derive(Debug)]
 pub struct WorldSnapshot<'a> {
@@ -57,7 +72,14 @@ impl<'a> WorldSnapshot<'a> {
             .orders
             .values()
             .filter(|o| o.active || o.user == Some(self.user))
-            .cloned()
+            .map(|o| {
+                let mut cloned = o.clone();
+                if cloned.user != Some(self.user) {
+                    cloned.user = None;
+                    cloned.total_amount = 0;
+                }
+                cloned
+            })
             .collect()
     }
 
@@ -78,7 +100,12 @@ impl<'a> WorldSnapshot<'a> {
 
     #[must_use]
     pub fn to_tick_snapshot(&self) -> TickSnapshot {
-        let rooms = self.visible_rooms.iter().map(|(&name, &room)| (name, room.clone())).collect();
+        let user = self.user;
+        let rooms = self
+            .visible_rooms
+            .iter()
+            .map(|(&name, &room)| (name, sanitize_room_for_user(room, user)))
+            .collect();
         let power_creeps =
             self.world.power_creeps.values().filter(|pc| pc.owner == self.user).cloned().collect();
         let mut transactions: Vec<overtick_types::MarketTransaction> = Vec::new();

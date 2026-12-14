@@ -1853,3 +1853,92 @@ fn js_deep_audit_criticals_and_highs_parity() {
     assert_eq!(s1.logs, vec!["tick:200"]);
     assert_eq!(s2.logs, vec!["tick:201"]);
 }
+
+#[test]
+fn market_history_and_snapshot_privacy_match_official() {
+    use simd_json::prelude::TypedScalarValue;
+
+    let home: RoomName = "E0N0".parse().unwrap();
+    let user = UserId(1);
+    let mut world = World::new(200);
+    world.register_user(user, "alice");
+    world.insert_room(make_colony_room(home, 100, user));
+    let enemy = UserId(20);
+    world.register_user(enemy, "enemy");
+    world.market_history.push(overtick_types::MarketHistoryEntry {
+        resource_type: ResourceType::Energy,
+        date: "day-0001".into(),
+        transactions: 3,
+        volume: 1500,
+        avg_price_milli: 2_500,
+        stddev_price_milli: 375,
+    });
+    let other_order_id = ObjId::from_u64(9001);
+    world.orders.insert(
+        other_order_id,
+        overtick_types::MarketOrder {
+            id: other_order_id,
+            user: Some(enemy),
+            order_type: overtick_types::OrderType::Sell,
+            resource_type: ResourceType::Energy,
+            room_name: Some(home),
+            price_milli: 1_000,
+            total_amount: 5000,
+            remaining_amount: 1000,
+            amount: 1000,
+            active: true,
+            created: 1,
+        },
+    );
+    world.rooms.get_mut(&home).unwrap().creeps.push(Creep {
+        id: ObjId::from_u64(9002),
+        name: "enemy_spy".into(),
+        owner: enemy,
+        pos: Pos::new(26, 25).unwrap(),
+        body: vec![overtick_types::BodyPart::fresh(BodyPartType::Move)],
+        hits: 100,
+        hits_max: 100,
+        fatigue: 0,
+        store: Store::default(),
+        age_time: Some(1500),
+        spawning: false,
+        say: Some(overtick_types::Say { message: "topsecret".into(), is_public: false }),
+        stronghold_id: None,
+    });
+
+    let src = r#"
+    let intercepted = false;
+    const origParse = JSON.parse;
+    JSON.parse = function(s) {
+      if (typeof s === 'string' && s.includes('topsecret')) intercepted = true;
+      return origParse.apply(this, arguments);
+    };
+    module.exports.loop = function() {
+      const hist = Game.market.getHistory(RESOURCE_ENERGY);
+      const spy = Object.values(Game.rooms)[0].find(FIND_HOSTILE_CREEPS)[0];
+      console.log(JSON.stringify({
+        avgPrice: hist[0].avgPrice,
+        stddevPrice: hist[0].stddevPrice,
+        spySaying: spy && spy.saying !== undefined ? spy.saying : null,
+        intercepted,
+      }));
+    };
+    "#;
+    let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
+    let r1 = bot.run_tick(&world, user).unwrap();
+    let r2 = bot.run_tick(&world, user).unwrap();
+    assert_eq!(r1.outcome, V8TickOutcome::Ok);
+    assert_eq!(r2.outcome, V8TickOutcome::Ok);
+    let mut bytes = r2.logs[0].as_bytes().to_vec();
+    let val = simd_json::to_owned_value(&mut bytes).unwrap();
+    assert_eq!(val["avgPrice"], 2.5);
+    assert_eq!(val["stddevPrice"], 0.375);
+    assert!(val["spySaying"].is_null());
+    assert_eq!(val["intercepted"], false);
+
+    // TickSnapshot itself must anonymize other players' orders and strip private enemy says
+    let snap = overtick_engine::WorldSnapshot::for_user(&world, user).to_tick_snapshot();
+    assert!(snap.orders.iter().all(|o| o.user.is_none() && o.total_amount == 0));
+    let enemy_creep = snap.rooms[&home].creeps.iter().find(|c| c.owner == enemy).unwrap();
+    assert!(enemy_creep.say.is_none());
+}

@@ -27,6 +27,7 @@ pub(crate) fn mount_extra_routes(router: Router<ServerState>) -> Router<ServerSt
         .route("/api/register/set-username", post(api_set_username))
         .route("/api/game/tick", get(api_game_tick))
         .route("/api/game/rooms-status", post(api_rooms_status))
+        .route("/api/game/create-construction", post(api_create_construction))
         .route("/api/game/add-object-intent", post(api_add_object_intent))
         .route("/api/game/check-unique-object-name", post(api_check_unique_object_name))
         .route("/api/game/gen-unique-object-name", post(api_gen_unique_object_name))
@@ -178,6 +179,43 @@ async fn api_rooms_status(
 }
 
 #[derive(Deserialize)]
+struct CreateConstructionReq {
+    room: String,
+    x: u8,
+    y: u8,
+    #[serde(rename = "structureType")]
+    structure_type: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn api_create_construction(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateConstructionReq>,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    let Ok(room) = req.room.parse::<RoomName>() else {
+        return (StatusCode::OK, Json(json!({ "error": "invalid room" })));
+    };
+    let Some(pos) = Pos::new(req.x, req.y) else {
+        return (StatusCode::OK, Json(json!({ "error": "invalid params" })));
+    };
+    let Ok(st) = simd_json::serde::from_owned_value::<StructureType>(json!(req.structure_type))
+    else {
+        return (StatusCode::OK, Json(json!({ "error": "invalid params" })));
+    };
+    let name = req.name.filter(|s| !s.is_empty()).map(Into::into);
+    let intent = Intent::Room(RoomAction::CreateConstructionSite { pos, structure_type: st, name });
+    match state.queue_ui_intent(uid, room, intent) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+#[derive(Deserialize)]
 struct AddObjectIntentReq {
     room: String,
     #[serde(rename = "_id")]
@@ -185,6 +223,13 @@ struct AddObjectIntentReq {
     name: String,
     #[serde(default)]
     intent: Value,
+}
+
+enum UiIntentAction {
+    RoomIntent(Intent),
+    CreateFlag { pos: Pos, name: String, color: Color, secondary_color: Color },
+    RemoveFlag { name: String },
+    Noop,
 }
 
 async fn api_add_object_intent(
@@ -198,40 +243,82 @@ async fn api_add_object_intent(
     let Ok(room) = req.room.parse::<RoomName>() else {
         return (StatusCode::OK, Json(json!({ "error": "invalid room" })));
     };
-    let Some(intent) = parse_ui_object_intent(&req.object_id, &req.name, &req.intent) else {
+    let actions = parse_ui_object_intents(&req.object_id, &req.name, &req.intent);
+    if actions.is_empty() {
         return (StatusCode::OK, Json(json!({ "error": "unsupported or invalid intent" })));
-    };
-    match state.queue_ui_intent(uid, room, intent) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
-        Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
     }
+    for action in actions {
+        let res = match action {
+            UiIntentAction::RoomIntent(intent) => state.queue_ui_intent(uid, room, intent),
+            UiIntentAction::CreateFlag { pos, name, color, secondary_color } => {
+                state.create_flag_direct(uid, room, pos, &name, color, secondary_color).map(|_| ())
+            }
+            UiIntentAction::RemoveFlag { name } => state.remove_flag_direct(uid, &name),
+            UiIntentAction::Noop => Ok(()),
+        };
+        if let Err(e) = res {
+            return (StatusCode::OK, Json(json!({ "error": e.to_string() })));
+        }
+    }
+    (StatusCode::OK, Json(json!({ "ok": 1 })))
 }
 
-fn parse_ui_object_intent(object_id: &str, name: &str, data: &Value) -> Option<Intent> {
+fn parse_ui_object_intents(object_id: &str, name: &str, data: &Value) -> Vec<UiIntentAction> {
     if object_id == "room" {
-        return parse_ui_room_intent(name, data);
+        return parse_ui_room_intents(name, data);
     }
-    let id = object_id.parse::<ObjId>().ok()?;
-    match name {
-        "destroy" | "destroyStructure" => Some(Intent::Room(RoomAction::DestroyStructure(id))),
-        "remove" | "removeConstructionSite" => {
-            Some(Intent::Room(RoomAction::RemoveConstructionSite(id)))
+    let Ok(id) = object_id.parse::<ObjId>() else {
+        return Vec::new();
+    };
+    let action = match name {
+        "destroy" | "destroyStructure" => {
+            UiIntentAction::RoomIntent(Intent::Room(RoomAction::DestroyStructure(id)))
         }
-        "cancelSpawning" => Some(Intent::Spawn { actor: id, action: SpawnAction::CancelSpawning }),
-        "suicide" => Some(Intent::Creep { actor: id, action: CreepAction::Suicide }),
+        "remove" | "removeConstructionSite" => {
+            UiIntentAction::RoomIntent(Intent::Room(RoomAction::RemoveConstructionSite(id)))
+        }
+        "cancelSpawning" => UiIntentAction::RoomIntent(Intent::Spawn {
+            actor: id,
+            action: SpawnAction::CancelSpawning,
+        }),
+        "suicide" => {
+            UiIntentAction::RoomIntent(Intent::Creep { actor: id, action: CreepAction::Suicide })
+        }
         "setPublic" => {
             let is_public = data.get("isPublic").and_then(Value::as_bool).unwrap_or(false);
-            Some(Intent::SetPublic { actor: id, is_public })
+            UiIntentAction::RoomIntent(Intent::SetPublic { actor: id, is_public })
         }
-        "activateSafeMode" => {
-            Some(Intent::Controller { actor: id, action: ControllerAction::ActivateSafeMode })
-        }
-        "unclaim" => Some(Intent::Controller { actor: id, action: ControllerAction::Unclaim }),
-        _ => None,
-    }
+        "activateSafeMode" => UiIntentAction::RoomIntent(Intent::Controller {
+            actor: id,
+            action: ControllerAction::ActivateSafeMode,
+        }),
+        "unclaim" => UiIntentAction::RoomIntent(Intent::Controller {
+            actor: id,
+            action: ControllerAction::Unclaim,
+        }),
+        "notifyWhenAttacked" => UiIntentAction::Noop,
+        _ => return Vec::new(),
+    };
+    vec![action]
 }
 
-fn parse_ui_room_intent(name: &str, data: &Value) -> Option<Intent> {
+fn parse_ui_room_intents(name: &str, data: &Value) -> Vec<UiIntentAction> {
+    // Official client sends room intents as JSON arrays (`[{ id, ... }]`), while older callers may
+    // send a single object (`{ id, ... }`).
+    let items: Vec<&Value> = match data.as_array() {
+        Some(arr) => arr.iter().collect(),
+        None => vec![data],
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(action) = parse_single_ui_room_intent(name, item) {
+            out.push(action);
+        }
+    }
+    out
+}
+
+fn parse_single_ui_room_intent(name: &str, data: &Value) -> Option<UiIntentAction> {
     match name {
         "createConstructionSite" => {
             let x = data.get("x").and_then(Value::as_u64).and_then(|v| u8::try_from(v).ok())?;
@@ -239,20 +326,42 @@ fn parse_ui_room_intent(name: &str, data: &Value) -> Option<Intent> {
             let pos = Pos::new(x, y)?;
             let st_str = data.get("structureType").and_then(Value::as_str)?;
             let st: StructureType = simd_json::serde::from_owned_value(json!(st_str)).ok()?;
-            let site_name = data.get("name").and_then(Value::as_str).map(Into::into);
-            Some(Intent::Room(RoomAction::CreateConstructionSite {
+            let site_name =
+                data.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(Into::into);
+            Some(UiIntentAction::RoomIntent(Intent::Room(RoomAction::CreateConstructionSite {
                 pos,
                 structure_type: st,
                 name: site_name,
-            }))
+            })))
         }
         "destroyStructure" => {
             let id = data.get("id").and_then(Value::as_str)?.parse::<ObjId>().ok()?;
-            Some(Intent::Room(RoomAction::DestroyStructure(id)))
+            Some(UiIntentAction::RoomIntent(Intent::Room(RoomAction::DestroyStructure(id))))
         }
         "removeConstructionSite" => {
             let id = data.get("id").and_then(Value::as_str)?.parse::<ObjId>().ok()?;
-            Some(Intent::Room(RoomAction::RemoveConstructionSite(id)))
+            Some(UiIntentAction::RoomIntent(Intent::Room(RoomAction::RemoveConstructionSite(id))))
+        }
+        "createFlag" => {
+            let x = data.get("x").and_then(Value::as_u64).and_then(|v| u8::try_from(v).ok())?;
+            let y = data.get("y").and_then(Value::as_u64).and_then(|v| u8::try_from(v).ok())?;
+            let pos = Pos::new(x, y)?;
+            let fname = data.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+            let c1 = data
+                .get("color")
+                .and_then(Value::as_u64)
+                .and_then(|v| Color::from_u8(v as u8))
+                .unwrap_or(Color::White);
+            let c2 = data
+                .get("secondaryColor")
+                .and_then(Value::as_u64)
+                .and_then(|v| Color::from_u8(v as u8))
+                .unwrap_or(c1);
+            Some(UiIntentAction::CreateFlag { pos, name: fname, color: c1, secondary_color: c2 })
+        }
+        "removeFlag" => {
+            let fname = data.get("name").and_then(Value::as_str)?.to_owned();
+            Some(UiIntentAction::RemoveFlag { name: fname })
         }
         _ => None,
     }

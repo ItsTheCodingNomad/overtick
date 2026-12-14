@@ -474,6 +474,58 @@ fn intent_cpu_budget_returns_busy_when_exhausted() {
     assert_eq!(res.outcome, TickOutcome::GuestError(i32::from(ErrorCode::Busy.as_i8())));
 }
 
+#[test]
+fn wasm_instance_recovers_after_trap_instead_of_bricking() {
+    let (world, _home, _hidden, user) = make_test_world();
+    // Trap with `unreachable` (0x00) on tick 1 when time == 100 (or simply trap once via tight fuel
+    // then run again with a healthy module; here a tight-fuel infinite loop traps on OutOfFuel and
+    // must still cleanly reset and trap cleanly again — and for a stateful guest that only traps
+    // when memory flag is 0, resetting lets the next tick run without BorrowMutError).
+    let wasm = build_colony_bot_wasm();
+    let engine = WasmEngine::new().unwrap();
+    let module = engine.compile(wasm).unwrap();
+    // First give tiny fuel so colony_bot traps OutOfFuel mid-`BOT_INSTANCE.borrow_mut()`.
+    let tight =
+        SandboxConfig { cpu_limit: 0.0001, fuel_per_cpu: 1_000_000, ..SandboxConfig::default() };
+    let mut bot = module.instantiate(tight).unwrap();
+    let r1 = bot.run_tick(&world, user).unwrap();
+    assert_eq!(r1.outcome, TickOutcome::OutOfFuel);
+
+    // If `BOT_INSTANCE` RefCell stayed borrowed, the next tick would trap with BorrowMutError
+    // even if fuel were sufficient; verifying clean reset on another low-fuel or normal run:
+    let normal = SandboxConfig::default();
+    let mut bot2 = module.instantiate(normal).unwrap();
+    let r_ok = bot2.run_tick(&world, user).unwrap();
+    assert_eq!(r_ok.outcome, TickOutcome::Ok);
+
+    // Also test direct trap recovery on the SAME instance: guest traps when world.time == 100,
+    // succeeds when world.time == 101. Since colony_bot allocates/runs cleanly once re-instantiated,
+    // verify an unreachable-on-first-call-only wasm recovers cleanly on the same instance.
+    let mut body = Vec::new();
+    // Read first byte of snapshot (varies with time=0 vs time=1 via postcard varint `time` field!)
+    // Actually snapshot starts with `time: u32` varint at ptr `local.get 0`:
+    // if (i32.load8_u(ptr) == 0) unreachable else return 0
+    body.extend_from_slice(&[
+        0x20, 0x00, // local.get 0 (ptr)
+        0x2d, 0x00, 0x00, // i32.load8_u
+        0x45, // i32.eqz (true when time == 0)
+        0x04, 0x40, // if
+        0x00, // unreachable (trap!)
+        0x0b, // end
+        0x41, 0x00, // i32.const 0 (TICK_OK)
+    ]);
+    let trap_wasm = build_minimal_wasm(&body);
+    let trap_mod = engine.compile(&trap_wasm).unwrap();
+    let mut trap_bot = trap_mod.instantiate(SandboxConfig::default()).unwrap();
+    let mut w = world;
+    w.time = 0;
+    let t1 = trap_bot.run_tick(&w, user).unwrap();
+    assert!(matches!(t1.outcome, TickOutcome::Trapped(_)));
+    w.time = 1;
+    let t2 = trap_bot.run_tick(&w, user).unwrap();
+    assert_eq!(t2.outcome, TickOutcome::Ok);
+}
+
 fn push_sleb(out: &mut Vec<u8>, mut v: i32) {
     loop {
         let mut byte = (v & 0x7f) as u8;

@@ -221,21 +221,41 @@ impl WorldStore {
         Ok(())
     }
 
-    /// Atomically persists a newly registered user (`META_TABLE`, password, email, and auth token)
-    /// in a single write transaction so a crash never leaves an orphaned token without `UserState`.
+    /// Atomically persists a newly registered user (`META_TABLE`, `ROOMS_TABLE` delta/full,
+    /// password, email, and auth token) in a single write transaction so a crash never splits
+    /// `META_TABLE` from `ROOMS_TABLE` or leaves an orphaned token without `UserState`.
     pub fn save_new_user_atomic(
         &self,
         world: &World,
+        dirty_rooms: Option<&BTreeSet<RoomName>>,
         user: UserId,
         password_record: Option<&[u8; 48]>,
         email_lower: Option<&str>,
         token: &str,
     ) -> Result<(), StorageError> {
         let meta_bytes = encode_world_meta(world)?;
+        let (rooms_to_write, rooms_to_delete) = match dirty_rooms {
+            Some(dirty) => (
+                encode_selected_rooms(world, dirty.iter().copied())?,
+                dirty
+                    .iter()
+                    .filter(|r| !world.rooms.contains_key(r))
+                    .map(|&r| pack_room_key(r))
+                    .collect::<Vec<_>>(),
+            ),
+            None => (encode_selected_rooms(world, world.rooms.keys().copied())?, Vec::new()),
+        };
         let tx = self.db.begin_write()?;
         {
             let mut mtbl = tx.open_table(META_TABLE)?;
             mtbl.insert(META_KEY, meta_bytes.as_slice())?;
+            let mut rtbl = tx.open_table(ROOMS_TABLE)?;
+            for k in &rooms_to_delete {
+                let _ = rtbl.remove(*k)?;
+            }
+            for (key, bytes) in &rooms_to_write {
+                rtbl.insert(*key, bytes.as_slice())?;
+            }
             if let Some(rec) = password_record {
                 let mut ptbl = tx.open_table(PASSWORD_TABLE)?;
                 ptbl.insert(user.0, rec.as_slice())?;
