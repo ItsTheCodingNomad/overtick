@@ -2654,8 +2654,8 @@ function hydrateMarket(snap) {
   for (const o of rawOrders) {
     if (o.user === snap.user) myOrders[o.id] = cloneOrder(o, true);
   }
-  const txs = (snap.transactions || []).map((t, idx) => ({
-    transactionId: `${t.time}_${idx}`,
+  const txs = (snap.transactions || []).map((t) => ({
+    transactionId: t.id,
     time: t.time,
     sender: t.sender != null ? { username: usernameOf(t.sender) } : undefined,
     recipient: t.recipient != null ? { username: usernameOf(t.recipient) } : undefined,

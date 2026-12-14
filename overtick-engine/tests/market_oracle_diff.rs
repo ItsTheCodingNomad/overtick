@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
@@ -1003,4 +1003,112 @@ fn market_history_counts_only_user_seller_deals() {
     assert_eq!(world.users[&U1].credits_milli, 9_800_000, "both deals executed");
     let traded: Vec<_> = world.market_history.iter().map(|h| h.resource_type).collect();
     assert_eq!(traded, [ResourceType::Utrium], "backend calcMarketStats skips NPC sellers");
+}
+
+#[test]
+fn market_history_rounds_exact_weighted_stats_like_calc_market_stats() {
+    let mut world = World::new(200);
+    world.register_user(U1, "buyer");
+    world.register_user(U2, "seller");
+    world.users.get_mut(&U1).unwrap().credits_milli = 10_000_000;
+    let (r_user, _) =
+        add_terminal_room(&mut world, "W2N0", 9, Some(U2), &[(ResourceType::Utrium, 1000)]);
+    let mut globals = Vec::new();
+    // Backend `calcMarketStats` on these deals gives avgPrice 1.002 and stddevPrice 0.001.
+    for (i, (amount, price_milli)) in
+        [(1, 1_000), (2, 1_001), (5, 1_003), (1, 999)].into_iter().enumerate()
+    {
+        let id = ObjId::from_u64(10 + i as u64);
+        world.orders.insert(
+            id,
+            MarketOrder {
+                id,
+                user: Some(U2),
+                order_type: OrderType::Sell,
+                resource_type: ResourceType::Utrium,
+                room_name: Some(r_user),
+                price_milli,
+                total_amount: 100,
+                remaining_amount: 100,
+                amount: 100,
+                active: true,
+                created: 100,
+            },
+        );
+        let (room, _) = add_terminal_room(
+            &mut world,
+            &format!("W0N{i}"),
+            i as u64 + 1,
+            Some(U1),
+            &[(ResourceType::Energy, 5000)],
+        );
+        globals.push((
+            U1,
+            GlobalIntent::Market(MarketAction::Deal {
+                order_id: id,
+                amount,
+                target_room: Some(room),
+            }),
+        ));
+    }
+    world.step_with_global(&BTreeMap::new(), &globals);
+    let [h] = world.market_history.as_slice() else { panic!("one bucket") };
+    assert_eq!(
+        (h.transactions, h.volume, h.avg_price_milli, h.stddev_price_milli),
+        (4, 9, 1_002, 1)
+    );
+
+    let ids: BTreeSet<_> = world.transactions.iter().map(|t| t.id).collect();
+    assert_eq!(ids.len(), 4, "every transaction gets its own stable id");
+    assert!(!ids.contains(&ObjId::default()));
+}
+
+#[test]
+fn zero_price_orders_are_rejected_on_import_and_never_panic() {
+    let loaded = overtick_engine::screeps_json::load_screeps_world_str(
+        r#"{"time": 100, "rooms": [], "marketOrders": [
+            {"_id": "a", "type": "buy", "resourceType": "pixel", "price": 0.0001, "amount": 5},
+            {"_id": "b", "type": "buy", "resourceType": "pixel", "price": 0.5, "amount": 5}
+        ]}"#,
+    )
+    .unwrap();
+    let prices: Vec<_> = loaded.world.orders.values().map(|o| o.price_milli).collect();
+    assert_eq!(prices, [500]);
+
+    let mut world = World::new(200);
+    world.register_user(U1, "buyer");
+    world.users.get_mut(&U1).unwrap().credits_milli = 1_000_000;
+    let (r_npc, _) = add_terminal_room(&mut world, "W1N0", 2, None, &[]);
+    let (r0, _) =
+        add_terminal_room(&mut world, "W0N0", 1, Some(U1), &[(ResourceType::Energy, 5000)]);
+    for (id, user, order_type, resource_type, room_name) in [
+        (10, None, OrderType::Sell, ResourceType::Keanium, Some(r_npc)),
+        (11, Some(U1), OrderType::Buy, ResourceType::Hydrogen, Some(r0)),
+        (12, Some(U1), OrderType::Buy, ResourceType::Pixel, None),
+    ] {
+        let id = ObjId::from_u64(id);
+        world.orders.insert(
+            id,
+            MarketOrder {
+                id,
+                user,
+                order_type,
+                resource_type,
+                room_name,
+                price_milli: 0,
+                total_amount: 100,
+                remaining_amount: 100,
+                amount: 100,
+                active: true,
+                created: 100,
+            },
+        );
+    }
+    let deal = GlobalIntent::Market(MarketAction::Deal {
+        order_id: ObjId::from_u64(10),
+        amount: 10,
+        target_room: Some(r0),
+    });
+    world.step_with_global(&BTreeMap::new(), &[(U1, deal)]);
+    world.step_with_global(&BTreeMap::new(), &[]);
 }

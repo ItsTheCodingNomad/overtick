@@ -33,24 +33,34 @@ function deepMerge(target, patch) {
   }
 }
 
-function createBulk(collection) {
+// Mirrors `@screeps/driver/lib/bulk.js`: only an object reference is updated in memory; every
+// write reaches the store (`db`, or `collection` when there is none) only at `execute()`.
+function createBulk(collection, db = null) {
+  const store = db || collection;
   const inserted = [];
   const removed = new Set();
+  const ops = [];
 
   return {
     update(idOrObj, data) {
-      const obj =
-        typeof idOrObj === 'string' ? collection[idOrObj] : idOrObj;
-      if (obj) {
-        deepMerge(obj, data);
+      if (typeof idOrObj === 'string') {
+        ops.push([idOrObj, (target) => deepMerge(target, data)]);
+        return;
+      }
+      deepMerge(idOrObj, data);
+      if (db) {
+        const set = {};
+        for (const k of Object.keys(data)) set[k] = cloneValue(idOrObj[k]);
+        ops.push([idOrObj._id, (target) => Object.assign(target, set)]);
       }
     },
     inc(idOrObj, key, amount) {
-      const obj =
-        typeof idOrObj === 'string' ? collection[idOrObj] : idOrObj;
-      if (obj) {
-        obj[key] = (obj[key] || 0) + amount;
+      if (typeof idOrObj !== 'string') {
+        idOrObj[key] = (idOrObj[key] || 0) + amount;
+        if (!db) return;
       }
+      const id = typeof idOrObj === 'string' ? idOrObj : idOrObj._id;
+      ops.push([id, (target) => { target[key] = (target[key] || 0) + amount; }]);
     },
     insert(obj) {
       const id = obj._id || allocId();
@@ -62,12 +72,18 @@ function createBulk(collection) {
       removed.add(id);
     },
     execute() {
+      for (const [id, apply] of ops) {
+        if (store[id]) apply(store[id]);
+      }
+      ops.length = 0;
       for (const id of removed) {
         delete collection[id];
+        delete store[id];
       }
       for (const obj of inserted) {
         if (!removed.has(obj._id)) {
           collection[obj._id] = obj;
+          store[obj._id] = obj;
         }
       }
       inserted.length = 0;
@@ -76,10 +92,16 @@ function createBulk(collection) {
   };
 }
 
-let activeObjects = {};
+function cloneValue(v) {
+  return v !== null && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v;
+}
 
-function setActiveObjects(map) {
+let activeObjects = {};
+let activeDb = null;
+
+function setActiveObjects(map, db = null) {
   activeObjects = map;
+  activeDb = db;
 }
 
 let PathRoomPosition = null;
@@ -125,7 +147,7 @@ module.exports = {
     },
   },
   bulkObjectsWrite() {
-    return createBulk(activeObjects);
+    return createBulk(activeObjects, activeDb);
   },
   bulkUsersWrite() {
     return createBulk({});

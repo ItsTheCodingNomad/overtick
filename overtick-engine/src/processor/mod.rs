@@ -20,9 +20,9 @@ use std::collections::BTreeMap;
 
 use overtick_types::{
     BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, GlobalIntent,
-    Intent, Nuke, ObjId, Pos, PowerCreepAction, ResourceType, RoomAction, RoomEvent, RoomName,
-    RoomStatusInfo, RoomStatusKind, Structure, StructureData, StructureType, TerminalNetwork,
-    UserId,
+    Intent, Nuke, ObjId, Pos, PowerCreepAction, PowerCreepGlobalAction, ResourceType, RoomAction,
+    RoomEvent, RoomName, RoomStatusInfo, RoomStatusKind, Structure, StructureData, StructureType,
+    TerminalNetwork, UserId,
     constants::{LAB_MINERAL_CAPACITY, creep_life_time},
 };
 use rayon::prelude::*;
@@ -69,9 +69,9 @@ use crate::{
             exec_create_construction_site, exec_destroy_structure, exec_remove_construction_site,
         },
         spawn::{
-            exec_spawn_cancel, exec_spawn_create, exec_spawn_recycle, exec_spawn_renew,
-            exec_spawn_set_directions, sync_spawn_and_extension_active, tick_spawns,
-            try_born_orphaned_creep,
+            apply_spawn_and_extension_off, calc_spawn_and_extension_off, exec_spawn_cancel,
+            exec_spawn_create, exec_spawn_recycle, exec_spawn_renew, exec_spawn_set_directions,
+            tick_spawns, try_born_orphaned_creep,
         },
         structures::{
             run_invader_core_intents, tick_ruins, tick_structures_decay, tick_tombstones,
@@ -179,7 +179,7 @@ pub(crate) fn step_world(
         }
     }
 
-    let results: Vec<(RoomName, RoomState, Vec<ErrorCode>, Outbox)> = work
+    let mut results: Vec<(RoomName, RoomState, Vec<ErrorCode>, Outbox)> = work
         .into_par_iter()
         .map(|(name, mut room, room_intents, limits)| {
             rule_mod.pre_room_tick(&mut room, time);
@@ -199,6 +199,7 @@ pub(crate) fn step_world(
         })
         .collect();
 
+    keep_suiciding_power_creeps(&mut results, &accepted_global);
     let (mut report, nuked_pcs) = install_room_results(world, time, results, rule_mod);
     report.global_codes = global_codes;
     process_global_power_creeps(world, time, &accepted_global, &nuked_pcs);
@@ -295,6 +296,31 @@ fn collect_global_intents(
         }
     }
     (codes, accepted)
+}
+
+/// Official `suicidePowerCreep` acts on the pre-move object, so a power creep that suicides while
+/// crossing an exit dies on the source room's edge tile.
+fn keep_suiciding_power_creeps(
+    results: &mut [(RoomName, RoomState, Vec<ErrorCode>, Outbox)],
+    accepted: &[(UserId, GlobalIntent)],
+) {
+    let suiciding: FxHashSet<ObjId> = accepted
+        .iter()
+        .filter_map(|(_, intent)| match intent {
+            GlobalIntent::PowerCreep(PowerCreepGlobalAction::Suicide(id)) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    if suiciding.is_empty() {
+        return;
+    }
+    for (_, room, _, outbox) in results {
+        let (stay, leave): (Vec<_>, Vec<_>) = std::mem::take(&mut outbox.power_creep_exits)
+            .into_iter()
+            .partition(|e| suiciding.contains(&e.power_creep.id));
+        outbox.power_creep_exits = leave;
+        room.power_creeps.extend(stay.into_iter().map(|e| e.power_creep));
+    }
 }
 
 fn install_room_results(
@@ -610,7 +636,9 @@ fn deliver_terminal_send(world: &mut World, time: u32, send: &crate::state::Term
     {
         dest_term.store.add(send.resource, amount);
         world.active_rooms.insert(send.target_room);
+        let id = world.alloc_global_id(time);
         world.transactions.push(overtick_types::MarketTransaction {
+            id,
             time,
             sender,
             recipient: Some(recipient),
@@ -856,7 +884,7 @@ fn process_room_with_context(
     }
 
     let mut outbox = Outbox::default();
-    sync_spawn_and_extension_active(room);
+    let spawn_off = calc_spawn_and_extension_off(room);
     execute_intents_in_user_order(
         room,
         &mut exec,
@@ -875,7 +903,7 @@ fn process_room_with_context(
 
     // Official `processor.js` iterates `roomObjects` in creation order: worldgen objects
     // (controller, sources, deposits, minerals, keeper lairs) and landing nukes tick before
-    // player spawns and creeps. `_calc_spawns` runs once per tick before intents (above).
+    // player spawns and creeps.
     tick_controller(room, &exec.ctrl_state, time, limits.is_novice);
     tick_dropped_resources(room);
     tick_sources(room, time);
@@ -930,6 +958,7 @@ fn process_room_with_context(
     }
     room.creeps.extend(exec.pending_creeps);
     room.structures.extend(exec.pending_structures);
+    apply_spawn_and_extension_off(room, &spawn_off);
 
     if controller_owner_and_level(room) != pre_ctrl_owner_level {
         outbox.needs_follow_up_tick = true;
@@ -1864,7 +1893,9 @@ fn tick_single_creep(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32, cr
         exec.fatigue.add_fatigue(room, &exec.planner, creep_id, -(2 * moves as i32));
     }
 
-    if room.creeps[idx].hits == 0 {
+    if room.creeps[idx].hits == 0
+        || (room.creeps[idx].user_summoned.is_some() && has_unsummoning_creep(room))
+    {
         let creep = room.creeps.remove(idx);
         let ttl = exec.ledger.start_ttl.get(&creep.id).copied().unwrap_or(0);
         kill_creep(room, &mut exec.id_gen, creep, ttl, time);
@@ -1884,6 +1915,13 @@ fn tick_single_creep(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32, cr
             create_dropped_resource(room, &mut exec.id_gen, pos, res, amt);
         }
     }
+}
+
+/// Official `creeps/tick.js`: a summoned Invader vanishes once any creep other than an Invader
+/// or the controller owner's is present (in a reserved room, the summoner's own creeps count too).
+fn has_unsummoning_creep(room: &RoomState) -> bool {
+    let ctrl_owner = room.controller().and_then(|c| c.owner);
+    room.creeps.iter().any(|c| c.owner != UserId::INVADER && Some(c.owner) != ctrl_owner)
 }
 
 fn find_spawner_at(

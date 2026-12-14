@@ -284,7 +284,6 @@ fn damage_structure_by_nuke(room: &mut RoomState, nuke_id: ObjId, target_id: Obj
         StructureData::ConstructedWall { decay_time: Some(_), .. }
     );
     if is_timed_wall {
-        room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
         crate::processor::structures::clear_newbie_walls(room);
     } else if room.structures[idx].hits <= damage {
         room.structures.remove(idx);

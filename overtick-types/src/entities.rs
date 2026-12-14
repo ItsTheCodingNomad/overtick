@@ -46,6 +46,9 @@ pub struct Creep {
     /// Stronghold `InvaderCore` ID for Invader defenders spawned by a Stronghold.
     #[serde(default)]
     pub stronghold_id: Option<ObjId>,
+    /// Official `userSummoned`: the player who summoned this test Invader.
+    #[serde(default)]
+    pub user_summoned: Option<UserId>,
 }
 
 impl Creep {
@@ -75,6 +78,7 @@ impl Creep {
             store: Store::with_general_capacity(carry_cap),
             say: None,
             stronghold_id: None,
+            user_summoned: None,
         }
     }
 

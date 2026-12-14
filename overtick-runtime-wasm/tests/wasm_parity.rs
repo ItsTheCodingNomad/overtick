@@ -126,6 +126,7 @@ fn make_test_world() -> (World, RoomName, RoomName, UserId) {
         spawning: false,
         say: None,
         stronghold_id: None,
+        user_summoned: None,
     });
 
     let mut world = World::new(100);
@@ -432,6 +433,7 @@ fn intent_cpu_budget_returns_busy_when_exhausted() {
         spawning: false,
         say: None,
         stronghold_id: None,
+        user_summoned: None,
     });
     let env = IntentEnvelope {
         room: home,

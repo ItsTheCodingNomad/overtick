@@ -212,6 +212,7 @@ pub fn spawn_invader_wave(
             store: Store::with_general_capacity(0),
             say: None,
             stronghold_id: None,
+            user_summoned: None,
         });
         ids.push(id);
         last = Some(pos);

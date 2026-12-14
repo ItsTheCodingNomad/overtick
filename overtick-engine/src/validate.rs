@@ -412,7 +412,10 @@ fn creep_action_target(action: &CreepAction) -> Option<ObjId> {
 
 fn power_creep_action_target(action: &PowerCreepAction) -> Option<ObjId> {
     match action {
-        PowerCreepAction::Pickup(id) => Some(*id),
+        PowerCreepAction::Pickup(id)
+        | PowerCreepAction::EnableRoom(id)
+        | PowerCreepAction::Renew(id)
+        | PowerCreepAction::UsePower { target: Some(id), .. } => Some(*id),
         PowerCreepAction::Transfer { target, .. } | PowerCreepAction::Withdraw { target, .. } => {
             Some(*target)
         }
@@ -2411,11 +2414,11 @@ fn validate_power_creep_action(
             Ok(())
         }
         PowerCreepAction::EnableRoom(ctrl_id) => {
-            validate_pc_enable_room(room, time, user, pc, *ctrl_id)
+            validate_pc_enable_room(r, time, user, pc, *ctrl_id)
         }
-        PowerCreepAction::Renew(target_id) => validate_pc_renew(room, pc, *target_id),
+        PowerCreepAction::Renew(target_id) => validate_pc_renew(r, pc, *target_id),
         PowerCreepAction::UsePower { power, target } => {
-            validate_pc_use_power(room, time, user, pc, *power, *target)
+            validate_pc_use_power(r, time, user, pc, *power, *target)
         }
         PowerCreepAction::Drop { resource, amount } => {
             if resource.is_intershard() {
@@ -2444,18 +2447,18 @@ fn validate_power_creep_action(
 }
 
 fn validate_pc_enable_room(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     pc: &PowerCreep,
     ctrl_id: ObjId,
 ) -> Result<(), ErrorCode> {
-    let target = room.structure(ctrl_id).ok_or(ErrorCode::InvalidTarget)?;
-    if !pc.pos.is_near_to(target.pos) {
+    let target = r.target.structure(ctrl_id).ok_or(ErrorCode::InvalidTarget)?;
+    if !r.near(pc.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     if target.structure_type() != StructureType::Controller
-        || room.safe_mode_owner(time).is_some_and(|o| o != user)
+        || r.target.safe_mode_owner(time).is_some_and(|o| o != user)
     {
         return Err(ErrorCode::InvalidTarget);
     }
@@ -2473,31 +2476,32 @@ fn validate_pc_pickup(r: Reach<'_>, pc: &PowerCreep, tid: ObjId) -> Result<(), E
     Ok(())
 }
 
-fn validate_pc_renew(room: &RoomState, pc: &PowerCreep, target_id: ObjId) -> Result<(), ErrorCode> {
-    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+fn validate_pc_renew(r: Reach<'_>, pc: &PowerCreep, target_id: ObjId) -> Result<(), ErrorCode> {
+    let target = r.target.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
     match target.structure_type() {
         StructureType::PowerBank => {}
         StructureType::PowerSpawn => {
-            if !room.is_structure_active(target) {
+            if !r.target.is_structure_active(target) {
                 return Err(ErrorCode::RclNotEnough);
             }
         }
         _ => return Err(ErrorCode::InvalidTarget),
     }
-    if !pc.pos.is_near_to(target.pos) {
+    if !r.near(pc.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     Ok(())
 }
 
 fn validate_pc_use_power(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     pc: &PowerCreep,
     power: PowerId,
     target: Option<ObjId>,
 ) -> Result<(), ErrorCode> {
+    let room = r.actor;
     if room.controller().is_some()
         && (!room.power_enabled || room.safe_mode_owner(time).is_some_and(|o| o != user))
     {
@@ -2513,8 +2517,8 @@ fn validate_pc_use_power(
     }
     if let Some(max_range) = info.range {
         let tid = target.ok_or(ErrorCode::InvalidTarget)?;
-        let tpos = any_room_object_pos(room, tid).ok_or(ErrorCode::InvalidTarget)?;
-        if !pc.pos.in_range_to(tpos, max_range) {
+        let tpos = any_room_object_pos(r.target, tid).ok_or(ErrorCode::InvalidTarget)?;
+        if !r.in_range(pc.pos, tpos, max_range) {
             return Err(ErrorCode::NotInRange);
         }
         if power_target_pos(room, tid).is_some()

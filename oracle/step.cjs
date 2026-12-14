@@ -45,6 +45,8 @@ const tickHandlers = {
   road: require(path.join(engineSrc, 'processor/intents/roads/tick')),
   rampart: require(path.join(engineSrc, 'processor/intents/ramparts/tick')),
   container: require(path.join(engineSrc, 'processor/intents/containers/tick')),
+  storage: require(path.join(engineSrc, 'processor/intents/storages/tick')),
+  terminal: require(path.join(engineSrc, 'processor/intents/terminal/tick')),
   extension: require(path.join(engineSrc, 'processor/intents/extensions/tick')),
   controller: require(path.join(engineSrc, 'processor/intents/controllers/tick')),
   factory: require(path.join(engineSrc, 'processor/intents/factories/tick')),
@@ -252,10 +254,14 @@ function invokeIntent(Game, globals, roomName, intent) {
 }
 
 function stepTick(state, tickIntents) {
-  const { roomName, roomObjects, roomTerrain, users } = state;
+  const { roomName, roomTerrain, users } = state;
   const gameTime = state.time;
+  // Each tick reloads from the store, as the real driver does: in-memory edits without a
+  // `bulk` write are lost.
+  const db = state.roomObjects;
+  const roomObjects = _.cloneDeep(db);
 
-  driver._setActiveObjects(roomObjects);
+  driver._setActiveObjects(roomObjects, db);
 
   // 1. Validate intents grouped per user (game/*.js keeps module-level runtime state)
   const intentsByUser = new Map();
@@ -441,13 +447,8 @@ function stepTick(state, tickIntents) {
   });
 
   bulk.execute();
-  // Remove temporary build.js keys and strip transient `_`-prefixed fields (DB reloads clean each tick)
-  for (const key of Object.keys(roomObjects)) {
-    if (key.startsWith('createdStructure') || key.startsWith('_createdConstructionSite')) {
-      delete roomObjects[key];
-      continue;
-    }
-    const obj = roomObjects[key];
+  for (const key of Object.keys(db)) {
+    const obj = db[key];
     if (obj) {
       for (const field of Object.keys(obj)) {
         if (field.startsWith('_') && field !== '_id') {

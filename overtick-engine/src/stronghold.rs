@@ -979,6 +979,7 @@ fn start_next_defender_spawn(
         store: Store::with_general_capacity(carry_cap),
         say: None,
         stronghold_id: Some(core_id),
+        user_summoned: None,
     });
     if let StructureData::InvaderCore { spawning, .. } = &mut room.structures[c_idx].data {
         *spawning = Some(SpawningCreep {

@@ -2324,6 +2324,69 @@ fn diff_dying_power_creep_on_exit_tile_leaves_tombstone_in_source_room() {
 }
 
 #[test]
+fn diff_power_creep_suicide_while_exiting_leaves_tombstone_on_source_edge() {
+    let rname: RoomName = "E0N0".parse().unwrap();
+    let west: RoomName = "W0N0".parse().unwrap();
+    let mut world = World::new(200);
+    world.register_user(U1, "alice");
+    let (mut room, _ctrl_id, _ps_id) = rcl8_room_with_power_spawn(rname);
+    let pc_id = ObjId::from_u64(500);
+    let mut store = Store::with_general_capacity(100);
+    store.add(ResourceType::Ops, 40);
+    room.power_creeps.push(PowerCreep {
+        id: pc_id,
+        name: "Op".into(),
+        owner: U1,
+        class: PowerClass::Operator,
+        pos: Pos::new(1, 25).unwrap(),
+        level: 1,
+        hits: 1000,
+        hits_max: 1000,
+        age_time: 5000,
+        store,
+        powers: BTreeMap::new(),
+        say: None,
+    });
+    world.power_creeps.insert(
+        pc_id,
+        PowerCreepAccount {
+            id: pc_id,
+            name: "Op".into(),
+            owner: U1,
+            class: PowerClass::Operator,
+            level: 1,
+            hits_max: 1000,
+            store_capacity: 100,
+            powers: BTreeMap::new(),
+            room: Some(rname),
+            spawn_cooldown_time: None,
+            delete_time: None,
+        },
+    );
+    world.rooms.insert(rname, room);
+    world.rooms.insert(west, RoomState::empty(west, Terrain::plain()));
+
+    let after = assert_power_parity(
+        &world,
+        rname,
+        &[(
+            vec![(
+                U1,
+                Intent::PowerCreep {
+                    actor: pc_id,
+                    action: PowerCreepAction::Move(Direction::Left),
+                },
+            )],
+            vec![(U1, GlobalIntent::PowerCreep(PowerCreepGlobalAction::Suicide(pc_id)))],
+        )],
+    );
+    let tomb = after.rooms[&rname].tombstones.iter().find(|t| t.creep_id == pc_id).unwrap();
+    assert_eq!(tomb.pos, Pos::new(0, 25).unwrap());
+    assert_eq!(tomb.store.amount(ResourceType::Ops), 40);
+    assert!(after.rooms[&west].tombstones.is_empty());
+}
+
+#[test]
 fn diff_power_creep_names_truncate_to_50_utf16_units() {
     let rname: RoomName = "E0N0".parse().unwrap();
     let mut world = World::new(100);

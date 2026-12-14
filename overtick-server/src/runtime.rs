@@ -245,7 +245,6 @@ struct ServerInner {
     pending_console: Mutex<BTreeMap<UserId, Vec<String>>>,
     pending_ui_intents: Mutex<RoomIntentsMap>,
     pending_ui_globals: Mutex<GlobalIntentsVec>,
-    summoned_invaders: Mutex<BTreeMap<overtick_types::ObjId, (UserId, RoomName)>>,
     dirty_rooms: Mutex<BTreeSet<RoomName>>,
     dirty_memories: Mutex<BTreeSet<UserId>>,
     dirty_segments: Mutex<BTreeSet<UserId>>,
@@ -346,7 +345,6 @@ impl ServerState {
                 pending_console: Mutex::new(BTreeMap::new()),
                 pending_ui_intents: Mutex::new(BTreeMap::new()),
                 pending_ui_globals: Mutex::new(Vec::new()),
-                summoned_invaders: Mutex::new(BTreeMap::new()),
                 dirty_rooms: Mutex::new(BTreeSet::new()),
                 dirty_memories: Mutex::new(BTreeSet::new()),
                 dirty_segments: Mutex::new(BTreeSet::new()),
@@ -1195,7 +1193,11 @@ impl ServerState {
         check_invader_room(room, user)?;
         let time = world.time;
         let id = world.alloc_global_id(time);
-        let body = overtick_engine::invader_body(role, size, boosted, false);
+        let mut body = overtick_engine::invader_body(role, size, boosted, false);
+        // Backend `create-invader` boosts every part kind except TOUGH.
+        for part in body.iter_mut().filter(|p| p.kind == overtick_types::BodyPartType::Tough) {
+            part.boost = None;
+        }
         let hits_max = (body.len() as u32) * u32::from(overtick_types::constants::BODYPART_HITS);
         let creep = overtick_types::Creep {
             id,
@@ -1211,14 +1213,12 @@ impl ServerState {
             store: Store::with_general_capacity(0),
             say: None,
             stronghold_id: None,
+            user_summoned: Some(user),
         };
         world.rooms.get_mut(&room_name).ok_or(ServerError::RoomNotFound)?.creeps.push(creep);
         world.active_rooms.insert(room_name);
         drop(world);
         extend_set(&self.inner.dirty_rooms, BTreeSet::from([room_name]));
-        if let Ok(mut s) = self.inner.summoned_invaders.lock() {
-            s.insert(id, (user, room_name));
-        }
         Ok(id)
     }
 
@@ -1227,23 +1227,15 @@ impl ServerState {
         user: UserId,
         id: overtick_types::ObjId,
     ) -> Result<(), ServerError> {
-        let summoned = self.inner.summoned_invaders.lock().ok().and_then(|s| s.get(&id).copied());
-        let Some((_, room_name)) = summoned.filter(|&(owner, _)| owner == user) else {
-            return Err(ServerError::Rejected("invalid object"));
-        };
         let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
-        let room =
-            world.rooms.get_mut(&room_name).ok_or(ServerError::Rejected("invalid object"))?;
-        let before = room.creeps.len();
+        let (&room_name, room) = world
+            .rooms
+            .iter_mut()
+            .find(|(_, r)| r.creep(id).is_some_and(|c| c.user_summoned == Some(user)))
+            .ok_or(ServerError::Rejected("invalid object"))?;
         room.creeps.retain(|c| c.id != id);
-        if room.creeps.len() == before {
-            return Err(ServerError::Rejected("invalid object"));
-        }
         drop(world);
         extend_set(&self.inner.dirty_rooms, BTreeSet::from([room_name]));
-        if let Ok(mut s) = self.inner.summoned_invaders.lock() {
-            s.remove(&id);
-        }
         Ok(())
     }
 

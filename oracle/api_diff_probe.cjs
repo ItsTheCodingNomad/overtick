@@ -49,7 +49,7 @@ function runGameApi(req) {
     accessibleRooms: JSON.stringify(allRooms.map((r) => r.name)),
     roomStatusData: { novice: {}, respawn: {} },
     transactions: { incoming: [], outgoing: [] },
-    userPowerCreeps: {},
+    userPowerCreeps: req.userPowerCreeps || {},
     userCodeTimestamp: 1,
     cpu: 100,
     cpuBucket: 10000,

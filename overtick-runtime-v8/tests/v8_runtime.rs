@@ -1871,6 +1871,8 @@ fn market_history_and_snapshot_privacy_match_official() {
         volume: 1500,
         avg_price_milli: 2_500,
         stddev_price_milli: 375,
+        sum_price_milli: 0,
+        sum_price_milli_sq: 0,
     });
     let other_order_id = ObjId::from_u64(9001);
     world.orders.insert(
@@ -1903,6 +1905,7 @@ fn market_history_and_snapshot_privacy_match_official() {
         spawning: false,
         say: Some(overtick_types::Say { message: "topsecret".into(), is_public: false }),
         stronghold_id: None,
+        user_summoned: None,
     });
 
     let src = r#"

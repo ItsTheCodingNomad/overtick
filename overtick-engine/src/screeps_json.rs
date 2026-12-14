@@ -520,6 +520,7 @@ fn parse_creep(
         .filter(|s| !s.is_empty())
         .map(|s| mapper.map_obj_id(Some(&Value::String(s.to_owned())), world, time));
     let say = parse_say(obj);
+    let user_summoned = mapper.optional_id(obj, "userSummoned");
 
     Some(Creep {
         id,
@@ -535,6 +536,7 @@ fn parse_creep(
         store,
         say,
         stronghold_id,
+        user_summoned,
     })
 }
 
@@ -1153,6 +1155,10 @@ fn load_market_orders(root: &Value, time: u32, world: &mut World, mapper: &mut U
             _ => OrderType::Buy,
         };
         let price_milli = parse_order_price_milli(doc, is_db_export);
+        // Official `createOrder`/`changeOrderPrice` never store a zero price.
+        if price_milli == 0 {
+            continue;
+        }
         let amount = doc.get("amount").and_then(json_u64).unwrap_or(0) as u32;
         let remaining_amount =
             doc.get("remainingAmount").and_then(json_u64).map_or(amount, |v| v as u32);

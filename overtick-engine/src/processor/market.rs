@@ -439,7 +439,7 @@ fn clamp_by_buyer_credits(
     if let Some(uid) = buyer_user {
         let money = world.users.get(&uid).map_or(0, |u| u.credits_milli);
         deal_cost = deal_cost.min(money);
-        final_amount = (deal_cost / price_milli) as u32;
+        final_amount = deal_cost.checked_div(price_milli)? as u32;
         deal_cost = u64::from(final_amount).saturating_mul(price_milli);
         if final_amount == 0 {
             return None;
@@ -489,7 +489,9 @@ fn commit_deal(world: &mut World, time: u32, plan: &DealPlan) {
     if plan.seller_user.is_some() {
         record_market_history(world, time, plan.resource, plan.amount, plan.order_price_milli);
     }
+    let id = world.alloc_global_id(time);
     world.transactions.push(MarketTransaction {
+        id,
         time,
         sender: plan.seller_user,
         recipient: plan.buyer_user,
@@ -504,6 +506,8 @@ fn commit_deal(world: &mut World, time: u32, plan: &DealPlan) {
     });
 }
 
+/// Backend `calcMarketStats`: volume-weighted mean and standard deviation of the day's sell
+/// prices, each rounded to 3 decimals (one milli).
 fn record_market_history(
     world: &mut World,
     time: u32,
@@ -514,36 +518,40 @@ fn record_market_history(
     // Deterministic day bucket (~28,800 ticks/day at 3s/tick).
     let day = time / 28_800;
     let date = smol_str::SmolStr::from(format!("day-{day:04}"));
-    if let Some(entry) =
-        world.market_history.iter_mut().find(|h| h.resource_type == resource_type && h.date == date)
-    {
-        let old_vol = u128::from(entry.volume);
-        let amt = u128::from(amount);
-        let new_vol = old_vol.saturating_add(amt).max(1);
-        let old_avg = u128::from(entry.avg_price_milli);
-        let new_avg = (old_avg * old_vol + u128::from(price_milli) * amt) / new_vol;
-        let old_var = u128::from(entry.stddev_price_milli).saturating_pow(2);
-        let d_old = old_avg.abs_diff(new_avg);
-        let d_new = u128::from(price_milli).abs_diff(new_avg);
-        let m2 = old_var
-            .saturating_mul(old_vol)
-            .saturating_add(old_vol.saturating_mul(d_old.saturating_pow(2)))
-            .saturating_add(amt.saturating_mul(d_new.saturating_pow(2)));
-        entry.transactions = entry.transactions.saturating_add(1);
-        entry.volume = new_vol as u64;
-        entry.avg_price_milli = new_avg as u64;
-        entry.stddev_price_milli = (m2 / new_vol).isqrt() as u64;
-    } else {
+    let same_bucket = |h: &MarketHistoryEntry| h.resource_type == resource_type && h.date == date;
+    if !world.market_history.iter().any(same_bucket) {
         world.market_history.push(MarketHistoryEntry {
             resource_type,
-            date,
-            transactions: 1,
-            volume: u64::from(amount),
-            avg_price_milli: price_milli,
+            date: date.clone(),
+            transactions: 0,
+            volume: 0,
+            avg_price_milli: 0,
             stddev_price_milli: 0,
+            sum_price_milli: 0,
+            sum_price_milli_sq: 0,
         });
         trim_resource_history(&mut world.market_history, resource_type);
     }
+    let Some(entry) = world.market_history.iter_mut().find(|h| same_bucket(h)) else {
+        return;
+    };
+    let (amt, price) = (u128::from(amount), u128::from(price_milli));
+    entry.transactions = entry.transactions.saturating_add(1);
+    entry.volume = entry.volume.saturating_add(u64::from(amount));
+    entry.sum_price_milli = entry.sum_price_milli.saturating_add(amt * price);
+    entry.sum_price_milli_sq =
+        entry.sum_price_milli_sq.saturating_add(amt.saturating_mul(price * price));
+    let vol = u128::from(entry.volume);
+    let Some(two_vol) = vol.checked_mul(2).filter(|&v| v > 0) else {
+        return;
+    };
+    // round(x / v) == (2x + v) / 2v, and round(√n / v) == (√(4n) + v) / 2v in integers.
+    let sum = entry.sum_price_milli;
+    entry.avg_price_milli = (sum.saturating_mul(2).saturating_add(vol) / two_vol) as u64;
+    let spread =
+        entry.sum_price_milli_sq.saturating_mul(vol).saturating_sub(sum.saturating_mul(sum));
+    entry.stddev_price_milli =
+        (spread.saturating_mul(4).isqrt().saturating_add(vol) / two_vol) as u64;
 }
 
 fn trim_resource_history(history: &mut Vec<MarketHistoryEntry>, resource: ResourceType) {
@@ -607,7 +615,9 @@ fn compute_order_availability(world: &World, owner: UserId, order: &MarketOrder)
             }
             OrderType::Buy => {
                 let money = world.users.get(&owner).map_or(0, |u| u.credits_milli);
-                let affordable = (money / order.price_milli).min(u64::from(u32::MAX)) as u32;
+                let affordable =
+                    money.checked_div(order.price_milli).unwrap_or(0).min(u64::from(u32::MAX))
+                        as u32;
                 let avail = affordable.min(order.remaining_amount);
                 (avail > 0, avail)
             }
@@ -626,7 +636,8 @@ fn compute_order_availability(world: &World, owner: UserId, order: &MarketOrder)
         }
         OrderType::Buy => {
             let money = world.users.get(&owner).map_or(0, |u| u.credits_milli);
-            let affordable = (money / order.price_milli).min(u64::from(u32::MAX)) as u32;
+            let affordable =
+                money.checked_div(order.price_milli).unwrap_or(0).min(u64::from(u32::MAX)) as u32;
             let mut amount = affordable.min(order.remaining_amount);
             if let Some(t) = term
                 && t.owner.is_some()

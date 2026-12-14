@@ -44,6 +44,9 @@ pub struct MarketTransaction {
     pub order_price_milli: Option<u64>,
     #[serde(default)]
     pub description: Option<SmolStr>,
+    /// Stable `transactionId`, allocated when the transaction is recorded.
+    #[serde(default)]
+    pub id: ObjId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +57,11 @@ pub struct MarketHistoryEntry {
     pub volume: u64,
     pub avg_price_milli: u64,
     pub stddev_price_milli: u64,
+    /// Exact `Σ amount·price_milli` and `Σ amount·price_milli²` behind the rounded stats.
+    #[serde(default)]
+    pub sum_price_milli: u128,
+    #[serde(default)]
+    pub sum_price_milli_sq: u128,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -16,46 +16,35 @@ use crate::{
     state::{RoomIdGen, RoomState},
 };
 
-/// Official `_calc_spawns.js`: updates `off` on spawns and extensions by RCL cap
-/// and distance to room controller.
-pub(crate) fn sync_spawn_and_extension_active(room: &mut RoomState) {
+/// Official `_calc_spawns.js`: the `off` flags of spawns and extensions by RCL cap and distance
+/// to the controller. Official writes them by id, which the driver persists only after the tick.
+pub(crate) fn calc_spawn_and_extension_off(room: &RoomState) -> Vec<(ObjId, bool)> {
     let Some((ctrl_pos, rcl)) = room.controller().map(|c| match c.data {
         StructureData::Controller { level, .. } => (c.pos, level),
         _ => (c.pos, 0),
     }) else {
-        return;
+        return Vec::new();
     };
-    sync_structure_kind_off(
-        room,
-        ctrl_pos,
-        StructureType::Spawn,
-        controller_structures(StructureType::Spawn, rcl),
-    );
-    sync_structure_kind_off(
-        room,
-        ctrl_pos,
-        StructureType::Extension,
-        controller_structures(StructureType::Extension, rcl),
-    );
+    [StructureType::Spawn, StructureType::Extension]
+        .into_iter()
+        .flat_map(|stype| {
+            let cap = usize::from(controller_structures(stype, rcl));
+            let mut kind: Vec<_> =
+                room.structures.iter().filter(|s| s.structure_type() == stype).collect();
+            if kind.len() > cap {
+                kind.sort_by_key(|s| ctrl_pos.range_to(s.pos));
+            }
+            let over = kind.len() > cap;
+            kind.into_iter().enumerate().map(move |(rank, s)| (s.id, over && rank >= cap))
+        })
+        .collect()
 }
 
-fn sync_structure_kind_off(room: &mut RoomState, ctrl_pos: Pos, stype: StructureType, cap: u16) {
-    let mut indices: Vec<usize> = room
-        .structures
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.structure_type() == stype)
-        .map(|(i, _)| i)
-        .collect();
-    if indices.len() <= usize::from(cap) {
-        for i in indices {
-            room.structures[i].off = false;
+pub(crate) fn apply_spawn_and_extension_off(room: &mut RoomState, off: &[(ObjId, bool)]) {
+    for &(id, value) in off {
+        if let Some(s) = room.structures.iter_mut().find(|s| s.id == id) {
+            s.off = value;
         }
-        return;
-    }
-    indices.sort_by_key(|&i| ctrl_pos.range_to(room.structures[i].pos));
-    for (rank, i) in indices.into_iter().enumerate() {
-        room.structures[i].off = rank >= usize::from(cap);
     }
 }
 
@@ -522,7 +511,31 @@ pub(crate) fn try_born_orphaned_creep(
     creep_name: &str,
     time: u32,
 ) -> bool {
-    try_born_creep(room, id_gen, planner, ledger, spawn_pos, spawn_owner, creep_name, &[], time)
+    // Official `_born-creep.js` uses the spawner's directions for the creep it is busy with.
+    let directions = room
+        .structures
+        .iter()
+        .find_map(|s| match &s.data {
+            StructureData::Spawn { spawning: Some(sp), .. }
+            | StructureData::InvaderCore { spawning: Some(sp), .. }
+                if s.pos == spawn_pos =>
+            {
+                Some(sp.directions.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    try_born_creep(
+        room,
+        id_gen,
+        planner,
+        ledger,
+        spawn_pos,
+        spawn_owner,
+        creep_name,
+        &directions,
+        time,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

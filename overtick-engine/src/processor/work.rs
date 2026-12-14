@@ -381,15 +381,23 @@ pub(crate) fn exec_dismantle(
     if amount == 0 {
         return;
     }
-    let energy_blocked = room.effects.get(&resolved_id).is_some_and(|list| {
-        list.iter().any(|e| {
-            e.end_time >= time
-                && matches!(
-                    e.id,
-                    EffectId::PWR_SHIELD | EffectId::PWR_FORTIFY | EffectId::INVULNERABILITY
-                )
-        })
-    });
+    // Divergence: official re-grants energy every tick from an ownerless timed wall that never
+    // loses hits; overtick grants none.
+    let ownerless_timed_wall = room.structures[s_idx].owner.is_none()
+        && matches!(
+            room.structures[s_idx].data,
+            StructureData::ConstructedWall { decay_time: Some(_), .. }
+        );
+    let energy_blocked = ownerless_timed_wall
+        || room.effects.get(&resolved_id).is_some_and(|list| {
+            list.iter().any(|e| {
+                e.end_time >= time
+                    && matches!(
+                        e.id,
+                        EffectId::PWR_SHIELD | EffectId::PWR_FORTIFY | EffectId::INVULNERABILITY
+                    )
+            })
+        });
     let energy_gain =
         if energy_blocked { 0 } else { (f64::from(amount) * DISMANTLE_COST).floor() as u32 };
     if energy_gain > 0 {

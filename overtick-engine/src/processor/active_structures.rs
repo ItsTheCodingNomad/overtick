@@ -220,18 +220,12 @@ pub(crate) fn exec_link_transfer(
     }
     let held = room.structures[a_idx].store.amount(ResourceType::Energy);
     let free = room.structures[t_idx].store.free_for(ResourceType::Energy);
-    if held == 0 || free == 0 {
+    // Official `links/transfer.js` moves a frozen amount of 0 too, still paying the cooldown.
+    let amount = requested.unwrap_or_else(|| held.min(free));
+    if amount > held || free == 0 {
         return;
     }
-    // Official `links/transfer-energy.js:15` aborts when `store.energy < intent.amount`.
-    let amount = match requested.filter(|&r| r > 0) {
-        Some(req) if req > held => return,
-        Some(req) => req.min(free),
-        None => held.min(free),
-    };
-    if amount == 0 {
-        return;
-    }
+    let amount = amount.min(free);
 
     let loss = (f64::from(amount) * LINK_LOSS_RATIO).ceil() as u32;
     let dist = u16::from(room.structures[a_idx].pos.range_to(room.structures[t_idx].pos));
