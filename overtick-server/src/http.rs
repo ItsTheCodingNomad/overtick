@@ -3,8 +3,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::{
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, FromRequest, Query, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -56,6 +56,24 @@ where
     }
 }
 
+/// Query-string extractor whose rejection is the official JSON error instead of axum's 400 text.
+pub(crate) struct Query<T>(pub(crate) T);
+
+impl<S, T> FromRequestParts<S> for Query<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = Json<Value>;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        axum::extract::Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|q| Self(q.0))
+            .map_err(|_| Json(json!({ "error": "invalid params" })))
+    }
+}
+
 /// Builds the official Screeps-compatible HTTP + WebSocket/SockJS `axum::Router`.
 pub fn build_router(state: ServerState) -> Router {
     let router = Router::new()
@@ -63,6 +81,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/game/time", get(api_game_time))
         .route("/api/game/world-size", get(api_world_size))
         .route("/api/game/room-terrain", get(api_room_terrain))
+        .route("/api/game/rooms", post(api_rooms_terrain))
         .route("/api/game/room-objects", get(api_room_objects))
         .route("/api/game/room-status", get(api_room_status))
         .route("/api/game/room-overview", get(api_room_overview))
@@ -146,20 +165,12 @@ fn extract_query_token(query: Option<&str>) -> Option<String> {
 }
 
 async fn api_version(State(state): State<ServerState>) -> Json<Value> {
-    let user_count = state
-        .with_world(|w| {
-            w.users
-                .keys()
-                .filter(|&&id| id != UserId::INVADER && id != UserId::SOURCE_KEEPER)
-                .count()
-        })
-        .unwrap_or(0);
     Json(json!({
         "ok": 1,
         "protocol": 14,
         "package": 4,
         "useNativeAuth": false,
-        "users": user_count,
+        "users": state.player_count(),
         "serverData": {
             "welcomeText": state.config().welcome_text,
             "customObjectTypes": {},
@@ -195,20 +206,32 @@ async fn api_world_size(State(state): State<ServerState>) -> Json<Value> {
 
 #[derive(Deserialize)]
 struct RoomQuery {
-    room: String,
+    room: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct RoomTerrainQuery {
-    room: String,
+    room: Option<String>,
     encoded: Option<String>,
+}
+
+/// Official `isRoomName`: `/^[WE]\d+[NS]\d+$/`.
+pub(crate) fn parse_room_name(raw: Option<&str>) -> Option<RoomName> {
+    let s = raw?;
+    let rest = s.strip_prefix(['W', 'E'])?;
+    let (x, y) = rest.split_once(['N', 'S'])?;
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    if !digits(x) || !digits(y) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 async fn api_room_terrain(
     State(state): State<ServerState>,
     Query(q): Query<RoomTerrainQuery>,
 ) -> impl IntoResponse {
-    let Ok(name) = q.room.parse::<RoomName>() else {
+    let Some(name) = parse_room_name(q.room.as_deref()) else {
         return (StatusCode::OK, Json(json!({ "error": "invalid room" })));
     };
     let Some(terrain) = state.room_terrain_encoded(name) else {
@@ -222,12 +245,42 @@ async fn api_room_terrain(
         return (
             StatusCode::OK,
             Json(
-                json!({ "ok": 1, "terrain": [{ "room": q.room, "terrain": terrain, "type": "terrain" }] }),
+                json!({ "ok": 1, "terrain": [{ "room": name.to_string(), "terrain": terrain, "type": "terrain" }] }),
             ),
         );
     }
-    let decoded = decode_room_terrain(&q.room, &terrain);
+    let decoded = decode_room_terrain(&name.to_string(), &terrain);
     (StatusCode::OK, Json(json!({ "ok": 1, "terrain": decoded })))
+}
+
+#[derive(Deserialize)]
+struct RoomsReq {
+    rooms: Option<Value>,
+}
+
+/// Official `POST /api/game/rooms`: encoded terrain docs of the existing rooms among `rooms`.
+async fn api_rooms_terrain(
+    State(state): State<ServerState>,
+    Json(req): Json<RoomsReq>,
+) -> Json<Value> {
+    let names: Option<Vec<RoomName>> = req
+        .rooms
+        .as_ref()
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().map(|v| parse_room_name(v.as_str())).collect());
+    let Some(mut names) = names else {
+        return Json(json!({ "error": "invalid rooms" }));
+    };
+    names.sort_unstable();
+    names.dedup();
+    let rooms: Vec<Value> = names
+        .into_iter()
+        .filter_map(|name| {
+            let terrain = state.room_terrain_encoded(name)?;
+            Some(json!({ "room": name.to_string(), "terrain": terrain, "type": "terrain" }))
+        })
+        .collect();
+    Json(json!({ "ok": 1, "rooms": rooms }))
 }
 
 fn decode_room_terrain(room: &str, encoded: &str) -> Vec<Value> {
@@ -249,7 +302,7 @@ async fn api_room_objects(
     headers: HeaderMap,
     Query(q): Query<RoomQuery>,
 ) -> impl IntoResponse {
-    let Ok(name) = q.room.parse::<RoomName>() else {
+    let Some(name) = parse_room_name(q.room.as_deref()) else {
         return (StatusCode::OK, Json(json!({ "error": "invalid room" })));
     };
     let viewer = extract_auth_user(&state, &headers);
@@ -272,7 +325,12 @@ async fn api_register_submit(
     State(state): State<ServerState>,
     Json(req): Json<AuthRequest>,
 ) -> impl IntoResponse {
-    let name = req.username.clone().or_else(|| req.email.clone()).unwrap_or_default();
+    let Some(name) = req.username.filter(|n| crate::http_extra::is_valid_username(n)) else {
+        return (StatusCode::OK, Json(json!({ "error": "invalid username" })));
+    };
+    if req.email.as_deref().is_some_and(|e| !crate::http_extra::is_valid_email(e)) {
+        return (StatusCode::OK, Json(json!({ "error": "invalid email" })));
+    }
     let password = req.password.unwrap_or_default();
     match state.register_user_with_password_and_email(&name, req.email.as_deref(), &password) {
         Ok((uid, token)) => {
@@ -533,12 +591,39 @@ async fn api_post_console(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    state.queue_console(uid, req.expression);
+    if json!(req.expression.as_str()).encode().encode_utf16().count() > 1024 {
+        return (StatusCode::OK, Json(json!({ "error": "expression size is too large" })));
+    }
+    if !state.queue_console(uid, req.expression) {
+        return (StatusCode::OK, Json(json!({ "error": "too many console commands" })));
+    }
     (StatusCode::OK, Json(json!({ "ok": 1 })))
 }
 
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u64, |d| d.as_millis() as u64)
+}
+
+/// JS `Date#toJSON` (`YYYY-MM-DDTHH:MM:SS.mmmZ`) of epoch milliseconds.
+pub(crate) fn iso_date(ms: u64) -> String {
+    let days = ms / 86_400_000;
+    let rem = ms % 86_400_000;
+    // Hinnant's `civil_from_days` (years start in March).
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3_600_000,
+        rem / 60_000 % 60,
+        rem / 1000 % 60,
+        rem % 1000
+    )
 }
 
 pub(crate) fn tick_to_epoch_ms(target_tick: u32, cur_tick: u32, tick_ms: u64) -> u64 {
@@ -578,22 +663,16 @@ async fn api_room_status(
     State(state): State<ServerState>,
     Query(q): Query<RoomQuery>,
 ) -> impl IntoResponse {
-    let Ok(name) = q.room.parse::<RoomName>() else {
-        return (StatusCode::OK, Json(json!({ "error": "invalid room" })));
-    };
+    let name = q.room.as_deref().and_then(|r| r.parse::<RoomName>().ok());
     let tick_ms = state.last_tick_duration_ms();
-    let room_opt = state
+    let room = state
         .with_world(|world| {
-            if !world.rooms.contains_key(&name) {
-                return None;
-            }
-            let mut room_obj =
-                build_room_status_doc(world.room_status_of(name), world.time, tick_ms);
-            let _ = room_obj.insert("_id", q.room.as_str());
-            Some(room_obj)
+            let name = name.filter(|n| world.rooms.contains_key(n))?;
+            Some(build_room_status_doc(world.room_status_of(name), world.time, tick_ms))
         })
-        .flatten();
-    (StatusCode::OK, Json(json!({ "ok": 1, "room": room_opt })))
+        .flatten()
+        .unwrap_or_else(Value::object);
+    (StatusCode::OK, Json(json!({ "ok": 1, "room": room })))
 }
 
 async fn api_season12_scoreboard(State(state): State<ServerState>) -> Json<Value> {
@@ -622,29 +701,16 @@ async fn api_season12_scoreboard(State(state): State<ServerState>) -> Json<Value
 async fn api_room_overview(
     State(state): State<ServerState>,
     Query(q): Query<RoomQuery>,
-) -> impl IntoResponse {
-    let Ok(name) = q.room.parse::<RoomName>() else {
-        return (StatusCode::OK, Json(json!({ "error": "invalid room" })));
-    };
-    let found = state
+) -> Json<Value> {
+    let name = q.room.as_deref().and_then(|r| r.parse::<RoomName>().ok());
+    let owner = state
         .with_world(|world| {
-            let room = world.rooms.get(&name)?;
-            let owner = room.controller().and_then(|c| c.owner).and_then(|uid| {
-                world.users.get(&uid).map(|u| {
-                    json!({
-                        "_id": format_user_id(uid),
-                        "username": u.username,
-                        "badge": state.user_badge(uid),
-                    })
-                })
-            });
-            Some(json!({ "ok": 1, "owner": owner, "stats": {}, "statsMax": {}, "totals": {} }))
+            let uid = world.rooms.get(&name?)?.controller()?.owner?;
+            let u = world.users.get(&uid)?;
+            Some(json!({ "username": u.username, "badge": state.user_badge(uid) }))
         })
         .flatten();
-    match found {
-        Some(body) => (StatusCode::OK, Json(body)),
-        None => (StatusCode::OK, Json(json!({ "error": "room not found" }))),
-    }
+    Json(json!({ "ok": 1, "owner": owner, "stats": {}, "statsMax": {}, "totals": {} }))
 }
 
 #[derive(Deserialize)]
@@ -839,7 +905,7 @@ async fn api_world_start_room(
         .values()
         .find(|r| r.controller().is_some_and(|c| c.owner == Some(uid)))
         .map(|r| r.name.to_string());
-    let room = owned.or_else(|| {
+    let claimable = || {
         world
             .rooms
             .values()
@@ -851,13 +917,13 @@ async fn api_world_start_room(
                     })
             })
             .map(|r| r.name.to_string())
-    });
-    match room {
-        Some(name) => {
-            (StatusCode::OK, Json(json!({ "ok": 1, "room": [format!("shard0/{name}")] })))
-        }
-        None => (StatusCode::OK, Json(json!({ "error": "no claimable room available" }))),
-    }
+    };
+    // Official always answers (default `W5N5`); an error hangs the app2 map resolver.
+    let room = owned
+        .or_else(claimable)
+        .or_else(|| world.rooms.keys().next().map(ToString::to_string))
+        .unwrap_or_else(|| "W5N5".to_owned());
+    (StatusCode::OK, Json(json!({ "ok": 1, "room": [format!("shard0/{room}")] })))
 }
 
 #[derive(Deserialize)]
@@ -986,14 +1052,14 @@ async fn api_market_orders(
 
 #[derive(Deserialize)]
 struct UserRoomsQuery {
-    id: String,
+    id: Option<String>,
 }
 
 async fn api_user_rooms(
     State(state): State<ServerState>,
     Query(q): Query<UserRoomsQuery>,
 ) -> Json<Value> {
-    let uid = parse_user_id(&q.id);
+    let uid = q.id.as_deref().and_then(parse_user_id);
     let (owned, reserved) = state
         .with_world(|world| {
             let mut owned = Vec::new();

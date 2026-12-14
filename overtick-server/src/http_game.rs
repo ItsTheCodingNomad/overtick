@@ -1,6 +1,6 @@
 use axum::{
     Router,
-    extract::{Query, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -14,7 +14,7 @@ use serde::Deserialize;
 use simd_json::{OwnedValue as Value, json, prelude::*};
 
 use crate::{
-    http::{Json, extract_auth_user, parse_room_coordinate},
+    http::{Json, Query, extract_auth_user, parse_room_coordinate},
     http_extra::api_user_power_creeps,
     runtime::{ServerError, ServerState},
 };

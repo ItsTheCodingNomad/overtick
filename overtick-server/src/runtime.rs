@@ -118,7 +118,7 @@ impl UserMessage {
             "_id": self.id,
             "user": crate::diff::format_user_id(viewer),
             "respondent": crate::diff::format_user_id(respondent),
-            "date": self.date_ms,
+            "date": crate::http::iso_date(self.date_ms),
             "type": if outgoing { "out" } else { "in" },
             "text": self.text,
             "unread": self.unread,
@@ -1112,13 +1112,26 @@ impl ServerState {
         self.inner.recent_logs.lock().ok().and_then(|m| m.get(&user).cloned()).unwrap_or_default()
     }
 
-    pub fn queue_console(&self, user: UserId, expression: String) {
-        if let Ok(mut q) = self.inner.pending_console.lock() {
-            let entry = q.entry(user).or_default();
-            if entry.len() < 32 {
-                entry.push(expression);
-            }
+    /// Returns `false` when the user's queue is full and `expression` was not queued.
+    pub fn queue_console(&self, user: UserId, expression: String) -> bool {
+        let Ok(mut q) = self.inner.pending_console.lock() else {
+            return false;
+        };
+        let entry = q.entry(user).or_default();
+        let fits = entry.len() < 32;
+        if fits {
+            entry.push(expression);
         }
+        fits
+    }
+
+    /// Official `/api/version` `users`: non-bot accounts with running code.
+    #[must_use]
+    pub fn player_count(&self) -> usize {
+        self.inner
+            .bots
+            .lock()
+            .map_or(0, |b| b.values().filter(|bot| !matches!(bot, SeatedBot::Native(_))).count())
     }
 
     fn take_console_queue(&self, user: UserId) -> Vec<String> {
@@ -1384,18 +1397,17 @@ impl ServerState {
             return Err(ServerError::RoomNotFound);
         }
         let user_flag_count = world.flags.keys().filter(|(u, _)| *u == user).count();
-        let trimmed = name.trim();
-        let flag_name = if trimmed.is_empty() {
+        let flag_name = if name.is_empty() {
             let mut n = 1u32;
             while world.flags.contains_key(&(user, format!("Flag{n}").into())) {
                 n += 1;
             }
             format!("Flag{n}")
         } else {
-            if trimmed.len() > 60 || trimmed.chars().any(|c| matches!(c, '|' | '~' | ',' | ';')) {
+            if name.encode_utf16().count() > 60 {
                 return Err(ServerError::InvalidFlagName);
             }
-            trimmed.to_owned()
+            name.to_owned()
         };
         let key = (user, flag_name.clone().into());
         if !world.flags.contains_key(&key) && user_flag_count >= 10_000 {

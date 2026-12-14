@@ -1556,7 +1556,7 @@ async fn audit_server_auth_endpoints_memory_null_atomic_reg_and_ui_intents() {
     assert_eq!(st_me, StatusCode::OK);
     assert_eq!(me_body["username"], "alice");
 
-    // H20: room-status returns null for unknown room and Unix ms timestamp for known room;
+    // H20: room-status returns `{}` for unknown room and Unix ms timestamp for known room;
     // map-stats uses respawnArea and includes sign.user in users
     let (st_rs_miss, rs_miss) = http_call(
         app.clone(),
@@ -1564,7 +1564,7 @@ async fn audit_server_auth_endpoints_memory_null_atomic_reg_and_ui_intents() {
     )
     .await;
     assert_eq!(st_rs_miss, StatusCode::OK);
-    assert!(rs_miss["room"].is_null());
+    assert_eq!(rs_miss["room"], json!({}));
 
     let (st_rs_hit, rs_hit) = http_call(
         app.clone(),
@@ -2141,7 +2141,7 @@ async fn batch3_sharded_protocol_flag_helpers_power_creeps_and_place_spawn_safet
     )
     .await;
     assert_eq!(st_ck, StatusCode::OK);
-    assert_eq!(ck["error"], "exists");
+    assert_eq!(ck["error"], "name exists");
 
     let (st_dec, dec) = http_call(
         app.clone(),
@@ -2843,4 +2843,272 @@ fn user_extras_persist_across_restart() {
     assert_eq!(state.branch_timestamp(alice, &branch), ts);
     assert_ne!(state.send_user_message(bob, alice, "again"), msg_id, "message ids keep counting");
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+async fn get_raw(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
+    http_call(app.clone(), Request::builder().uri(uri).body(Body::empty()).unwrap()).await
+}
+
+async fn post_anon(app: &axum::Router, uri: &str, body: &Value) -> Value {
+    let (st, resp) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{uri}");
+    resp
+}
+
+#[compio::test]
+async fn http_backend_parity_rooms_names_queries_and_registration() {
+    let alice = UserId(10);
+    let (world, ..) = make_server_world(alice);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let app = build_router(state.clone());
+
+    // POST /api/game/rooms returns encoded terrain docs for existing rooms only.
+    let rooms = post_anon(&app, "/api/game/rooms", &json!({ "rooms": ["W0N0", "W9N9"] })).await;
+    assert_eq!(rooms["rooms"].as_array().map(Vec::len), Some(1));
+    assert_eq!(rooms["rooms"][0]["room"], "W0N0");
+    assert_eq!(rooms["rooms"][0]["type"], "terrain");
+    assert_eq!(rooms["rooms"][0]["terrain"].as_str().map(str::len), Some(2500));
+    let bad = post_anon(&app, "/api/game/rooms", &json!({ "rooms": ["w0n0"] })).await;
+    assert_eq!(bad["error"], "invalid rooms");
+
+    // Malformed / missing query parameters answer JSON errors, not axum 400 text.
+    let (st, terr) = get_raw(&app, "/api/game/room-terrain").await;
+    assert_eq!((st, terr["error"].as_str()), (StatusCode::OK, Some("invalid room")));
+    let (st, uname) = get_raw(&app, "/api/register/check-username").await;
+    assert_eq!((st, uname["error"].as_str()), (StatusCode::OK, Some("invalid username")));
+    let (st, rooms_q) = get_raw(&app, "/api/user/rooms").await;
+    assert_eq!((st, rooms_q["ok"].as_u64()), (StatusCode::OK, Some(1)));
+    let (st, dup) = get_raw(&app, "/api/game/market/orders?resourceType=a&resourceType=b").await;
+    assert_eq!((st, dup["error"].as_str()), (StatusCode::OK, Some("invalid params")));
+
+    // Unknown rooms: empty official shapes.
+    let ov = get_json(&app, "/api/game/room-overview?room=E50N50").await;
+    assert_eq!((ov["ok"].as_u64(), ov["owner"].is_null()), (Some(1), true));
+    let ov = get_json(&app, "/api/game/room-overview?room=W0N0").await;
+    assert_eq!(ov["owner"], json!({ "username": "alice", "badge": state.user_badge(alice) }));
+    assert_eq!(get_json(&app, "/api/game/room-status").await["room"], json!({}));
+
+    // Registration: official username regex, no e-mail fallback, built-in names reserved.
+    for body in [
+        json!({ "email": "secret.person@example.com", "password": "pw" }),
+        json!({ "username": "a b/c", "password": "pw" }),
+        json!({ "username": "ab", "password": "pw" }),
+        json!({ "username": "invader", "password": "pw" }),
+        json!({ "username": "Screeps", "password": "pw" }),
+    ] {
+        let resp = post_anon(&app, "/api/register/submit", &body).await;
+        assert_eq!(resp["error"], "invalid username", "{body:?}");
+    }
+    let resp = post_anon(
+        &app,
+        "/api/register/submit",
+        &json!({ "username": "Bob_2-x", "email": "not-an-email", "password": "pw" }),
+    )
+    .await;
+    assert_eq!(resp["error"], "invalid email");
+    let bob = post_anon(
+        &app,
+        "/api/register/submit",
+        &json!({ "username": "Bob_2-x", "password": "pw" }),
+    )
+    .await;
+    let bob_tok = bob["token"].as_str().unwrap().to_owned();
+
+    // /api/version counts only accounts running code (not bare registrations).
+    assert_eq!(get_json(&app, "/api/version").await["users"], 0);
+    let mods = std::collections::BTreeMap::from([(
+        "main".to_owned(),
+        "module.exports.loop = function() {};".to_owned(),
+    )]);
+    state.upload_user_js(alice, &mods).unwrap();
+    assert_eq!(get_json(&app, "/api/version").await["users"], 1);
+
+    // Unique-name checks use the official "name exists"; object names only for spawns.
+    let (_, tok) = state.register_or_signin("alice").unwrap();
+    let chk = post_json(
+        &app,
+        &tok,
+        "/api/game/check-unique-object-name",
+        &json!({ "type": "spawn", "name": "Spawn1" }),
+    )
+    .await;
+    assert_eq!(chk["error"], "name exists");
+    let chk = post_json(
+        &app,
+        &tok,
+        "/api/game/check-unique-object-name",
+        &json!({ "type": "flag", "name": "x" }),
+    )
+    .await;
+    assert_eq!(chk["error"], "invalid params");
+
+    // Flag names are stored verbatim (no trim) and may contain `|`, `~`, `,`, `;`.
+    let name = " a|b~c,d; ";
+    let cf = post_json(
+        &app,
+        &tok,
+        "/api/game/create-flag",
+        &json!({ "room": "W0N0", "x": 5, "y": 5, "name": name, "color": 1, "secondaryColor": 2 }),
+    )
+    .await;
+    assert_eq!(cf["ok"], 1, "{cf:?}");
+    assert!(state.world_clone().flags.contains_key(&(alice, name.into())));
+    let chk =
+        post_json(&app, &tok, "/api/game/check-unique-flag-name", &json!({ "name": name })).await;
+    assert_eq!(chk["error"], "name exists");
+    let long = "x".repeat(61);
+    let cf = post_json(
+        &app,
+        &tok,
+        "/api/game/create-flag",
+        &json!({ "room": "W0N0", "x": 5, "y": 6, "name": long, "color": 1, "secondaryColor": 1 }),
+    )
+    .await;
+    assert_eq!(cf["error"], "invalid params");
+
+    // world-start-room always answers, even when no room is owned or claimable.
+    let sr = get_json_auth(&app, &bob_tok, "/api/user/world-start-room").await;
+    assert_eq!(sr["room"][0], "shard0/W0N0");
+}
+
+#[compio::test]
+async fn http_backend_parity_user_prefs_console_messages_money_and_power_creeps() {
+    let alice = UserId(10);
+    let bob = UserId(11);
+    let (mut world, r1, _) = make_server_world(alice);
+    world.register_user(bob, "bob");
+    world.users.get_mut(&alice).unwrap().credits_milli = 10_000;
+    let market =
+        |sender, recipient, order: Option<u64>, amount, price| overtick_types::MarketTransaction {
+            id: ObjId::default(),
+            time: 5,
+            sender: Some(sender),
+            recipient: Some(recipient),
+            resource_type: ResourceType::Energy,
+            amount,
+            from: Some(r1),
+            to: Some(r1),
+            order_id: order.map(ObjId::from_u64),
+            order_type: None,
+            order_price_milli: order.map(|_| price),
+            description: None,
+        };
+    world.transactions.push(market(alice, bob, Some(90), 10, 500)); // sell: +5
+    world.transactions.push(market(alice, bob, None, 7, 0)); // plain send: no credits
+    world.transactions.push(market(bob, alice, Some(91), 2, 1000)); // buy: -2
+    let pc_id = ObjId::from_u64(77);
+    world.power_creeps.insert(
+        pc_id,
+        overtick_types::PowerCreepAccount {
+            id: pc_id,
+            name: "op".into(),
+            owner: alice,
+            class: overtick_types::PowerClass::Operator,
+            level: 0,
+            hits_max: 1000,
+            store_capacity: 100,
+            powers: std::collections::BTreeMap::new(),
+            spawn_cooldown_time: None,
+            delete_time: None,
+            room: Some(r1),
+        },
+    );
+    world.rooms.get_mut(&r1).unwrap().power_creeps.push(overtick_types::PowerCreep {
+        id: pc_id,
+        name: "op".into(),
+        owner: alice,
+        class: overtick_types::PowerClass::Operator,
+        pos: Pos::new(10, 11).unwrap(),
+        level: 0,
+        hits: 900,
+        hits_max: 1000,
+        age_time: 4000,
+        store: Store::default(),
+        powers: std::collections::BTreeMap::new(),
+        say: None,
+    });
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let app = build_router(state.clone());
+    let (_, tok) = state.register_or_signin("alice").unwrap();
+
+    // Power creep list merges the live room object.
+    let pcs = get_json_auth(&app, &tok, "/api/game/power-creeps/list").await;
+    let pc = &pcs["list"][0];
+    assert_eq!(
+        (pc["room"].as_str(), pc["x"].as_u64(), pc["y"].as_u64()),
+        (Some("W0N0"), Some(10), Some(11))
+    );
+    assert_eq!((pc["hits"].as_u64(), pc["ageTime"].as_u64()), (Some(900), Some(4000)));
+    assert_eq!(pc["storeCapacity"], 100);
+
+    // Money history: only credit-moving deals, each with its own post-deal balance.
+    let mh = get_json_auth(&app, &tok, "/api/user/money-history?page=abc").await;
+    let rows = mh["list"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0]["type"].as_str(), rows[0]["change"].as_f64()),
+        (Some("market.buy"), Some(-2.0))
+    );
+    assert_eq!(rows[0]["balance"].as_f64(), Some(10.0));
+    assert_eq!(
+        (rows[1]["type"].as_str(), rows[1]["balance"].as_f64()),
+        (Some("market.sell"), Some(12.0))
+    );
+    assert!(rows[0]["date"].as_str().is_some_and(|d| d.ends_with('Z') && d.len() == 24));
+
+    // notify-prefs merges only the official keys with coercion and whitelists.
+    let np = json!({ "disabled": 1, "foo": "bar", "interval": "60", "errorsInterval": 7 });
+    assert_eq!(post_json(&app, &tok, "/api/user/notify-prefs", &np).await["ok"], 1);
+    let np = json!({ "sendOnline": true });
+    assert_eq!(post_json(&app, &tok, "/api/user/notify-prefs", &np).await["ok"], 1);
+    let me = get_json_auth(&app, &tok, "/api/auth/me").await;
+    assert_eq!(
+        me["notifyPrefs"],
+        json!({ "sendOnline": true, "errorsInterval": 0, "disabled": true, "interval": 60 })
+    );
+
+    // Console: 1024-char JSON limit; a full queue is reported instead of silently dropped.
+    let big = json!({ "expression": "x".repeat(1023) });
+    assert_eq!(
+        post_json(&app, &tok, "/api/user/console", &big).await["error"],
+        "expression size is too large"
+    );
+    let ok = json!({ "expression": "x".repeat(1022) });
+    assert_eq!(post_json(&app, &tok, "/api/user/console", &ok).await["ok"], 1);
+    for _ in 1..32 {
+        assert_eq!(
+            post_json(&app, &tok, "/api/user/console", &json!({ "expression": "1" })).await["ok"],
+            1
+        );
+    }
+    let full = post_json(&app, &tok, "/api/user/console", &json!({ "expression": "1" })).await;
+    assert!(full.get("error").is_some(), "{full:?}");
+
+    // Messages: newest 100 in the list, ISO dates, index ordered by recency.
+    let carol = state.register_or_signin("carol").unwrap().0;
+    for i in 0..105 {
+        state.send_user_message(bob, alice, &format!("m{i}"));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    state.send_user_message(carol, alice, "latest");
+    let list = get_json_auth(&app, &tok, "/api/user/messages/list?respondent=u11").await;
+    let msgs = list["messages"].as_array().unwrap();
+    assert_eq!(
+        (msgs.len(), msgs[0]["text"].as_str(), msgs[99]["text"].as_str()),
+        (100, Some("m5"), Some("m104"))
+    );
+    assert!(msgs[0]["date"].as_str().is_some_and(|d| d.ends_with('Z')));
+    let index = get_json_auth(&app, &tok, "/api/user/messages/index").await;
+    let order: Vec<&str> =
+        index["messages"].as_array().unwrap().iter().filter_map(|m| m["_id"].as_str()).collect();
+    assert_eq!(order, [format!("u{}", carol.0), "u11".to_owned()]);
 }
