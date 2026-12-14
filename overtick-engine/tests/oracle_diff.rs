@@ -6036,3 +6036,37 @@ fn diff_observer_sees_the_tick_its_room_is_unclaimed() {
         Intent::Controller { actor: ObjId::from_u64(1), action: ControllerAction::Unclaim };
     assert_parity(&observer_room(), 1000, &[vec![(U1, unclaim), observe("W3N1")]]);
 }
+
+#[test]
+fn diff_spawn_due_the_tick_it_starts_hatches_after_older_creeps_move() {
+    // A one-part creep under a level 5 `PWR_OPERATE_SPAWN` is due the tick it is ordered, before
+    // official inserts it, so it hatches itself next tick in its own place in the object loop.
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(25, 20).unwrap(), Some(U1), 8, None));
+    room.structures.push(make_spawn(3, Pos::new(28, 27).unwrap(), U1, "Spawn1", 300, false));
+    let operate = Effect { id: EffectId::PWR_OPERATE_SPAWN, level: 5, end_time: 1010 };
+    room.effects.insert(ObjId::from_u64(3), SmallVec::from_elem(operate, 1));
+    let body = [BodyPartType::Move];
+    let mut older = Creep::new(ObjId::from_u64(20), "c0", U1, Pos::new(29, 26).unwrap(), &body);
+    older.age_time = Some(1600);
+    room.creeps.push(older);
+    let mut hostile = Creep::new(ObjId::from_u64(21), "c3", U2, Pos::new(28, 26).unwrap(), &body);
+    hostile.age_time = Some(1600);
+    room.creeps.push(hostile);
+    // The directions die with the spawn's `spawning`: the creep hatches by the default order.
+    let action = SpawnAction::SpawnCreep {
+        name: "n".into(),
+        body: vec![BodyPartType::Move],
+        directions: Some(SmallVec::from_slice(&[Direction::Bottom])),
+        energy_structures: None,
+    };
+    let first = (U1, Intent::Spawn { actor: ObjId::from_u64(3), action });
+    let step = (
+        U1,
+        Intent::Creep {
+            actor: ObjId::from_u64(20),
+            action: CreepAction::Move(Direction::BottomRight),
+        },
+    );
+    assert_parity(&room, 1004, &[vec![first], vec![step]]);
+}

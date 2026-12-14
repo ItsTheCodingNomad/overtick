@@ -69,9 +69,9 @@ use crate::{
             exec_create_construction_site, exec_destroy_structure, exec_remove_construction_site,
         },
         spawn::{
-            apply_spawn_and_extension_off, calc_spawn_and_extension_off, exec_spawn_cancel,
-            exec_spawn_create, exec_spawn_recycle, exec_spawn_renew, exec_spawn_set_directions,
-            tick_spawns, try_born_orphaned_creep,
+            Standing, apply_spawn_and_extension_off, calc_spawn_and_extension_off,
+            exec_spawn_cancel, exec_spawn_create, exec_spawn_recycle, exec_spawn_renew,
+            exec_spawn_set_directions, tick_spawns, try_born_orphaned_creep,
         },
         structures::{
             run_invader_core_intents, tick_ruins, tick_structures_decay, tick_tombstones,
@@ -1826,12 +1826,18 @@ fn execute_user_room_intents(
 
 fn tick_creeps(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32) {
     let creep_ids: Vec<_> = room.creeps.iter().map(|c| c.id).collect();
-    for creep_id in creep_ids {
-        tick_single_creep(room, exec, time, creep_id);
+    for (i, &creep_id) in creep_ids.iter().enumerate() {
+        tick_single_creep(room, exec, time, creep_id, &creep_ids[..i]);
     }
 }
 
-fn tick_single_creep(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32, creep_id: ObjId) {
+fn tick_single_creep(
+    room: &mut RoomState,
+    exec: &mut RoomExecCtx,
+    time: u32,
+    creep_id: ObjId,
+    ticked: &[ObjId],
+) {
     let Some(mut idx) = room.creeps.iter().position(|c| c.id == creep_id) else {
         return;
     };
@@ -1849,7 +1855,7 @@ fn tick_single_creep(room: &mut RoomState, exec: &mut RoomExecCtx, time: u32, cr
                 try_born_orphaned_creep(
                     room,
                     &mut exec.id_gen,
-                    &exec.planner,
+                    &Standing { planner: &exec.planner, moved: ticked },
                     &exec.ledger,
                     pos,
                     spawner_owner,

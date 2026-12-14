@@ -17,12 +17,13 @@ use overtick_types::{
     COMMODITIES, CommodityRecipe, SpawningCreep,
     boosts::REACTIONS,
     constants::{
-        CONTAINER_DECAY, DEPOSIT_DECAY_TIME, EXTENSION_HITS, INVADER_CORE_HITS,
+        CONTAINER_DECAY, CREEP_SPAWN_TIME, DEPOSIT_DECAY_TIME, EXTENSION_HITS, INVADER_CORE_HITS,
         LAB_ENERGY_CAPACITY, LAB_MINERAL_CAPACITY, MINERAL_DENSITY, MINERAL_REGEN_TIME,
         NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS,
         POWER_BANK_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_HITS_MAX, ROAD_HITS,
-        SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_KEEPER_CAPACITY, STRONGHOLD_RAMPART_HITS,
-        TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_ENERGY_COST, WALL_HITS_MAX,
+        SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_KEEPER_CAPACITY, SPAWN_ENERGY_CAPACITY,
+        STRONGHOLD_RAMPART_HITS, TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_ENERGY_COST,
+        WALL_HITS_MAX, controller_structures,
     },
 };
 
@@ -462,6 +463,41 @@ fn gen_labs(g: &mut Gen) -> Vec<Structure> {
     out
 }
 
+/// Some spawns are mid-spawn: the creep sits on its spawn until born.
+fn gen_spawning(g: &mut Gen, room: &mut RoomState) {
+    let spawns: Vec<(ObjId, Pos)> = room
+        .structures
+        .iter()
+        .filter(|s| s.structure_type() == StructureType::Spawn)
+        .map(|s| (s.id, s.pos))
+        .collect();
+    for (id, pos) in spawns {
+        if !g.rng.chance(40) {
+            continue;
+        }
+        let parts: Vec<BodyPartType> = (0..g.rng.range(1, 6)).map(|_| g.rng.pick(&PARTS)).collect();
+        let need_time = CREEP_SPAWN_TIME * parts.len() as u32;
+        let creep_id = g.id();
+        let name = format!("s{creep_id}");
+        let mut c = Creep::new(creep_id, name.clone(), U1, pos, &parts);
+        c.spawning = true;
+        c.age_time = None;
+        let directions = if g.rng.chance(50) {
+            SmallVec::new()
+        } else {
+            (0..g.rng.range(1, 4)).map(|_| g.rng.pick(&Direction::ALL)).collect()
+        };
+        let spawn_time = START + g.rng.range(0, 4.min(need_time));
+        room.creeps.push(c);
+        if let Some(s) = room.structure_mut(id)
+            && let StructureData::Spawn { spawning, .. } = &mut s.data
+        {
+            *spawning =
+                Some(SpawningCreep { name: name.into(), need_time, spawn_time, directions });
+        }
+    }
+}
+
 /// What creeps harvest: sources, minerals and deposits.
 fn harvestable(room: &RoomState) -> Vec<(ObjId, Pos)> {
     let sources = room.sources.iter().map(|s| (s.id, s.pos));
@@ -613,8 +649,16 @@ fn gen_factory(g: &mut Gen, room: &mut RoomState) {
 fn gen_structures(g: &mut Gen, level: u8) -> Vec<Structure> {
     let mut out = Vec::new();
     let n = |g: &mut Gen, max: u32| g.rng.range(0, max);
-    for _ in 0..n(g, 1) + 1 {
-        let (id, pos, e) = (g.raw_id(), g.tile(), g.rng.range(0, 300));
+    // A room that lost levels keeps spawns over its limit; official runs only the nearest.
+    let spawns = controller_structures(StructureType::Spawn, level) + u16::from(g.rng.chance(10));
+    for _ in 0..spawns {
+        let id = g.raw_id();
+        let pos = g.tile();
+        let e = if g.rng.chance(30) {
+            SPAWN_ENERGY_CAPACITY
+        } else {
+            g.rng.range(0, SPAWN_ENERGY_CAPACITY)
+        };
         out.push(make_spawn(id, pos, U1, &format!("Spawn{}", out.len()), e, false));
     }
     for _ in 0..n(g, 4) {
@@ -796,6 +840,8 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             StructureData::Lab { .. } => EffectId::PWR_OPERATE_LAB,
             StructureData::PowerSpawn => EffectId::PWR_OPERATE_POWER,
             StructureData::Observer => EffectId::PWR_OPERATE_OBSERVER,
+            StructureData::Spawn { .. } if g.rng.chance(50) => EffectId::PWR_DISRUPT_SPAWN,
+            StructureData::Spawn { .. } => EffectId::PWR_OPERATE_SPAWN,
             _ => continue,
         };
         if g.rng.chance(20) {
@@ -941,7 +987,14 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         room.nukes.push(Nuke { id, pos, launch_room: "W3N3".parse().unwrap(), land_time });
     }
     gen_stronghold_defenders(&mut g, &mut room);
+    gen_spawning(&mut g, &mut room);
     let spots = harvest_spots(&room);
+    let spawns: Vec<Pos> = room
+        .structures
+        .iter()
+        .filter(|s| s.structure_type() == StructureType::Spawn)
+        .map(|s| s.pos)
+        .collect();
     let mut seats: Vec<Pos> = room
         .structures
         .iter()
@@ -960,6 +1013,9 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         if !labs.is_empty() && g.rng.chance(40) {
             let lab = g.rng.pick(&labs);
             c.pos = g.tile_near(lab, 1);
+        } else if !spawns.is_empty() && g.rng.chance(30) {
+            let spawn = g.rng.pick(&spawns);
+            c.pos = g.tile_near(spawn, 1);
         } else if !spots.is_empty() && g.rng.chance(50) {
             let spot = g.rng.pick(&spots);
             // Miners park on a container, which catches what overflows their store.
@@ -1070,6 +1126,40 @@ fn creep_action(rng: &mut Rng, target: ObjId) -> CreepAction {
     }
 }
 
+fn gen_directions(rng: &mut Rng) -> SmallVec<[Direction; 8]> {
+    let len = if rng.chance(10) { 0 } else { rng.range(1, 4) };
+    (0..len).map(|_| rng.pick(&Direction::ALL)).collect()
+}
+
+/// Names sometimes clash with a live creep; bodies are sometimes long or unaffordable, and the
+/// energy may be drawn from a chosen list that can hold the wrong structures.
+fn spawn_creep(rng: &mut Rng, room: &RoomState, tick: usize, actor: ObjId) -> SpawnAction {
+    let name = match room.creeps.first() {
+        Some(c) if rng.chance(10) => c.name.clone(),
+        _ => format!("n{tick}{actor}").into(),
+    };
+    let len = if rng.chance(10) { rng.range(1, 50) } else { rng.range(1, 6) };
+    let body = (0..len).map(|_| rng.pick(&PARTS)).collect();
+    let directions = rng.chance(50).then(|| gen_directions(rng));
+    let energy_structures = rng.chance(40).then(|| {
+        let mut ids: Vec<ObjId> = room
+            .structures
+            .iter()
+            .filter(|s| match s.structure_type() {
+                StructureType::Spawn | StructureType::Extension => true,
+                _ => rng.chance(10),
+            })
+            .map(|s| s.id)
+            .collect();
+        for i in (1..ids.len()).rev() {
+            ids.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        ids.truncate(rng.range(0, ids.len() as u32) as usize + usize::from(!ids.is_empty()));
+        ids
+    });
+    SpawnAction::SpawnCreep { name, body, directions, energy_structures }
+}
+
 fn structure_intent(
     rng: &mut Rng,
     s: &Structure,
@@ -1088,22 +1178,23 @@ fn structure_intent(
     }
     Some(match &s.data {
         StructureData::Spawn { .. } if rng.chance(40) => {
-            let len = rng.range(1, 4) as usize;
-            Intent::Spawn {
-                actor,
-                action: SpawnAction::SpawnCreep {
-                    name: format!("n{tick}{actor}").into(),
-                    body: (0..len).map(|_| rng.pick(&PARTS[..6])).collect(),
-                    directions: None,
-                    energy_structures: None,
-                },
-            }
+            Intent::Spawn { actor, action: spawn_creep(rng, room, tick, actor) }
         }
-        StructureData::Spawn { .. } if rng.chance(30) => {
+        StructureData::Spawn { .. } if rng.chance(40) => {
+            let target =
+                if !adjacent.is_empty() && rng.chance(70) { rng.pick(&adjacent) } else { target };
             Intent::Spawn { actor, action: SpawnAction::RenewCreep(target) }
         }
         StructureData::Spawn { .. } if rng.chance(30) => {
+            let target =
+                if !adjacent.is_empty() && rng.chance(50) { rng.pick(&adjacent) } else { target };
             Intent::Spawn { actor, action: SpawnAction::RecycleCreep(target) }
+        }
+        StructureData::Spawn { .. } if rng.chance(30) => {
+            Intent::Spawn { actor, action: SpawnAction::SetDirections(gen_directions(rng)) }
+        }
+        StructureData::Spawn { spawning: Some(_), .. } if rng.chance(30) => {
+            Intent::Spawn { actor, action: SpawnAction::CancelSpawning }
         }
         StructureData::Controller { .. } if rng.chance(10) => Intent::Controller {
             actor,
@@ -1332,8 +1423,11 @@ fn reductions(case: &Case) -> Vec<Case> {
     }
     drop_each!(creeps, power_creeps, nukes);
     // The controller stays: the room's rules depend on it; lairs anchor their keepers.
-    for i in 1..case.room.structures.len() {
-        if matches!(case.room.structures[i].data, StructureData::KeeperLair { .. }) {
+    for i in 0..case.room.structures.len() {
+        if matches!(
+            case.room.structures[i].data,
+            StructureData::Controller { .. } | StructureData::KeeperLair { .. }
+        ) {
             continue;
         }
         let mut c = case.clone();
@@ -1341,7 +1435,34 @@ fn reductions(case: &Case) -> Vec<Case> {
         out.push(c);
     }
     drop_each!(sites, resources, tombstones, ruins, sources, minerals, deposits);
+    for c in &mut out {
+        pair_spawning(&mut c.room);
+    }
     out
+}
+
+/// A spawning creep and the spawn or core hatching it go together: a reduction that drops one
+/// drops the other.
+fn pair_spawning(room: &mut RoomState) {
+    let hatching = |s: &Structure| match &s.data {
+        StructureData::Spawn { spawning: Some(sp), .. }
+        | StructureData::InvaderCore { spawning: Some(sp), .. } => Some((sp.name.clone(), s.pos)),
+        _ => None,
+    };
+    let hatched: Vec<(_, Pos)> = room.structures.iter().filter_map(hatching).collect();
+    room.creeps.retain(|c| !c.spawning || hatched.iter().any(|(n, p)| *n == c.name && *p == c.pos));
+    let creeps = &room.creeps;
+    for s in &mut room.structures {
+        let pos = s.pos;
+        if let StructureData::Spawn { spawning, .. } | StructureData::InvaderCore { spawning, .. } =
+            &mut s.data
+            && spawning.as_ref().is_some_and(|sp| {
+                !creeps.iter().any(|c| c.spawning && c.name == sp.name && c.pos == pos)
+            })
+        {
+            *spawning = None;
+        }
+    }
 }
 
 /// A randomly generated scenario run against both engines.

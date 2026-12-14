@@ -438,10 +438,11 @@ fn tick_single_spawn(
         };
 
         if let Some((creep_name, dirs)) = ready_spawning {
+            let standing = Standing { planner, moved: &[] };
             let born_ok = try_born_creep(
                 room,
                 id_gen,
-                planner,
+                &standing,
                 ledger,
                 spawn_pos,
                 spawn_owner,
@@ -508,7 +509,7 @@ fn regen_spawn_energy(room: &mut RoomState, spawn_id: ObjId, spawn_owner: Option
 pub(crate) fn try_born_orphaned_creep(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
-    planner: &MovementPlanner,
+    standing: &Standing,
     ledger: &CombatLedger,
     spawn_pos: Pos,
     spawn_owner: Option<UserId>,
@@ -532,7 +533,7 @@ pub(crate) fn try_born_orphaned_creep(
     try_born_creep(
         room,
         id_gen,
-        planner,
+        standing,
         ledger,
         spawn_pos,
         spawn_owner,
@@ -542,11 +543,23 @@ pub(crate) fn try_born_orphaned_creep(
     )
 }
 
+/// Where official `_born-creep` finds creeps: the object loop has already moved those it ticked.
+pub(crate) struct Standing<'a> {
+    pub planner: &'a MovementPlanner,
+    pub moved: &'a [ObjId],
+}
+
+impl Standing<'_> {
+    fn pos(&self, id: ObjId, current: Pos) -> Pos {
+        if self.moved.contains(&id) { current } else { self.planner.pre_move_pos(id, current) }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_born_creep(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
-    planner: &MovementPlanner,
+    standing: &Standing,
     ledger: &CombatLedger,
     spawn_pos: Pos,
     spawn_owner: Option<UserId>,
@@ -565,18 +578,18 @@ fn try_born_creep(
         let Some(pos) = spawn_pos.step(dir) else {
             continue;
         };
-        if !is_spawn_tile_blocked(room, planner, pos, true) {
-            return place_born_creep(room, spawn_pos, creep_name, pos, time);
+        if !is_spawn_tile_blocked(room, standing, pos, true) {
+            return place_born_creep(room, spawn_pos, creep_name, pos);
         }
         if hostile_on_preferred.is_none() {
-            hostile_on_preferred = find_hostile_at(room, planner, pos, spawn_owner);
+            hostile_on_preferred = find_hostile_at(room, standing, pos, spawn_owner);
         }
     }
 
     let Some((hostile_id, hostile_pos)) = hostile_on_preferred else {
         return false;
     };
-    if has_alternative_open_tile(room, planner, spawn_pos, &directions) {
+    if has_alternative_open_tile(room, standing, spawn_pos, &directions) {
         return false;
     }
     if let Some(h_idx) = room.creeps.iter().position(|c| c.id == hostile_id) {
@@ -584,40 +597,40 @@ fn try_born_creep(
         let ttl = ledger.start_ttl.get(&hostile.id).copied().unwrap_or(0);
         kill_creep(room, id_gen, hostile, ttl, time);
     }
-    place_born_creep(room, spawn_pos, creep_name, hostile_pos, time)
+    place_born_creep(room, spawn_pos, creep_name, hostile_pos)
 }
 
 fn find_hostile_at(
     room: &RoomState,
-    planner: &MovementPlanner,
+    standing: &Standing,
     pos: Pos,
     spawn_owner: Option<UserId>,
 ) -> Option<(ObjId, Pos)> {
     let owner = spawn_owner?;
     room.creeps
         .iter()
-        .find(|c| planner.pre_move_pos(c.id, c.pos) == pos && c.owner != owner)
+        .find(|c| standing.pos(c.id, c.pos) == pos && c.owner != owner)
         .map(|c| (c.id, pos))
 }
 
 fn has_alternative_open_tile(
     room: &RoomState,
-    planner: &MovementPlanner,
+    standing: &Standing,
     spawn_pos: Pos,
     preferred: &[Direction],
 ) -> bool {
     Direction::ALL.iter().filter(|d| !preferred.contains(d)).any(|&dir| {
-        spawn_pos.step(dir).is_some_and(|pos| !is_spawn_tile_blocked(room, planner, pos, false))
+        spawn_pos.step(dir).is_some_and(|pos| !is_spawn_tile_blocked(room, standing, pos, false))
     })
 }
 
 fn is_spawn_tile_blocked(
     room: &RoomState,
-    planner: &MovementPlanner,
+    standing: &Standing,
     pos: Pos,
     allow_road_on_wall: bool,
 ) -> bool {
-    if planner.is_tile_busy(pos) || has_spawn_obstacle_entity(room, planner, pos) {
+    if standing.planner.is_tile_busy(pos) || has_spawn_obstacle_entity(room, standing, pos) {
         return true;
     }
     if room.structures.iter().any(|s| s.pos == pos && s.structure_type().is_obstacle()) {
@@ -629,23 +642,15 @@ fn is_spawn_tile_blocked(
     room.terrain.get(pos) == TileTerrain::Wall && (!allow_road_on_wall || !room.has_road_at(pos))
 }
 
-fn has_spawn_obstacle_entity(room: &RoomState, planner: &MovementPlanner, pos: Pos) -> bool {
-    // Official `_born-creep.js` reads `roomObjects` before `bulk.execute()` commits moves, so
-    // tiles being vacated this tick still block spawning alongside incoming `is_tile_busy` tiles.
-    room.creeps.iter().any(|c| planner.pre_move_pos(c.id, c.pos) == pos)
-        || room.power_creeps.iter().any(|pc| planner.pre_move_pos(pc.id, pc.pos) == pos)
+fn has_spawn_obstacle_entity(room: &RoomState, standing: &Standing, pos: Pos) -> bool {
+    room.creeps.iter().any(|c| standing.pos(c.id, c.pos) == pos)
+        || room.power_creeps.iter().any(|pc| standing.pos(pc.id, pc.pos) == pos)
         || room.sources.iter().any(|s| s.pos == pos)
         || room.minerals.iter().any(|m| m.pos == pos)
         || room.deposits.iter().any(|d| d.pos == pos)
 }
 
-fn place_born_creep(
-    room: &mut RoomState,
-    spawn_pos: Pos,
-    creep_name: &str,
-    dest: Pos,
-    _time: u32,
-) -> bool {
+fn place_born_creep(room: &mut RoomState, spawn_pos: Pos, creep_name: &str, dest: Pos) -> bool {
     if let Some(creep) =
         room.creeps.iter_mut().find(|c| c.spawning && c.pos == spawn_pos && c.name == creep_name)
     {

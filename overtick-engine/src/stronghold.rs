@@ -24,7 +24,7 @@ use crate::{
         intents::{CreepIntentSet, RoomIntentTable},
         movement::MovementPlanner,
         npc::{NpcMoves, closest_by_path, default_npc_matrix, flee_direction},
-        spawn::try_born_orphaned_creep,
+        spawn::{Standing, try_born_orphaned_creep},
         structures::{destroy_structure, reset_controller_after_core},
     },
     state::{RoomIdGen, RoomState, World},
@@ -828,8 +828,9 @@ pub(crate) fn tick_stronghold_birth(
     let Some((core_id, core_pos, core_owner, name)) = ready else {
         return;
     };
+    let standing = Standing { planner, moved: &[] };
     let born_ok =
-        try_born_orphaned_creep(room, id_gen, planner, ledger, core_pos, core_owner, &name, time);
+        try_born_orphaned_creep(room, id_gen, &standing, ledger, core_pos, core_owner, &name, time);
     if let Some(core) = room.structure_mut(core_id)
         && let StructureData::InvaderCore { spawning, .. } = &mut core.data
     {
