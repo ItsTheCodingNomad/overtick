@@ -13,10 +13,10 @@ pub(crate) use overtick_engine::{RoomState, World, processor::process_room};
 pub(crate) use overtick_types::{
     BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, Deposit,
     DestroyedObjectType, Direction, DroppedResource, Effect, EffectId, ErrorCode, EventKind,
-    Intent, LabAction, Mineral, NpcMoveMemory, Nuke, ObjId, Pos, PowerClass, PowerCreep,
-    PowerCreepAccount, PowerCreepAction, PowerId, PowerState, Reservation, ResourceType,
-    RoomAction, RoomEvent, RoomName, Ruin, Source, SpawnAction, Store, Structure, StructureData,
-    StructureType, Terrain, TileTerrain, Tombstone, TowerAction, UserId,
+    Intent, KEEPER_REUSE_PATH, LabAction, Mineral, NPC_REUSE_PATH, NpcMoveMemory, Nuke, ObjId, Pos,
+    PowerClass, PowerCreep, PowerCreepAccount, PowerCreepAction, PowerId, PowerState, Reservation,
+    ResourceType, RoomAction, RoomEvent, RoomName, Ruin, Source, SpawnAction, Store, Structure,
+    StructureData, StructureType, Terrain, TileTerrain, Tombstone, TowerAction, UserId,
     constants::{
         CONTAINER_CAPACITY, CONTAINER_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
         LAB_ENERGY_CAPACITY, LAB_HITS, LAB_MINERAL_CAPACITY, LINK_CAPACITY, LINK_HITS,
@@ -1177,12 +1177,20 @@ pub(crate) fn normalize_object(o: &Value, time: u64, known: &[Value]) -> Map {
         }
         let v = match k {
             "memory_move" => {
+                // overtick keeps only the path head a creep can reach before the cache expires.
+                let reuse = if o["user"] == "3" { KEEPER_REUSE_PATH } else { NPC_REUSE_PATH };
                 let kept: Map = v
                     .as_object()
                     .unwrap()
                     .iter()
                     .filter(|(_, f)| !f.is_null())
-                    .map(|(f, x)| (f.clone(), x.clone()))
+                    .map(|(f, x)| match (f.as_str(), x.as_str()) {
+                        ("path", Some(p)) => (
+                            f.clone(),
+                            Value::from(p.chars().take(reuse as usize + 1).collect::<String>()),
+                        ),
+                        _ => (f.clone(), x.clone()),
+                    })
                     .collect();
                 Value::from(kept)
             }

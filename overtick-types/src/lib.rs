@@ -20,9 +20,9 @@ pub use boosts::{
 };
 pub use commodities::{COMMODITIES, CommodityRecipe, commodity_recipe};
 pub use constants::{
-    BodyPartType, Color, ErrorCode, POWER_CREEP_CARRY, POWER_CREEP_HITS, POWER_CREEP_LIFE_TIME,
-    POWER_CREEP_MAX_LEVEL, POWER_LEVEL_MULTIPLY, POWER_LEVEL_POW, ResourceType, StructureType,
-    TOMBSTONE_DECAY_POWER_CREEP,
+    BodyPartType, Color, ErrorCode, KEEPER_REUSE_PATH, NPC_REUSE_PATH, POWER_CREEP_CARRY,
+    POWER_CREEP_HITS, POWER_CREEP_LIFE_TIME, POWER_CREEP_MAX_LEVEL, POWER_LEVEL_MULTIPLY,
+    POWER_LEVEL_POW, ResourceType, StructureType, TOMBSTONE_DECAY_POWER_CREEP,
 };
 pub use coords::{
     Direction, Pos, ROOM_SIZE, RoomName, RoomNameParseError, TERRAIN_BYTES, Terrain,
@@ -49,7 +49,7 @@ pub use power::{
     PowerState, power_creep_delete_cost, power_level,
 };
 pub use snapshot::{
-    IntentEnvelope, NpcMoveMemory, NpcRoute, RoomState, RoomStatusInfo, RoomStatusKind,
+    IntentEnvelope, NpcMoveMemory, NpcPath, NpcRoute, RoomState, RoomStatusInfo, RoomStatusKind,
     TickSnapshot, UserState,
 };
 pub use store::{Store, StoreCapacity};

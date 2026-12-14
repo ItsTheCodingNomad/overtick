@@ -211,6 +211,10 @@ pub const POWER_CREEP_LIFE_TIME: u32 = 5000;
 pub const POWER_CREEP_HITS: u32 = 1000;
 /// Official `POWER_CREEP_CARRY` per level (`storeCapacity = 100 * (level + 1)`).
 pub const POWER_CREEP_CARRY: u32 = 100;
+/// Official `fake-runtime.js` `moveTo` default `reusePath`.
+pub const NPC_REUSE_PATH: u32 = 5;
+/// Official `keepers/pretick.js` `reusePath`.
+pub const KEEPER_REUSE_PATH: u32 = 50;
 pub const WORLD_WIDTH: u32 = 202;
 pub const WORLD_HEIGHT: u32 = 202;
 pub const TERRAIN_MASK_WALL: u8 = 1;

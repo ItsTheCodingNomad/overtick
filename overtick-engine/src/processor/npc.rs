@@ -4,8 +4,9 @@ use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchOpts, TerrainProvider, WorldPos, search,
 };
 use overtick_types::{
-    BodyPartType, Creep, CreepAction, Direction, NpcMoveMemory, NpcRoute, ObjId, Pos, RoomName,
-    StructureData, StructureType, Terrain, UserId, constants::ENERGY_REGEN_TIME,
+    BodyPartType, Creep, CreepAction, Direction, KEEPER_REUSE_PATH, NPC_REUSE_PATH, NpcMoveMemory,
+    NpcRoute, ObjId, Pos, RoomName, StructureData, StructureType, Terrain, UserId,
+    constants::ENERGY_REGEN_TIME,
 };
 
 use crate::{
@@ -190,10 +191,6 @@ fn npc_find_path(
     npc_search_path(room, user, from, &[goal], opts)
 }
 
-/// Official `fake-runtime.js` `reusePath` default.
-pub(crate) const NPC_REUSE_PATH: u32 = 5;
-const KEEPER_REUSE_PATH: u32 = 50;
-
 /// NPC `memory_move` while a pretick runs; official updates it in place, so later creeps see it.
 pub(crate) struct NpcMoves {
     pub(crate) time: u32,
@@ -218,7 +215,8 @@ impl NpcMoves {
         let mem = self.mem.entry(creep.id).or_default();
         let cached = mem.route.as_ref().is_some_and(|r| r.dest == target && time <= r.time + reuse);
         if !cached {
-            mem.route = Some(NpcRoute { dest: target, time, path: find_path() });
+            let path = find_path().into_iter().take(reuse as usize + 1).collect();
+            mem.route = Some(NpcRoute { dest: target, time, path });
         }
         let dir = mem.route.as_ref().and_then(|r| next_direction_by_path(creep.pos, &r.path));
         if dir.is_some() {

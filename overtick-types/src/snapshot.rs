@@ -8,7 +8,8 @@ use crate::{
     ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, Intent, MarketOrder,
     MarketTransaction, Mineral, Nuke, ObjId, Pos, PowerCreep, PowerCreepAccount, ResourceType,
     RoomEvent, RoomName, Ruin, Source, Structure, StructureData, StructureType, TerminalNetwork,
-    Terrain, Tombstone, UserId, constants::controller_structures,
+    Terrain, Tombstone, UserId,
+    constants::{KEEPER_REUSE_PATH, controller_structures},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,8 +51,12 @@ pub struct NpcMoveMemory {
 pub struct NpcRoute {
     pub dest: Pos,
     pub time: u32,
-    pub path: Vec<Pos>,
+    /// Only the head is kept: within `reusePath` ticks a creep advances at most that many tiles.
+    pub path: NpcPath,
 }
+
+/// A cached path's first `reusePath + 1` tiles.
+pub type NpcPath = SmallVec<[Pos; KEEPER_REUSE_PATH as usize + 1]>;
 
 impl RoomState {
     #[must_use]

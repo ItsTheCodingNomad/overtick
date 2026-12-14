@@ -4,9 +4,10 @@ use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchOpts, TerrainProvider, WorldPos, search,
 };
 use overtick_types::{
-    BodyPart, BodyPartType, BoostAction, Creep, CreepAction, Effect, EffectId, EventKind, ObjId,
-    Pos, PowerId, ResourceType, RoomEvent, RoomName, RoomStatusKind, SpawningCreep, Store,
-    Structure, StructureData, StructureType, Terrain, TileTerrain, TowerAction, UserId,
+    BodyPart, BodyPartType, BoostAction, Creep, CreepAction, Effect, EffectId, EventKind,
+    NPC_REUSE_PATH, ObjId, Pos, PowerId, ResourceType, RoomEvent, RoomName, RoomStatusKind,
+    SpawningCreep, Store, Structure, StructureData, StructureType, Terrain, TileTerrain,
+    TowerAction, UserId,
     constants::{
         ATTACK_POWER, BODYPART_HITS, CARRY_CAPACITY, CONTAINER_HITS, INVADER_CORE_CREEP_SPAWN_TIME,
         INVADER_CORE_EXPAND_TIME, INVADER_CORE_HITS, NUKE_DAMAGE_CENTER, NUKE_DAMAGE_SPLASH,
@@ -22,7 +23,7 @@ use crate::{
         combat::CombatLedger,
         intents::{CreepIntentSet, RoomIntentTable},
         movement::MovementPlanner,
-        npc::{NPC_REUSE_PATH, NpcMoves, default_npc_matrix, flee_direction},
+        npc::{NpcMoves, default_npc_matrix, flee_direction},
         spawn::try_born_orphaned_creep,
         structures::{destroy_structure, reset_controller_after_core},
     },
