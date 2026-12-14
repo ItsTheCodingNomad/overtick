@@ -1036,6 +1036,52 @@ fn floor_hit_back(mut e: Value) -> Value {
     e
 }
 
+/// The creep a power bank hit back for a fractional amount.
+fn odd_hit_back(e: &Value) -> Option<String> {
+    let data = e.get("data")?;
+    let hit_back = u64::from(overtick_types::AttackType::HitBack as u8);
+    let damage = data.get("damage")?.cast_f64()?;
+    (data.get("attackType")?.as_u64() == Some(hit_back) && damage.fract() != 0.0)
+        .then(|| data.get("targetId")?.as_str().map(str::to_owned))?
+}
+
+/// Each fractional hit-back costs overtick's integer hits up to half a point more than the
+/// official float hits (docs/DIVERGENCES.md §3); within that, the official hits are overtick's.
+fn with_hit_back_rounding(
+    mut objs: Vec<Value>,
+    room: &RoomState,
+    odd_hit_backs: &BTreeMap<String, u64>,
+) -> Vec<Value> {
+    for c in &room.creeps {
+        let Some(&n) = odd_hit_backs.get(&c.id.to_string()) else {
+            continue;
+        };
+        let slack = n.div_ceil(2) as f64;
+        let id = c.id.to_string();
+        let Some(o) = objs.iter_mut().find(|o| o.get_str("_id") == Some(id.as_str())) else {
+            continue;
+        };
+        let within = |official: Option<f64>, ours: u32| {
+            official.is_some_and(|h| (0.0..=slack).contains(&(h.floor() - f64::from(ours))))
+        };
+        let parts = o.get("body").and_then(Value::as_array).map(Vec::len);
+        let body_within = parts == Some(c.body.len())
+            && c.body.iter().enumerate().all(|(i, p)| {
+                within(
+                    o["body"][i].get("hits").and_then(ValueAsScalar::cast_f64),
+                    u32::from(p.hits),
+                )
+            });
+        if within(o.get("hits").and_then(ValueAsScalar::cast_f64), c.hits) && body_within {
+            o.insert("hits", c.hits).unwrap();
+            for (i, p) in c.body.iter().enumerate() {
+                o["body"][i].insert("hits", p.hits).unwrap();
+            }
+        }
+    }
+    objs
+}
+
 pub(crate) fn normalize_event(ev: &RoomEvent) -> Value {
     match &ev.kind {
         EventKind::Attack { target_id, damage, attack_type } => json!({
@@ -1145,6 +1191,28 @@ fn world_of(room: &RoomState, start_time: u32) -> World {
     world
 }
 
+/// A regenerating mineral rerolls its density with `Math.random()` officially and a seed in
+/// overtick (docs/DIVERGENCES.md §2), so the density of one that regenerated is overtick's.
+fn with_rolled_densities(
+    oracle_objs: &[Value],
+    initial: &RoomState,
+    now: &RoomState,
+    end_time: u64,
+) -> Vec<Value> {
+    let mut objs = oracle_objs.to_vec();
+    for m in &initial.minerals {
+        let regenerated = m.next_regeneration_time.is_some_and(|t| u64::from(t) <= end_time);
+        let rolled = now.minerals.iter().find(|n| n.id == m.id).map(|n| n.density);
+        let id = m.id.to_string();
+        if let (true, Some(density)) = (regenerated, rolled)
+            && let Some(o) = objs.iter_mut().find(|o| o.get_str("_id") == Some(id.as_str()))
+        {
+            o.insert("density", density).unwrap();
+        }
+    }
+    objs
+}
+
 pub(crate) fn parity_diff(
     initial: &RoomState,
     start_time: u32,
@@ -1155,6 +1223,7 @@ pub(crate) fn parity_diff(
     let mut world = world_of(initial, start_time);
     let known: Vec<Value> =
         room_to_oracle_objects(initial).into_iter().map(|o| o["_id"].clone()).collect();
+    let mut odd_hit_backs: BTreeMap<String, u64> = BTreeMap::new();
 
     for (tick_idx, batch) in tick_intents.iter().enumerate() {
         let batch = as_runtime_sees(&world.rooms[&name], batch);
@@ -1177,6 +1246,14 @@ pub(crate) fn parity_diff(
 
         let mut rust_events: Vec<Value> =
             room.events.iter().map(|e| mask_new_ids(normalize_event(e), &known)).collect();
+        for target in oracle["ticks"][tick_idx]["eventLog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(odd_hit_back)
+        {
+            *odd_hit_backs.entry(target).or_default() += 1;
+        }
         let mut oracle_events: Vec<Value> = oracle["ticks"][tick_idx]["eventLog"]
             .as_array()
             .unwrap()
@@ -1213,10 +1290,16 @@ pub(crate) fn parity_diff(
         }
     }
 
-    let oracle_objs = oracle["objects"].as_array().unwrap();
+    let oracle_objs = with_rolled_densities(
+        oracle["objects"].as_array().unwrap(),
+        initial,
+        &world.rooms[&name],
+        oracle["time"].as_u64().unwrap(),
+    );
+    let oracle_objs = with_hit_back_rounding(oracle_objs, &world.rooms[&name], &odd_hit_backs);
     let mut diffs = full_state_diffs(
         &world.rooms[&name],
-        oracle_objs,
+        &oracle_objs,
         oracle["time"].as_u64().unwrap(),
         &known,
     );

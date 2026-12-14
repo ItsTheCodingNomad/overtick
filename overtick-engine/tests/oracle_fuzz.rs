@@ -18,10 +18,11 @@ use overtick_types::{
     boosts::REACTIONS,
     constants::{
         EXTENSION_HITS, INVADER_CORE_HITS, LAB_ENERGY_CAPACITY, LAB_MINERAL_CAPACITY,
-        NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS,
-        POWER_BANK_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_HITS_MAX, ROAD_HITS,
-        STRONGHOLD_RAMPART_HITS, TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_ENERGY_COST,
-        WALL_HITS_MAX,
+        MINERAL_DENSITY, MINERAL_REGEN_TIME, NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY,
+        NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS, POWER_BANK_HITS, POWER_CREEP_CARRY,
+        POWER_CREEP_HITS, RAMPART_HITS_MAX, ROAD_HITS, SOURCE_ENERGY_CAPACITY,
+        SOURCE_ENERGY_KEEPER_CAPACITY, STRONGHOLD_RAMPART_HITS, TERMINAL_CAPACITY, TERMINAL_HITS,
+        TOWER_ENERGY_COST, WALL_HITS_MAX,
     },
 };
 
@@ -237,8 +238,8 @@ fn gen_power_creep(g: &mut Gen, i: usize, owner: UserId) -> PowerCreep {
     }
 }
 
-fn gen_npcs(g: &mut Gen, room: &mut RoomState) {
-    for i in 0..g.rng.range(0, 2) {
+fn gen_npcs(g: &mut Gen, room: &mut RoomState, invaders: bool) {
+    for i in 0..if invaders { g.rng.range(0, 2) } else { 0 } {
         let parts = [
             BodyPartType::Attack,
             BodyPartType::RangedAttack,
@@ -252,8 +253,13 @@ fn gen_npcs(g: &mut Gen, room: &mut RoomState) {
         c.age_time = Some(START + g.rng.range(1, 1500));
         room.creeps.push(c);
     }
-    let lair = room.structures.iter().find(|s| s.structure_type() == StructureType::KeeperLair);
-    if let Some(&Structure { id, pos, .. }) = lair {
+    let lairs: Vec<(ObjId, Pos)> = room
+        .structures
+        .iter()
+        .filter(|s| s.structure_type() == StructureType::KeeperLair)
+        .map(|s| (s.id, s.pos))
+        .collect();
+    for (id, pos) in lairs {
         // Spawned on its lair and named after it (`keeper-lairs/tick.js`).
         if g.rng.chance(70) {
             let body = [
@@ -278,8 +284,9 @@ fn gen_lair(g: &mut Gen, room: &mut RoomState) {
 }
 
 /// A stronghold core, deployed with towers and ramparts or still deploying.
-fn gen_stronghold(g: &mut Gen, room: &mut RoomState) {
-    let level = g.rng.range(0, 5) as u8;
+/// Level 0 cores reserve plain rooms; strongholds of level 1..=5 hold keeper rooms.
+fn gen_stronghold(g: &mut Gen, room: &mut RoomState, levels: std::ops::RangeInclusive<u32>) {
+    let level = g.rng.range(*levels.start(), *levels.end()) as u8;
     let (core_id, core_pos) = (g.id(), g.tile());
     let deploy_time = (level > 0 && g.rng.chance(40)).then(|| START + g.rng.range(1, 4));
     let data = StructureData::InvaderCore {
@@ -455,6 +462,54 @@ fn gen_labs(g: &mut Gen) -> Vec<Structure> {
     out
 }
 
+/// `extractor` holds the owner of one built on the mineral.
+fn gen_mineral(g: &mut Gen, room: &mut RoomState, extractor: Option<Option<UserId>>) {
+    let (id, pos) = (g.id(), g.tile());
+    let regenerates = g.rng.chance(25);
+    let density = g.rng.range(1, 4) as u8;
+    let amount = match g.rng.below(3) {
+        _ if regenerates => 0,
+        0 => g.rng.range(1, 20),
+        1 => g.rng.range(1, MINERAL_DENSITY[usize::from(density)]),
+        _ => 0,
+    };
+    let next_regeneration_time = match amount {
+        0 if regenerates => Some(START + g.rng.range(0, 6)),
+        0 if g.rng.chance(50) => Some(START + g.rng.range(10, MINERAL_REGEN_TIME)),
+        _ => None,
+    };
+    let mineral_type = g.rng.pick(&[
+        ResourceType::Hydrogen,
+        ResourceType::Oxygen,
+        ResourceType::Utrium,
+        ResourceType::Lemergium,
+        ResourceType::Keanium,
+        ResourceType::Zynthium,
+        ResourceType::Catalyst,
+    ]);
+    room.minerals.push(Mineral { id, pos, mineral_type, amount, density, next_regeneration_time });
+    if g.rng.chance(15) {
+        let effect = Effect {
+            id: EffectId::PWR_REGEN_MINERAL,
+            level: g.rng.range(1, 5) as u8,
+            end_time: START + g.rng.range(0, 60),
+        };
+        room.effects.insert(id, SmallVec::from_elem(effect, 1));
+    }
+    if let Some(owner) = extractor {
+        let cooldown = if g.rng.chance(40) { g.rng.range(1, 5) as u16 } else { 0 };
+        let data = StructureData::Extractor { cooldown };
+        room.structures.push(plain_structure(
+            g.id(),
+            pos,
+            owner,
+            EXTRACTOR_HITS,
+            EXTRACTOR_HITS,
+            data,
+        ));
+    }
+}
+
 /// A factory of level 0..=5, stocked for one recipe, maybe operated.
 fn gen_factory(g: &mut Gen, room: &mut RoomState) {
     let level = if g.rng.chance(50) { 0 } else { g.rng.range(1, 5) as u8 };
@@ -498,7 +553,7 @@ fn gen_structures(g: &mut Gen, level: u8) -> Vec<Structure> {
         let (id, pos, e) = (g.raw_id(), g.tile(), g.rng.range(0, 1000));
         out.push(make_tower(id, pos, U1, e));
     }
-    for _ in 0..n(g, 2) {
+    for _ in 0..n(g, 3) {
         let (id, pos, e, cd) =
             (g.raw_id(), g.tile(), g.rng.range(0, 800), g.rng.range(0, 2) as u16);
         out.push(make_link(id, pos, U1, e, cd));
@@ -562,6 +617,30 @@ fn gen_structures(g: &mut Gen, level: u8) -> Vec<Structure> {
     out
 }
 
+/// The kinds of room on the official map, each with only the objects it really holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomKind {
+    /// A controller, one or two sources, a mineral; invaders.
+    Normal,
+    /// Keeper lairs, sources and a mineral, maybe a stronghold; no controller.
+    Keeper,
+    /// A sector's centre: three sources and a mineral under a neutral extractor; no controller.
+    Center,
+    /// Power banks; no controller, sources or mineral.
+    Highway,
+}
+
+impl RoomKind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "W1N1",
+            Self::Keeper => "W4N5",
+            Self::Center => "W5N5",
+            Self::Highway => "W10N1",
+        }
+    }
+}
+
 fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
     let mut rng = rng;
     let terrain = gen_terrain(&mut rng);
@@ -575,9 +654,16 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         }
     }
     let mut g = Gen { rng, free, next_id: 0 };
-    let mut room = RoomState::empty("W1N1".parse().unwrap(), terrain);
+    let owned = g.rng.chance(60);
+    let kind = match g.rng.below(100) {
+        _ if owned => RoomKind::Normal,
+        0..25 => RoomKind::Normal,
+        25..60 => RoomKind::Keeper,
+        60..75 => RoomKind::Center,
+        _ => RoomKind::Highway,
+    };
+    let mut room = RoomState::empty(kind.name().parse().unwrap(), terrain);
 
-    let owned = g.rng.chance(80);
     // Power spawns and observers work only at RCL 8.
     let level = match owned {
         true if g.rng.chance(40) => 8,
@@ -610,7 +696,9 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             }
         }
     }
-    room.structures.push(controller);
+    if kind == RoomKind::Normal {
+        room.structures.push(controller);
+    }
     if owned {
         room.structures.extend(gen_structures(&mut g, level));
     }
@@ -682,7 +770,7 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         s.store.add_unchecked(ResourceType::Ghodium, ghodium);
         room.structures.push(s);
     }
-    if !owned && g.rng.chance(30) {
+    if kind == RoomKind::Highway && g.rng.chance(80) {
         let (id, pos) = (g.id(), g.tile());
         let decay_time = if g.rng.chance(30) {
             START + g.rng.range(1, 5)
@@ -733,23 +821,44 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         });
     }
 
-    let (sid, spos) = (g.id(), g.tile());
-    room.sources.push(Source {
-        id: sid,
-        pos: spos,
-        energy: g.rng.range(0, 3000),
-        energy_capacity: 3000,
-        next_regeneration_time: g.rng.chance(50).then(|| START + g.rng.range(1, 300)),
-        invader_harvested: 0,
-    });
-
-    // Cores only ever spawn in rooms no player owns. Like every structure here the core predates
-    // the room's other creeps: overtick ticks structures first (docs/DIVERGENCES.md).
-    if !owned && g.rng.chance(60) {
-        gen_stronghold(&mut g, &mut room);
+    let (sources, capacity) = match kind {
+        RoomKind::Normal => (g.rng.range(1, 2), SOURCE_ENERGY_CAPACITY),
+        RoomKind::Keeper => (g.rng.range(1, 3), SOURCE_ENERGY_KEEPER_CAPACITY),
+        RoomKind::Center => (3, SOURCE_ENERGY_KEEPER_CAPACITY),
+        RoomKind::Highway => (0, 0),
+    };
+    for _ in 0..sources {
+        let (sid, spos) = (g.id(), g.tile());
+        room.sources.push(Source {
+            id: sid,
+            pos: spos,
+            energy: g.rng.range(0, capacity),
+            energy_capacity: capacity,
+            next_regeneration_time: g.rng.chance(50).then(|| START + g.rng.range(1, 300)),
+            invader_harvested: 0,
+        });
     }
-    if g.rng.chance(30) {
-        gen_lair(&mut g, &mut room);
+    // Every room off the highways has a mineral; the centre room's carries a neutral extractor.
+    let extractor = match kind {
+        RoomKind::Center => Some(None),
+        _ if owned && g.rng.chance(70) => Some(Some(U1)),
+        _ => None,
+    };
+    if kind != RoomKind::Highway {
+        gen_mineral(&mut g, &mut room, extractor);
+    }
+
+    // Like every structure here a core predates the room's other creeps: overtick ticks
+    // structures first (docs/DIVERGENCES.md).
+    match kind {
+        RoomKind::Normal if !owned && g.rng.chance(30) => gen_stronghold(&mut g, &mut room, 0..=0),
+        RoomKind::Keeper if g.rng.chance(60) => gen_stronghold(&mut g, &mut room, 1..=5),
+        _ => {}
+    }
+    if kind == RoomKind::Keeper {
+        for _ in 0..g.rng.range(1, 2) {
+            gen_lair(&mut g, &mut room);
+        }
     }
     // A nuke flies 50 000 ticks: it is newer than the room's structures and older than any
     // creep, the order overtick's typed phases assume (docs/DIVERGENCES.md).
@@ -780,6 +889,12 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         if !labs.is_empty() && g.rng.chance(40) {
             let lab = g.rng.pick(&labs);
             c.pos = g.tile_near(lab, 1);
+        } else if let Some(m) = room.minerals.first().filter(|_| g.rng.chance(40)) {
+            c.pos = g.tile_near(m.pos, 1);
+            if !c.body.iter().any(|p| p.kind == BodyPartType::Work) {
+                c.body[0].kind = BodyPartType::Work;
+                c.body[0].boost = None;
+            }
         }
         room.creeps.push(c);
     }
@@ -806,7 +921,7 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             amount: g.rng.range(1, 500),
         });
     }
-    gen_npcs(&mut g, &mut room);
+    gen_npcs(&mut g, &mut room, kind == RoomKind::Normal);
     // Official deploy kills a power creep on a template tile through creeps/_die, which throws.
     let deploying = room
         .structures
@@ -927,7 +1042,10 @@ fn structure_intent(
         },
         StructureData::Link { .. } => Intent::LinkTransfer {
             actor,
-            target,
+            target: match links(room) {
+                links if rng.chance(75) => rng.pick(&links),
+                _ => target,
+            },
             amount: rng.chance(50).then(|| rng.range(1, 400)),
         },
         StructureData::PowerSpawn => Intent::ProcessPower { actor },
@@ -979,6 +1097,11 @@ fn structure_intent(
     })
 }
 
+fn links(room: &RoomState) -> Vec<ObjId> {
+    let link = |s: &&Structure| matches!(s.data, StructureData::Link { .. });
+    room.structures.iter().filter(link).map(|s| s.id).collect()
+}
+
 /// `remove()` exists only on sites and `destroy()` only on structures, so targets match.
 fn room_action(rng: &mut Rng, room: &RoomState) -> RoomAction {
     match rng.below(3) {
@@ -1003,6 +1126,7 @@ fn room_action(rng: &mut Rng, room: &RoomState) -> RoomAction {
         1 if !room.sites.is_empty() => {
             RoomAction::RemoveConstructionSite(rng.pick_ref(&room.sites).id)
         }
+        _ if room.structures.is_empty() => RoomAction::DestroyStructure(ObjId::from_u64(0xdead)),
         _ => RoomAction::DestroyStructure(rng.pick_ref(&room.structures).id),
     }
 }
@@ -1050,7 +1174,12 @@ fn gen_case(seed: u64) -> Case {
             }
             for _ in 0..rng.range(0, 2) {
                 let target = rng.pick(&targets);
-                let action = creep_action(&mut rng, target);
+                let mut action = creep_action(&mut rng, target);
+                if let Some(m) = room.minerals.iter().find(|m| m.pos.is_near_to(c.pos))
+                    && rng.chance(50)
+                {
+                    action = CreepAction::Harvest(m.id);
+                }
                 batch.push((c.owner, Intent::Creep { actor: c.id, action }));
             }
         }
@@ -1129,7 +1258,7 @@ fn reductions(case: &Case) -> Vec<Case> {
         c.room.structures.remove(i);
         out.push(c);
     }
-    drop_each!(sites, resources, tombstones, ruins);
+    drop_each!(sites, resources, tombstones, ruins, sources, minerals);
     out
 }
 
@@ -1190,6 +1319,7 @@ fn run_fuzz<C: FuzzCase>() {
         std::thread::available_parallelism().map_or(4, |n| n.get() as u64).min(count.max(1));
     let next = std::sync::atomic::AtomicU64::new(first);
     let failure = std::sync::Mutex::new(None::<(u64, C, String)>);
+    let broken = std::sync::Mutex::new(None::<(u64, String)>);
     // Harness panics are caught and reported as divergences; their default output is noise.
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|info| {
@@ -1203,7 +1333,11 @@ fn run_fuzz<C: FuzzCase>() {
                     if seed >= first + count || failure.lock().unwrap().is_some() {
                         return;
                     }
-                    let case = C::generate(seed);
+                    let Ok(case) = catch_unwind(AssertUnwindSafe(|| C::generate(seed))) else {
+                        let at = PANIC_AT.with(std::cell::Cell::take).unwrap_or_default();
+                        broken.lock().unwrap().get_or_insert((seed, at));
+                        return;
+                    };
                     if let Some(diff) = case.check() {
                         let mut slot = failure.lock().unwrap();
                         if slot.as_ref().is_none_or(|(s, ..)| seed < *s) {
@@ -1214,8 +1348,15 @@ fn run_fuzz<C: FuzzCase>() {
             });
         }
     });
-    let found = failure.into_inner().unwrap().map(|(seed, case, diff)| (seed, shrink(case, diff)));
+    let found = failure.into_inner().unwrap().map(|(seed, case, diff)| {
+        let shrunk = catch_unwind(AssertUnwindSafe(|| shrink(case.clone(), diff.clone())));
+        let at = PANIC_AT.with(std::cell::Cell::take).unwrap_or_default();
+        (seed, shrunk.unwrap_or_else(|_| (case, format!("{diff}\n(shrinking panicked at {at})"))))
+    });
     std::panic::set_hook(hook);
+    if let Some((seed, at)) = broken.into_inner().unwrap() {
+        panic!("generating seed {seed} panicked at {at}");
+    }
     if let Some((seed, (min, diff))) = found {
         panic!(
             "seed {seed} diverged (replay: OVERTICK_FUZZ_SEED={seed} OVERTICK_FUZZ_CASES=1)\n{}\n{diff}",
