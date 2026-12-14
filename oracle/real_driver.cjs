@@ -72,6 +72,7 @@ const driver = {
   constants: require('@screeps/common/lib/constants'),
   terminalNodes: require('@screeps/common/lib/terminal-nodes'),
   strongholds: require('@screeps/common/lib/strongholds'),
+  system: require('@screeps/common/lib/system'),
   config: Object.assign(new EventEmitter(), { historyChunkSize: 20 }),
   pathFinder: pathFinderFactory.create(nativePathFinder),
   bulkObjectsWrite: () => bulk('rooms.objects'),
@@ -211,5 +212,10 @@ async function runGlobal(gameTime) {
   await runGlobalIntents();
 }
 
+// The grid the main loop caches at tick start (engine 4.4 `getTerminalGrid`).
+function setTerminalConnectivity(grid) {
+  world.terminalConnectivity = grid;
+}
+
 module.exports = driver;
-driver._oracle = { open, insert, find, roomObjects, usersById, runRoom, runGlobal, loadProcessRoom, saved };
+driver._oracle = { open, setTerminalConnectivity, insert, find, roomObjects, usersById, runRoom, runGlobal, loadProcessRoom, saved };

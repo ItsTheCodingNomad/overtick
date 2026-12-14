@@ -207,7 +207,6 @@ fn world_to_oracle(world: &World) -> Value {
 
     json!({
         "time": world.time,
-        "terminalNodesEnabled": world.terminal_nodes_enabled,
         "rooms": rooms,
         "users": users,
         "objects": objects,
@@ -346,6 +345,8 @@ fn diff_terminal_network_connectivity_send_deal_and_bridge_destruction() {
     let mut world = World::new(100);
     world.register_user(U1, "alice");
     world.register_user(U2, "bob");
+    // Official rooms always respawn nodes (overtick's opt-in is a documented divergence).
+    world.enable_terminal_nodes();
     world.users.get_mut(&U1).unwrap().credits_milli = 10_000_000;
     world.users.get_mut(&U2).unwrap().credits_milli = 10_000_000;
 
