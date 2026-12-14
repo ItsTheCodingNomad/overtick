@@ -1151,6 +1151,40 @@ fn diff_keeper_breaks_hits_ties_by_oldest_target() {
 }
 
 #[test]
+fn diff_power_creep_dying_on_a_container_leaves_its_store_in_the_tombstone() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 3, None));
+    let pos = Pos::new(20, 20).unwrap();
+    room.structures.push(Structure {
+        id: ObjId::from_u64(2),
+        pos,
+        owner: None,
+        hits: CONTAINER_HITS,
+        hits_max: CONTAINER_HITS,
+        store: Store::with_general_capacity(CONTAINER_CAPACITY),
+        off: false,
+        data: StructureData::Container { next_decay_time: 1500 },
+    });
+    let mut store = Store::with_general_capacity(POWER_CREEP_CARRY);
+    store.add_unchecked(ResourceType::Ops, 70);
+    room.power_creeps.push(PowerCreep {
+        id: ObjId::from_u64(10),
+        name: "old".into(),
+        owner: U1,
+        class: PowerClass::Operator,
+        pos,
+        level: 0,
+        hits: POWER_CREEP_HITS,
+        hits_max: POWER_CREEP_HITS,
+        age_time: 1001,
+        store,
+        powers: BTreeMap::new(),
+        say: None,
+    });
+    assert_parity(&room, 1000, &[vec![]]);
+}
+
+#[test]
 fn diff_renew_keeps_capacity_of_unboosted_creep_with_broken_carry() {
     let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
     room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 3, None));
@@ -5805,6 +5839,32 @@ fn diff_structures_deployed_this_tick_take_no_damage() {
     let rma =
         (U1, Intent::Creep { actor: ObjId::from_u64(20), action: CreepAction::RangedMassAttack });
     assert_parity(&room, 1000, &[vec![rma.clone()], vec![rma]]);
+}
+
+#[test]
+fn diff_deploy_wrecks_a_container_before_the_creep_on_it_dies() {
+    let center = Pos::new(25, 25).unwrap();
+    let mut room = deploying_room(1, center, 1001);
+    let tile = stronghold_tiles(center, 1, StructureType::Tower)[0];
+    let mut store = Store::with_general_capacity(CONTAINER_CAPACITY);
+    store.add_unchecked(ResourceType::Energy, 1900);
+    // Built before the creep came, so official wrecks it first (docs/DIVERGENCES.md).
+    room.structures.push(Structure {
+        id: ObjId::from_u64(15),
+        pos: tile,
+        owner: None,
+        hits: CONTAINER_HITS,
+        hits_max: CONTAINER_HITS,
+        store,
+        off: false,
+        data: StructureData::Container { next_decay_time: 1500 },
+    });
+    let body = [BodyPartType::Claim, BodyPartType::Carry, BodyPartType::Move];
+    let mut c = Creep::new(ObjId::from_u64(20), "p", U1, tile, &body);
+    c.age_time = Some(1500);
+    c.store.add_unchecked(ResourceType::Energy, 40);
+    room.creeps.push(c);
+    assert_parity(&room, 1000, &[vec![]]);
 }
 
 #[test]

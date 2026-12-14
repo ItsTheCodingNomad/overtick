@@ -17,12 +17,12 @@ use overtick_types::{
     COMMODITIES, CommodityRecipe, SpawningCreep,
     boosts::REACTIONS,
     constants::{
-        EXTENSION_HITS, INVADER_CORE_HITS, LAB_ENERGY_CAPACITY, LAB_MINERAL_CAPACITY,
-        MINERAL_DENSITY, MINERAL_REGEN_TIME, NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY,
-        NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS, POWER_BANK_HITS, POWER_CREEP_CARRY,
-        POWER_CREEP_HITS, RAMPART_HITS_MAX, ROAD_HITS, SOURCE_ENERGY_CAPACITY,
-        SOURCE_ENERGY_KEEPER_CAPACITY, STRONGHOLD_RAMPART_HITS, TERMINAL_CAPACITY, TERMINAL_HITS,
-        TOWER_ENERGY_COST, WALL_HITS_MAX,
+        CONTAINER_DECAY, DEPOSIT_DECAY_TIME, EXTENSION_HITS, INVADER_CORE_HITS,
+        LAB_ENERGY_CAPACITY, LAB_MINERAL_CAPACITY, MINERAL_DENSITY, MINERAL_REGEN_TIME,
+        NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS,
+        POWER_BANK_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_HITS_MAX, ROAD_HITS,
+        SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_KEEPER_CAPACITY, STRONGHOLD_RAMPART_HITS,
+        TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_ENERGY_COST, WALL_HITS_MAX,
     },
 };
 
@@ -462,6 +462,78 @@ fn gen_labs(g: &mut Gen) -> Vec<Structure> {
     out
 }
 
+/// What creeps harvest: sources, minerals and deposits.
+fn harvestable(room: &RoomState) -> Vec<(ObjId, Pos)> {
+    let sources = room.sources.iter().map(|s| (s.id, s.pos));
+    let minerals = room.minerals.iter().map(|m| (m.id, m.pos));
+    sources.chain(minerals).chain(room.deposits.iter().map(|d| (d.id, d.pos))).collect()
+}
+
+fn harvest_spots(room: &RoomState) -> Vec<Pos> {
+    harvestable(room).into_iter().map(|(_, p)| p).collect()
+}
+
+/// Deposits appear only in highway rooms; heavy harvesting has stretched their cooldown.
+fn gen_deposit(g: &mut Gen, room: &mut RoomState) {
+    let (id, pos) = (g.id(), g.tile());
+    let deposit_type = g.rng.pick(&[
+        ResourceType::Silicon,
+        ResourceType::Metal,
+        ResourceType::Biomass,
+        ResourceType::Mist,
+    ]);
+    let harvested = if g.rng.chance(30) { g.rng.range(0, 100) } else { g.rng.range(0, 60_000) };
+    let cooldown_time = if g.rng.chance(50) { 0 } else { START + g.rng.range(0, 5) };
+    let decay_time = if g.rng.chance(20) {
+        START + g.rng.range(1, 5)
+    } else {
+        START + g.rng.range(100, DEPOSIT_DECAY_TIME)
+    };
+    room.deposits.push(Deposit { id, pos, deposit_type, harvested, cooldown_time, decay_time });
+}
+
+/// Containers stand anywhere, most beside what gets harvested, holding what was mined there.
+fn gen_containers(g: &mut Gen, room: &mut RoomState) {
+    let spots = harvest_spots(room);
+    let mined: Vec<ResourceType> = room
+        .minerals
+        .iter()
+        .map(|m| m.mineral_type)
+        .chain(room.deposits.iter().map(|d| d.deposit_type))
+        .collect();
+    for _ in 0..g.rng.range(0, 2) {
+        let id = g.id();
+        let pos = if spots.is_empty() || g.rng.chance(30) {
+            g.tile()
+        } else {
+            let spot = g.rng.pick(&spots);
+            g.tile_near(spot, 1)
+        };
+        let decaying = g.rng.chance(20);
+        let hits = if decaying {
+            g.rng.range(1, 2 * CONTAINER_DECAY)
+        } else {
+            g.rng.range(1, CONTAINER_HITS)
+        };
+        let next_decay_time =
+            if decaying { START + g.rng.range(0, 3) } else { START + g.rng.range(1, 500) };
+        let data = StructureData::Container { next_decay_time };
+        let mut s = plain_structure(id, pos, None, hits, CONTAINER_HITS, data);
+        s.store = Store::with_general_capacity(CONTAINER_CAPACITY);
+        // A collapsing container keeps room for whatever lands on it: official ticks it before a
+        // pile created on its tile this case, overtick after (docs/DIVERGENCES.md §2).
+        let full = if decaying { CONTAINER_CAPACITY / 2 } else { CONTAINER_CAPACITY };
+        let fill = if g.rng.chance(20) { full } else { g.rng.range(0, full) };
+        let energy = g.rng.range(0, fill);
+        s.store.add_unchecked(ResourceType::Energy, energy);
+        if let Some(&r) = mined.first().filter(|_| g.rng.chance(50)) {
+            let r = if mined.len() > 1 { g.rng.pick(&mined) } else { r };
+            s.store.add_unchecked(r, fill - energy);
+        }
+        room.structures.push(s);
+    }
+}
+
 /// `extractor` holds the owner of one built on the mineral.
 fn gen_mineral(g: &mut Gen, room: &mut RoomState, extractor: Option<Option<UserId>>) {
     let (id, pos) = (g.id(), g.tile());
@@ -559,20 +631,6 @@ fn gen_structures(g: &mut Gen, level: u8) -> Vec<Structure> {
         out.push(make_link(id, pos, U1, e, cd));
     }
     out.extend(gen_labs(g));
-    if g.rng.chance(50) {
-        let (id, pos) = (g.id(), g.tile());
-        let mut s = plain_structure(
-            id,
-            pos,
-            None,
-            g.rng.range(1, CONTAINER_HITS),
-            CONTAINER_HITS,
-            StructureData::Container { next_decay_time: START + g.rng.range(1, 500) },
-        );
-        s.store = Store::with_general_capacity(CONTAINER_CAPACITY);
-        s.store.add_unchecked(ResourceType::Energy, g.rng.range(0, 2000));
-        out.push(s);
-    }
     for _ in 0..n(g, 2) {
         let (id, pos) = (g.id(), g.tile());
         let hits = g.rng.range(1, 50_000);
@@ -838,15 +896,21 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             invader_harvested: 0,
         });
     }
-    // Every room off the highways has a mineral; the centre room's carries a neutral extractor.
+    // Every room off the highways has a mineral; keeper and centre rooms' carry a neutral extractor.
     let extractor = match kind {
-        RoomKind::Center => Some(None),
+        RoomKind::Keeper | RoomKind::Center => Some(None),
         _ if owned && g.rng.chance(70) => Some(Some(U1)),
         _ => None,
     };
     if kind != RoomKind::Highway {
         gen_mineral(&mut g, &mut room, extractor);
     }
+    if kind == RoomKind::Highway {
+        for _ in 0..g.rng.range(0, 2) {
+            gen_deposit(&mut g, &mut room);
+        }
+    }
+    gen_containers(&mut g, &mut room);
 
     // Like every structure here a core predates the room's other creeps: overtick ticks
     // structures first (docs/DIVERGENCES.md).
@@ -877,6 +941,13 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         room.nukes.push(Nuke { id, pos, launch_room: "W3N3".parse().unwrap(), land_time });
     }
     gen_stronghold_defenders(&mut g, &mut room);
+    let spots = harvest_spots(&room);
+    let mut seats: Vec<Pos> = room
+        .structures
+        .iter()
+        .filter(|s| s.structure_type() == StructureType::Container)
+        .map(|s| s.pos)
+        .collect();
     for i in 0..g.rng.range(2, 7) as usize {
         let owner = if g.rng.chance(60) { U1 } else { U2 };
         let mut c = gen_creep(&mut g, i, owner);
@@ -889,11 +960,22 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         if !labs.is_empty() && g.rng.chance(40) {
             let lab = g.rng.pick(&labs);
             c.pos = g.tile_near(lab, 1);
-        } else if let Some(m) = room.minerals.first().filter(|_| g.rng.chance(40)) {
-            c.pos = g.tile_near(m.pos, 1);
+        } else if !spots.is_empty() && g.rng.chance(50) {
+            let spot = g.rng.pick(&spots);
+            // Miners park on a container, which catches what overflows their store.
+            let seat = seats.iter().position(|p| p.is_near_to(spot));
+            match seat {
+                Some(i) if g.rng.chance(60) => c.pos = seats.swap_remove(i),
+                _ => c.pos = g.tile_near(spot, 1),
+            }
             if !c.body.iter().any(|p| p.kind == BodyPartType::Work) {
                 c.body[0].kind = BodyPartType::Work;
                 c.body[0].boost = None;
+            }
+            if g.rng.chance(40) {
+                let cap = c.store.capacity_for(ResourceType::Energy).unwrap_or(0);
+                let free = cap.saturating_sub(c.store.used());
+                c.store.add_unchecked(ResourceType::Energy, free.saturating_sub(g.rng.range(0, 2)));
             }
         }
         room.creeps.push(c);
@@ -1175,10 +1257,10 @@ fn gen_case(seed: u64) -> Case {
             for _ in 0..rng.range(0, 2) {
                 let target = rng.pick(&targets);
                 let mut action = creep_action(&mut rng, target);
-                if let Some(m) = room.minerals.iter().find(|m| m.pos.is_near_to(c.pos))
+                if let Some(&(id, _)) = harvestable(&room).iter().find(|(_, p)| p.is_near_to(c.pos))
                     && rng.chance(50)
                 {
-                    action = CreepAction::Harvest(m.id);
+                    action = CreepAction::Harvest(id);
                 }
                 batch.push((c.owner, Intent::Creep { actor: c.id, action }));
             }
@@ -1258,7 +1340,7 @@ fn reductions(case: &Case) -> Vec<Case> {
         c.room.structures.remove(i);
         out.push(c);
     }
-    drop_each!(sites, resources, tombstones, ruins, sources, minerals);
+    drop_each!(sites, resources, tombstones, ruins, sources, minerals, deposits);
     out
 }
 

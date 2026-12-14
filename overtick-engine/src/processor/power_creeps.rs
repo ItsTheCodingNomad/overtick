@@ -312,17 +312,12 @@ fn die_power_creep(world: &mut World, time: u32, id: ObjId, killed_by_nuke: bool
     if killed_by_nuke {
         return;
     }
-    if let Some(room) = world.rooms.get_mut(&rname) {
+    if world.rooms.contains_key(&rname) {
+        // Official `_diePowerCreep` looks for a container, but the global phase loads only
+        // terminals, power spawns and power creeps, so it never finds one.
         let mut tomb_store = Store::default();
-        for (res, mut amt) in removed.store.iter() {
-            if let Some(container) = room.structures.iter_mut().find(|s| {
-                s.pos == removed.pos && s.structure_type() == StructureType::Container && s.hits > 0
-            }) {
-                amt -= container.store.add(res, amt);
-            }
-            if amt > 0 {
-                tomb_store.add_unchecked(res, amt);
-            }
+        for (res, amt) in removed.store.iter() {
+            tomb_store.add_unchecked(res, amt);
         }
         let tomb_id = world.alloc_global_id(time);
         let creep_saying =

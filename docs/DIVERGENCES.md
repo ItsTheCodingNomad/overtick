@@ -55,6 +55,7 @@ ordering:
 | `TerminalNode` placement & `Mineral` density roll | `Math.random()` sampling | Deterministic seeded selection (`deterministic_index`, `next_mineral_density`) | `overtick-engine/src/processor/terminal_nodes.rs`, `overtick-engine/src/processor/harvest.rs` |
 | Room tick phase ordering | Single pass over `roomObjects` in DB insertion order | Fixed type-grouped SoA phases (controller -> resources -> sources -> deposits -> minerals -> structure decay -> keeper lairs -> spawns -> nukes -> ruins -> creeps -> power creeps -> links -> tombstones); matches the dominant worldgen-before-creeps ordering while preserving typed SoA throughput, differing by 1 tick only when a newly created structure/nuke/pile interacts with an older entity | `overtick-engine/src/processor/mod.rs` |
 | `rangedMassAttack` target order | `roomObjects` insertion order, rampart cover re-checked per target | Type-grouped (structures -> creeps -> power creeps); differs only in event order and when the same RMA destroys a covering rampart first | `overtick-engine/src/processor/combat.rs` |
+| Stronghold deploy clearing a tile | `roomObjects` insertion order: a creep older than the container under it fills it as it dies | Structures are wrecked before creeps die; differs only when the container is newer than the creep on it | `overtick-engine/src/stronghold.rs` |
 | Corpse store into a container | Store key insertion order | `RESOURCES_ALL` order; only decides what overflows into the tombstone | `overtick-engine/src/processor/combat.rs` |
 
 ---

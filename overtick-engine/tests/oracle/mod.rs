@@ -1698,9 +1698,8 @@ pub(crate) fn shift(pos: Pos, dx: i16, dy: i16) -> Option<Pos> {
     Pos::new(u8::try_from(x).ok()?, u8::try_from(y).ok()?)
 }
 
-/// What `spawnStronghold` leaves until the deploy tick: an invulnerable core and controller
-/// (`structures[0]`) taken over by the Invader, and 1-hit public ramparts on the template's
-/// rampart tiles.
+/// What `spawnStronghold` leaves until the deploy tick: an invulnerable core and controller (if
+/// any) taken over by the Invader, and 1-hit public ramparts on the template's rampart tiles.
 pub(crate) fn place_deploying_stronghold(
     room: &mut RoomState,
     core_id: ObjId,
@@ -1711,17 +1710,20 @@ pub(crate) fn place_deploying_stronghold(
 ) {
     let invulnerable = Effect { id: EffectId::INVULNERABILITY, level: 0, end_time: deploy_time };
     room.effects.insert(core_id, SmallVec::from_elem(invulnerable, 1));
-    let controller = &mut room.structures[0];
-    controller.owner = Some(UserId::INVADER);
-    if let StructureData::Controller { level, progress, downgrade_time, reservation, .. } =
-        &mut controller.data
+    if let Some(controller) =
+        room.structures.iter_mut().find(|s| s.structure_type() == StructureType::Controller)
     {
-        *level = 8;
-        *progress = 0;
-        *downgrade_time = Some(deploy_time);
-        *reservation = None;
+        controller.owner = Some(UserId::INVADER);
+        if let StructureData::Controller { level, progress, downgrade_time, reservation, .. } =
+            &mut controller.data
+        {
+            *level = 8;
+            *progress = 0;
+            *downgrade_time = Some(deploy_time);
+            *reservation = None;
+        }
+        room.effects.insert(controller.id, SmallVec::from_elem(invulnerable, 1));
     }
-    room.effects.insert(controller.id, SmallVec::from_elem(invulnerable, 1));
     for pos in stronghold_tiles(core_pos, level, StructureType::Rampart) {
         room.structures.push(Structure {
             id: next_id(),

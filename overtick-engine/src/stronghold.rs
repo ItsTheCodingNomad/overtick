@@ -701,6 +701,21 @@ fn deploy_stronghold_structures(
 }
 
 fn clear_tile_for_stronghold(room: &mut RoomState, id_gen: &mut RoomIdGen, pos: Pos, time: u32) {
+    // Official clears in object order: a container older than the creep on it is wrecked before
+    // the creep could fill it as it dies (docs/DIVERGENCES.md §2).
+    let to_destroy: Vec<ObjId> = room
+        .structures
+        .iter()
+        .filter(|s| {
+            s.pos == pos
+                && s.owner != Some(UserId::INVADER)
+                && s.structure_type().is_constructible()
+        })
+        .map(|s| s.id)
+        .collect();
+    for id in to_destroy {
+        destroy_structure(room, id_gen, id, time, false);
+    }
     let mut i = 0;
     while i < room.creeps.len() {
         if room.creeps[i].pos == pos && room.creeps[i].stronghold_id.is_none() {
@@ -732,19 +747,6 @@ fn clear_tile_for_stronghold(room: &mut RoomState, id_gen: &mut RoomIdGen, pos: 
         } else {
             s_idx += 1;
         }
-    }
-    let to_destroy: Vec<ObjId> = room
-        .structures
-        .iter()
-        .filter(|s| {
-            s.pos == pos
-                && s.owner != Some(UserId::INVADER)
-                && s.structure_type().is_constructible()
-        })
-        .map(|s| s.id)
-        .collect();
-    for id in to_destroy {
-        destroy_structure(room, id_gen, id, time, false);
     }
 }
 
