@@ -20,10 +20,10 @@ use overtick_types::{
         CONTAINER_DECAY, CREEP_SPAWN_TIME, DEPOSIT_DECAY_TIME, EXTENSION_HITS, INVADER_CORE_HITS,
         LAB_ENERGY_CAPACITY, LAB_MINERAL_CAPACITY, MINERAL_DENSITY, MINERAL_REGEN_TIME,
         NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS,
-        POWER_BANK_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_HITS_MAX, ROAD_HITS,
-        SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_KEEPER_CAPACITY, SPAWN_ENERGY_CAPACITY,
-        STRONGHOLD_RAMPART_HITS, TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_ENERGY_COST,
-        WALL_HITS_MAX, controller_structures,
+        POWER_BANK_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_DECAY_AMOUNT,
+        RAMPART_DECAY_TIME, RAMPART_HITS_MAX, ROAD_HITS, SOURCE_ENERGY_CAPACITY,
+        SOURCE_ENERGY_KEEPER_CAPACITY, SPAWN_ENERGY_CAPACITY, STRONGHOLD_RAMPART_HITS,
+        TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_ENERGY_COST, WALL_HITS_MAX, controller_structures,
     },
 };
 
@@ -665,8 +665,13 @@ fn gen_structures(g: &mut Gen, level: u8) -> Vec<Structure> {
         let (id, pos, e) = (g.raw_id(), g.tile(), g.rng.range(0, 50));
         out.push(make_extension(id, pos, U1, e));
     }
-    for _ in 0..n(g, 2) {
-        let (id, pos, e) = (g.raw_id(), g.tile(), g.rng.range(0, 1000));
+    for _ in 0..controller_structures(StructureType::Tower, level) + u16::from(g.rng.chance(10)) {
+        let (id, pos) = (g.raw_id(), g.tile());
+        let e = match g.rng.below(10) {
+            0..2 => g.rng.range(0, TOWER_ENERGY_COST),
+            2..5 => TOWER_CAPACITY,
+            _ => g.rng.range(0, TOWER_CAPACITY),
+        };
         out.push(make_tower(id, pos, U1, e));
     }
     for _ in 0..n(g, 3) {
@@ -699,22 +704,31 @@ fn gen_structures(g: &mut Gen, level: u8) -> Vec<Structure> {
             StructureData::Road { next_decay_time: START + g.rng.range(1, 1000) },
         ));
     }
-    for _ in 0..n(g, 2) {
-        let (id, pos) = (g.id(), g.tile());
-        let owner = if g.rng.chance(70) { U1 } else { U2 };
+    // Ramparts cover structures or stand alone; a hostile one outlived its builder's claim.
+    let covered: Vec<Pos> = out
+        .iter()
+        .filter(|s| s.structure_type() != StructureType::ConstructedWall)
+        .map(|s| s.pos)
+        .collect();
+    for _ in 0..n(g, 4) {
+        let id = g.id();
+        let pos = match covered.is_empty() || g.rng.chance(50) {
+            true => g.tile(),
+            false => g.rng.pick(&covered),
+        };
+        if out.iter().any(|s| s.pos == pos && s.structure_type() == StructureType::Rampart) {
+            continue;
+        }
+        let owner = if g.rng.chance(85) { U1 } else { U2 };
         let hits_max = RAMPART_HITS_MAX[usize::from(level.max(2))];
-        let hits = g.rng.range(1, 30_000).min(hits_max);
-        out.push(plain_structure(
-            id,
-            pos,
-            Some(owner),
-            hits,
-            hits_max,
-            StructureData::Rampart {
-                is_public: g.rng.chance(30),
-                next_decay_time: START + g.rng.range(1, 100),
-            },
-        ));
+        let hits = match g.rng.below(10) {
+            0..2 => g.rng.range(1, RAMPART_DECAY_AMOUNT),
+            2..4 => hits_max - g.rng.range(0, 2000).min(hits_max - 1),
+            _ => g.rng.range(1, 30_000).min(hits_max),
+        };
+        let next_decay_time = START + g.rng.range(1, RAMPART_DECAY_TIME);
+        let data = StructureData::Rampart { is_public: g.rng.chance(30), next_decay_time };
+        out.push(plain_structure(id, pos, Some(owner), hits, hits_max, data));
     }
     out
 }
@@ -842,6 +856,11 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             StructureData::Observer => EffectId::PWR_OPERATE_OBSERVER,
             StructureData::Spawn { .. } if g.rng.chance(50) => EffectId::PWR_DISRUPT_SPAWN,
             StructureData::Spawn { .. } => EffectId::PWR_OPERATE_SPAWN,
+            StructureData::Tower if g.rng.chance(50) => EffectId::PWR_DISRUPT_TOWER,
+            StructureData::Tower => EffectId::PWR_OPERATE_TOWER,
+            StructureData::Rampart { .. } | StructureData::ConstructedWall { .. } => {
+                EffectId::PWR_FORTIFY
+            }
             _ => continue,
         };
         if g.rng.chance(20) {
@@ -1001,6 +1020,19 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         .filter(|s| s.structure_type() == StructureType::Container)
         .map(|s| s.pos)
         .collect();
+    // Ramparts on their own tile, which their owner's creeps (anyone's, if public) may stand on.
+    let mut bastions: Vec<(Pos, Option<UserId>, bool)> = room
+        .structures
+        .iter()
+        .filter_map(|s| match s.data {
+            StructureData::Rampart { is_public, .. }
+                if room.structures.iter().filter(|o| o.pos == s.pos).count() == 1 =>
+            {
+                Some((s.pos, s.owner, is_public))
+            }
+            _ => None,
+        })
+        .collect();
     for i in 0..g.rng.range(2, 7) as usize {
         let owner = if g.rng.chance(60) { U1 } else { U2 };
         let mut c = gen_creep(&mut g, i, owner);
@@ -1010,9 +1042,14 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             .filter(|s| matches!(s.data, StructureData::Lab { .. }))
             .map(|s| s.pos)
             .collect();
+        let bastion = bastions.iter().position(|&(_, o, public)| public || o == Some(owner));
         if !labs.is_empty() && g.rng.chance(40) {
             let lab = g.rng.pick(&labs);
             c.pos = g.tile_near(lab, 1);
+        } else if let Some(b) = bastion
+            && g.rng.chance(40)
+        {
+            c.pos = bastions.swap_remove(b).0;
         } else if !spawns.is_empty() && g.rng.chance(30) {
             let spawn = g.rng.pick(&spawns);
             c.pos = g.tile_near(spawn, 1);
@@ -1126,6 +1163,33 @@ fn creep_action(rng: &mut Rng, target: ObjId) -> CreepAction {
     }
 }
 
+/// Mostly the sensible target: a hostile to shoot, a hurt friend to heal, a worn structure.
+fn tower_action(rng: &mut Rng, room: &RoomState, tower: &Structure, target: ObjId) -> TowerAction {
+    let owner = tower.owner;
+    let sensible = |ids: Vec<ObjId>, rng: &mut Rng| match ids.is_empty() || rng.chance(25) {
+        true => target,
+        false => rng.pick(&ids),
+    };
+    let creeps = room.creeps.iter().map(|c| (c.id, c.owner, c.hits < c.hits_max));
+    let pcs = room.power_creeps.iter().map(|p| (p.id, p.owner, p.hits < p.hits_max));
+    let units: Vec<(ObjId, UserId, bool)> = creeps.chain(pcs).collect();
+    match rng.below(3) {
+        0 => {
+            let foes = units.iter().filter(|u| Some(u.1) != owner).map(|u| u.0).collect();
+            TowerAction::Attack(sensible(foes, rng))
+        }
+        1 => {
+            let hurt = units.iter().filter(|u| Some(u.1) == owner && u.2).map(|u| u.0).collect();
+            TowerAction::Heal(sensible(hurt, rng))
+        }
+        _ => {
+            let worn =
+                room.structures.iter().filter(|s| s.hits < s.hits_max).map(|s| s.id).collect();
+            TowerAction::Repair(sensible(worn, rng))
+        }
+    }
+}
+
 fn gen_directions(rng: &mut Rng) -> SmallVec<[Direction; 8]> {
     let len = if rng.chance(10) { 0 } else { rng.range(1, 4) };
     (0..len).map(|_| rng.pick(&Direction::ALL)).collect()
@@ -1205,14 +1269,7 @@ fn structure_intent(
             },
         },
         StructureData::Rampart { .. } => Intent::SetPublic { actor, is_public: rng.chance(50) },
-        StructureData::Tower => Intent::Tower {
-            actor,
-            action: match rng.below(3) {
-                0 => TowerAction::Attack(target),
-                1 => TowerAction::Heal(target),
-                _ => TowerAction::Repair(target),
-            },
-        },
+        StructureData::Tower => Intent::Tower { actor, action: tower_action(rng, room, s, target) },
         StructureData::Link { .. } => Intent::LinkTransfer {
             actor,
             target: match links(room) {
