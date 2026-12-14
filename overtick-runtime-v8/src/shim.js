@@ -1805,11 +1805,11 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
         room,
         level: pc.level,
         hits: 0,
-        hitsMax: pc.hits_max,
+        hitsMax: (pc.level + 1) * 1000,
         ticksToLive: t.creep_ticks_to_live,
         saying: t.creep_saying || undefined,
         powers: hydratePowerMap(pc.powers),
-        store: makeStore({ held: [], capacity: { General: pc.store_capacity || 0 } }, false),
+        store: makeStore({ held: [], capacity: { General: (pc.level + 1) * 100 } }, false),
       });
     } else {
       const body = (t.creep_body || []).map((kind) => ({ type: kind, hits: 0 }));

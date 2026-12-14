@@ -43,12 +43,18 @@ pub async fn serve(
     let stop_flag = Arc::clone(&stop);
     let tick_state = state.clone();
     let tick_thread = std::thread::spawn(move || {
+        let mut next_deadline = std::time::Instant::now() + tick_interval;
         while !stop_flag.load(Ordering::Relaxed) {
-            std::thread::sleep(tick_interval);
+            let now = std::time::Instant::now();
+            if next_deadline > now {
+                std::thread::sleep(next_deadline - now);
+            }
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
             tick_state.step_once();
+            let after = std::time::Instant::now();
+            next_deadline = (next_deadline + tick_interval).max(after);
         }
     });
 

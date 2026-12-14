@@ -200,6 +200,17 @@ impl SubscriptionHub {
         }
     }
 
+    /// Updates the authenticated user on all active room subscriptions for `client_id`.
+    pub fn set_client_user(&mut self, client_id: u64, user: Option<UserId>) {
+        for list in self.room_subs.values_mut() {
+            for sub in list {
+                if sub.client_id == client_id {
+                    sub.user = user;
+                }
+            }
+        }
+    }
+
     /// Removes a disconnected client from all channels and returns rooms that became unobserved.
     pub fn remove_client(&mut self, client_id: u64) -> Vec<RoomName> {
         let mut emptied = Vec::new();
@@ -293,6 +304,15 @@ fn apply_private_says(frame: &mut Value, private_says: &BTreeMap<String, Value>)
         if entry.is_null() {
             continue;
         }
+        // Do not clobber a public `say` emitted on this tick when clearing a prior private `say`.
+        if say_val.is_null()
+            && entry
+                .get("actionLog")
+                .and_then(|l| l.get("say"))
+                .is_some_and(|existing| !existing.is_null())
+        {
+            continue;
+        }
         if !entry.get("actionLog").is_some_and(Value::is_object) {
             let _ = entry.insert("actionLog", Value::object());
         }
@@ -310,16 +330,15 @@ impl SubscriptionHub {
         room: RoomName,
         base_frame: Option<&Value>,
         time: u32,
-        mut overlay_for_user: impl FnMut(UserId) -> UserRoomOverlay,
+        mut overlay_for_client: impl FnMut(u64, UserId) -> UserRoomOverlay,
     ) -> bool {
         let Some(list) = self.room_subs.get_mut(&room) else {
             return true;
         };
-        let mut cache: BTreeMap<UserId, UserRoomOverlay> = BTreeMap::new();
         list.retain(|sub| {
-            let overlay = sub.user.map_or_default(|uid| {
-                cache.entry(uid).or_insert_with(|| overlay_for_user(uid)).clone()
-            });
+            let overlay = sub
+                .user
+                .map_or_default(|uid| overlay_for_client(sub.client_id, uid));
             if base_frame.is_none() && overlay.is_empty() {
                 return true;
             }
@@ -354,27 +373,24 @@ impl SubscriptionHub {
         time: u32,
         mut visual_for_user: impl FnMut(UserId) -> Option<String>,
     ) -> bool {
-        self.publish_room_with_overlays(room, base_frame, time, |uid| UserRoomOverlay {
+        self.publish_room_with_overlays(room, base_frame, time, |_cid, uid| UserRoomOverlay {
             visual: visual_for_user(uid),
             flags: None,
             private_says: BTreeMap::new(),
         })
     }
 
-    pub fn publish_console(&mut self, user: UserId, logs: &[String], results: &[String]) {
-        if logs.is_empty() && results.is_empty() {
+    pub fn publish_console(
+        &mut self,
+        user: UserId,
+        logs: &[String],
+        results: &[String],
+        errors: &[String],
+    ) {
+        if logs.is_empty() && results.is_empty() && errors.is_empty() {
             return;
         }
-        let mut normal_logs = Vec::new();
-        let mut errors = Vec::new();
-        for line in logs {
-            if let Some(err) = line.strip_prefix("RuntimeError: ") {
-                errors.push(err);
-            } else {
-                normal_logs.push(line.as_str());
-            }
-        }
-        let mut payload = json!({ "messages": { "log": normal_logs, "results": results } });
+        let mut payload = json!({ "messages": { "log": logs, "results": results } });
         if !errors.is_empty() {
             let _ = payload.insert("error", errors.join("\n"));
         }
@@ -411,6 +427,7 @@ impl SubscriptionHub {
     }
 
     pub fn unsubscribe_user_channels(&mut self, client_id: u64) {
+        self.set_client_user(client_id, None);
         retain_non_empty_tuple(&mut self.map_visual_subs, client_id);
         retain_non_empty_pair(&mut self.console_subs, client_id);
         retain_non_empty_pair(&mut self.cpu_subs, client_id);
@@ -450,7 +467,13 @@ impl SubscriptionHub {
 pub fn resolve_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     let mut cur = root;
     for seg in path.split('.').filter(|s| !s.is_empty()) {
-        cur = cur.get(seg)?;
+        if let Some(arr) = cur.as_array()
+            && let Ok(idx) = seg.parse::<usize>()
+        {
+            cur = arr.get(idx)?;
+        } else {
+            cur = cur.get(seg)?;
+        }
     }
     Some(cur)
 }

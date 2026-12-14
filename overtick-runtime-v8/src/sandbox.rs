@@ -663,14 +663,31 @@ impl V8BotWorker {
         console_cmds: Vec<String>,
         foreign_segment: Option<ForeignSegment>,
     ) -> Result<V8TickResult, V8Error> {
+        self.run_owned_snapshot_full(
+            snapshot.to_tick_snapshot(),
+            snapshot.all_terrains(),
+            snapshot.raw_memory().to_vec(),
+            console_cmds,
+            foreign_segment,
+        )
+    }
+
+    pub fn run_owned_snapshot_full(
+        &self,
+        tick_snapshot: TickSnapshot,
+        terrains: BTreeMap<RoomName, Terrain>,
+        raw_memory: Vec<u8>,
+        console_cmds: Vec<String>,
+        foreign_segment: Option<ForeignSegment>,
+    ) -> Result<V8TickResult, V8Error> {
         let Some(ref tx) = self.tx else {
             return Err(V8Error::Runtime("v8 worker closed".to_owned()));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         tx.send(WorkerCmd::RunTick(Box::new((
-            snapshot.to_tick_snapshot(),
-            snapshot.all_terrains(),
-            snapshot.raw_memory().to_vec(),
+            tick_snapshot,
+            terrains,
+            raw_memory,
             console_cmds,
             foreign_segment,
             reply_tx,

@@ -24,6 +24,7 @@ const MEMORY_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user
 const SEGMENTS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_segments");
 const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_tokens");
 const PASSWORD_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_passwords");
+const EMAIL_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("user_emails");
 
 const META_KEY: &str = "latest";
 
@@ -56,6 +57,8 @@ pub struct PersistedUserSegments {
     #[serde(default)]
     pub public_segments: BTreeSet<u8>,
     #[serde(default)]
+    pub default_public_segment: Option<u8>,
+    #[serde(default)]
     pub foreign_request: Option<(String, Option<u8>)>,
 }
 
@@ -69,6 +72,8 @@ struct WorldMeta {
     observed_rooms: BTreeMap<UserId, BTreeSet<RoomName>>,
     orders: BTreeMap<ObjId, MarketOrder>,
     transactions: Vec<MarketTransaction>,
+    #[serde(default)]
+    market_history: Vec<overtick_types::MarketHistoryEntry>,
     #[serde(default)]
     power_creeps: BTreeMap<ObjId, PowerCreepAccount>,
     #[serde(default)]
@@ -132,6 +137,7 @@ impl WorldStore {
             let _ = tx.open_table(SEGMENTS_TABLE)?;
             let _ = tx.open_table(TOKEN_TABLE)?;
             let _ = tx.open_table(PASSWORD_TABLE)?;
+            let _ = tx.open_table(EMAIL_TABLE)?;
         }
         tx.commit()?;
         Ok(Self { db })
@@ -144,22 +150,23 @@ impl WorldStore {
         world: &World,
         dirty_rooms: Option<&BTreeSet<RoomName>>,
     ) -> Result<(), StorageError> {
-        let meta = WorldMeta {
-            time: world.time,
-            active_rooms: world.active_rooms.clone(),
-            scheduled_wakes: world.scheduled_wakes.clone(),
-            users: world.users.clone(),
-            observed_rooms: world.observed_rooms.clone(),
-            orders: world.orders.clone(),
-            transactions: world.transactions.clone(),
-            power_creeps: world.power_creeps.clone(),
-            flags: world.flags.values().cloned().collect(),
-            terminal_nodes_enabled: world.terminal_nodes_enabled,
-            room_status: world.room_status.clone(),
-            season12_scores: world.season12_scores.clone(),
-            next_global_seq: world.next_global_seq(),
-        };
-        let meta_bytes = postcard::to_allocvec(&meta)?;
+        self.save_world_atomic(world, dirty_rooms, &BTreeMap::new(), &BTreeMap::new())
+    }
+
+    /// Atomically persists `World` metadata, dirty rooms, user memories, and user segments
+    /// in a single ACID `redb` write transaction so crashes never split world vs memory state.
+    pub fn save_world_atomic(
+        &self,
+        world: &World,
+        dirty_rooms: Option<&BTreeSet<RoomName>>,
+        memories: &BTreeMap<UserId, Vec<u8>>,
+        segments: &BTreeMap<UserId, PersistedUserSegments>,
+    ) -> Result<(), StorageError> {
+        let meta_bytes = encode_world_meta(world)?;
+        let encoded_segments: Vec<(UserId, Vec<u8>)> = segments
+            .iter()
+            .map(|(&uid, seg)| postcard::to_allocvec(seg).map(|b| (uid, b)))
+            .collect::<Result<_, _>>()?;
 
         let (rooms_to_write, rooms_to_delete) = match dirty_rooms {
             Some(dirty) => (
@@ -197,6 +204,50 @@ impl WorldStore {
             for (key, bytes) in &rooms_to_write {
                 rtbl.insert(*key, bytes.as_slice())?;
             }
+            if !memories.is_empty() {
+                let mut mem_tbl = tx.open_table(MEMORY_TABLE)?;
+                for (&uid, bytes) in memories {
+                    mem_tbl.insert(uid.0, bytes.as_slice())?;
+                }
+            }
+            if !encoded_segments.is_empty() {
+                let mut seg_tbl = tx.open_table(SEGMENTS_TABLE)?;
+                for (uid, bytes) in &encoded_segments {
+                    seg_tbl.insert(uid.0, bytes.as_slice())?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically persists a newly registered user (`META_TABLE`, password, email, and auth token)
+    /// in a single write transaction so a crash never leaves an orphaned token without `UserState`.
+    pub fn save_new_user_atomic(
+        &self,
+        world: &World,
+        user: UserId,
+        password_record: Option<&[u8; 48]>,
+        email_lower: Option<&str>,
+        token: &str,
+    ) -> Result<(), StorageError> {
+        let meta_bytes = encode_world_meta(world)?;
+        let tx = self.db.begin_write()?;
+        {
+            let mut mtbl = tx.open_table(META_TABLE)?;
+            mtbl.insert(META_KEY, meta_bytes.as_slice())?;
+            if let Some(rec) = password_record {
+                let mut ptbl = tx.open_table(PASSWORD_TABLE)?;
+                ptbl.insert(user.0, rec.as_slice())?;
+            }
+            if let Some(email) = email_lower
+                && !email.is_empty()
+            {
+                let mut etbl = tx.open_table(EMAIL_TABLE)?;
+                etbl.insert(email, user.0)?;
+            }
+            let mut ttbl = tx.open_table(TOKEN_TABLE)?;
+            ttbl.insert(token, user.0)?;
         }
         tx.commit()?;
         Ok(())
@@ -226,6 +277,7 @@ impl WorldStore {
         world.observed_rooms = meta.observed_rooms;
         world.orders = meta.orders;
         world.transactions = meta.transactions;
+        world.market_history = meta.market_history;
         world.power_creeps = meta.power_creeps;
         world.flags = meta.flags.into_iter().map(|f| ((f.owner, f.name.clone()), f)).collect();
         world.room_status = meta.room_status;
@@ -458,6 +510,30 @@ impl WorldStore {
         }
         Ok(out)
     }
+
+    pub fn list_emails(&self) -> Result<Vec<(String, UserId)>, StorageError> {
+        self.scan_entries(EMAIL_TABLE, |k, v| (k.to_owned(), UserId(v)))
+    }
+}
+
+fn encode_world_meta(world: &World) -> Result<Vec<u8>, StorageError> {
+    let meta = WorldMeta {
+        time: world.time,
+        active_rooms: world.active_rooms.clone(),
+        scheduled_wakes: world.scheduled_wakes.clone(),
+        users: world.users.clone(),
+        observed_rooms: world.observed_rooms.clone(),
+        orders: world.orders.clone(),
+        transactions: world.transactions.clone(),
+        market_history: world.market_history.clone(),
+        power_creeps: world.power_creeps.clone(),
+        flags: world.flags.values().cloned().collect(),
+        terminal_nodes_enabled: world.terminal_nodes_enabled,
+        room_status: world.room_status.clone(),
+        season12_scores: world.season12_scores.clone(),
+        next_global_seq: world.next_global_seq(),
+    };
+    Ok(postcard::to_allocvec(&meta)?)
 }
 
 fn encode_selected_rooms(

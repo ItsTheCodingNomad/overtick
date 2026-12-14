@@ -19,7 +19,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::{
     auth,
-    diff::{default_user_badge, format_user_id},
+    diff::{default_user_badge, format_user_id, parse_user_id},
     gzip::{decode_gz_base64, encode_gz_base64},
     http_extra::mount_extra_routes,
     runtime::ServerState,
@@ -136,7 +136,7 @@ async fn token_middleware(
 fn extract_query_token(query: Option<&str>) -> Option<String> {
     let q = query?;
     for pair in q.split('&') {
-        if let Some(val) = pair.strip_prefix("_token=")
+        if let Some(val) = pair.strip_prefix("_token=").or_else(|| pair.strip_prefix("token="))
             && !val.is_empty()
         {
             return Some(val.to_owned());
@@ -146,11 +146,19 @@ fn extract_query_token(query: Option<&str>) -> Option<String> {
 }
 
 async fn api_version(State(state): State<ServerState>) -> Json<Value> {
+    let user_count = state
+        .with_world(|w| {
+            w.users
+                .keys()
+                .filter(|&&id| id != UserId::INVADER && id != UserId::SOURCE_KEEPER)
+                .count()
+        })
+        .unwrap_or(0);
     Json(json!({
         "ok": 1,
         "protocol": 14,
         "useNativeAuth": false,
-        "users": state.world_clone().users.len(),
+        "users": user_count,
         "serverData": {
             "welcomeText": state.config().welcome_text,
             "customObjectTypes": {},
@@ -165,16 +173,20 @@ async fn api_game_time(State(state): State<ServerState>) -> Json<Value> {
 }
 
 async fn api_world_size(State(state): State<ServerState>) -> Json<Value> {
-    let world = state.world_clone();
-    let bounds = world.rooms.keys().fold(None, |acc: Option<(i32, i32, i32, i32)>, r| {
-        let (x, y) = (i32::from(r.wx), i32::from(r.wy));
-        Some(match acc {
-            None => (x, x, y, y),
-            Some((mnx, mxx, mny, mxy)) => (mnx.min(x), mxx.max(x), mny.min(y), mxy.max(y)),
+    let (width, height) = state
+        .with_world(|world| {
+            let bounds = world.rooms.keys().fold(None, |acc: Option<(i32, i32, i32, i32)>, r| {
+                let (x, y) = (i32::from(r.wx), i32::from(r.wy));
+                Some(match acc {
+                    None => (x, x, y, y),
+                    Some((mnx, mxx, mny, mxy)) => {
+                        (mnx.min(x), mxx.max(x), mny.min(y), mxy.max(y))
+                    }
+                })
+            });
+            bounds.map_or((0, 0), |(mnx, mxx, mny, mxy)| (mxx - mnx + 1, mxy - mny + 1))
         })
-    });
-    let (width, height) =
-        bounds.map_or((0, 0), |(mnx, mxx, mny, mxy)| (mxx - mnx + 1, mxy - mny + 1));
+        .unwrap_or((0, 0));
     Json(json!({ "ok": 1, "width": width, "height": height }))
 }
 
@@ -199,8 +211,9 @@ async fn api_room_terrain(
     let Some(terrain) = state.room_terrain_encoded(name) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "room not found" })));
     };
-    let want_encoded =
-        q.encoded.as_deref().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let want_encoded = q.encoded.as_deref().is_some_and(|v| {
+        !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
+    });
     if want_encoded {
         return (
             StatusCode::OK,
@@ -255,9 +268,9 @@ async fn api_register_submit(
     State(state): State<ServerState>,
     Json(req): Json<AuthRequest>,
 ) -> impl IntoResponse {
-    let name = req.username.or(req.email).unwrap_or_default();
+    let name = req.username.clone().or_else(|| req.email.clone()).unwrap_or_default();
     let password = req.password.unwrap_or_default();
-    match state.register_user_with_password(&name, &password) {
+    match state.register_user_with_password_and_email(&name, req.email.as_deref(), &password) {
         Ok((uid, token)) => {
             (StatusCode::OK, Json(json!({ "ok": 1, "_id": format_user_id(uid), "token": token })))
         }
@@ -281,8 +294,7 @@ async fn api_auth_signin(
 
 pub(crate) fn extract_auth_user(state: &ServerState, headers: &HeaderMap) -> Option<UserId> {
     if let Some(token) = headers.get("x-token").and_then(|v| v.to_str().ok()) {
-        let expected_user = headers.get("x-username").and_then(|v| v.to_str().ok());
-        return state.authenticate_with_username(token, expected_user);
+        return state.authenticate(token);
     }
     if let Some(auth_hdr) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
         && let Some((user, pass)) = auth::parse_basic_auth(auth_hdr)
@@ -296,25 +308,27 @@ async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> im
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let world = state.world_clone();
-    let Some(user) = world.users.get(&uid) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "user not found" })));
-    };
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": 1,
-            "_id": format_user_id(uid),
-            "username": user.username,
-            "usernameLower": user.username.to_lowercase(),
-            "gcl": user.gcl,
-            "power": user.power,
-            "money": (user.credits_milli as f64) / 1000.0,
-            "cpu": state.config().v8_sandbox.cpu_limit,
-            "active": 10000,
-            "badge": default_user_badge(uid),
-        })),
-    )
+    let cpu_limit = state.config().v8_sandbox.cpu_limit;
+    let user_json = state.with_world(|world| {
+        world.users.get(&uid).map(|user| {
+            json!({
+                "ok": 1,
+                "_id": format_user_id(uid),
+                "username": user.username,
+                "usernameLower": user.username.to_lowercase(),
+                "gcl": user.gcl,
+                "power": user.power,
+                "money": (user.credits_milli as f64) / 1000.0,
+                "cpu": cpu_limit,
+                "active": 10000,
+                "badge": default_user_badge(uid),
+            })
+        })
+    });
+    match user_json.flatten() {
+        Some(body) => (StatusCode::OK, Json(body)),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "user not found" }))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -348,9 +362,18 @@ async fn api_user_branches(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
     let (active, names) = state.user_branches_info(uid);
+    let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u64, |d| d.as_millis() as u64);
     let list: Vec<Value> = names
         .into_iter()
-        .map(|b| json!({ "branch": b, "activeWorld": b == active, "activeSim": false }))
+        .map(|b| {
+            json!({
+                "_id": format!("{}:{b}", format_user_id(uid)),
+                "branch": b,
+                "activeWorld": b == active,
+                "activeSim": false,
+                "timestamp": ts_ms,
+            })
+        })
         .collect();
     (StatusCode::OK, Json(json!({ "ok": 1, "list": list })))
 }
@@ -482,6 +505,13 @@ async fn api_post_console(
     (StatusCode::OK, Json(json!({ "ok": 1 })))
 }
 
+pub(crate) fn tick_to_epoch_ms(end_tick: u32, cur_tick: u32, tick_ms: u64) -> u64 {
+    let now_ms =
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u64, |d| d.as_millis() as u64);
+    let delta_ms = u64::from(end_tick.saturating_sub(cur_tick)).saturating_mul(tick_ms.max(1));
+    now_ms.saturating_add(delta_ms)
+}
+
 async fn api_room_status(
     State(state): State<ServerState>,
     Query(q): Query<RoomQuery>,
@@ -489,19 +519,24 @@ async fn api_room_status(
     let Ok(name) = q.room.parse::<RoomName>() else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid room" })));
     };
-    let world = state.world_clone();
-    if !world.rooms.contains_key(&name) {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "room not found" })));
-    }
-    let info = world.room_status_of(name);
-    let mut room_obj = json!({
-        "_id": q.room,
-        "status": info.status.screeps_name(),
-    });
-    if let Some(end) = info.end_time {
-        let _ = room_obj.insert("timestamp", end);
-    }
-    (StatusCode::OK, Json(json!({ "ok": 1, "room": room_obj })))
+    let tick_ms = state.last_tick_duration_ms();
+    let room_opt = state
+        .with_world(|world| {
+            if !world.rooms.contains_key(&name) {
+                return None;
+            }
+            let info = world.room_status_of(name);
+            let mut room_obj = json!({
+                "_id": q.room,
+                "status": info.status.screeps_name(),
+            });
+            if let Some(end) = info.end_time {
+                let _ = room_obj.insert("timestamp", tick_to_epoch_ms(end, world.time, tick_ms));
+            }
+            Some(room_obj)
+        })
+        .flatten();
+    (StatusCode::OK, Json(json!({ "ok": 1, "room": room_opt })))
 }
 
 async fn api_season12_scoreboard(State(state): State<ServerState>) -> Json<Value> {
@@ -534,14 +569,25 @@ async fn api_room_overview(
     let Ok(name) = q.room.parse::<RoomName>() else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid room" })));
     };
-    let world = state.world_clone();
-    let Some(room) = world.rooms.get(&name) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "room not found" })));
-    };
-    let owner = room.controller().and_then(|c| c.owner).and_then(|uid| {
-        world.users.get(&uid).map(|u| json!({ "_id": format_user_id(uid), "username": u.username }))
-    });
-    (StatusCode::OK, Json(json!({ "ok": 1, "owner": owner, "stats": {} })))
+    let found = state
+        .with_world(|world| {
+            let room = world.rooms.get(&name)?;
+            let owner = room.controller().and_then(|c| c.owner).and_then(|uid| {
+                world.users.get(&uid).map(|u| {
+                    json!({
+                        "_id": format_user_id(uid),
+                        "username": u.username,
+                        "badge": default_user_badge(uid),
+                    })
+                })
+            });
+            Some(json!({ "ok": 1, "owner": owner, "stats": {}, "totals": {} }))
+        })
+        .flatten();
+    match found {
+        Some(body) => (StatusCode::OK, Json(body)),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "room not found" }))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -553,39 +599,42 @@ async fn api_map_stats(
     State(state): State<ServerState>,
     Json(req): Json<MapStatsRequest>,
 ) -> Json<Value> {
-    let world = state.world_clone();
-    let mut rooms_out = Map::new();
-    let mut users_out = Map::new();
-    for rstr in req.rooms {
-        if let Ok(rname) = rstr.parse::<RoomName>()
-            && let Some(room) = world.rooms.get(&rname)
-        {
-            let info = build_map_stat_entry(&world, rname, room, &mut users_out);
-            rooms_out.insert(rstr, info);
-        }
-    }
-    Json(json!({ "ok": 1, "stats": rooms_out, "users": users_out, "gameTime": world.time }))
+    let tick_ms = state.last_tick_duration_ms();
+    let body = state
+        .with_world(|world| {
+            let mut rooms_out = Map::new();
+            let mut users_out = Map::new();
+            for rstr in &req.rooms {
+                if let Ok(rname) = rstr.parse::<RoomName>()
+                    && let Some(room) = world.rooms.get(&rname)
+                {
+                    let info = build_map_stat_entry(world, rname, room, tick_ms, &mut users_out);
+                    rooms_out.insert(rstr.clone(), info);
+                }
+            }
+            json!({ "ok": 1, "stats": rooms_out, "users": users_out, "gameTime": world.time })
+        })
+        .unwrap_or_else(|| json!({ "ok": 1, "stats": {}, "users": {}, "gameTime": 0 }));
+    Json(body)
 }
 
 fn build_map_stat_entry(
     world: &overtick_engine::World,
     rname: RoomName,
     room: &overtick_types::RoomState,
+    tick_ms: u64,
     users_out: &mut Map,
 ) -> Value {
     let status_info = world.room_status_of(rname);
     let mut info = json!({ "status": status_info.status.screeps_name() });
     if let Some(end) = status_info.end_time {
-        let now_ms =
-            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u64, |d| d.as_millis() as u64);
-        let delta_ms = u64::from(end.saturating_sub(world.time)) * 3_000;
-        let ts_ms = now_ms.saturating_add(delta_ms);
+        let ts_ms = tick_to_epoch_ms(end, world.time, tick_ms);
         match status_info.status {
             RoomStatusKind::Novice => {
                 let _ = info.insert("novice", ts_ms);
             }
             RoomStatusKind::Respawn => {
-                let _ = info.insert("respawn", ts_ms);
+                let _ = info.insert("respawnArea", ts_ms);
             }
             _ => {}
         }
@@ -609,20 +658,40 @@ fn attach_map_stat_controller(
         ctrl.owner.map(|uid| (uid, level)).or_else(|| reservation.as_ref().map(|r| (r.user, 0)));
     if let Some((uid, lvl)) = own_pair {
         let _ = info.insert("own", json!({ "user": format_user_id(uid), "level": lvl }));
-        if let Some(u) = world.users.get(&uid) {
-            let key = format_user_id(uid);
-            users_out.insert(
-                key.clone(),
-                json!({ "_id": key, "username": u.username, "badge": default_user_badge(uid) }),
-            );
-        }
+        insert_map_stat_user(world, uid, users_out);
     }
     if let Some(sg) = sign {
         let _ = info.insert(
             "sign",
-            json!({ "user": format_user_id(sg.user), "text": sg.text, "time": sg.time }),
+            json!({
+                "user": format_user_id(sg.user),
+                "text": sg.text,
+                "time": sg.time,
+                "datetime": sg.datetime_ms,
+            }),
         );
+        insert_map_stat_user(world, sg.user, users_out);
     }
+}
+
+fn insert_map_stat_user(world: &overtick_engine::World, uid: UserId, users_out: &mut Map) {
+    let key = format_user_id(uid);
+    if users_out.contains_key(&key) {
+        return;
+    }
+    let username = if uid == UserId::INVADER {
+        "Invader"
+    } else if uid == UserId::SOURCE_KEEPER {
+        "Source Keeper"
+    } else if let Some(u) = world.users.get(&uid) {
+        u.username.as_str()
+    } else {
+        return;
+    };
+    users_out.insert(
+        key.clone(),
+        json!({ "_id": key, "username": username, "badge": default_user_badge(uid) }),
+    );
 }
 
 #[derive(Deserialize)]
@@ -749,7 +818,15 @@ async fn api_get_memory(
 #[derive(Deserialize)]
 struct SetMemoryRequest {
     path: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     value: Option<Value>,
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 async fn api_set_memory(
@@ -797,7 +874,16 @@ fn set_or_delete_json_path(root: &mut Value, path: &str, val: Option<Value>) {
     }
     let mut cur = root;
     for &seg in &segs[..segs.len() - 1] {
-        if !cur.get(seg).is_some_and(Value::is_object) {
+        if cur.is_array()
+            && let Ok(idx) = seg.parse::<usize>()
+        {
+            let Some(next) = cur.as_array_mut().and_then(|arr| arr.get_mut(idx)) else {
+                return;
+            };
+            cur = next;
+            continue;
+        }
+        if !cur.get(seg).is_some_and(|v| v.is_object() || v.is_array()) {
             if val.is_none() {
                 return;
             }
@@ -809,6 +895,17 @@ fn set_or_delete_json_path(root: &mut Value, path: &str, val: Option<Value>) {
         cur = next;
     }
     let leaf = segs[segs.len() - 1];
+    if let Some(arr) = cur.as_array_mut()
+        && let Ok(idx) = leaf.parse::<usize>()
+    {
+        if idx < arr.len() {
+            match val {
+                Some(v) => arr[idx] = v,
+                None => arr[idx] = Value::Static(simd_json::StaticNode::Null),
+            }
+        }
+        return;
+    }
     match val {
         Some(v) => {
             let _ = cur.insert(leaf, v);
@@ -828,18 +925,22 @@ struct MarketQuery {
 }
 
 fn order_to_json(o: &overtick_types::MarketOrder) -> Value {
-    json!({
+    let mut obj = json!({
         "_id": o.id.to_string(),
         "created": o.created,
+        "createdTimestamp": u64::from(o.created) * 1000,
         "active": o.active,
         "type": o.order_type,
         "resourceType": o.resource_type,
-        "roomName": o.room_name.to_string(),
         "amount": o.amount,
         "remainingAmount": o.remaining_amount,
         "totalAmount": o.total_amount,
         "price": (o.price_milli as f64) / 1000.0,
-    })
+    });
+    if let Some(rn) = o.room_name {
+        let _ = obj.insert("roomName", rn.to_string());
+    }
+    obj
 }
 
 async fn api_market_orders(
@@ -874,26 +975,32 @@ async fn api_user_rooms(
     State(state): State<ServerState>,
     Query(q): Query<UserRoomsQuery>,
 ) -> Json<Value> {
-    let world = state.world_clone();
-    let uid = q.id.strip_prefix('u').and_then(|s| s.parse::<u64>().ok()).map(UserId);
-    let mut owned = Vec::new();
-    let mut reserved = Vec::new();
-    if let Some(target_uid) = uid {
-        for (&rname, room) in &world.rooms {
-            let Some(ctrl) = room.controller() else {
-                continue;
-            };
-            if ctrl.owner == Some(target_uid) {
-                owned.push(rname.to_string());
-            } else if let StructureData::Controller { reservation: Some(ref res), .. } = ctrl.data
-                && res.user == target_uid
-            {
-                reserved.push(rname.to_string());
+    let uid = parse_user_id(&q.id);
+    let (owned, reserved) = state
+        .with_world(|world| {
+            let mut owned = Vec::new();
+            let mut reserved = Vec::new();
+            if let Some(target_uid) = uid {
+                for (&rname, room) in &world.rooms {
+                    let Some(ctrl) = room.controller() else {
+                        continue;
+                    };
+                    if ctrl.owner == Some(target_uid) {
+                        owned.push(rname.to_string());
+                    } else if let StructureData::Controller { reservation: Some(ref res), .. } =
+                        ctrl.data
+                        && res.user == target_uid
+                    {
+                        reserved.push(rname.to_string());
+                    }
+                }
             }
-        }
-    }
+            (owned, reserved)
+        })
+        .unwrap_or_default();
     Json(json!({
         "ok": 1,
+        "rooms": owned.clone(),
         "shards": { "shard0": owned },
         "reservations": { "shard0": reserved },
     }))
@@ -1114,10 +1221,13 @@ fn handle_ws_command(
                 state.clear_client_user_subs(client_id);
             }
             conn.authed_user = Some(uid);
+            state.set_client_user(client_id, Some(uid));
             let _ = tx.unbounded_send(format!("auth ok {token}"));
         } else {
             if conn.authed_user.take().is_some() {
                 state.clear_client_user_subs(client_id);
+            } else {
+                state.set_client_user(client_id, None);
             }
             let _ = tx.unbounded_send("auth failed".to_owned());
         }

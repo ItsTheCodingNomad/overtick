@@ -1424,3 +1424,259 @@ async fn phase1_and_phase3_isolation_persistence_and_extra_routes() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[compio::test]
+async fn audit_server_auth_endpoints_memory_null_atomic_reg_and_ui_intents() {
+    use overtick_types::{ControllerSign, RoomStatusInfo, RoomStatusKind};
+
+    let tmp_dir = std::env::temp_dir()
+        .join(format!("overtick-audit-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("world.redb");
+
+    let r0: RoomName = "E0N0".parse().unwrap();
+    let mut world = World::new(100);
+    let mut room = RoomState::empty(r0, Terrain::plain());
+    room.structures.push(Structure {
+        id: ObjId::from_u64(10),
+        pos: Pos::new(20, 20).unwrap(),
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 0,
+            progress: 0,
+            downgrade_time: None,
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            reservation: None,
+            upgrade_blocked: None,
+            sign: Some(ControllerSign {
+                user: UserId::INVADER,
+                text: "npc sign".into(),
+                time: 50,
+                datetime_ms: 50_000,
+            }),
+        },
+    });
+    world.insert_room(room);
+    world.room_status.insert(
+        r0,
+        RoomStatusInfo { status: RoomStatusKind::Respawn, end_time: Some(500) },
+    );
+
+    let store = WorldStore::open(&db_path).unwrap();
+    let state = ServerState::new(world, Some(store), ServerConfig::default()).unwrap();
+    let app = build_router(state.clone());
+
+    // M34 + C9: register with username + email, sign in by email, AND verify atomic persistence immediately
+    let (st_reg, reg_body) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/register/submit")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "username": "alice",
+                    "email": "Alice@Example.com",
+                    "password": "secret"
+                })
+                .encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_reg, StatusCode::OK);
+    let tok = reg_body["token"].as_str().unwrap().to_owned();
+
+    let (st_email_login, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/signin")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "email": "alice@example.com", "password": "secret" }).encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_email_login, StatusCode::OK);
+
+    // C7: standard client header X-Token + X-Username: <token> must succeed
+    let (st_me, me_body) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/auth/me")
+            .header("x-token", &tok)
+            .header("x-username", &tok)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_me, StatusCode::OK);
+    assert_eq!(me_body["username"], "alice");
+
+    // H20: room-status returns null for unknown room and Unix ms timestamp for known room;
+    // map-stats uses respawnArea and includes sign.user in users
+    let (st_rs_miss, rs_miss) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/game/room-status?room=E99S99").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st_rs_miss, StatusCode::OK);
+    assert!(rs_miss["room"].is_null());
+
+    let (st_rs_hit, rs_hit) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/game/room-status?room=E0N0").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st_rs_hit, StatusCode::OK);
+    assert!(rs_hit["room"]["timestamp"].as_u64().is_some_and(|t| t > 1_000_000_000_000));
+
+    let (st_ms, ms) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/map-stats")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "rooms": ["E0N0"] }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ms, StatusCode::OK);
+    assert!(ms["stats"]["E0N0"]["respawnArea"].as_u64().is_some_and(|t| t > 1_000_000_000_000));
+    assert_eq!(ms["users"]["2"]["username"], "Invader");
+
+    // M32: /api/user/find?id=2 resolves Invader, /api/user/rooms returns top-level `rooms`
+    let (st_npc, npc_body) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/user/find?id=2").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st_npc, StatusCode::OK);
+    assert_eq!(npc_body["user"]["username"], "Invader");
+
+    let (st_rooms, rooms_body) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/user/rooms?id=2").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st_rooms, StatusCode::OK);
+    assert!(rooms_body["rooms"].is_array());
+
+    // M33: POST /api/user/memory with explicit null sets null vs omitted value deletes key; array index works
+    let _ = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/memory")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "value": { "a": 1, "b": 2, "arr": [10, 20] } }).encode()))
+            .unwrap(),
+    )
+    .await;
+    let _ = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/memory")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "path": "a", "value": null }).encode()))
+            .unwrap(),
+    )
+    .await;
+    let _ = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/memory")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "path": "b" }).encode()))
+            .unwrap(),
+    )
+    .await;
+    let _ = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/memory")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "path": "arr.1", "value": 99 }).encode()))
+            .unwrap(),
+    )
+    .await;
+    let (_, mem_raw) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/memory?raw=1")
+            .header("x-token", &tok)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let mut mem_bytes = mem_raw["data"].as_str().unwrap().as_bytes().to_vec();
+    let parsed_mem = simd_json::to_owned_value(&mut mem_bytes).unwrap();
+    assert!(parsed_mem.get("a").is_some_and(simd_json::OwnedValue::is_null));
+    assert!(parsed_mem.get("b").is_none());
+    assert_eq!(parsed_mem["arr"][1], 99);
+
+    // H21: steam-ticket + add-object-intent
+    let (st_steam, steam_body) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/steam-ticket")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "ticket": "steam12345" }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_steam, StatusCode::OK);
+    assert!(steam_body["token"].as_str().is_some());
+
+    let uid = state.authenticate(&tok).unwrap();
+    state.place_spawn(uid, r0, Pos::new(25, 25).unwrap(), "Spawn1").unwrap();
+    let (st_ui, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/add-object-intent")
+            .header("x-token", &tok)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "room": "E0N0",
+                    "_id": "room",
+                    "name": "createConstructionSite",
+                    "intent": { "x": 26, "y": 25, "structureType": "road" }
+                })
+                .encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ui, StatusCode::OK);
+    state.step_once();
+    assert_eq!(state.world_clone().rooms[&r0].sites.len(), 1);
+
+    // C9: Reopen DB without calling flush_snapshot -> alice's token & UserState must both exist!
+    drop(app);
+    drop(state);
+    let store2 = WorldStore::open(&db_path).unwrap();
+    let state2 = ServerState::new(World::new(1), Some(store2), ServerConfig::default()).unwrap();
+    let recovered_uid = state2.authenticate(&tok).expect("token must survive crash");
+    assert!(state2.world_clone().users.contains_key(&recovered_uid), "UserState must survive crash");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

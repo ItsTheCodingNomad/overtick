@@ -214,7 +214,7 @@ pub fn compute_object_diff(prev: &ObjectMap, next: &ObjectMap) -> Map {
                 diff.insert(id.clone(), next_val.clone());
             }
             Some(prev_val) if prev_val != next_val => {
-                diff.insert(id.clone(), diff_single_object(prev_val, next_val));
+                diff.insert(id.clone(), diff_single_object(prev_val, next_val, 0));
             }
             _ => {}
         }
@@ -222,7 +222,7 @@ pub fn compute_object_diff(prev: &ObjectMap, next: &ObjectMap) -> Map {
     diff
 }
 
-fn diff_single_object(prev: &Value, next: &Value) -> Value {
+fn diff_single_object(prev: &Value, next: &Value, depth: u8) -> Value {
     let (Some(p_obj), Some(n_obj)) = (prev.as_object(), next.as_object()) else {
         return next.clone();
     };
@@ -235,8 +235,8 @@ fn diff_single_object(prev: &Value, next: &Value) -> Value {
     for (k, nv) in n_obj {
         match p_obj.get(k.as_str()) {
             Some(pv) if pv == nv => {}
-            Some(pv) if pv.is_object() && nv.is_object() => {
-                patch.insert(k.clone(), diff_single_object(pv, nv));
+            Some(pv) if depth == 0 && pv.is_object() && nv.is_object() => {
+                patch.insert(k.clone(), diff_single_object(pv, nv, 1));
             }
             _ => {
                 patch.insert(k.clone(), nv.clone());
@@ -470,10 +470,14 @@ fn event_action_log_entry(
 ) -> Option<(&'static str, Value)> {
     use overtick_types::{AttackType, EventKind, HealType};
     let xy_val = |(x, y): (u8, u8)| json!({ "x": x, "y": y });
+    let actor_type =
+        out.get(&actor_id.to_string()).and_then(|o| o.get("type")).and_then(Value::as_str);
+    let is_tower = actor_type == Some("tower");
     match *kind {
         EventKind::Attack { target_id, attack_type, .. } => match attack_type {
             AttackType::Ranged => {
-                lookup_target_pos(room, out, target_id).map(|p| ("rangedAttack", xy_val(p)))
+                let field = if is_tower { "attack" } else { "rangedAttack" };
+                lookup_target_pos(room, out, target_id).map(|p| (field, xy_val(p)))
             }
             AttackType::RangedMass => Some(("rangedMassAttack", Value::object())),
             AttackType::Melee | AttackType::Dismantle => {
@@ -482,9 +486,13 @@ fn event_action_log_entry(
             AttackType::HitBack | AttackType::Nuke => None,
         },
         EventKind::Heal { target_id, heal_type, .. } => {
-            let field = match heal_type {
-                HealType::Ranged => "rangedHeal",
-                HealType::Melee => "heal",
+            let field = if is_tower {
+                "heal"
+            } else {
+                match heal_type {
+                    HealType::Ranged => "rangedHeal",
+                    HealType::Melee => "heal",
+                }
             };
             lookup_target_pos(room, out, target_id).map(|p| (field, xy_val(p)))
         }
@@ -501,7 +509,14 @@ fn event_action_log_entry(
         EventKind::ReserveController { .. } => {
             ctrl_pos.map(|p| ("reserveController", xy_val((p.x(), p.y()))))
         }
-        EventKind::AttackController => ctrl_pos.map(|p| ("attack", xy_val((p.x(), p.y())))),
+        EventKind::AttackController => {
+            let field = if actor_type == Some("invaderCore") {
+                "reserveController"
+            } else {
+                "attack"
+            };
+            ctrl_pos.map(|p| (field, xy_val((p.x(), p.y()))))
+        }
         EventKind::Power { power, target_id } => {
             let pos = target_id
                 .and_then(|tid| lookup_target_pos(room, out, tid))
@@ -560,9 +575,11 @@ fn collect_reciprocal_action_log(
             }
         }
         EventKind::Transfer { target_id, .. } => {
-            let is_link = out.get(actor_key).and_then(|o| o.get("type")).and_then(Value::as_str)
-                == Some("link");
-            if is_link && let Some((x, y)) = lookup_target_pos(room, out, target_id) {
+            let actor_type =
+                out.get(actor_key).and_then(|o| o.get("type")).and_then(Value::as_str);
+            if matches!(actor_type, Some("link" | "invaderCore"))
+                && let Some((x, y)) = lookup_target_pos(room, out, target_id)
+            {
                 updates.push((actor_key.to_owned(), "transferEnergy", json!({ "x": x, "y": y })));
             }
         }
@@ -602,50 +619,71 @@ fn serialize_ephemeral_objects(room: &RoomState, room_str: &str, out: &mut Objec
         out.insert(r.id.to_string(), obj);
     }
     for tomb in &room.tombstones {
-        let body: Vec<&str> = tomb.creep_body.iter().map(|b| b.screeps_name()).collect();
-        out.insert(
-            tomb.id.to_string(),
-            json!({
-                "_id": tomb.id.to_string(),
-                "type": "tombstone",
-                "room": room_str,
-                "x": tomb.pos.x(),
-                "y": tomb.pos.y(),
-                "user": format_user_id(tomb.creep_owner),
-                "creepId": tomb.creep_id.to_string(),
-                "creepName": tomb.creep_name,
-                "creepTicksToLive": tomb.creep_ticks_to_live,
-                "creepBody": body,
-                "deathTime": tomb.death_time,
-                "decayTime": tomb.decay_time,
-                "store": serialize_store(&tomb.store),
-            }),
-        );
+        let mut obj = json!({
+            "_id": tomb.id.to_string(),
+            "type": "tombstone",
+            "room": room_str,
+            "x": tomb.pos.x(),
+            "y": tomb.pos.y(),
+            "user": format_user_id(tomb.creep_owner),
+            "creepId": tomb.creep_id.to_string(),
+            "creepName": tomb.creep_name,
+            "creepTicksToLive": tomb.creep_ticks_to_live,
+            "deathTime": tomb.death_time,
+            "decayTime": tomb.decay_time,
+            "store": serialize_store(&tomb.store),
+        });
+        if let Some(ref saying) = tomb.creep_saying {
+            let _ = obj.insert("creepSaying", saying.as_str());
+        }
+        if let Some(ref pc) = tomb.power_creep {
+            let mut powers_map = Map::new();
+            for (&pid, st) in &pc.powers {
+                powers_map.insert(
+                    (pid as u16).to_string(),
+                    json!({ "level": st.level, "cooldownTime": st.cooldown_time }),
+                );
+            }
+            let hits_max = (u32::from(pc.level) + 1) * 1000;
+            let store_cap = (u32::from(pc.level) + 1) * 100;
+            let _ = obj.insert("powerCreepId", tomb.creep_id.to_string());
+            let _ = obj.insert("powerCreepName", tomb.creep_name.as_str());
+            let _ = obj.insert("powerCreepClassName", pc.class.screeps_name());
+            let _ = obj.insert("powerCreepLevel", pc.level);
+            let _ = obj.insert("powerCreepHitsMax", hits_max);
+            let _ = obj.insert("powerCreepStoreCapacity", store_cap);
+            let _ = obj.insert("powerCreepPowers", Value::from(powers_map));
+        } else {
+            let body: Vec<&str> = tomb.creep_body.iter().map(|b| b.screeps_name()).collect();
+            let _ = obj.insert("creepBody", body);
+        }
+        out.insert(tomb.id.to_string(), obj);
     }
     for ruin in &room.ruins {
         let mut st_obj = json!({
             "id": ruin.structure_id.to_string(),
             "type": ruin.structure_type.screeps_name(),
             "hits": 0,
-            "hitsMax": 0,
+            "hitsMax": ruin.structure_hits_max,
         });
         if let Some(uid) = ruin.structure_owner {
             let _ = st_obj.insert("user", format_user_id(uid));
         }
-        out.insert(
-            ruin.id.to_string(),
-            json!({
-                "_id": ruin.id.to_string(),
-                "type": "ruin",
-                "room": room_str,
-                "x": ruin.pos.x(),
-                "y": ruin.pos.y(),
-                "structure": st_obj,
-                "destroyTime": ruin.destroy_time,
-                "decayTime": ruin.decay_time,
-                "store": serialize_store(&ruin.store),
-            }),
-        );
+        let mut obj = json!({
+            "_id": ruin.id.to_string(),
+            "type": "ruin",
+            "room": room_str,
+            "x": ruin.pos.x(),
+            "y": ruin.pos.y(),
+            "structure": st_obj,
+            "destroyTime": ruin.destroy_time,
+            "decayTime": ruin.decay_time,
+            "store": serialize_store(&ruin.store),
+        });
+        if let Some(uid) = ruin.structure_owner {
+            let _ = obj.insert("user", format_user_id(uid));
+        }
+        out.insert(ruin.id.to_string(), obj);
     }
     for nuke in &room.nukes {
         out.insert(
@@ -708,16 +746,25 @@ fn serialize_creep(
 }
 
 fn serialize_structure(s: &Structure, room_str: &str, power_enabled: bool) -> Value {
+    let stype = s.structure_type();
+    let indestructible = matches!(
+        stype,
+        overtick_types::StructureType::Controller
+            | overtick_types::StructureType::KeeperLair
+            | overtick_types::StructureType::Portal
+    );
     let mut obj = json!({
         "_id": s.id.to_string(),
-        "type": s.structure_type().screeps_name(),
+        "type": stype.screeps_name(),
         "room": room_str,
         "x": s.pos.x(),
         "y": s.pos.y(),
-        "hits": s.hits,
-        "hitsMax": s.hits_max,
-        "off": s.off,
     });
+    if !indestructible {
+        let _ = obj.insert("hits", s.hits);
+        let _ = obj.insert("hitsMax", s.hits_max);
+        let _ = obj.insert("off", s.off);
+    }
     if let Some(owner) = s.owner {
         let _ = obj.insert("user", format_user_id(owner));
     }
@@ -767,7 +814,15 @@ fn attach_special_structure_fields(obj: &mut Value, s: &Structure) {
             let _ = obj.insert("power", s.store.amount(ResourceType::Power));
             let _ = obj.insert("decayTime", *decay_time);
         }
-        StructureData::Portal { destination_room, destination_pos, decay_time } => {
+        StructureData::ConstructedWall { decay_time, newbie_wall } => {
+            if let Some(dt) = decay_time {
+                let _ = obj.insert("decayTime", *dt);
+            }
+            if *newbie_wall {
+                let _ = obj.insert("newbieWall", true);
+            }
+        }
+        StructureData::Portal { destination_room, destination_pos, decay_time, unstable_time } => {
             let _ = obj.insert(
                 "destination",
                 json!({
@@ -778,6 +833,9 @@ fn attach_special_structure_fields(obj: &mut Value, s: &Structure) {
             );
             if let Some(dt) = decay_time {
                 let _ = obj.insert("decayTime", *dt);
+            }
+            if let Some(ut) = unstable_time {
+                let _ = obj.insert("unstableDate", *ut);
             }
         }
         StructureData::TerminalNode { active } => {
@@ -882,7 +940,12 @@ fn attach_controller_fields(obj: &mut Value, data: &StructureData, power_enabled
     if let Some(sg) = sign {
         let _ = obj.insert(
             "sign",
-            json!({ "user": format_user_id(sg.user), "text": sg.text, "time": sg.time }),
+            json!({
+                "user": format_user_id(sg.user),
+                "text": sg.text,
+                "time": sg.time,
+                "datetime": sg.datetime_ms,
+            }),
         );
     }
 }
@@ -897,6 +960,17 @@ fn attach_store_fields(obj: &mut Value, store: &Store) {
             let _ = obj.insert("store", serialize_store(store));
             let mut cap_map = Map::new();
             for &(res, cap) in caps {
+                if let Some(k) = resource_key(res) {
+                    cap_map.insert(k, json!(cap));
+                }
+            }
+            let _ = obj.insert("storeCapacityResource", Value::from(cap_map));
+        }
+        StoreCapacity::Hybrid { total, per_resource } => {
+            let _ = obj.insert("store", serialize_store(store));
+            let _ = obj.insert("storeCapacity", *total);
+            let mut cap_map = Map::new();
+            for &(res, cap) in per_resource {
                 if let Some(k) = resource_key(res) {
                     cap_map.insert(k, json!(cap));
                 }
@@ -941,12 +1015,29 @@ fn collect_room_user_ids(room: &RoomState) -> BTreeSet<UserId> {
     ids
 }
 
+fn hsl_to_hex(hue_deg: u32) -> String {
+    // S = 0.70, L = 0.50 -> C = 0.70, m = 0.15
+    let h = f64::from(hue_deg % 360) / 60.0;
+    let c = 0.70_f64;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let (r1, g1, b1) = match hue_deg % 360 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to_u8 = |v: f64| ((v + 0.15) * 255.0).round().clamp(0.0, 255.0) as u8;
+    format!("#{:02x}{:02x}{:02x}", to_u8(r1), to_u8(g1), to_u8(b1))
+}
+
 #[must_use]
 pub fn default_user_badge(uid: UserId) -> Value {
     let hue = (uid.0.wrapping_mul(53) % 360) as u32;
     json!({
         "type": (uid.0 % 24) + 1,
-        "color1": format!("#{hue:06x}"),
+        "color1": hsl_to_hex(hue),
         "color2": "#ffffff",
         "color3": "#333333",
         "param": 0,
@@ -1024,20 +1115,49 @@ pub fn serialize_room_flags_for_user(
 fn room_has_active_timers(room: &RoomState, time: u32) -> bool {
     if !room.creeps.is_empty()
         || !room.power_creeps.is_empty()
+        || !room.resources.is_empty()
         || !room.tombstones.is_empty()
         || !room.ruins.is_empty()
         || !room.nukes.is_empty()
         || !room.effects.is_empty()
+        || room.sources.iter().any(|s| s.next_regeneration_time.is_some_and(|t| t > time))
+        || room.minerals.iter().any(|m| m.next_regeneration_time.is_some_and(|t| t > time))
+        || room.deposits.iter().any(|d| d.cooldown_time > time || d.decay_time > time)
     {
         return true;
     }
     room.structures.iter().any(|s| match &s.data {
         StructureData::Spawn { spawning: Some(_), .. } => true,
-        StructureData::Controller { safe_mode: Some(end), .. } => *end > time,
+        StructureData::Controller {
+            downgrade_time,
+            safe_mode,
+            safe_mode_cooldown,
+            upgrade_blocked,
+            reservation,
+            ..
+        } => {
+            downgrade_time.is_some_and(|t| t > time)
+                || safe_mode.is_some_and(|t| t > time)
+                || safe_mode_cooldown.is_some_and(|t| t > time)
+                || upgrade_blocked.is_some_and(|t| t > time)
+                || reservation.as_ref().is_some_and(|r| r.end_time > time)
+        }
         StructureData::Lab { cooldown_time }
         | StructureData::Terminal { cooldown_time }
         | StructureData::Factory { cooldown_time, .. }
         | StructureData::Nuker { cooldown_time } => *cooldown_time > time,
+        StructureData::Link { cooldown } | StructureData::Extractor { cooldown } => *cooldown > 0,
+        StructureData::Road { next_decay_time }
+        | StructureData::Container { next_decay_time }
+        | StructureData::Rampart { next_decay_time, .. } => *next_decay_time > time,
+        StructureData::ConstructedWall { decay_time: Some(t), .. }
+        | StructureData::PowerBank { decay_time: t }
+        | StructureData::Portal { decay_time: Some(t), .. }
+        | StructureData::Portal { unstable_time: Some(t), .. }
+        | StructureData::KeeperLair { next_spawn_time: Some(t) } => *t > time,
+        StructureData::InvaderCore { deploy_time, spawning, .. } => {
+            deploy_time.is_some_and(|t| t > time) || spawning.is_some()
+        }
         _ => false,
     })
 }
@@ -1056,6 +1176,10 @@ pub fn serialize_room_map2(room: &RoomState) -> Value {
 
     for st in &room.structures {
         let pt = json!([st.pos.x(), st.pos.y()]);
+        if st.structure_type() == overtick_types::StructureType::KeeperLair {
+            lairs.push(pt);
+            continue;
+        }
         if let Some(uid) = st.owner {
             if !matches!(st.data, StructureData::Rampart { is_public: true, .. }) {
                 by_user.entry(format_user_id(uid)).or_default().push(pt);
@@ -1068,7 +1192,6 @@ pub fn serialize_room_map2(room: &RoomState) -> Value {
             overtick_types::StructureType::PowerBank => pbs.push(pt),
             overtick_types::StructureType::Portal => portals.push(pt),
             overtick_types::StructureType::Controller => ctrls.push(pt),
-            overtick_types::StructureType::KeeperLair => lairs.push(pt),
             _ => {}
         }
     }
@@ -1113,6 +1236,15 @@ pub fn format_user_id(user: UserId) -> String {
         "3".to_owned()
     } else {
         format!("u{}", user.0)
+    }
+}
+
+#[must_use]
+pub fn parse_user_id(id: &str) -> Option<UserId> {
+    match id {
+        "2" => Some(UserId::INVADER),
+        "3" => Some(UserId::SOURCE_KEEPER),
+        other => other.strip_prefix('u').and_then(|s| s.parse::<u64>().ok()).map(UserId),
     }
 }
 
@@ -1217,7 +1349,12 @@ mod tests {
                 safe_mode_cooldown: Some(200),
                 upgrade_blocked: Some(150),
                 reservation: Some(Reservation { user: UserId(1), end_time: 1000 }),
-                sign: Some(ControllerSign { user: UserId(1), text: "home".into(), time: 10 }),
+                sign: Some(ControllerSign {
+                    user: UserId(1),
+                    text: "home".into(),
+                    time: 10,
+                    datetime_ms: 10_000,
+                }),
             },
         });
         let pb_id = ObjId::from_u64(13);
@@ -1246,6 +1383,7 @@ mod tests {
                 destination_room: "E0N0".parse().unwrap(),
                 destination_pos: Pos::new(25, 25).unwrap(),
                 decay_time: Some(9000),
+                unstable_time: None,
             },
         });
         let tomb_id = ObjId::from_u64(15);
@@ -1257,6 +1395,8 @@ mod tests {
             creep_owner: UserId(1),
             creep_body: vec![BodyPartType::Move],
             creep_ticks_to_live: 42,
+            creep_saying: Some("oof".into()),
+            power_creep: None,
             death_time: 49,
             decay_time: 54,
             store: Store::default(),
@@ -1268,6 +1408,7 @@ mod tests {
             structure_id: ObjId::from_u64(98),
             structure_type: StructureType::Extension,
             structure_owner: Some(UserId(1)),
+            structure_hits_max: 1000,
             destroy_time: 48,
             decay_time: 548,
             store: Store::default(),
@@ -1439,5 +1580,120 @@ mod tests {
             rust_diff, oracle_diff,
             "compute_object_diff diverged from official utils.getDiff"
         );
+    }
+
+    #[test]
+    fn audit_two_level_diff_tower_action_log_hybrid_lab_and_schema() {
+        use overtick_types::{
+            AttackType, EventKind, HealType, ResourceType, RoomEvent, Store, Structure,
+            StructureData,
+        };
+
+        use super::{
+            compute_object_diff, default_user_badge, serialize_room_map2, serialize_room_objects,
+        };
+
+        let rname: RoomName = "W0N0".parse().unwrap();
+        let mut room = RoomState::empty(rname, Terrain::plain());
+        let tower_id = ObjId::from_u64(1);
+        let lab_id = ObjId::from_u64(2);
+        let lair_id = ObjId::from_u64(3);
+        let target_a = ObjId::from_u64(4);
+        let target_b = ObjId::from_u64(5);
+
+        room.structures.push(Structure {
+            id: tower_id,
+            pos: Pos::new(20, 20).unwrap(),
+            owner: Some(UserId(1)),
+            hits: 3000,
+            hits_max: 3000,
+            store: Store::with_resource_capacity(ResourceType::Energy, 1000),
+            off: false,
+            data: StructureData::Tower,
+        });
+        room.structures.push(Structure {
+            id: lab_id,
+            pos: Pos::new(21, 20).unwrap(),
+            owner: Some(UserId(1)),
+            hits: 5000,
+            hits_max: 5000,
+            store: Store::for_empty_lab(),
+            off: false,
+            data: StructureData::Lab { cooldown_time: 0 },
+        });
+        room.structures.push(Structure {
+            id: lair_id,
+            pos: Pos::new(22, 20).unwrap(),
+            owner: None,
+            hits: 0,
+            hits_max: 0,
+            store: Store::default(),
+            off: false,
+            data: StructureData::KeeperLair { next_spawn_time: Some(50) },
+        });
+        room.creeps.push(Creep::new(
+            target_a,
+            "a",
+            UserId(2),
+            Pos::new(25, 20).unwrap(),
+            &[BodyPartType::Move],
+        ));
+        room.creeps.push(Creep::new(
+            target_b,
+            "b",
+            UserId(2),
+            Pos::new(26, 20).unwrap(),
+            &[BodyPartType::Move],
+        ));
+        room.events.push(RoomEvent {
+            object_id: tower_id,
+            kind: EventKind::Attack {
+                target_id: target_a,
+                damage: 600,
+                attack_type: AttackType::Ranged,
+            },
+        });
+        room.events.push(RoomEvent {
+            object_id: tower_id,
+            kind: EventKind::Heal { target_id: target_a, amount: 400, heal_type: HealType::Ranged },
+        });
+
+        let prev = serialize_room_objects(&room);
+        let t_obj = &prev[&tower_id.to_string()];
+        // H18: Tower uses `attack` & `heal` (not `rangedAttack` / `rangedHeal`)
+        assert_eq!(t_obj["actionLog"]["attack"]["x"], 25);
+        assert_eq!(t_obj["actionLog"]["attack"]["y"], 20);
+        assert_eq!(t_obj["actionLog"]["heal"]["x"], 25);
+        assert!(t_obj["actionLog"].get("rangedAttack").is_none());
+
+        // H19: Empty lab hybrid store exposes both storeCapacity=5000 and storeCapacityResource.energy=2000
+        let l_obj = &prev[&lab_id.to_string()];
+        assert_eq!(l_obj["storeCapacity"], 5000);
+        assert_eq!(l_obj["storeCapacityResource"]["energy"], 2000);
+
+        // M31: KeeperLair omits hits/hitsMax/off, and H23: routes to roomMap2["k"]
+        let k_obj = &prev[&lair_id.to_string()];
+        assert!(k_obj.get("hits").is_none() && k_obj.get("off").is_none());
+        let map2 = serialize_room_map2(&room);
+        assert_eq!(map2["k"].as_array().map(Vec::len), Some(1));
+
+        // M28: 2-level diff replaces `actionLog.attack` atomically (both x AND y) when only x changes
+        room.events[0] = RoomEvent {
+            object_id: tower_id,
+            kind: EventKind::Attack {
+                target_id: target_b,
+                damage: 600,
+                attack_type: AttackType::Ranged,
+            },
+        };
+        let next = serialize_room_objects(&room);
+        let diff = compute_object_diff(&prev, &next);
+        let atk_patch = &diff[&tower_id.to_string()]["actionLog"]["attack"];
+        assert_eq!(atk_patch["x"], 26);
+        assert_eq!(atk_patch["y"], 20, "depth-2 actionLog.attack must be replaced atomically");
+
+        // Badge HSL->RGB produces non-dark color
+        let badge = default_user_badge(UserId(1));
+        assert_ne!(badge["color1"].as_str(), Some("#000035"));
     }
 }
