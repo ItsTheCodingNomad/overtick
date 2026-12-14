@@ -46,7 +46,7 @@ pub use market::{
 pub use power::{
     POWER_CREEP_DELETE_COOLDOWN_TICKS, POWER_CREEP_SPAWN_COOLDOWN_TICKS, POWER_INFO, PowerClass,
     PowerCreep, PowerCreepAccount, PowerCreepAction, PowerCreepGlobalAction, PowerId, PowerInfo,
-    PowerState, power_level,
+    PowerState, power_creep_delete_cost, power_level,
 };
 pub use snapshot::{
     IntentEnvelope, RoomState, RoomStatusInfo, RoomStatusKind, TickSnapshot, UserState,

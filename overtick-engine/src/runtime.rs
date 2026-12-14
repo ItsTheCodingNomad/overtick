@@ -13,8 +13,7 @@ use crate::{
     meter::{CpuMeter, NoopMod, RuleMod, UnlimitedMeter},
     state::{RoomState, TickReport, UserState, World},
     validate::{
-        GlobalValidationCtx, IntentValidationCtx, validate_global_intent,
-        validate_intent_with_network,
+        GlobalValidationCtx, IntentValidationCtx, validate_global_intent, validate_visible_intent,
     },
 };
 
@@ -96,6 +95,67 @@ impl<'a> WorldSnapshot<'a> {
             .filter(|((owner, _), _)| *owner == self.user)
             .map(|(_, f)| f.clone())
             .collect()
+    }
+
+    #[must_use]
+    pub fn my_power_creeps(&self) -> Vec<overtick_types::PowerCreepAccount> {
+        self.world.power_creeps.values().filter(|pc| pc.owner == self.user).cloned().collect()
+    }
+
+    #[must_use]
+    pub fn my_transactions(&self) -> Vec<overtick_types::MarketTransaction> {
+        let mut out = Vec::new();
+        let (mut inc, mut outg) = (0usize, 0usize);
+        for tx in self.world.transactions.iter().rev() {
+            let is_in = tx.recipient == Some(self.user);
+            let is_out = tx.sender == Some(self.user);
+            if (is_in && inc < 100) || (is_out && outg < 100) {
+                inc += usize::from(is_in);
+                outg += usize::from(is_out);
+                out.push(tx.clone());
+            }
+            if inc >= 100 && outg >= 100 {
+                break;
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn room_status(&self, room: RoomName) -> Option<overtick_types::RoomStatusInfo> {
+        self.world.room_status.get(&room).copied()
+    }
+
+    #[must_use]
+    pub fn my_construction_sites(&self) -> Vec<(RoomName, overtick_types::ConstructionSite)> {
+        self.world
+            .rooms
+            .iter()
+            .flat_map(|(&rname, r)| {
+                r.sites.iter().filter(|s| s.owner == self.user).map(move |s| (rname, s.clone()))
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn market_history(&self) -> Vec<overtick_types::MarketHistoryEntry> {
+        self.world.market_history.clone()
+    }
+
+    #[must_use]
+    pub fn username(&self, uid: UserId) -> Option<smol_str::SmolStr> {
+        if uid == UserId::INVADER {
+            return Some("Invader".into());
+        }
+        if uid == UserId::SOURCE_KEEPER {
+            return Some("Source Keeper".into());
+        }
+        self.world.users.get(&uid).map(|u| u.username.clone())
+    }
+
+    #[must_use]
+    pub fn season12_score(&self) -> u64 {
+        self.world.season12_scores.get(&self.user).copied().unwrap_or(0)
     }
 
     #[must_use]
@@ -286,8 +346,9 @@ impl<'a> IntentSink<'a> {
         }
         let user = self.snapshot.user_id();
         if let Some(room) = self.snapshot.room(room_name) {
-            validate_intent_with_network(
+            validate_visible_intent(
                 room,
+                &self.snapshot.visible_rooms,
                 self.snapshot.time(),
                 user,
                 &intent,

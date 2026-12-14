@@ -39,6 +39,9 @@ pub struct SubscriptionHub {
     code_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
     branch_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
     message_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
+    money_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
+    resource_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
+    respondent_subs: BTreeMap<(UserId, UserId), Vec<(u64, ClientTx)>>,
     memory_subs: BTreeMap<UserId, Vec<MemorySub>>,
 }
 
@@ -131,6 +134,28 @@ impl SubscriptionHub {
 
     pub fn unsubscribe_new_message(&mut self, client_id: u64, user: UserId) {
         remove_user_sub(&mut self.message_subs, client_id, user);
+    }
+
+    pub fn subscribe_resources(&mut self, client_id: u64, user: UserId, tx: ClientTx) {
+        add_user_sub(&mut self.resource_subs, client_id, user, tx);
+    }
+
+    pub fn unsubscribe_resources(&mut self, client_id: u64, user: UserId) {
+        remove_user_sub(&mut self.resource_subs, client_id, user);
+    }
+
+    pub fn subscribe_respondent(
+        &mut self,
+        client_id: u64,
+        user: UserId,
+        respondent: UserId,
+        tx: ClientTx,
+    ) {
+        add_user_sub(&mut self.respondent_subs, client_id, (user, respondent), tx);
+    }
+
+    pub fn unsubscribe_respondent(&mut self, client_id: u64, user: UserId, respondent: UserId) {
+        remove_user_sub(&mut self.respondent_subs, client_id, (user, respondent));
     }
 
     pub fn subscribe_map_visual(
@@ -230,6 +255,9 @@ impl SubscriptionHub {
         retain_non_empty_pair(&mut self.code_subs, client_id);
         retain_non_empty_pair(&mut self.branch_subs, client_id);
         retain_non_empty_pair(&mut self.message_subs, client_id);
+        retain_non_empty_pair(&mut self.money_subs, client_id);
+        retain_non_empty_pair(&mut self.resource_subs, client_id);
+        retain_non_empty_pair(&mut self.respondent_subs, client_id);
         self.memory_subs.retain(|_, list| {
             list.retain(|s| s.client_id != client_id);
             !list.is_empty()
@@ -317,13 +345,39 @@ fn apply_private_says(frame: &mut Value, private_says: &BTreeMap<String, Value>)
         {
             continue;
         }
+        let was_cleared = entry.get("actionLog").is_some_and(Value::is_null);
         if !entry.get("actionLog").is_some_and(Value::is_object) {
-            let _ = entry.insert("actionLog", Value::object());
+            let log = if was_cleared { cleared_action_log_object() } else { Value::object() };
+            let _ = entry.insert("actionLog", log);
         }
         if let Some(log) = entry.get_mut("actionLog") {
             let _ = log.insert("say", say_val.clone());
         }
     }
+}
+
+fn cleared_action_log_object() -> Value {
+    // Public diff cleared `actionLog` to `null` (stopping prior beams like `harvest`);
+    // emit explicit `null` clears alongside private `say` so 2-level merge clears them.
+    let mut log = Value::object();
+    for key in [
+        "attack",
+        "attacked",
+        "healed",
+        "heal",
+        "rangedAttack",
+        "rangedMassAttack",
+        "rangedHeal",
+        "harvest",
+        "repair",
+        "build",
+        "upgradeController",
+        "reserveController",
+        "power",
+    ] {
+        let _ = log.insert(key, Value::Static(simd_json::StaticNode::Null));
+    }
+    log
 }
 
 impl SubscriptionHub {
@@ -341,9 +395,6 @@ impl SubscriptionHub {
         };
         list.retain(|sub| {
             let overlay = sub.user.map_or_default(|uid| overlay_for_client(sub.client_id, uid));
-            if base_frame.is_none() && overlay.is_empty() {
-                return true;
-            }
             let mut frame = base_frame.cloned().unwrap_or_else(
                 || json!({ "objects": {}, "gameTime": time, "info": { "mode": "world" } }),
             );
@@ -392,7 +443,8 @@ impl SubscriptionHub {
         if logs.is_empty() && results.is_empty() && errors.is_empty() {
             return;
         }
-        let mut payload = json!({ "messages": { "log": logs, "results": results } });
+        let mut payload =
+            json!({ "messages": { "log": logs, "results": results }, "shard": "shard0" });
         if !errors.is_empty() {
             let _ = payload.insert("error", errors.join("\n"));
         }
@@ -401,30 +453,72 @@ impl SubscriptionHub {
         broadcast_user_sub(&mut self.console_subs, user, &msg);
     }
 
-    pub fn publish_cpu(&mut self, user: UserId, cpu: f64, memory: usize) {
+    /// `cpu == None` reports official `cpu: 'error'` (CPU limit reached).
+    pub fn publish_cpu(&mut self, user: UserId, cpu: Option<f64>, memory: usize) {
         if !self.cpu_subs.contains_key(&user) {
             return;
         }
         let channel = format!("user:{}/cpu", format_user_id(user));
-        let msg = json!([channel, { "cpu": cpu.round() as u64, "memory": memory }]).encode();
+        let cpu_val = cpu.map_or_else(|| Value::from("error"), |c| Value::from(c.ceil() as u64));
+        let msg = json!([channel, { "cpu": cpu_val, "memory": memory }]).encode();
         broadcast_user_sub(&mut self.cpu_subs, user, &msg);
     }
 
-    pub fn publish_code(&mut self, user: UserId, timestamp_ms: u64) {
+    pub fn subscribe_money(&mut self, client_id: u64, user: UserId, tx: ClientTx) {
+        add_user_sub(&mut self.money_subs, client_id, user, tx);
+    }
+
+    pub fn unsubscribe_money(&mut self, client_id: u64, user: UserId) {
+        remove_user_sub(&mut self.money_subs, client_id, user);
+    }
+
+    #[must_use]
+    pub fn observed_resource_users(&self) -> Vec<UserId> {
+        self.resource_subs.keys().copied().collect()
+    }
+
+    pub fn publish_resources(&mut self, user: UserId, resources: &Value) {
+        let channel = format!("user:{}/resources", format_user_id(user));
+        let msg = json!([channel, resources]).encode();
+        broadcast_user_sub(&mut self.resource_subs, user, &msg);
+    }
+
+    pub fn publish_respondent_message(
+        &mut self,
+        user: UserId,
+        respondent: UserId,
+        payload: &Value,
+    ) {
+        let channel =
+            format!("user:{}/message:{}", format_user_id(user), format_user_id(respondent));
+        let msg = json!([channel, payload]).encode();
+        broadcast_user_sub(&mut self.respondent_subs, (user, respondent), &msg);
+    }
+
+    pub fn publish_money(&mut self, user: UserId, credits: f64) {
+        if !self.money_subs.contains_key(&user) {
+            return;
+        }
+        let channel = format!("user:{}/money", format_user_id(user));
+        let msg = json!([channel, credits]).encode();
+        broadcast_user_sub(&mut self.money_subs, user, &msg);
+    }
+
+    pub fn publish_code(&mut self, user: UserId, payload: &Value) {
         if !self.code_subs.contains_key(&user) {
             return;
         }
         let channel = format!("user:{}/code", format_user_id(user));
-        let msg = json!([channel, { "timestamp": timestamp_ms }]).encode();
+        let msg = json!([channel, payload]).encode();
         broadcast_user_sub(&mut self.code_subs, user, &msg);
     }
 
-    pub fn publish_active_branch(&mut self, user: UserId, branch: &str) {
+    pub fn publish_active_branch(&mut self, user: UserId, branch: &str, active_name: &str) {
         if !self.branch_subs.contains_key(&user) {
             return;
         }
         let channel = format!("user:{}/set-active-branch", format_user_id(user));
-        let msg = json!([channel, { "branch": branch, "activeName": "activeWorld" }]).encode();
+        let msg = json!([channel, { "activeName": active_name, "branch": branch }]).encode();
         broadcast_user_sub(&mut self.branch_subs, user, &msg);
     }
 
@@ -445,28 +539,43 @@ impl SubscriptionHub {
         retain_non_empty_pair(&mut self.code_subs, client_id);
         retain_non_empty_pair(&mut self.branch_subs, client_id);
         retain_non_empty_pair(&mut self.message_subs, client_id);
+        retain_non_empty_pair(&mut self.money_subs, client_id);
+        retain_non_empty_pair(&mut self.resource_subs, client_id);
+        retain_non_empty_pair(&mut self.respondent_subs, client_id);
         self.memory_subs.retain(|_, list| {
             list.retain(|s| s.client_id != client_id);
             !list.is_empty()
         });
     }
 
+    #[must_use]
+    pub fn observed_memory_users(&self) -> Vec<UserId> {
+        self.memory_subs.keys().copied().collect()
+    }
+
+    /// Official watch semantics: every tick, up to 50 paths per user receive `""+value`.
     pub fn publish_memory(&mut self, user: UserId, raw_memory: &[u8]) {
         let Some(list) = self.memory_subs.get_mut(&user) else {
             return;
         };
         let mut buf = raw_memory.to_vec();
-        let root = simd_json::to_owned_value(&mut buf).unwrap_or_else(|_| Value::object());
+        let Ok(root) = simd_json::to_owned_value(&mut buf) else {
+            return;
+        };
+        let mut paths: Vec<String> = Vec::new();
+        for sub in list.iter() {
+            if !paths.contains(&sub.path) {
+                paths.push(sub.path.clone());
+            }
+        }
+        paths.truncate(MAX_MEMORY_WATCH_PATHS);
         list.retain(|sub| {
-            let val = if sub.path.is_empty() {
-                root.clone()
-            } else {
-                resolve_json_path(&root, &sub.path)
-                    .cloned()
-                    .unwrap_or_else(|| Value::from("Incorrect memory path"))
-            };
-            let msg = json!([&sub.channel, val]).encode();
-            sub.tx.unbounded_send(msg).is_ok()
+            if !paths.contains(&sub.path) {
+                return true;
+            }
+            let text = lookup_memory_path(&root, &sub.path)
+                .map_or_else(|()| "Incorrect memory path".to_owned(), js_display);
+            sub.tx.unbounded_send(json!([&sub.channel, text]).encode()).is_ok()
         });
         if list.is_empty() {
             self.memory_subs.remove(&user);
@@ -474,19 +583,36 @@ impl SubscriptionHub {
     }
 }
 
-#[must_use]
-pub fn resolve_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
-    let mut cur = root;
-    for seg in path.split('.').filter(|s| !s.is_empty()) {
-        if let Some(arr) = cur.as_array()
-            && let Ok(idx) = seg.parse::<usize>()
-        {
-            cur = arr.get(idx)?;
-        } else {
-            cur = cur.get(seg)?;
-        }
+const MAX_MEMORY_WATCH_PATHS: usize = 50;
+
+/// Official `Memory` path walk (`path.split('.')`): `Ok(None)` is JS `undefined`, `Err` is the
+/// `TypeError` from reading a property of `undefined`/`null`.
+pub(crate) fn lookup_memory_path<'a>(root: &'a Value, path: &str) -> Result<Option<&'a Value>, ()> {
+    let mut cur = Some(root);
+    for seg in path.split('.') {
+        let v = cur.filter(|v| !v.is_null()).ok_or(())?;
+        cur = match v.as_array() {
+            Some(arr) => seg.parse::<usize>().ok().and_then(|i| arr.get(i)),
+            None => v.get(seg),
+        };
     }
-    Some(cur)
+    Ok(cur)
+}
+
+/// JS `""+value` for a parsed JSON value (`undefined` for a missing leaf).
+#[must_use]
+pub(crate) fn js_display(value: Option<&Value>) -> String {
+    match value {
+        None => "undefined".to_owned(),
+        Some(Value::String(s)) => s.to_string(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| if v.is_null() { String::new() } else { js_display(Some(v)) })
+            .collect::<Vec<_>>()
+            .join(","),
+        Some(Value::Object(_)) => "[object Object]".to_owned(),
+        Some(other) => other.encode(),
+    }
 }
 
 fn retain_non_empty_pair<K: Ord>(map: &mut BTreeMap<K, Vec<(u64, ClientTx)>>, client_id: u64) {
@@ -506,10 +632,10 @@ fn retain_non_empty_tuple<K: Ord>(
     });
 }
 
-fn add_user_sub(
-    map: &mut BTreeMap<UserId, Vec<(u64, ClientTx)>>,
+fn add_user_sub<K: Ord>(
+    map: &mut BTreeMap<K, Vec<(u64, ClientTx)>>,
     client_id: u64,
-    user: UserId,
+    user: K,
     tx: ClientTx,
 ) {
     let list = map.entry(user).or_default();
@@ -518,7 +644,7 @@ fn add_user_sub(
     }
 }
 
-fn remove_user_sub(map: &mut BTreeMap<UserId, Vec<(u64, ClientTx)>>, client_id: u64, user: UserId) {
+fn remove_user_sub<K: Ord>(map: &mut BTreeMap<K, Vec<(u64, ClientTx)>>, client_id: u64, user: K) {
     if let Some(list) = map.get_mut(&user) {
         list.retain(|(id, _)| *id != client_id);
         if list.is_empty() {
@@ -527,7 +653,7 @@ fn remove_user_sub(map: &mut BTreeMap<UserId, Vec<(u64, ClientTx)>>, client_id: 
     }
 }
 
-fn broadcast_user_sub(map: &mut BTreeMap<UserId, Vec<(u64, ClientTx)>>, user: UserId, msg: &str) {
+fn broadcast_user_sub<K: Ord>(map: &mut BTreeMap<K, Vec<(u64, ClientTx)>>, user: K, msg: &str) {
     if let Some(list) = map.get_mut(&user) {
         list.retain(|(_, tx)| tx.unbounded_send(msg.to_owned()).is_ok());
         if list.is_empty() {

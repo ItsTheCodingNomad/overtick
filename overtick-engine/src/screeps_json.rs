@@ -285,6 +285,9 @@ fn parse_room(
     let (terrain, is_all_wall) = parse_terrain(doc.get("terrain"), name_str)?;
     let mut room = RoomState::empty(name, terrain);
     let mut has_terminal_nodes = false;
+    if let Some(goal) = doc.get("invaderGoal").and_then(json_u64) {
+        world.invader_goal.insert(name, goal as u32);
+    }
 
     if let Some(objs) = doc.get("objects").and_then(Value::as_array) {
         let mut core_strongholds: BTreeMap<ObjId, ObjId> = BTreeMap::new();
@@ -931,6 +934,12 @@ fn parse_structure_data(
                 .get("depositType")
                 .and_then(|v| simd_json::serde::from_refowned_value(v).ok()),
             spawning: parse_spawning(obj.get("spawning")),
+            stronghold_id: obj
+                .get("strongholdId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(hash_str_obj_id),
+            next_expand_time: u32_opt("nextExpandTime"),
         },
         StructureType::PowerBank => {
             StructureData::PowerBank { decay_time: u32_opt("decayTime").unwrap_or(time + 5000) }

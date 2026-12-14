@@ -20,6 +20,8 @@ const WASM_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_w
 const JS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_js");
 const JS_BIN_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_js_bin");
 const BRANCHES_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_branches");
+// Separate table so pre-existing postcard `user_branches` rows keep decoding.
+const ACTIVE_SIM_TABLE: TableDefinition<'_, u64, &str> = TableDefinition::new("user_active_sim");
 const MEMORY_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_memory");
 const SEGMENTS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_segments");
 const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_tokens");
@@ -45,6 +47,7 @@ struct StoredUserBranches {
 #[derive(Debug, Default, Clone)]
 pub struct UserCodeBranches {
     pub active_branch: String,
+    pub active_sim: String,
     pub branches: BTreeMap<String, JsModuleBundle>,
 }
 
@@ -86,6 +89,8 @@ struct WorldMeta {
     season12_scores: BTreeMap<UserId, u64>,
     #[serde(default)]
     next_global_seq: u32,
+    #[serde(default)]
+    invader_goal: BTreeMap<RoomName, u32>,
 }
 
 const fn pack_room_key(name: RoomName) -> i32 {
@@ -133,6 +138,7 @@ impl WorldStore {
             let _ = tx.open_table(JS_TABLE)?;
             let _ = tx.open_table(JS_BIN_TABLE)?;
             let _ = tx.open_table(BRANCHES_TABLE)?;
+            let _ = tx.open_table(ACTIVE_SIM_TABLE)?;
             let _ = tx.open_table(MEMORY_TABLE)?;
             let _ = tx.open_table(SEGMENTS_TABLE)?;
             let _ = tx.open_table(TOKEN_TABLE)?;
@@ -302,6 +308,7 @@ impl WorldStore {
         world.flags = meta.flags.into_iter().map(|f| ((f.owner, f.name.clone()), f)).collect();
         world.room_status = meta.room_status;
         world.season12_scores = meta.season12_scores;
+        world.invader_goal = meta.invader_goal;
         world.set_next_global_seq(meta.next_global_seq);
         if meta.terminal_nodes_enabled {
             world.enable_terminal_nodes();
@@ -360,6 +367,7 @@ impl WorldStore {
             let _ = btbl.remove(user.0)?;
             let mut brtbl = tx.open_table(BRANCHES_TABLE)?;
             let _ = brtbl.remove(user.0)?;
+            let _ = tx.open_table(ACTIVE_SIM_TABLE)?.remove(user.0)?;
         }
         tx.commit()?;
         Ok(())
@@ -457,11 +465,21 @@ impl WorldStore {
                 .collect(),
         };
         let bytes = postcard::to_allocvec(&stored)?;
-        self.put_entry(BRANCHES_TABLE, user.0, bytes.as_slice())
+        let tx = self.db.begin_write()?;
+        {
+            tx.open_table(BRANCHES_TABLE)?.insert(user.0, bytes.as_slice())?;
+            tx.open_table(ACTIVE_SIM_TABLE)?.insert(user.0, data.active_sim.as_str())?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn list_user_branches(&self) -> Result<Vec<(UserId, UserCodeBranches)>, StorageError> {
         let rows: Vec<(UserId, StoredUserBranches)> = self.scan_decoded(BRANCHES_TABLE)?;
+        let mut sims: BTreeMap<UserId, String> = self
+            .scan_entries(ACTIVE_SIM_TABLE, |k, v| (UserId(k), v.to_owned()))?
+            .into_iter()
+            .collect();
         Ok(rows
             .into_iter()
             .map(|(uid, s)| {
@@ -482,7 +500,8 @@ impl WorldStore {
                         (bname, converted)
                     })
                     .collect();
-                (uid, UserCodeBranches { active_branch: s.active_branch, branches })
+                let active_sim = sims.remove(&uid).unwrap_or_else(|| s.active_branch.clone());
+                (uid, UserCodeBranches { active_branch: s.active_branch, active_sim, branches })
             })
             .collect())
     }
@@ -552,6 +571,7 @@ fn encode_world_meta(world: &World) -> Result<Vec<u8>, StorageError> {
         room_status: world.room_status.clone(),
         season12_scores: world.season12_scores.clone(),
         next_global_seq: world.next_global_seq(),
+        invader_goal: world.invader_goal.clone(),
     };
     Ok(postcard::to_allocvec(&meta)?)
 }

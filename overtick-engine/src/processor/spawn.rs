@@ -195,7 +195,7 @@ pub(crate) fn exec_spawn_renew(
         return;
     };
     let spawn_pos = room.structures[s_idx].pos;
-    if is_busy || room.structures[s_idx].off {
+    if is_busy {
         return;
     }
 

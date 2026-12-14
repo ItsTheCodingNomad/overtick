@@ -265,17 +265,12 @@ impl IntentValidationCtx {
 
     #[must_use]
     pub fn is_novice_room(&self, room: RoomName, time: u32) -> bool {
-        self.room_status.get(&room).is_some_and(|st| {
-            st.status == RoomStatusKind::Novice && st.end_time.is_none_or(|end| end > time)
-        })
+        self.room_status.get(&room).is_some_and(|st| st.at(time).status == RoomStatusKind::Novice)
     }
 
     #[must_use]
     pub fn is_protected_area(&self, room: RoomName, time: u32) -> bool {
-        self.room_status.get(&room).is_some_and(|st| {
-            matches!(st.status, RoomStatusKind::Novice | RoomStatusKind::Respawn)
-                && st.end_time.is_none_or(|end| end > time)
-        })
+        self.room_status.get(&room).is_some_and(|st| st.is_protected(time))
     }
 
     #[must_use]
@@ -321,10 +316,124 @@ pub fn validate_intent_with_network(
     ctx: &IntentValidationCtx,
     terminal_network: Option<&TerminalNetwork>,
 ) -> Result<(), ErrorCode> {
+    validate_intent_inner(room, None, time, user, intent, ctx, terminal_network)
+}
+
+/// Rooms visible to the acting player, searched for creep/power-creep targets outside the actor's room.
+pub trait VisibleRooms {
+    fn room_with_object(&self, id: ObjId) -> Option<&RoomState>;
+}
+
+impl VisibleRooms for BTreeMap<RoomName, RoomState> {
+    fn room_with_object(&self, id: ObjId) -> Option<&RoomState> {
+        self.values().find(|r| any_room_object_pos(r, id).is_some())
+    }
+}
+
+impl VisibleRooms for BTreeMap<RoomName, &RoomState> {
+    fn room_with_object(&self, id: ObjId) -> Option<&RoomState> {
+        self.values().copied().find(|r| any_room_object_pos(r, id).is_some())
+    }
+}
+
+/// Runtime entry point: like [`validate_intent_with_network`], but official `game/creeps.js`
+/// resolves targets among all visible rooms, so a foreign-room target yields `ERR_NOT_IN_RANGE`
+/// (after its type checks) instead of `ERR_INVALID_TARGET`.
+pub fn validate_visible_intent(
+    room: &RoomState,
+    visible: &dyn VisibleRooms,
+    time: u32,
+    user: UserId,
+    intent: &Intent,
+    ctx: &IntentValidationCtx,
+    terminal_network: Option<&TerminalNetwork>,
+) -> Result<(), ErrorCode> {
+    validate_intent_inner(room, Some(visible), time, user, intent, ctx, terminal_network)
+}
+
+/// Actor room plus the room holding the action target; official `RoomPosition` range checks
+/// are always false across rooms.
+#[derive(Clone, Copy)]
+struct Reach<'a> {
+    actor: &'a RoomState,
+    target: &'a RoomState,
+}
+
+impl<'a> Reach<'a> {
+    fn new(
+        actor: &'a RoomState,
+        target_id: Option<ObjId>,
+        visible: Option<&'a dyn VisibleRooms>,
+    ) -> Self {
+        let target = target_id
+            .filter(|&id| any_room_object_pos(actor, id).is_none())
+            .and_then(|id| visible?.room_with_object(id))
+            .unwrap_or(actor);
+        Self { actor, target }
+    }
+
+    fn in_range(self, from: Pos, to: Pos, range: u8) -> bool {
+        self.actor.name == self.target.name && from.in_range_to(to, range)
+    }
+
+    fn near(self, from: Pos, to: Pos) -> bool {
+        self.in_range(from, to, 1)
+    }
+}
+
+fn creep_action_target(action: &CreepAction) -> Option<ObjId> {
+    match action {
+        CreepAction::MoveToCreep(id)
+        | CreepAction::Pull(id)
+        | CreepAction::Harvest(id)
+        | CreepAction::Attack(id)
+        | CreepAction::RangedAttack(id)
+        | CreepAction::Heal(id)
+        | CreepAction::RangedHeal(id)
+        | CreepAction::Build(id)
+        | CreepAction::Repair(id)
+        | CreepAction::Dismantle(id)
+        | CreepAction::UpgradeController(id)
+        | CreepAction::ClaimController(id)
+        | CreepAction::ReserveController(id)
+        | CreepAction::AttackController(id)
+        | CreepAction::GenerateSafeMode(id)
+        | CreepAction::Pickup(id) => Some(*id),
+        CreepAction::SignController { target, .. }
+        | CreepAction::Transfer { target, .. }
+        | CreepAction::Withdraw { target, .. } => Some(*target),
+        CreepAction::Move(_)
+        | CreepAction::RangedMassAttack
+        | CreepAction::Drop { .. }
+        | CreepAction::Say { .. }
+        | CreepAction::Suicide => None,
+    }
+}
+
+fn power_creep_action_target(action: &PowerCreepAction) -> Option<ObjId> {
+    match action {
+        PowerCreepAction::Pickup(id) => Some(*id),
+        PowerCreepAction::Transfer { target, .. } | PowerCreepAction::Withdraw { target, .. } => {
+            Some(*target)
+        }
+        _ => None,
+    }
+}
+
+fn validate_intent_inner(
+    room: &RoomState,
+    visible: Option<&dyn VisibleRooms>,
+    time: u32,
+    user: UserId,
+    intent: &Intent,
+    ctx: &IntentValidationCtx,
+    terminal_network: Option<&TerminalNetwork>,
+) -> Result<(), ErrorCode> {
     match intent {
         Intent::Creep { actor, action } => {
             let creep = room.creep(*actor).ok_or(ErrorCode::NotFound)?;
-            validate_creep_action(room, time, user, creep, action, ctx)
+            let reach = Reach::new(room, creep_action_target(action), visible);
+            validate_creep_action(reach, time, user, creep, action, ctx)
         }
         Intent::Spawn { actor, action } => {
             let spawn = room.structure(*actor).ok_or(ErrorCode::NotFound)?;
@@ -366,7 +475,8 @@ pub fn validate_intent_with_network(
         }
         Intent::PowerCreep { actor, action } => {
             let pc = room.power_creep(*actor).ok_or(ErrorCode::NotFound)?;
-            validate_power_creep_action(room, time, user, pc, action)
+            let reach = Reach::new(room, power_creep_action_target(action), visible);
+            validate_power_creep_action(reach, time, user, pc, action)
         }
         Intent::Room(action) => validate_room_action(room, user, action, ctx),
     }
@@ -471,7 +581,7 @@ fn validate_process_power(
         .and_then(|list| {
             list.iter().find(|e| e.id == EffectId::PWR_OPERATE_POWER && e.end_time > time)
         })
-        .map_or(0, |e| u32::from(e.level));
+        .map_or(0, |e| PowerId::OperatePower.info().effect_for(e.level) as u32);
     let amount = 1 + bonus;
     if ps.store.amount(ResourceType::Power) < amount
         || ps.store.amount(ResourceType::Energy) < amount * POWER_SPAWN_ENERGY_RATIO
@@ -1031,7 +1141,7 @@ fn check_safe_mode_blocked(room: &RoomState, time: u32, user: UserId) -> Result<
 }
 
 fn validate_creep_action(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     creep: &Creep,
@@ -1043,28 +1153,35 @@ fn validate_creep_action(
         if creep.spawning {
             return Err(ErrorCode::Busy);
         }
-        return validate_sign_controller(room, creep, *target);
+        return validate_sign_controller(r, creep, *target);
     }
     check_creep_ready(user, creep)?;
     match action {
         CreepAction::Move(_) => validate_move(creep),
-        CreepAction::MoveToCreep(id) => validate_move_to_creep(room, creep, *id),
-        CreepAction::Pull(id) => validate_pull(room, creep, *id),
+        CreepAction::MoveToCreep(id) => validate_move_to_creep(r, creep, *id),
+        CreepAction::Pull(id) => validate_pull(r, creep, *id),
         CreepAction::Drop { resource, amount } => validate_drop(creep, *resource, *amount),
-        CreepAction::Pickup(id) => validate_pickup(room, creep, *id),
+        CreepAction::Pickup(id) => validate_pickup(r, creep, *id),
         CreepAction::Transfer { target, resource, amount } => {
-            validate_transfer(room, time, user, creep, *target, *resource, *amount)
+            validate_transfer(r, time, user, creep, *target, *resource, *amount)
         }
-        CreepAction::Withdraw { target, resource, amount } => {
-            validate_withdraw(room, time, user, creep, *target, *resource, *amount)
-        }
+        CreepAction::Withdraw { target, resource, amount } => validate_withdraw_actor(
+            r,
+            time,
+            user,
+            creep.pos,
+            &creep.store,
+            *target,
+            *resource,
+            *amount,
+        ),
         CreepAction::Suicide | CreepAction::Say { .. } => Ok(()),
-        _ => validate_creep_combat_or_work(room, time, user, creep, action, ctx),
+        _ => validate_creep_combat_or_work(r, time, user, creep, action, ctx),
     }
 }
 
 fn validate_creep_combat_or_work(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     creep: &Creep,
@@ -1072,29 +1189,24 @@ fn validate_creep_combat_or_work(
     ctx: &IntentValidationCtx,
 ) -> Result<(), ErrorCode> {
     match action {
-        CreepAction::Harvest(id) => validate_harvest(room, time, user, creep, *id),
+        CreepAction::Harvest(id) => validate_harvest(r, time, user, creep, *id),
         CreepAction::Attack(id) => {
-            validate_attack(room, time, user, creep, *id, BodyPartType::Attack, 1)
+            validate_attack(r, time, user, creep, *id, BodyPartType::Attack, 1)
         }
         CreepAction::RangedAttack(id) => {
-            validate_attack(room, time, user, creep, *id, BodyPartType::RangedAttack, 3)
+            validate_attack(r, time, user, creep, *id, BodyPartType::RangedAttack, 3)
         }
-        CreepAction::RangedMassAttack => validate_ranged_mass(room, time, user, creep),
-        CreepAction::Heal(id) => validate_heal(room, time, user, creep, *id, 1),
-        CreepAction::RangedHeal(id) => validate_heal(room, time, user, creep, *id, 3),
-        CreepAction::Build(id) => validate_build(room, time, user, creep, *id),
-        CreepAction::Repair(id) => validate_repair(room, creep, *id),
-        CreepAction::Dismantle(id) => validate_dismantle(room, time, user, creep, *id),
-        CreepAction::UpgradeController(id) => validate_upgrade(room, time, user, creep, *id),
-        CreepAction::ClaimController(id) => validate_claim(room, time, user, creep, *id, ctx),
-        CreepAction::ReserveController(id) => validate_reserve(room, user, creep, *id),
-        CreepAction::AttackController(id) => {
-            validate_attack_controller(room, time, user, creep, *id)
-        }
-        CreepAction::GenerateSafeMode(id) => validate_generate_safe_mode(room, creep, *id),
-        CreepAction::SignController { target, .. } => {
-            validate_sign_controller(room, creep, *target)
-        }
+        CreepAction::RangedMassAttack => validate_ranged_mass(r.actor, time, user, creep),
+        CreepAction::Heal(id) => validate_heal(r, time, user, creep, *id, 1),
+        CreepAction::RangedHeal(id) => validate_heal(r, time, user, creep, *id, 3),
+        CreepAction::Build(id) => validate_build(r, time, user, creep, *id),
+        CreepAction::Repair(id) => validate_repair(r, creep, *id),
+        CreepAction::Dismantle(id) => validate_dismantle(r, time, user, creep, *id),
+        CreepAction::UpgradeController(id) => validate_upgrade(r, time, user, creep, *id),
+        CreepAction::ClaimController(id) => validate_claim(r, time, user, creep, *id, ctx),
+        CreepAction::ReserveController(id) => validate_reserve(r, user, creep, *id),
+        CreepAction::AttackController(id) => validate_attack_controller(r, time, user, creep, *id),
+        CreepAction::GenerateSafeMode(id) => validate_generate_safe_mode(r, creep, *id),
         _ => Ok(()),
     }
 }
@@ -1109,24 +1221,20 @@ fn validate_move(creep: &Creep) -> Result<(), ErrorCode> {
     Ok(())
 }
 
-fn validate_move_to_creep(
-    room: &RoomState,
-    creep: &Creep,
-    target_id: ObjId,
-) -> Result<(), ErrorCode> {
-    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
-    if !creep.pos.is_near_to(target.pos) {
+fn validate_move_to_creep(r: Reach<'_>, creep: &Creep, target_id: ObjId) -> Result<(), ErrorCode> {
+    let target = r.target.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if !r.near(creep.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     Ok(())
 }
 
-fn validate_pull(room: &RoomState, creep: &Creep, target_id: ObjId) -> Result<(), ErrorCode> {
-    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+fn validate_pull(r: Reach<'_>, creep: &Creep, target_id: ObjId) -> Result<(), ErrorCode> {
+    let target = r.target.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if target.id == creep.id || target.spawning {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !creep.pos.is_near_to(target.pos) {
+    if !r.near(creep.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     Ok(())
@@ -1145,7 +1253,7 @@ fn validate_ranged_mass(
 }
 
 fn validate_harvest(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     creep: &Creep,
@@ -1154,14 +1262,14 @@ fn validate_harvest(
     if creep.active_parts(BodyPartType::Work) == 0 {
         return Err(ErrorCode::NoBodypart);
     }
-    if let Some(source) = room.source(target_id) {
-        return validate_harvest_source(room, user, creep, source);
+    if let Some(source) = r.target.source(target_id) {
+        return validate_harvest_source(r, user, creep, source);
     }
-    if let Some(mineral) = room.minerals.iter().find(|m| m.id == target_id) {
-        return validate_harvest_mineral(room, user, creep, mineral);
+    if let Some(mineral) = r.target.minerals.iter().find(|m| m.id == target_id) {
+        return validate_harvest_mineral(r, user, creep, mineral);
     }
-    if let Some(deposit) = room.deposit(target_id) {
-        if !creep.pos.is_near_to(deposit.pos) {
+    if let Some(deposit) = r.target.deposit(target_id) {
+        if !r.near(creep.pos, deposit.pos) {
             return Err(ErrorCode::NotInRange);
         }
         if deposit.cooldown_time > time {
@@ -1173,7 +1281,7 @@ fn validate_harvest(
 }
 
 fn validate_claim(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     creep: &Creep,
@@ -1184,45 +1292,45 @@ fn validate_claim(
         return Err(ErrorCode::GclNotEnough);
     }
     let claimed = ctx.claimed_room_counts.get(&user).copied().unwrap_or(0);
-    if claimed >= GCL_NOVICE && ctx.is_novice_room(room.name, time) {
+    if claimed >= GCL_NOVICE && ctx.is_novice_room(r.actor.name, time) {
         return Err(ErrorCode::Full);
     }
-    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let target = r.target.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if creep.active_parts(BodyPartType::Claim) == 0 {
         return Err(ErrorCode::NoBodypart);
     }
-    if !creep.pos.is_near_to(target.pos) {
+    if !r.near(creep.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     let StructureData::Controller { level, reservation, .. } = &target.data else {
         return Err(ErrorCode::InvalidTarget);
     };
-    if *level > 0 || reservation.as_ref().is_some_and(|r| r.user != user) {
+    if *level > 0 || reservation.as_ref().is_some_and(|res| res.user != user) {
         return Err(ErrorCode::InvalidTarget);
     }
-    check_safe_mode_blocked(room, time, user)
+    check_safe_mode_blocked(r.actor, time, user)
 }
 
 fn validate_generate_safe_mode(
-    room: &RoomState,
+    r: Reach<'_>,
     creep: &Creep,
     target_id: ObjId,
 ) -> Result<(), ErrorCode> {
     if creep.store.amount(ResourceType::Ghodium) < SAFE_MODE_COST {
         return Err(ErrorCode::NotEnough);
     }
-    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let target = r.target.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if target.structure_type() != StructureType::Controller {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !creep.pos.is_near_to(target.pos) {
+    if !r.near(creep.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     Ok(())
 }
 
 fn validate_harvest_source(
-    room: &RoomState,
+    r: Reach<'_>,
     user: UserId,
     creep: &Creep,
     source: &overtick_types::Source,
@@ -1230,14 +1338,14 @@ fn validate_harvest_source(
     if source.energy == 0 {
         return Err(ErrorCode::NotEnough);
     }
-    if !creep.pos.is_near_to(source.pos) {
+    if !r.near(creep.pos, source.pos) {
         return Err(ErrorCode::NotInRange);
     }
-    if let Some(ctrl) = room.controller() {
+    if let Some(ctrl) = r.actor.controller() {
         let hostile_owner = ctrl.owner.is_some_and(|o| o != user);
         let hostile_res = matches!(
             ctrl.data,
-            StructureData::Controller { reservation: Some(ref r), .. } if r.user != user
+            StructureData::Controller { reservation: Some(ref res), .. } if res.user != user
         );
         if hostile_owner || hostile_res {
             return Err(ErrorCode::NotOwner);
@@ -1247,7 +1355,7 @@ fn validate_harvest_source(
 }
 
 fn validate_harvest_mineral(
-    room: &RoomState,
+    r: Reach<'_>,
     user: UserId,
     creep: &Creep,
     mineral: &overtick_types::Mineral,
@@ -1255,9 +1363,10 @@ fn validate_harvest_mineral(
     if mineral.amount == 0 {
         return Err(ErrorCode::NotEnough);
     }
-    if !creep.pos.is_near_to(mineral.pos) {
+    if !r.near(creep.pos, mineral.pos) {
         return Err(ErrorCode::NotInRange);
     }
+    let room = r.target;
     let ext = room
         .structures
         .iter()
@@ -1276,12 +1385,12 @@ fn validate_harvest_mineral(
 }
 
 fn validate_sign_controller(
-    room: &RoomState,
+    r: Reach<'_>,
     creep: &Creep,
     target_id: ObjId,
 ) -> Result<(), ErrorCode> {
-    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
-    if !creep.pos.is_near_to(target.pos) {
+    let target = r.target.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if !r.near(creep.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     if target.structure_type() != StructureType::Controller {
@@ -1291,7 +1400,7 @@ fn validate_sign_controller(
 }
 
 fn validate_attack(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     creep: &Creep,
@@ -1302,7 +1411,8 @@ fn validate_attack(
     if creep.active_parts(part) == 0 {
         return Err(ErrorCode::NoBodypart);
     }
-    check_safe_mode_blocked(room, time, user)?;
+    check_safe_mode_blocked(r.actor, time, user)?;
+    let room = r.target;
     let target_pos = if let Some(target_creep) = room.creep(target_id) {
         target_creep.pos
     } else if let Some(target_pc) = room.power_creep(target_id) {
@@ -1315,7 +1425,7 @@ fn validate_attack(
     if range == 1 && has_fortify_effect(room, target_id, time, false) {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !creep.pos.in_range_to(target_pos, range) {
+    if !r.in_range(creep.pos, target_pos, range) {
         return Err(ErrorCode::NotInRange);
     }
     if range > 1 && has_fortify_effect(room, target_id, time, false) {
@@ -1325,7 +1435,7 @@ fn validate_attack(
 }
 
 fn validate_heal(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     creep: &Creep,
@@ -1335,19 +1445,20 @@ fn validate_heal(
     if creep.active_parts(BodyPartType::Heal) == 0 {
         return Err(ErrorCode::NoBodypart);
     }
-    let target_pos = room
+    let target_pos = r
+        .target
         .creep(target_id)
         .map(|c| c.pos)
-        .or_else(|| room.power_creep(target_id).map(|p| p.pos))
+        .or_else(|| r.target.power_creep(target_id).map(|p| p.pos))
         .ok_or(ErrorCode::InvalidTarget)?;
     if range == 1 {
-        if !creep.pos.is_near_to(target_pos) {
+        if !r.near(creep.pos, target_pos) {
             return Err(ErrorCode::NotInRange);
         }
-        check_safe_mode_blocked(room, time, user)?;
+        check_safe_mode_blocked(r.actor, time, user)?;
     } else {
-        check_safe_mode_blocked(room, time, user)?;
-        if !creep.pos.in_range_to(target_pos, range) {
+        check_safe_mode_blocked(r.actor, time, user)?;
+        if !r.in_range(creep.pos, target_pos, range) {
             return Err(ErrorCode::NotInRange);
         }
     }
@@ -1355,7 +1466,7 @@ fn validate_heal(
 }
 
 fn validate_build(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     creep: &Creep,
@@ -1367,35 +1478,35 @@ fn validate_build(
     if creep.store.amount(ResourceType::Energy) == 0 {
         return Err(ErrorCode::NotEnough);
     }
-    let site = room.site(target_id).ok_or(ErrorCode::InvalidTarget)?;
-    if !creep.pos.in_range_to(site.pos, 3) {
+    let site = r.target.site(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if !r.in_range(creep.pos, site.pos, 3) {
         return Err(ErrorCode::NotInRange);
     }
-    if room.is_build_tile_blocked(site.pos, site.structure_type, user, time) {
+    if r.target.is_build_tile_blocked(site.pos, site.structure_type, user, time) {
         return Err(ErrorCode::InvalidTarget);
     }
     Ok(())
 }
 
-fn validate_repair(room: &RoomState, creep: &Creep, target_id: ObjId) -> Result<(), ErrorCode> {
+fn validate_repair(r: Reach<'_>, creep: &Creep, target_id: ObjId) -> Result<(), ErrorCode> {
     if creep.active_parts(BodyPartType::Work) == 0 {
         return Err(ErrorCode::NoBodypart);
     }
     if creep.store.amount(ResourceType::Energy) == 0 {
         return Err(ErrorCode::NotEnough);
     }
-    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let target = r.target.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if !target.structure_type().is_constructible() {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !creep.pos.in_range_to(target.pos, 3) {
+    if !r.in_range(creep.pos, target.pos, 3) {
         return Err(ErrorCode::NotInRange);
     }
     Ok(())
 }
 
 fn validate_dismantle(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     creep: &Creep,
@@ -1404,22 +1515,22 @@ fn validate_dismantle(
     if creep.active_parts(BodyPartType::Work) == 0 {
         return Err(ErrorCode::NoBodypart);
     }
-    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let target = r.target.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if !target.structure_type().is_constructible() {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !creep.pos.is_near_to(target.pos) {
+    if !r.near(creep.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
-    check_safe_mode_blocked(room, time, user)?;
-    if has_fortify_effect(room, target_id, time, false) {
+    check_safe_mode_blocked(r.actor, time, user)?;
+    if has_fortify_effect(r.target, target_id, time, false) {
         return Err(ErrorCode::InvalidTarget);
     }
     Ok(())
 }
 
 fn validate_upgrade(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     creep: &Creep,
@@ -1431,14 +1542,14 @@ fn validate_upgrade(
     if creep.store.amount(ResourceType::Energy) == 0 {
         return Err(ErrorCode::NotEnough);
     }
-    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let target = r.target.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
     let StructureData::Controller { level, upgrade_blocked, .. } = target.data else {
         return Err(ErrorCode::InvalidTarget);
     };
     if upgrade_blocked.is_some_and(|end| end > time) {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !creep.pos.in_range_to(target.pos, 3) {
+    if !r.in_range(creep.pos, target.pos, 3) {
         return Err(ErrorCode::NotInRange);
     }
     if target.owner != Some(user) {
@@ -1451,19 +1562,19 @@ fn validate_upgrade(
 }
 
 fn validate_reserve(
-    room: &RoomState,
+    r: Reach<'_>,
     user: UserId,
     creep: &Creep,
     target_id: ObjId,
 ) -> Result<(), ErrorCode> {
-    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
-    if !creep.pos.is_near_to(target.pos) {
+    let target = r.target.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    if !r.near(creep.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     let StructureData::Controller { ref reservation, .. } = target.data else {
         return Err(ErrorCode::InvalidTarget);
     };
-    if target.owner.is_some() || reservation.as_ref().is_some_and(|r| r.user != user) {
+    if target.owner.is_some() || reservation.as_ref().is_some_and(|res| res.user != user) {
         return Err(ErrorCode::InvalidTarget);
     }
     if creep.active_parts(BodyPartType::Claim) == 0 {
@@ -1473,20 +1584,20 @@ fn validate_reserve(
 }
 
 fn validate_attack_controller(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     creep: &Creep,
     target_id: ObjId,
 ) -> Result<(), ErrorCode> {
-    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let target = r.target.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
     let StructureData::Controller { ref reservation, upgrade_blocked, .. } = target.data else {
         return Err(ErrorCode::InvalidTarget);
     };
     if creep.active_parts(BodyPartType::Claim) == 0 {
         return Err(ErrorCode::NoBodypart);
     }
-    if !creep.pos.is_near_to(target.pos) {
+    if !r.near(creep.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     if target.owner.is_none() && reservation.is_none() {
@@ -1495,8 +1606,8 @@ fn validate_attack_controller(
     if upgrade_blocked.is_some_and(|end| end > time) {
         return Err(ErrorCode::Tired);
     }
-    check_safe_mode_blocked(room, time, user)?;
-    if is_invulnerable(room, target_id, time) {
+    check_safe_mode_blocked(r.actor, time, user)?;
+    if is_invulnerable(r.target, target_id, time) {
         return Err(ErrorCode::InvalidTarget);
     }
     Ok(())
@@ -1522,20 +1633,20 @@ fn validate_drop(
     Ok(())
 }
 
-fn validate_pickup(room: &RoomState, creep: &Creep, target_id: ObjId) -> Result<(), ErrorCode> {
-    let pile = room.dropped_resource(target_id).ok_or(ErrorCode::InvalidTarget)?;
+fn validate_pickup(r: Reach<'_>, creep: &Creep, target_id: ObjId) -> Result<(), ErrorCode> {
+    let pile = r.target.dropped_resource(target_id).ok_or(ErrorCode::InvalidTarget)?;
     let cap = creep.store.capacity_for(ResourceType::Energy).unwrap_or(0);
     if creep.store.used() >= cap {
         return Err(ErrorCode::Full);
     }
-    if !creep.pos.is_near_to(pile.pos) {
+    if !r.near(creep.pos, pile.pos) {
         return Err(ErrorCode::NotInRange);
     }
     Ok(())
 }
 
 fn validate_transfer(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     creep: &Creep,
@@ -1543,17 +1654,17 @@ fn validate_transfer(
     resource: ResourceType,
     amount: Option<u32>,
 ) -> Result<(), ErrorCode> {
-    if let Some(s) = room.structure(target_id)
+    if let Some(s) = r.target.structure(target_id)
         && resource == ResourceType::Energy
         && s.structure_type() == StructureType::Controller
     {
-        return validate_upgrade(room, time, user, creep, target_id);
+        return validate_upgrade(r, time, user, creep, target_id);
     }
-    validate_transfer_actor(room, creep.pos, &creep.store, target_id, resource, amount)
+    validate_transfer_actor(r, creep.pos, &creep.store, target_id, resource, amount)
 }
 
 fn validate_transfer_actor(
-    room: &RoomState,
+    r: Reach<'_>,
     actor_pos: Pos,
     actor_store: &Store,
     target_id: ObjId,
@@ -1563,7 +1674,7 @@ fn validate_transfer_actor(
     if resource.is_intershard() {
         return Err(ErrorCode::InvalidArgs);
     }
-    let (target_pos, target_store, is_lab) = transfer_target_store(room, target_id)?;
+    let (target_pos, target_store, is_lab) = transfer_target_store(r.target, target_id)?;
     let (cap, free) = if is_lab && resource != ResourceType::Energy {
         match lab_mineral(target_store) {
             Some((cur, _)) if cur != resource => (0, 0),
@@ -1578,7 +1689,7 @@ fn validate_transfer_actor(
     if cap == 0 {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !actor_pos.is_near_to(target_pos) {
+    if !r.near(actor_pos, target_pos) {
         return Err(ErrorCode::NotInRange);
     }
     check_transfer_quantities(actor_store.amount(resource), free, amount)
@@ -1620,21 +1731,9 @@ fn transfer_target_store(
     Err(ErrorCode::InvalidTarget)
 }
 
-fn validate_withdraw(
-    room: &RoomState,
-    time: u32,
-    user: UserId,
-    creep: &Creep,
-    target_id: ObjId,
-    resource: ResourceType,
-    amount: Option<u32>,
-) -> Result<(), ErrorCode> {
-    validate_withdraw_actor(room, time, user, creep.pos, &creep.store, target_id, resource, amount)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn validate_withdraw_actor(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     actor_pos: Pos,
@@ -1646,14 +1745,14 @@ fn validate_withdraw_actor(
     if resource.is_intershard() {
         return Err(ErrorCode::InvalidArgs);
     }
-    let target = withdraw_target(room, time, target_id)?;
+    let target = withdraw_target(r.target, time, target_id)?;
     // Official game/creeps.js:525 checks `target.my === false` synchronously, while
     // processor/intents/creeps/withdraw.js:25 blocks ownerless containers/tombstones/ruins too.
     let hostile = target.owner.is_some_and(|o| o != user);
-    if hostile && room.has_hostile_closed_rampart(target.pos, user) {
+    if hostile && r.target.has_hostile_closed_rampart(target.pos, user) {
         return Err(ErrorCode::NotOwner);
     }
-    if room.safe_mode_owner(time).is_some_and(|o| o != user) {
+    if r.actor.safe_mode_owner(time).is_some_and(|o| o != user) {
         return Err(ErrorCode::NotOwner);
     }
     if target.non_withdrawable {
@@ -1664,7 +1763,7 @@ fn validate_withdraw_actor(
     if !target.is_tombstone && !has_cap && held == 0 {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !actor_pos.is_near_to(target.pos) {
+    if !r.near(actor_pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     check_withdraw_quantities(actor_store.free_for(resource), held, amount)
@@ -1890,6 +1989,9 @@ fn validate_spawn_creep(
     if ctx.is_name_taken(room, user, name) {
         return Err(ErrorCode::NameExists);
     }
+    if directions.is_some_and(<[_]>::is_empty) {
+        return Err(ErrorCode::InvalidArgs);
+    }
     // Official `game/structures.js:1103-1122` checks `!my` -> `spawning` -> `off` before `body`.
     if spawn.owner != Some(user) {
         return Err(ErrorCode::NotOwner);
@@ -1901,9 +2003,6 @@ fn validate_spawn_creep(
         return Err(ErrorCode::RclNotEnough);
     }
     if body.is_empty() || body.len() > MAX_CREEP_SIZE {
-        return Err(ErrorCode::InvalidArgs);
-    }
-    if directions.is_some_and(<[_]>::is_empty) {
         return Err(ErrorCode::InvalidArgs);
     }
     let available = match energy_structures {
@@ -2292,12 +2391,13 @@ fn validate_pc_rename(
 }
 
 fn validate_power_creep_action(
-    room: &RoomState,
+    r: Reach<'_>,
     time: u32,
     user: UserId,
     pc: &PowerCreep,
     action: &PowerCreepAction,
 ) -> Result<(), ErrorCode> {
+    let room = r.actor;
     if pc.owner != user {
         return Err(ErrorCode::NotOwner);
     }
@@ -2327,20 +2427,18 @@ fn validate_power_creep_action(
             }
             Ok(())
         }
-        PowerCreepAction::Pickup(tid) => validate_pc_pickup(room, pc, *tid),
+        PowerCreepAction::Pickup(tid) => validate_pc_pickup(r, pc, *tid),
         PowerCreepAction::Transfer { target, resource, amount } => {
             if resource.is_intershard() {
                 return Err(ErrorCode::InvalidArgs);
             }
-            validate_transfer_actor(room, pc.pos, &pc.store, *target, *resource, *amount)
+            validate_transfer_actor(r, pc.pos, &pc.store, *target, *resource, *amount)
         }
         PowerCreepAction::Withdraw { target, resource, amount } => {
             if resource.is_intershard() {
                 return Err(ErrorCode::InvalidArgs);
             }
-            validate_withdraw_actor(
-                room, time, user, pc.pos, &pc.store, *target, *resource, *amount,
-            )
+            validate_withdraw_actor(r, time, user, pc.pos, &pc.store, *target, *resource, *amount)
         }
     }
 }
@@ -2364,12 +2462,12 @@ fn validate_pc_enable_room(
     Ok(())
 }
 
-fn validate_pc_pickup(room: &RoomState, pc: &PowerCreep, tid: ObjId) -> Result<(), ErrorCode> {
-    let pile = room.dropped_resource(tid).ok_or(ErrorCode::InvalidTarget)?;
+fn validate_pc_pickup(r: Reach<'_>, pc: &PowerCreep, tid: ObjId) -> Result<(), ErrorCode> {
+    let pile = r.target.dropped_resource(tid).ok_or(ErrorCode::InvalidTarget)?;
     if pc.store.free_for(pile.resource_type) == 0 {
         return Err(ErrorCode::Full);
     }
-    if !pc.pos.is_near_to(pile.pos) {
+    if !r.near(pc.pos, pile.pos) {
         return Err(ErrorCode::NotInRange);
     }
     Ok(())

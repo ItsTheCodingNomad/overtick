@@ -8,8 +8,9 @@ use std::{
 };
 
 use overtick_engine::{
-    ChainedMod, IntentSink, IntentValidationCtx, RuleMod, Season12Mod, UnlimitedMeter, World,
-    WorldDirectorMod, WorldSnapshot, validate_intent,
+    ChainedMod, GlobalValidationCtx, IntentSink, IntentValidationCtx, RuleMod, Season12Mod,
+    UnlimitedMeter, World, WorldDirectorMod, WorldSnapshot, validate_global_intent,
+    validate_visible_intent,
 };
 use overtick_runtime_v8::{ForeignSegment, JsModule, V8BotWorker, V8SandboxConfig};
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
@@ -17,20 +18,20 @@ use overtick_types::{
     GlobalIntent, Intent, Pos, ResourceType, RoomName, RoomStatusKind, Store, Structure,
     StructureData, StructureType, TileTerrain, UserId,
     constants::{
-        CONTROLLER_DOWNGRADE, RAW_MEMORY_MAX_BYTES, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY,
-        SPAWN_HITS,
+        CONTROLLER_DOWNGRADE, CPU_BUCKET_SIZE, RAW_MEMORY_MAX_BYTES, SAFE_MODE_DURATION,
+        SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
     },
     power::POWER_CREEP_SPAWN_COOLDOWN_TICKS,
 };
-use simd_json::{OwnedValue as Value, ValueBuilder, owned::Object as Map};
+use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::*};
 use thiserror::Error;
 
 use crate::{
     auth,
     diff::{
-        ObjectMap, RoomDiffTracker, collect_room_users, compute_object_diff, private_says_for_user,
-        serialize_room_flags_for_user, serialize_room_map2, serialize_room_objects,
-        serialize_room_objects_for_viewer, serialize_room_objects_public,
+        ObjectMap, RoomDiffTracker, collect_room_users_with_badges, compute_object_diff,
+        private_says_for_user, serialize_room_flags_for_user, serialize_room_map2,
+        serialize_room_objects, serialize_room_objects_for_viewer, serialize_room_objects_public,
     },
     hub::{ClientTx, SubscriptionHub, UserRoomOverlay},
     persistence::{PersistedUserSegments, StorageError, UserCodeBranches, WorldStore},
@@ -56,10 +57,10 @@ pub enum ServerError {
     MissingMainModule,
     #[error("invalid branch name")]
     InvalidBranchName,
-    #[error("branch not found")]
+    #[error("no branch")]
     BranchNotFound,
-    #[error("cannot delete active branch")]
-    CannotDeleteActiveBranch,
+    #[error("too many branches")]
+    TooManyBranches,
     #[error("username must be 1..=32 characters")]
     InvalidUsername,
     #[error("user already exists")]
@@ -70,30 +71,30 @@ pub enum ServerError {
     WeakPassword,
     #[error("memory exceeds 2 MB limit")]
     MemoryTooLarge,
-    #[error("spawn name must be 1..=32 characters")]
-    InvalidSpawnName,
-    #[error("spawn position must be inside 2..=47")]
-    InvalidSpawnPosition,
+    #[error("invalid params")]
+    InvalidParams,
     #[error("invalid intent: {0:?}")]
     InvalidIntent(overtick_types::ErrorCode),
-    #[error("user already has a spawn")]
+    #[error("already playing")]
     SpawnAlreadyExists,
-    #[error("room not found")]
+    #[error("invalid room")]
     RoomNotFound,
-    #[error("cannot place spawn on wall")]
-    SpawnOnWall,
-    #[error("cannot place spawn on occupied tile")]
-    SpawnPositionOccupied,
-    #[error("cannot place spawn in closed room")]
+    #[error("invalid location")]
+    InvalidLocation,
+    #[error("out of borders")]
     RoomClosed,
-    #[error("room has no claimable controller")]
-    NoClaimableController,
+    #[error("room busy")]
+    RoomBusy,
     #[error("invalid flag name")]
     InvalidFlagName,
     #[error("flag limit reached")]
     FlagLimitReached,
     #[error("world lock poisoned")]
     LockPoisoned,
+    #[error("{0}")]
+    Rejected(&'static str),
+    #[error("{0}")]
+    RejectedOwned(String),
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +105,24 @@ pub struct UserMessage {
     pub date_ms: u64,
     pub text: String,
     pub unread: bool,
+}
+
+impl UserMessage {
+    /// Official `users.messages` document as seen by `viewer` (`out` copy or `in` copy).
+    #[must_use]
+    pub fn client_json(&self, viewer: UserId) -> Value {
+        let outgoing = self.sender == viewer;
+        let respondent = if outgoing { self.recipient } else { self.sender };
+        simd_json::json!({
+            "_id": self.id,
+            "user": crate::diff::format_user_id(viewer),
+            "respondent": crate::diff::format_user_id(respondent),
+            "date": self.date_ms,
+            "type": if outgoing { "out" } else { "in" },
+            "text": self.text,
+            "unread": self.unread,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -181,7 +200,7 @@ struct BotTickBatch {
     room_intents: RoomIntentsMap,
     global_intents: GlobalIntentsVec,
     logs_by_user: BTreeMap<UserId, UserTickLogs>,
-    cpu_by_user: BTreeMap<UserId, (f64, usize)>,
+    cpu_by_user: BTreeMap<UserId, (Option<f64>, usize)>,
     bucket_by_user: BTreeMap<UserId, f64>,
     visuals: BTreeMap<UserId, BTreeMap<String, String>>,
     map_visuals: BTreeMap<UserId, String>,
@@ -225,6 +244,8 @@ struct ServerInner {
     recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
     pending_console: Mutex<BTreeMap<UserId, Vec<String>>>,
     pending_ui_intents: Mutex<RoomIntentsMap>,
+    pending_ui_globals: Mutex<GlobalIntentsVec>,
+    summoned_invaders: Mutex<BTreeMap<overtick_types::ObjId, (UserId, RoomName)>>,
     dirty_rooms: Mutex<BTreeSet<RoomName>>,
     dirty_memories: Mutex<BTreeSet<UserId>>,
     dirty_segments: Mutex<BTreeSet<UserId>>,
@@ -324,6 +345,8 @@ impl ServerState {
                 recent_logs: Mutex::new(BTreeMap::new()),
                 pending_console: Mutex::new(BTreeMap::new()),
                 pending_ui_intents: Mutex::new(BTreeMap::new()),
+                pending_ui_globals: Mutex::new(Vec::new()),
+                summoned_invaders: Mutex::new(BTreeMap::new()),
                 dirty_rooms: Mutex::new(BTreeSet::new()),
                 dirty_memories: Mutex::new(BTreeSet::new()),
                 dirty_segments: Mutex::new(BTreeSet::new()),
@@ -402,12 +425,7 @@ impl ServerState {
         {
             db.save_user_wasm(user, wasm_bytes)?;
         }
-        if let Ok(mut hub) = self.inner.hub.lock() {
-            let ts_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0u64, |d| d.as_millis() as u64);
-            hub.publish_code(user, ts_ms);
-        }
+        self.publish_code_update(user, DEFAULT_BRANCH, &BTreeMap::new(), now_epoch_ms(), None);
         Ok(())
     }
 
@@ -438,34 +456,30 @@ impl ServerState {
     ) -> Result<(), ServerError> {
         let patch: BTreeMap<String, Option<JsModule>> =
             modules.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
-        self.upload_user_js_branch_patch(user, branch, &patch)
+        self.upload_user_js_branch_patch(user, branch, &patch, None).map(|_| ())
     }
 
+    /// Replaces `branch`'s modules (`null` entries are dropped) and returns the upload timestamp;
+    /// `hash` is the client's `_hash`, echoed on `user:<id>/code`.
     pub fn upload_user_js_branch_patch(
         &self,
         user: UserId,
         branch: &str,
         patch: &BTreeMap<String, Option<JsModule>>,
-    ) -> Result<(), ServerError> {
+        hash: Option<Value>,
+    ) -> Result<u64, ServerError> {
         let bname = validate_branch_name(branch)?;
-        let (is_active, merged, snapshot) = {
+        let merged: BTreeMap<String, JsModule> =
+            patch.iter().filter_map(|(k, v)| v.clone().map(|m| (k.clone(), m))).collect();
+        let (is_active, snapshot) = {
             let mut map =
                 self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
-            let entry = map.entry(user).or_insert_with(|| UserCodeBranches {
-                active_branch: bname.to_owned(),
-                branches: BTreeMap::new(),
-            });
+            let entry = map.entry(user).or_insert_with(|| new_user_branches(bname));
             if entry.active_branch.is_empty() {
                 entry.active_branch = bname.to_owned();
             }
-            let mut next = BTreeMap::new();
-            for (k, v) in patch {
-                if let Some(m) = v {
-                    next.insert(k.clone(), m.clone());
-                }
-            }
-            entry.branches.insert(bname.to_owned(), next.clone());
-            (entry.active_branch == bname, next, entry.clone())
+            entry.branches.insert(bname.to_owned(), merged.clone());
+            (entry.active_branch == bname, entry.clone())
         };
         let ts_ms = now_epoch_ms();
         if let Ok(mut ts) = self.inner.branch_timestamps.write() {
@@ -474,8 +488,9 @@ impl ServerState {
         if is_active {
             self.seat_active_js_branch(user, &merged)?;
         }
-        self.persist_and_notify_js_branch(user, is_active, &merged, &snapshot, ts_ms)?;
-        Ok(())
+        self.persist_branches(user, &snapshot, is_active.then_some(&merged))?;
+        self.publish_code_update(user, bname, &merged, ts_ms, hash);
+        Ok(ts_ms)
     }
 
     fn seat_active_js_branch(
@@ -495,26 +510,42 @@ impl ServerState {
         Ok(())
     }
 
-    fn persist_and_notify_js_branch(
+    fn persist_branches(
         &self,
         user: UserId,
-        is_active: bool,
-        merged: &BTreeMap<String, JsModule>,
         snapshot: &UserCodeBranches,
-        ts_ms: u64,
+        active_modules: Option<&BTreeMap<String, JsModule>>,
     ) -> Result<(), ServerError> {
         if let Some(ref db_lock) = self.inner.store
             && let Ok(db) = db_lock.lock()
         {
             db.save_user_branches(user, snapshot)?;
-            if is_active {
-                db.save_user_js(user, merged)?;
+            if let Some(modules) = active_modules {
+                db.save_user_js(user, modules)?;
             }
         }
-        if let Ok(mut hub) = self.inner.hub.lock() {
-            hub.publish_code(user, ts_ms);
-        }
         Ok(())
+    }
+
+    fn publish_code_update(
+        &self,
+        user: UserId,
+        branch: &str,
+        modules: &BTreeMap<String, JsModule>,
+        timestamp: u64,
+        hash: Option<Value>,
+    ) {
+        let mut payload = simd_json::json!({
+            "branch": branch,
+            "modules": simd_json::serde::to_owned_value(modules).unwrap_or_else(|_| Value::object()),
+            "timestamp": timestamp,
+        });
+        if let Some(h) = hash {
+            let _ = payload.insert("hash", h);
+        }
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.publish_code(user, &payload);
+        }
     }
 
     #[must_use]
@@ -535,20 +566,36 @@ impl ServerState {
             .ok()
             .and_then(|m| m.get(&user).map(|b| b.active_branch.clone()))
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "default".to_owned())
+            .unwrap_or_else(|| DEFAULT_BRANCH.to_owned())
     }
 
+    /// Resolves official branch selectors: `$activeWorld` (the default), `$activeSim`, or a
+    /// literal name. Returns `None` when no such branch exists.
     #[must_use]
-    pub fn user_branches_info(&self, user: UserId) -> (String, Vec<String>) {
-        let Ok(map) = self.inner.user_branches.read() else {
-            return ("default".to_owned(), vec!["default".to_owned()]);
+    pub fn resolve_branch(&self, user: UserId, spec: Option<&str>) -> Option<String> {
+        let map = self.inner.user_branches.read().ok()?;
+        let entry = map.get(&user);
+        let name = match spec.filter(|s| !s.is_empty()).unwrap_or("$activeWorld") {
+            "$activeWorld" => entry.map_or(DEFAULT_BRANCH, |e| e.active_branch.as_str()),
+            "$activeSim" => entry.map_or(DEFAULT_BRANCH, |e| e.active_sim.as_str()),
+            s if s.starts_with('$') => return None,
+            s => s,
         };
-        match map.get(&user) {
-            Some(entry) if !entry.branches.is_empty() => {
-                (entry.active_branch.clone(), entry.branches.keys().cloned().collect())
-            }
-            _ => ("default".to_owned(), vec!["default".to_owned()]),
-        }
+        let exists = entry.map_or(name == DEFAULT_BRANCH, |e| e.branches.contains_key(name));
+        exists.then(|| name.to_owned())
+    }
+
+    /// Returns `(activeWorld, activeSim, branch names)`.
+    #[must_use]
+    pub fn user_branches_info(&self, user: UserId) -> (String, String, Vec<String>) {
+        let fallback = default_user_branches();
+        let map = self.inner.user_branches.read();
+        let entry = map.as_ref().ok().and_then(|m| m.get(&user)).unwrap_or(&fallback);
+        (
+            entry.active_branch.clone(),
+            entry.active_sim.clone(),
+            entry.branches.keys().cloned().collect(),
+        )
     }
 
     #[must_use]
@@ -557,101 +604,105 @@ impl ServerState {
         user: UserId,
         branch: Option<&str>,
     ) -> (String, BTreeMap<String, JsModule>) {
-        let Ok(map) = self.inner.user_branches.read() else {
-            return ("default".to_owned(), BTreeMap::new());
-        };
-        let Some(entry) = map.get(&user) else {
-            return (branch.unwrap_or("default").to_owned(), BTreeMap::new());
-        };
+        let fallback = default_user_branches();
+        let map = self.inner.user_branches.read();
+        let entry = map.as_ref().ok().and_then(|m| m.get(&user)).unwrap_or(&fallback);
         let target = branch.unwrap_or(&entry.active_branch);
         let mods = entry.branches.get(target).cloned().unwrap_or_default();
         (target.to_owned(), mods)
     }
 
+    /// Official `clone-branch`: a missing source falls back to `default_modules` or `{main: ''}`.
     pub fn clone_user_branch(
         &self,
         user: UserId,
         src_branch: Option<&str>,
         new_name: &str,
         default_modules: Option<BTreeMap<String, JsModule>>,
-    ) -> Result<(), ServerError> {
+    ) -> Result<u64, ServerError> {
+        let src = src_branch.filter(|s| !s.is_empty());
+        if src.is_some_and(|s| s.chars().count() > 30) {
+            return Err(ServerError::InvalidBranchName);
+        }
         let dst = validate_branch_name(new_name)?.to_owned();
-        let snapshot = {
+        let (mods, snapshot) = {
             let mut map =
                 self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
-            let entry = map.entry(user).or_insert_with(|| UserCodeBranches {
-                active_branch: "default".to_owned(),
-                branches: BTreeMap::new(),
-            });
-            let mods = if let Some(src) = src_branch.filter(|s| !s.is_empty()) {
-                entry.branches.get(src).cloned().ok_or(ServerError::BranchNotFound)?
-            } else {
-                default_modules.unwrap_or_else(|| {
-                    let mut m = BTreeMap::new();
-                    m.insert(
-                        "main".to_owned(),
-                        JsModule::Text("module.exports.loop = function() {};".to_owned()),
-                    );
-                    m
-                })
-            };
-            entry.branches.insert(dst.clone(), mods);
-            entry.clone()
+            let entry = map.entry(user).or_insert_with(default_user_branches);
+            if !entry.branches.contains_key(&dst)
+                && !is_tutorial_branch(&dst)
+                && entry.branches.len() >= MAX_BRANCHES
+            {
+                return Err(ServerError::TooManyBranches);
+            }
+            let mods = src
+                .and_then(|s| entry.branches.get(s).cloned())
+                .or(default_modules)
+                .unwrap_or_else(empty_main_module);
+            entry.branches.insert(dst.clone(), mods.clone());
+            (mods, entry.clone())
         };
+        let ts_ms = now_epoch_ms();
         if let Ok(mut ts) = self.inner.branch_timestamps.write() {
-            ts.insert((user, dst), now_epoch_ms());
+            ts.insert((user, dst.clone()), ts_ms);
         }
-        if let Some(ref db_lock) = self.inner.store
-            && let Ok(db) = db_lock.lock()
-        {
-            db.save_user_branches(user, &snapshot)?;
-        }
-        Ok(())
+        self.persist_branches(user, &snapshot, None)?;
+        self.publish_code_update(user, &dst, &mods, ts_ms, None);
+        Ok(ts_ms)
     }
 
+    /// Official `delete-branch` silently keeps branches flagged `activeWorld`/`activeSim`.
     pub fn delete_user_branch(&self, user: UserId, branch: &str) -> Result<(), ServerError> {
         let snapshot = {
             let mut map =
                 self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
-            let entry = map.get_mut(&user).ok_or(ServerError::BranchNotFound)?;
-            if entry.active_branch == branch {
-                return Err(ServerError::CannotDeleteActiveBranch);
-            }
-            if entry.branches.remove(branch).is_none() {
-                return Err(ServerError::BranchNotFound);
+            let Some(entry) = map.get_mut(&user) else {
+                return Ok(());
+            };
+            if entry.active_branch == branch
+                || entry.active_sim == branch
+                || entry.branches.remove(branch).is_none()
+            {
+                return Ok(());
             }
             entry.clone()
         };
-        if let Some(ref db_lock) = self.inner.store
-            && let Ok(db) = db_lock.lock()
-        {
-            db.save_user_branches(user, &snapshot)?;
-        }
-        Ok(())
+        self.persist_branches(user, &snapshot, None)
     }
 
     pub fn set_active_branch(&self, user: UserId, branch: &str) -> Result<(), ServerError> {
+        self.set_active_branch_named(user, branch, false)
+    }
+
+    /// Flags `branch` as `activeSim` (`sim == true`) or `activeWorld`, re-seating the world bot.
+    pub fn set_active_branch_named(
+        &self,
+        user: UserId,
+        branch: &str,
+        sim: bool,
+    ) -> Result<(), ServerError> {
         let (modules, snapshot) = {
             let mut map =
                 self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
-            let entry = map.get_mut(&user).ok_or(ServerError::BranchNotFound)?;
+            let entry = map.entry(user).or_insert_with(default_user_branches);
             let mods = entry.branches.get(branch).cloned().ok_or(ServerError::BranchNotFound)?;
-            entry.active_branch = branch.to_owned();
+            if sim {
+                entry.active_sim = branch.to_owned();
+            } else {
+                entry.active_branch = branch.to_owned();
+            }
             (mods, entry.clone())
         };
-        let inst = V8BotWorker::spawn_bundle(modules.clone(), self.inner.config.v8_sandbox)?;
-        self.seed_worker_state(user, &inst);
-        if let Ok(mut bots) = self.inner.bots.lock() {
-            bots.insert(user, SeatedBot::V8(inst));
+        if !sim {
+            let inst = V8BotWorker::spawn_bundle(modules.clone(), self.inner.config.v8_sandbox)?;
+            self.seed_worker_state(user, &inst);
+            if let Ok(mut bots) = self.inner.bots.lock() {
+                bots.insert(user, SeatedBot::V8(inst));
+            }
         }
-        if let Some(ref db_lock) = self.inner.store
-            && let Ok(db) = db_lock.lock()
-        {
-            db.save_user_branches(user, &snapshot)?;
-            db.save_user_js(user, &modules)?;
-        }
+        self.persist_branches(user, &snapshot, (!sim).then_some(&modules))?;
         if let Ok(mut hub) = self.inner.hub.lock() {
-            hub.publish_active_branch(user, branch);
+            hub.publish_active_branch(user, branch, if sim { "activeSim" } else { "activeWorld" });
         }
         Ok(())
     }
@@ -672,7 +723,7 @@ impl ServerState {
         if let Ok(world) = self.inner.world.read()
             && let Some(u) = world.users.get(&user)
         {
-            worker.set_cpu_bucket(f64::from(u.cpu_bucket_milli) / 1000.0);
+            worker.set_cpu_bucket(u.cpu_bucket_milli as f64 / 1000.0);
         }
     }
 
@@ -857,20 +908,6 @@ impl ServerState {
     /// Registers a new user (or signs in an existing username in Rust harness/test code)
     /// and returns `(UserId, random_token)`.
     pub fn register_or_signin(&self, username: &str) -> Result<(UserId, String), ServerError> {
-        self.register_or_signin_inner(username, false)
-    }
-
-    /// Signs in or creates a passwordless Steam-mapped account, refusing to bypass password auth
-    /// on any account that already has a password set.
-    pub fn signin_steam_user(&self, username: &str) -> Result<(UserId, String), ServerError> {
-        self.register_or_signin_inner(username, true)
-    }
-
-    fn register_or_signin_inner(
-        &self,
-        username: &str,
-        reject_password_account: bool,
-    ) -> Result<(UserId, String), ServerError> {
         let trimmed = username.trim();
         if trimmed.is_empty() || trimmed.len() > 32 {
             return Err(ServerError::InvalidUsername);
@@ -888,12 +925,6 @@ impl ServerState {
                 (uid, Some(world.clone()))
             }
         };
-        if reject_password_account
-            && created_snap.is_none()
-            && self.inner.passwords.read().is_ok_and(|pws| pws.contains_key(&user_id))
-        {
-            return Err(ServerError::InvalidCredentials);
-        }
         if let Some(world_snap) = created_snap {
             let token = auth::generate_token();
             self.persist_new_user_atomic(&world_snap, user_id, None, None, &token)?;
@@ -949,7 +980,8 @@ impl ServerState {
         let world = self.inner.world.read().ok()?;
         let state = world.rooms.get(&room)?;
         let objects = serialize_room_objects_for_viewer(state, viewer).into_values().collect();
-        let users = collect_room_users(&world, state);
+        let badges = self.inner.user_badges.read().map_or_default(|b| b.clone());
+        let users = collect_room_users_with_badges(&world, state, &badges);
         Some((objects, users))
     }
 
@@ -1067,11 +1099,150 @@ impl ServerState {
             let world = self.inner.world.read().map_err(|_| ServerError::LockPoisoned)?;
             let room = world.rooms.get(&room_name).ok_or(ServerError::RoomNotFound)?;
             let ctx = IntentValidationCtx::from_world(&world);
-            validate_intent(room, world.time, user, &intent, &ctx)
-                .map_err(ServerError::InvalidIntent)?;
+            validate_visible_intent(
+                room,
+                &world.rooms,
+                world.time,
+                user,
+                &intent,
+                &ctx,
+                world.terminal_network.as_ref(),
+            )
+            .map_err(ServerError::InvalidIntent)?;
         }
         if let Ok(mut q) = self.inner.pending_ui_intents.lock() {
             q.entry(room_name).or_default().push((user, intent));
+        }
+        Ok(())
+    }
+
+    /// Queues UI global intents for the next tick. Only the first is engine-validated now:
+    /// later ones (an upgrade sequence) depend on the earlier ones being applied first.
+    pub fn queue_ui_global_intents(
+        &self,
+        user: UserId,
+        intents: Vec<GlobalIntent>,
+    ) -> Result<(), ServerError> {
+        if let Some(first) = intents.first() {
+            let world = self.inner.world.read().map_err(|_| ServerError::LockPoisoned)?;
+            validate_global_intent(&world, user, first, &GlobalValidationCtx::default())
+                .map_err(ServerError::InvalidIntent)?;
+        }
+        if let Ok(mut q) = self.inner.pending_ui_globals.lock() {
+            q.extend(intents.into_iter().map(|i| (user, i)));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn user_power_creeps(&self, user: UserId) -> Vec<overtick_types::PowerCreepAccount> {
+        self.with_world(|w| w.power_creeps.values().filter(|p| p.owner == user).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn user_power(&self, user: UserId) -> u64 {
+        self.with_world(|w| w.users.get(&user).map_or(0, |u| u.power)).unwrap_or(0)
+    }
+
+    /// Room holding structure `id`, if any.
+    #[must_use]
+    pub fn object_room(&self, id: overtick_types::ObjId) -> Option<RoomName> {
+        self.with_world(|w| {
+            w.rooms.iter().find(|(_, r)| r.structure(id).is_some()).map(|(&n, _)| n)
+        })
+        .flatten()
+    }
+
+    /// Official `set-notify-when-attacked` ownership checks. The flag itself is not modeled
+    /// by the engine, so a valid request changes nothing.
+    pub fn check_notify_target(
+        &self,
+        user: UserId,
+        id: overtick_types::ObjId,
+    ) -> Result<(), ServerError> {
+        let world = self.inner.world.read().map_err(|_| ServerError::LockPoisoned)?;
+        let found = world.rooms.values().find_map(|r| {
+            let owner = r
+                .structure(id)
+                .map(|s| s.owner)
+                .or_else(|| r.creep(id).map(|c| Some(c.owner)))
+                .or_else(|| r.power_creeps.iter().find(|p| p.id == id).map(|p| Some(p.owner)))?;
+            Some((owner, r.controller().and_then(|c| c.owner)))
+        });
+        match found {
+            None => Err(ServerError::Rejected("invalid id")),
+            Some((Some(owner), _)) if owner != user => Err(ServerError::Rejected("not owner")),
+            Some((None, ctrl_owner)) if ctrl_owner != Some(user) => {
+                Err(ServerError::Rejected("not controller owner"))
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Official `create-invader`: a test Invader summoned into a room the user owns or reserves.
+    pub fn create_invader(
+        &self,
+        user: UserId,
+        room_name: RoomName,
+        pos: Pos,
+        role: overtick_engine::InvaderRole,
+        size: overtick_engine::InvaderSize,
+        boosted: bool,
+    ) -> Result<overtick_types::ObjId, ServerError> {
+        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        let room = world.rooms.get(&room_name).ok_or(ServerError::Rejected("not owned"))?;
+        check_invader_room(room, user)?;
+        let time = world.time;
+        let id = world.alloc_global_id(time);
+        let body = overtick_engine::invader_body(role, size, boosted, false);
+        let hits_max = (body.len() as u32) * u32::from(overtick_types::constants::BODYPART_HITS);
+        let creep = overtick_types::Creep {
+            id,
+            name: format!("invader_{room_name}_{time}").into(),
+            owner: UserId::INVADER,
+            pos,
+            body,
+            hits: hits_max,
+            hits_max,
+            fatigue: 0,
+            age_time: Some(time + overtick_types::constants::CREEP_LIFE_TIME),
+            spawning: false,
+            store: Store::with_general_capacity(0),
+            say: None,
+            stronghold_id: None,
+        };
+        world.rooms.get_mut(&room_name).ok_or(ServerError::RoomNotFound)?.creeps.push(creep);
+        world.active_rooms.insert(room_name);
+        drop(world);
+        extend_set(&self.inner.dirty_rooms, BTreeSet::from([room_name]));
+        if let Ok(mut s) = self.inner.summoned_invaders.lock() {
+            s.insert(id, (user, room_name));
+        }
+        Ok(id)
+    }
+
+    pub fn remove_invader(
+        &self,
+        user: UserId,
+        id: overtick_types::ObjId,
+    ) -> Result<(), ServerError> {
+        let summoned = self.inner.summoned_invaders.lock().ok().and_then(|s| s.get(&id).copied());
+        let Some((_, room_name)) = summoned.filter(|&(owner, _)| owner == user) else {
+            return Err(ServerError::Rejected("invalid object"));
+        };
+        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        let room =
+            world.rooms.get_mut(&room_name).ok_or(ServerError::Rejected("invalid object"))?;
+        let before = room.creeps.len();
+        room.creeps.retain(|c| c.id != id);
+        if room.creeps.len() == before {
+            return Err(ServerError::Rejected("invalid object"));
+        }
+        drop(world);
+        extend_set(&self.inner.dirty_rooms, BTreeSet::from([room_name]));
+        if let Ok(mut s) = self.inner.summoned_invaders.lock() {
+            s.remove(&id);
         }
         Ok(())
     }
@@ -1147,9 +1318,12 @@ impl ServerState {
         user: UserId,
         room_name: RoomName,
         pos: Pos,
-        spawn_name: &str,
+        spawn_name: Option<&str>,
     ) -> Result<(), ServerError> {
-        let trimmed = validate_spawn_args(pos, spawn_name)?;
+        let trimmed = spawn_name.map_or("Spawn1", str::trim);
+        if trimmed.is_empty() {
+            return Err(ServerError::InvalidParams);
+        }
         let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
         validate_spawn_world(&world, user, room_name, pos)?;
         let time = world.time;
@@ -1163,7 +1337,7 @@ impl ServerState {
             .structures
             .iter()
             .position(|s| s.structure_type() == StructureType::Controller)
-            .ok_or(ServerError::NoClaimableController)?;
+            .ok_or(ServerError::RoomNotFound)?;
         room.structures[ctrl_idx].owner = Some(user);
         room.structures[ctrl_idx].data = StructureData::Controller {
             level: 1,
@@ -1200,6 +1374,24 @@ impl ServerState {
             dirty.insert(room_name);
         }
         Ok(())
+    }
+
+    /// Official `getUserWorldStatus`: `empty`, `normal` (a spawn in an owned room), or `lost`.
+    #[must_use]
+    pub fn user_world_status(&self, user: UserId) -> &'static str {
+        self.with_world(|world| {
+            if !user_has_any_object(world, user) {
+                return "empty";
+            }
+            let has_active_spawn = world.rooms.values().any(|r| {
+                r.controller().is_some_and(|c| c.owner == Some(user))
+                    && r.structures.iter().any(|s| {
+                        s.owner == Some(user) && s.structure_type() == StructureType::Spawn
+                    })
+            });
+            if has_active_spawn { "normal" } else { "lost" }
+        })
+        .unwrap_or("empty")
     }
 
     #[must_use]
@@ -1265,8 +1457,9 @@ impl ServerState {
                 }
             }
         }
+        let badges = self.inner.user_badges.read().map_or_default(|b| b.clone());
         let mut diffs = self.inner.diffs.lock().map_err(|_| "server unavailable")?;
-        diffs.snapshot_for_viewer(&world, room, authed_user, &vis).ok_or("room not found")
+        diffs.snapshot_for_viewer(&world, room, authed_user, &vis, &badges).ok_or("room not found")
     }
 
     pub fn unsubscribe_room(&self, client_id: u64, room: RoomName) {
@@ -1355,7 +1548,15 @@ impl ServerState {
         }
     }
 
+    /// Official subscribe sends an immediate `{cpu: 0, memory}` frame when memory exists.
     pub fn subscribe_cpu(&self, client_id: u64, user: UserId, tx: ClientTx) {
+        let mem_len = self.raw_memory(user).len();
+        if mem_len > 0 {
+            let channel = format!("user:{}/cpu", crate::diff::format_user_id(user));
+            let _ = tx.unbounded_send(
+                simd_json::json!([channel, { "cpu": 0, "memory": mem_len }]).encode(),
+            );
+        }
         if let Ok(mut hub) = self.inner.hub.lock() {
             hub.subscribe_cpu(client_id, user, tx);
         }
@@ -1403,6 +1604,20 @@ impl ServerState {
         }
     }
 
+    pub fn subscribe_money(&self, client_id: u64, user: UserId, tx: ClientTx) -> f64 {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_money(client_id, user, tx);
+        }
+        self.with_world(|w| w.users.get(&user).map_or(0.0, |u| (u.credits_milli as f64) / 1000.0))
+            .unwrap_or(0.0)
+    }
+
+    pub fn unsubscribe_money(&self, client_id: u64, user: UserId) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_money(client_id, user);
+        }
+    }
+
     pub fn subscribe_map_visual(
         &self,
         client_id: u64,
@@ -1440,18 +1655,39 @@ impl ServerState {
         path: String,
         channel: String,
         tx: ClientTx,
-    ) -> Value {
+    ) {
         if let Ok(mut hub) = self.inner.hub.lock() {
-            hub.subscribe_memory(client_id, user, path.clone(), channel, tx);
+            hub.subscribe_memory(client_id, user, path, channel, tx);
         }
-        let mut buf = self.raw_memory(user);
-        let root = simd_json::to_owned_value(&mut buf).unwrap_or_else(|_| Value::object());
-        if path.is_empty() {
-            root
-        } else {
-            crate::hub::resolve_json_path(&root, &path)
-                .cloned()
-                .unwrap_or_else(|| Value::from("Incorrect memory path"))
+    }
+
+    pub fn subscribe_resources(&self, client_id: u64, user: UserId, tx: ClientTx) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_resources(client_id, user, tx);
+        }
+    }
+
+    pub fn unsubscribe_resources(&self, client_id: u64, user: UserId) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_resources(client_id, user);
+        }
+    }
+
+    pub fn subscribe_respondent(
+        &self,
+        client_id: u64,
+        user: UserId,
+        respondent: UserId,
+        tx: ClientTx,
+    ) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.subscribe_respondent(client_id, user, respondent, tx);
+        }
+    }
+
+    pub fn unsubscribe_respondent(&self, client_id: u64, user: UserId, respondent: UserId) {
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_respondent(client_id, user, respondent);
         }
     }
 
@@ -1614,6 +1850,9 @@ impl ServerState {
                 batch.room_intents.entry(rname).or_default().extend(list);
             }
         }
+        if let Ok(mut ui_g) = self.inner.pending_ui_globals.lock() {
+            batch.global_intents.append(&mut ui_g);
+        }
         self.apply_updated_memories(batch.updated_memories);
         self.apply_segment_updates(
             batch.updated_segments,
@@ -1640,6 +1879,9 @@ impl ServerState {
         }
         self.publish_logs(batch.logs_by_user);
         self.publish_cpu_stats(batch.cpu_by_user);
+        self.publish_observed_money();
+        self.publish_observed_resources();
+        self.publish_observed_memories();
         self.publish_observed_room_diffs(new_time);
         self.publish_observed_map_visuals();
 
@@ -1673,7 +1915,7 @@ impl ServerState {
         let mut world = self.inner.world.write().ok()?;
         for (uid, bucket) in bucket_by_user {
             if let Some(u) = world.users.get_mut(uid) {
-                u.cpu_bucket_milli = (bucket.clamp(0.0, 10_000.0) * 1000.0).round() as u32;
+                u.cpu_bucket_milli = (bucket.min(CPU_BUCKET_SIZE) * 1000.0).round() as i64;
             }
         }
         let old_time = world.time;
@@ -1721,11 +1963,6 @@ impl ServerState {
         }
         if let Ok(mut dirty) = self.inner.dirty_memories.lock() {
             dirty.extend(updates.keys().copied());
-        }
-        if let Ok(mut hub) = self.inner.hub.lock() {
-            for (uid, bytes) in &updates {
-                hub.publish_memory(*uid, bytes);
-            }
         }
     }
 
@@ -1815,26 +2052,34 @@ impl ServerState {
         // Execute V8 workers without holding `world` lock.
         for input in v8_inputs {
             if let Some(SeatedBot::V8(worker)) = bots.get(&input.user) {
-                let mem_len_before = input.mem.len();
-                let outcome = run_v8_worker(
-                    worker,
-                    input.tick_snap,
-                    input.terrains,
-                    input.mem,
-                    input.cmds,
-                    input.foreign,
-                );
-                let mem_len = outcome.updated_memory.as_ref().map_or(mem_len_before, Vec::len);
-                batch.cpu_by_user.insert(input.user, (outcome.cpu_used, mem_len));
-                if let Some(bucket) = outcome.cpu_bucket {
-                    batch.bucket_by_user.insert(input.user, bucket);
-                }
-                record_bot_outcome(&mut batch, input.user, outcome);
+                self.run_metered_v8(worker, input, &mut batch);
             }
         }
 
         self.drain_unseated_console(&bots, &mut batch);
         batch
+    }
+
+    /// The worker applies official bucket accounting (`cpu_bucket_after_run`/`_after_skip`);
+    /// its signed bucket is mirrored into `UserState` for `Game.cpu.bucket` and persistence.
+    fn run_metered_v8(&self, worker: &V8BotWorker, input: V8TickInput, batch: &mut BotTickBatch) {
+        let user = input.user;
+        let mem_len_before = input.mem.len();
+        let outcome = run_v8_worker(
+            worker,
+            input.tick_snap,
+            input.terrains,
+            input.mem,
+            input.cmds,
+            input.foreign,
+        );
+        let mem_len = outcome.updated_memory.as_ref().map_or(mem_len_before, Vec::len);
+        let cpu = (!outcome.cpu_limit_hit).then_some(outcome.cpu_used);
+        batch.cpu_by_user.insert(user, (cpu, mem_len));
+        if let Some(bucket) = outcome.cpu_bucket {
+            batch.bucket_by_user.insert(user, bucket);
+        }
+        record_bot_outcome(batch, user, outcome);
     }
 
     fn collect_bot_inputs(
@@ -1868,7 +2113,7 @@ impl ServerState {
                         .push("Console evaluation is only available for JS/V8 bots".to_owned());
                 }
                 let mem_len = outcome.updated_memory.as_ref().map_or(mem.len(), Vec::len);
-                batch.cpu_by_user.insert(user, (outcome.cpu_used, mem_len));
+                batch.cpu_by_user.insert(user, (Some(outcome.cpu_used), mem_len));
                 record_bot_outcome(batch, user, outcome);
             }
         }
@@ -2007,20 +2252,11 @@ impl ServerState {
             }
         }
         if let Ok(mut hub) = self.inner.hub.lock() {
-            hub.publish_new_message(
-                recipient,
-                &simd_json::json!({
-                    "message": {
-                        "_id": msg.id,
-                        "user": crate::diff::format_user_id(recipient),
-                        "respondent": crate::diff::format_user_id(sender),
-                        "date": msg.date_ms,
-                        "type": "in",
-                        "text": msg.text,
-                        "unread": true,
-                    }
-                }),
-            );
+            let incoming = simd_json::json!({ "message": msg.client_json(recipient) });
+            let outgoing = simd_json::json!({ "message": msg.client_json(sender) });
+            hub.publish_respondent_message(sender, recipient, &outgoing);
+            hub.publish_respondent_message(recipient, sender, &incoming);
+            hub.publish_new_message(recipient, &incoming);
         }
         id
     }
@@ -2061,14 +2297,22 @@ impl ServerState {
         latest
     }
 
-    pub fn mark_message_read(&self, user: UserId, id: &str) {
-        if let Ok(mut list) = self.inner.messages.lock() {
-            for m in list.iter_mut() {
-                if m.recipient == user && m.id == id {
-                    m.unread = false;
-                }
-            }
+    /// Returns `false` (official `invalid id`) unless `id` is an incoming message of `user`.
+    pub fn mark_message_read(&self, user: UserId, id: &str) -> bool {
+        let sender = self.inner.messages.lock().ok().and_then(|mut list| {
+            let m = list.iter_mut().find(|m| m.recipient == user && m.id == id)?;
+            m.unread = false;
+            Some(m.sender)
+        });
+        let Some(sender) = sender else {
+            return false;
+        };
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            let read = simd_json::json!({ "message": { "_id": id, "unread": false } });
+            hub.publish_respondent_message(user, sender, &read);
+            hub.publish_respondent_message(sender, user, &read);
         }
+        true
     }
 
     fn record_room_history(&self, time: u32, rooms: &BTreeSet<RoomName>) {
@@ -2081,19 +2325,24 @@ impl ServerState {
         let Ok(mut hist) = self.inner.room_history.lock() else {
             return;
         };
-        let base = (time / 20) * 20;
+        let base = (time / HISTORY_CHUNK_SIZE) * HISTORY_CHUNK_SIZE;
         for &rn in rooms {
             let Some(room) = world.rooms.get(&rn) else {
                 continue;
             };
-            let objs = serialize_room_objects_public(room);
-            let chunk = hist.entry((base, rn)).or_default();
-            let entry_val = if chunk.ticks.is_empty() {
-                let mut map = Map::new();
-                for (k, v) in &objs {
-                    map.insert(k.clone(), v.clone());
+            // Official `history.upload` needs the full snapshot at `base` and stops at the
+            // first missing tick, so a chunk only grows from `base` without gaps.
+            let chunk = if time == base {
+                hist.entry((base, rn)).or_default()
+            } else {
+                match hist.get_mut(&(base, rn)) {
+                    Some(c) if c.ticks.contains_key(&(time - 1)) => c,
+                    _ => continue,
                 }
-                Value::from(map)
+            };
+            let objs = serialize_room_objects_public(room);
+            let entry_val = if time == base {
+                Value::from(objs.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Map>())
             } else {
                 Value::from(compute_object_diff(&chunk.last_snapshot, &objs))
             };
@@ -2107,7 +2356,7 @@ impl ServerState {
 
     #[must_use]
     pub fn room_history_chunk(&self, room: RoomName, base_tick: u32) -> Option<Value> {
-        let base = (base_tick / 20) * 20;
+        let base = (base_tick / HISTORY_CHUNK_SIZE) * HISTORY_CHUNK_SIZE;
         let ticks = self.inner.room_history.lock().ok()?.get(&(base, room))?.ticks.clone();
         let mut ticks_obj = Map::new();
         for (t, objs) in ticks {
@@ -2121,7 +2370,43 @@ impl ServerState {
         }))
     }
 
-    fn publish_cpu_stats(&self, cpu_by_user: BTreeMap<UserId, (f64, usize)>) {
+    fn publish_observed_memories(&self) {
+        let users = self.inner.hub.lock().map_or_default(|h| h.observed_memory_users());
+        for uid in users {
+            let raw = self.raw_memory(uid);
+            if !raw.is_empty()
+                && let Ok(mut hub) = self.inner.hub.lock()
+            {
+                hub.publish_memory(uid, &raw);
+            }
+        }
+    }
+
+    fn publish_observed_resources(&self) {
+        let users = self.inner.hub.lock().map_or_default(|h| h.observed_resource_users());
+        if users.is_empty() {
+            return;
+        }
+        let Ok(world) = self.inner.world.read() else {
+            return;
+        };
+        let Ok(mut hub) = self.inner.hub.lock() else {
+            return;
+        };
+        for uid in users {
+            let Some(u) = world.users.get(&uid) else {
+                continue;
+            };
+            let mut res = simd_json::serde::to_owned_value(&u.resources)
+                .ok()
+                .filter(TypedObjectValue::is_object)
+                .unwrap_or_else(Value::object);
+            let _ = res.insert("credits", (u.credits_milli as f64) / 1000.0);
+            hub.publish_resources(uid, &res);
+        }
+    }
+
+    fn publish_cpu_stats(&self, cpu_by_user: BTreeMap<UserId, (Option<f64>, usize)>) {
         if let Ok(mut hub) = self.inner.hub.lock() {
             for (user, (cpu, memory)) in cpu_by_user {
                 hub.publish_cpu(user, cpu, memory);
@@ -2272,6 +2557,17 @@ impl ServerState {
         patch
     }
 
+    fn publish_observed_money(&self) {
+        let Ok(world) = self.inner.world.read() else {
+            return;
+        };
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            for (&uid, u) in &world.users {
+                hub.publish_money(uid, (u.credits_milli as f64) / 1000.0);
+            }
+        }
+    }
+
     fn publish_observed_room_diffs(&self, time: u32) {
         let (observed, observed_map2) = self.inner.hub.lock().map_or_else(
             |_| (Vec::new(), Vec::new()),
@@ -2283,6 +2579,7 @@ impl ServerState {
         let Ok(world) = self.inner.world.read() else {
             return;
         };
+        let badges = self.inner.user_badges.read().map_or_default(|b| b.clone());
         let mut emptied = Vec::new();
         for room_name in observed {
             let delta = self
@@ -2290,7 +2587,7 @@ impl ServerState {
                 .diffs
                 .lock()
                 .ok()
-                .and_then(|mut d| d.diff_and_advance_world_public(&world, room_name));
+                .and_then(|mut d| d.diff_and_advance_world_public(&world, room_name, &badges));
             let room_emptied = self.inner.hub.lock().is_ok_and(|mut h| {
                 h.publish_room_with_overlays(room_name, delta.as_ref(), time, |cid, uid| {
                     UserRoomOverlay {
@@ -2402,15 +2699,30 @@ fn prune_orphaned_effects(room: &mut overtick_types::RoomState) {
     room.effects.retain(|id, _| live.contains(id));
 }
 
-fn validate_spawn_args(pos: Pos, spawn_name: &str) -> Result<&str, ServerError> {
-    let trimmed = spawn_name.trim();
-    if trimmed.is_empty() || trimmed.len() > 32 {
-        return Err(ServerError::InvalidSpawnName);
-    }
-    if pos.x() <= 1 || pos.y() <= 1 || pos.x() >= 48 || pos.y() >= 48 {
-        return Err(ServerError::InvalidSpawnPosition);
-    }
-    Ok(trimmed)
+/// Official `rooms.objects.count({user})`: any room object carrying the user's id.
+fn user_has_any_object(world: &World, user: UserId) -> bool {
+    world.rooms.values().any(|r| {
+        r.creeps.iter().any(|c| c.owner == user)
+            || r.power_creeps.iter().any(|p| p.owner == user)
+            || r.sites.iter().any(|s| s.owner == user)
+            || r.structures.iter().any(|s| s.owner == Some(user))
+            || r.tombstones.iter().any(|t| t.creep_owner == user)
+            || r.ruins.iter().any(|ru| ru.structure_owner == Some(user))
+    })
+}
+
+/// Official `checkConstructionSpot`: no exit tile may lie within range 1.
+fn touches_exit(terrain: &overtick_types::Terrain, pos: Pos) -> bool {
+    let (x, y) = (i16::from(pos.x()), i16::from(pos.y()));
+    (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy))).any(|(nx, ny)| {
+        let on_border = nx == 0 || ny == 0 || nx == 49 || ny == 49;
+        on_border
+            && u8::try_from(nx)
+                .ok()
+                .zip(u8::try_from(ny).ok())
+                .and_then(|(px, py)| Pos::new(px, py))
+                .is_some_and(|p| terrain.get(p) != TileTerrain::Wall)
+    })
 }
 
 fn validate_spawn_world(
@@ -2419,42 +2731,59 @@ fn validate_spawn_world(
     room_name: RoomName,
     pos: Pos,
 ) -> Result<(), ServerError> {
-    let has_owned = world.rooms.values().any(|r| {
-        r.creeps.iter().any(|c| c.owner == user)
-            || r.power_creeps.iter().any(|p| p.owner == user)
-            || r.sites.iter().any(|s| s.owner == user)
-            || r.structures.iter().any(|s| s.owner == Some(user))
-    });
-    if has_owned {
-        return Err(ServerError::SpawnAlreadyExists);
-    }
+    let room = world.rooms.get(&room_name).ok_or(ServerError::RoomNotFound)?;
     if world.room_status_of(room_name).status == RoomStatusKind::Closed {
         return Err(ServerError::RoomClosed);
     }
-    let room = world.rooms.get(&room_name).ok_or(ServerError::RoomNotFound)?;
-    if room.terrain.get(pos) == TileTerrain::Wall {
-        return Err(ServerError::SpawnOnWall);
+    if user_has_any_object(world, user) {
+        return Err(ServerError::SpawnAlreadyExists);
+    }
+    if room.terrain.get(pos) == TileTerrain::Wall || touches_exit(&room.terrain, pos) {
+        return Err(ServerError::InvalidLocation);
     }
     Ok(())
 }
 
 fn is_preserved_on_room_clear(s: &Structure) -> bool {
     s.structure_type() == StructureType::Controller
-        || !s.structure_type().is_constructible()
+        || (!s.structure_type().is_constructible()
+            && s.structure_type() != StructureType::InvaderCore)
         || matches!(s.data, StructureData::ConstructedWall { newbie_wall: true, .. })
+}
+
+fn check_invader_room(room: &overtick_types::RoomState, user: UserId) -> Result<(), ServerError> {
+    if room.creeps.iter().filter(|c| c.owner == UserId::INVADER).count() >= 5 {
+        return Err(ServerError::Rejected("too many invaders exist"));
+    }
+    if room.creeps.iter().any(|c| c.owner != UserId::INVADER && c.owner != user) {
+        return Err(ServerError::Rejected("hostiles present"));
+    }
+    let owned = room.controller().is_some_and(|c| {
+        c.owner == Some(user)
+            || matches!(&c.data, StructureData::Controller { reservation: Some(r), .. } if r.user == user)
+    });
+    if owned { Ok(()) } else { Err(ServerError::Rejected("not owned")) }
+}
+
+fn room_has_other_player_or_core(room: &overtick_types::RoomState) -> bool {
+    let is_player_id = |u: UserId| u != UserId::INVADER && u != UserId::SOURCE_KEEPER;
+    room.creeps.iter().any(|c| is_player_id(c.owner))
+        || room.power_creeps.iter().any(|p| is_player_id(p.owner))
+        || room.sites.iter().any(|s| is_player_id(s.owner))
+        || room.structures.iter().any(|s| {
+            s.structure_type() == StructureType::InvaderCore || s.owner.is_some_and(is_player_id)
+        })
 }
 
 fn validate_room_ready_for_spawn(
     room: &overtick_types::RoomState,
     pos: Pos,
 ) -> Result<(), ServerError> {
-    let has_claimable = room.structures.iter().any(|s| {
-        s.structure_type() == StructureType::Controller
-            && s.owner.is_none()
-            && matches!(s.data, StructureData::Controller { reservation: None, .. })
-    });
-    if !has_claimable {
-        return Err(ServerError::NoClaimableController);
+    let ctrl = room.controller().ok_or(ServerError::RoomNotFound)?;
+    let claimable = ctrl.owner.is_none()
+        && matches!(ctrl.data, StructureData::Controller { reservation: None, .. });
+    if !claimable || room_has_other_player_or_core(room) {
+        return Err(ServerError::RoomBusy);
     }
     let blocked_by_preserved =
         room.structures.iter().any(|s| s.pos == pos && is_preserved_on_room_clear(s));
@@ -2462,7 +2791,7 @@ fn validate_room_ready_for_spawn(
         || room.minerals.iter().any(|m| m.pos == pos)
         || room.deposits.iter().any(|d| d.pos == pos);
     if blocked_by_preserved || blocked_by_natural {
-        return Err(ServerError::SpawnPositionOccupied);
+        return Err(ServerError::InvalidLocation);
     }
     Ok(())
 }
@@ -2523,6 +2852,35 @@ fn seed_all_v8_segments(
     }
 }
 
+const DEFAULT_BRANCH: &str = "default";
+/// Advertised as `serverData.historyChunkSize` by `/api/version`.
+pub(crate) const HISTORY_CHUNK_SIZE: u32 = 20;
+const MAX_BRANCHES: usize = 30;
+
+fn is_tutorial_branch(name: &str) -> bool {
+    name.strip_prefix("tutorial-")
+        .is_some_and(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn empty_main_module() -> BTreeMap<String, JsModule> {
+    BTreeMap::from([("main".to_owned(), JsModule::Text(String::new()))])
+}
+
+fn new_user_branches(active: &str) -> UserCodeBranches {
+    UserCodeBranches {
+        active_branch: active.to_owned(),
+        active_sim: active.to_owned(),
+        branches: BTreeMap::new(),
+    }
+}
+
+/// Official registration seeds a `default` branch flagged both `activeWorld` and `activeSim`.
+fn default_user_branches() -> UserCodeBranches {
+    let mut b = new_user_branches(DEFAULT_BRANCH);
+    b.branches.insert(DEFAULT_BRANCH.to_owned(), empty_main_module());
+    b
+}
+
 fn validate_branch_name(name: &str) -> Result<&str, ServerError> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
@@ -2541,7 +2899,7 @@ fn reload_persisted_bots(
 ) -> Result<(), ServerError> {
     let seed_bucket = |uid: UserId, worker: &V8BotWorker| {
         if let Some(u) = world.users.get(&uid) {
-            worker.set_cpu_bucket(f64::from(u.cpu_bucket_milli) / 1000.0);
+            worker.set_cpu_bucket(u.cpu_bucket_milli as f64 / 1000.0);
         }
     };
     for (uid, wasm) in db.list_user_wasms()? {
@@ -2564,10 +2922,9 @@ fn reload_persisted_bots(
         if user_branches.contains_key(&uid) {
             continue;
         }
-        let mut branches = BTreeMap::new();
-        branches.insert("default".to_owned(), modules.clone());
-        user_branches
-            .insert(uid, UserCodeBranches { active_branch: "default".to_owned(), branches });
+        let mut branches = new_user_branches(DEFAULT_BRANCH);
+        branches.branches.insert(DEFAULT_BRANCH.to_owned(), modules.clone());
+        user_branches.insert(uid, branches);
         if let Ok(inst) = V8BotWorker::spawn_bundle(modules, config.v8_sandbox) {
             seed_bucket(uid, &inst);
             bots.insert(uid, SeatedBot::V8(inst));
@@ -2585,6 +2942,7 @@ struct BotRunOutcome {
     errors: Vec<String>,
     cpu_used: f64,
     cpu_bucket: Option<f64>,
+    cpu_limit_hit: bool,
     visuals: BTreeMap<String, String>,
     map_visual: Option<String>,
     updated_memory: Option<Vec<u8>>,
@@ -2871,10 +3229,11 @@ fn run_v8_worker(
     match worker.run_owned_snapshot_full(tick_snap, terrains, raw_memory, console_cmds, foreign) {
         Ok(res) => {
             let mut errors = Vec::new();
+            let cpu_limit_hit = res.outcome == overtick_runtime_v8::V8TickOutcome::TimedOut;
             match res.outcome {
                 overtick_runtime_v8::V8TickOutcome::Ok => {}
                 overtick_runtime_v8::V8TickOutcome::TimedOut => {
-                    errors.push("Script execution timed out".to_owned());
+                    errors.push("Script execution timed out: CPU time limit reached".to_owned());
                 }
                 overtick_runtime_v8::V8TickOutcome::Exception(msg) => errors.push(msg),
             }
@@ -2889,6 +3248,7 @@ fn run_v8_worker(
                 errors,
                 cpu_used: res.cpu_used,
                 cpu_bucket: Some(res.cpu_bucket),
+                cpu_limit_hit,
                 visuals: res.visuals,
                 map_visual: res.map_visual,
                 updated_memory: res.updated_raw_memory,

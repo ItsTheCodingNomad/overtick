@@ -35,16 +35,18 @@ function runGetDiff(req) {
 function runGameApi(req) {
   const roomName = req.roomName;
   const userId = req.userId;
+  const allRooms = [{ name: roomName, terrain: req.terrain }, ...(req.extraRooms || [])];
+  const byRoom = (f) => Object.fromEntries(allRooms.map((r) => [r.name, f(r)]));
   const runtimeData = {
     time: req.time,
     user: req.users[userId],
     users: req.users,
-    rooms: { [roomName]: { _id: roomName, status: 'normal' } },
+    rooms: byRoom((r) => ({ _id: r.name, status: 'normal' })),
     roomObjects: _.cloneDeep(req.roomObjects),
-    roomTerrain: { [roomName]: req.terrain },
-    staticTerrainData: { [roomName]: terrainStringToUint8(req.terrain) },
+    roomTerrain: byRoom((r) => r.terrain),
+    staticTerrainData: byRoom((r) => terrainStringToUint8(r.terrain)),
     flags: [],
-    accessibleRooms: JSON.stringify([roomName]),
+    accessibleRooms: JSON.stringify(allRooms.map((r) => r.name)),
     roomStatusData: { novice: {}, respawn: {} },
     transactions: { incoming: [], outgoing: [] },
     userPowerCreeps: {},

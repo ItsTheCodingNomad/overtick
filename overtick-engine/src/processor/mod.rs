@@ -158,14 +158,10 @@ pub(crate) fn step_world(
                 &mut running_spawn_names,
             );
             let suppressed_safe_mode = suppressed_safe_mode_for_room(name, &last_safe_mode_room);
-            let status_info = room_status_snapshot.get(&name);
-            let is_novice = status_info.is_some_and(|st| {
-                st.status == RoomStatusKind::Novice && st.end_time.is_none_or(|end| end > time)
-            });
-            let is_protected_area = status_info.is_some_and(|st| {
-                matches!(st.status, RoomStatusKind::Novice | RoomStatusKind::Respawn)
-                    && st.end_time.is_none_or(|end| end > time)
-            });
+            let status_info = room_status_snapshot.get(&name).copied();
+            let is_novice =
+                status_info.is_some_and(|st| st.at(time).status == RoomStatusKind::Novice);
+            let is_protected_area = status_info.is_some_and(|st| st.is_protected(time));
             let limits = RoomWorldLimits {
                 safe_mode_users: safe_mode_users.clone(),
                 suppressed_safe_mode,
@@ -352,12 +348,7 @@ fn tick_room_statuses(world: &mut World, time: u32) {
     let expired: Vec<RoomName> = world
         .room_status
         .iter()
-        .filter(|(_, info)| {
-            matches!(
-                info.status,
-                overtick_types::RoomStatusKind::Novice | overtick_types::RoomStatusKind::Respawn
-            ) && info.end_time.is_some_and(|end| end <= time)
-        })
+        .filter(|(_, info)| info.status != info.at(time).status)
         .map(|(&r, _)| r)
         .collect();
     for rname in expired {
@@ -376,13 +367,7 @@ fn tick_room_statuses(world: &mut World, time: u32) {
 }
 
 fn effective_room_status(world: &World, room: RoomName, time: u32) -> RoomStatusInfo {
-    let info = world.room_status_of(room);
-    if matches!(info.status, RoomStatusKind::Novice | RoomStatusKind::Respawn)
-        && info.end_time.is_some_and(|end| end <= time)
-    {
-        return RoomStatusInfo { status: RoomStatusKind::Normal, end_time: None };
-    }
-    info
+    world.room_status.get(&room).copied().unwrap_or_default().at(time)
 }
 
 fn can_enter_room(world: &World, from: RoomName, dest: RoomName, time: u32) -> bool {
@@ -391,13 +376,7 @@ fn can_enter_room(world: &World, from: RoomName, dest: RoomName, time: u32) -> b
         return false;
     }
     let from_info = effective_room_status(world, from, time);
-    if matches!(
-        dest_info.status,
-        overtick_types::RoomStatusKind::Novice | overtick_types::RoomStatusKind::Respawn
-    ) || matches!(
-        from_info.status,
-        overtick_types::RoomStatusKind::Novice | overtick_types::RoomStatusKind::Respawn
-    ) {
+    if dest_info.is_protected(time) || from_info.is_protected(time) {
         return from_info == dest_info;
     }
     true
@@ -586,10 +565,8 @@ fn drain_outbox(
 
 fn deliver_nuke_launches(world: &mut World, time: u32, launches: Vec<crate::state::NukeLaunch>) {
     for launch in launches {
-        let dest_protected = matches!(
-            effective_room_status(world, launch.target_room, time).status,
-            RoomStatusKind::Novice | RoomStatusKind::Respawn
-        );
+        let dest_protected =
+            effective_room_status(world, launch.target_room, time).is_protected(time);
         if dest_protected || !world.rooms.contains_key(&launch.target_room) {
             continue;
         }

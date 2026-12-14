@@ -1268,7 +1268,7 @@ fn js_runtime_global_constants_memhack_segments_and_lodash_parity() {
     world.time = 2;
     let r2 = bot.run_tick(&world, user).unwrap();
     assert_eq!(r2.outcome, V8TickOutcome::Ok, "tick2 logs: {:?}", r2.logs);
-    assert_eq!(r2.logs, vec!["seg0=undefined"]);
+    assert_eq!(r2.logs, vec![r#"seg0="""#]);
 }
 
 #[test]
@@ -1789,8 +1789,6 @@ fn js_deep_audit_criticals_and_highs_parity() {
       let h18Ok = false;
       try { RawMemory.set(undefined); } catch (_) { h18Ok = true; }
 
-      // H19: non-numeric key on RawMemory.segments does not discard valid segment 3
-      RawMemory.segments.junk = 'ignore';
       RawMemory.segments[3] = 'saved-ok';
 
       // H20: InterShardMemory setLocal persists across Game.cpu.halt()
@@ -1829,11 +1827,11 @@ fn js_deep_audit_criticals_and_highs_parity() {
         })
     );
 
-    // H12: Timed-out tick discards previously submitted intents & memory updates
+    // Official runtime.js catches the timeout: intents and Memory still commit.
     let timeout_src = r#"
     module.exports.loop = function() {
-      Object.values(Game.spawns)[0].spawnCreep([MOVE], 'ShouldNotCommit');
-      RawMemory.set('{"bad":true}');
+      Object.values(Game.spawns)[0].spawnCreep([MOVE], 'Commits');
+      Memory.touched = 1;
       while (true) {}
     };
     "#;
@@ -1841,8 +1839,9 @@ fn js_deep_audit_criticals_and_highs_parity() {
     let mut tbot = V8BotInstance::from_main_js(timeout_src, cfg).unwrap();
     let tr = tbot.run_tick(&world, user).unwrap();
     assert_eq!(tr.outcome, V8TickOutcome::TimedOut);
-    assert!(tr.intents.is_empty(), "timed-out tick must discard submitted intents");
-    assert!(tr.updated_raw_memory.is_none(), "timed-out tick must discard RawMemory");
+    assert!(!tr.intents.is_empty(), "timed-out tick keeps submitted intents");
+    let mem = String::from_utf8(tr.updated_raw_memory.clone().unwrap()).unwrap();
+    assert!(mem.contains(r#""touched":1"#), "{mem}");
 
     // H15: top-level main without module.exports.loop re-executes every tick
     let script_src = r#"console.log('tick:' + Game.time);"#;
@@ -1975,6 +1974,8 @@ fn v8_p1_memory_reassign_halt_isactive_terrain_nan_and_cancel_order() {
             template_name: None,
             deposit_type: None,
             spawning: None,
+            stronghold_id: None,
+            next_expand_time: None,
         },
     });
     world.insert_room(room);
@@ -2030,4 +2031,289 @@ fn v8_p1_memory_reassign_halt_isactive_terrain_nan_and_cancel_order() {
     assert_eq!(hres.outcome, V8TickOutcome::Ok);
     assert!(hres.intents.is_empty(), "Game.cpu.halt() must discard pre-halt intents");
     assert!(hres.updated_raw_memory.is_none(), "Game.cpu.halt() must discard RawMemory");
+}
+
+fn runtime_parity_world(time: u32) -> (World, UserId) {
+    let user = UserId(1);
+    let mut world = World::new(time);
+    world.register_user(user, "hive");
+    let mut room = make_colony_room("W0N0".parse().unwrap(), 100, user);
+    room.creeps.push(Creep::new(
+        ObjId::from_u64(701),
+        "mover",
+        user,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Move],
+    ));
+    let mut tired = Creep::new(
+        ObjId::from_u64(702),
+        "tired",
+        user,
+        Pos::new(12, 12).unwrap(),
+        &[BodyPartType::Carry],
+    );
+    tired.fatigue = 2;
+    room.creeps.push(tired);
+    world.insert_room(room);
+    (world, user)
+}
+
+fn run_js(world: &World, user: UserId, src: &str) -> overtick_runtime_v8::V8TickResult {
+    let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
+    bot.run_tick(world, user).unwrap()
+}
+
+#[test]
+fn intent_cpu_charges_once_per_object_action_and_refunds_on_cancel() {
+    let (world, user) = runtime_parity_world(1);
+    let src = r#"
+    module.exports.loop = function() {
+      const c = Game.creeps.mover;
+      const t0 = Game.cpu.getUsed();
+      c.say('hi');
+      const t1 = Game.cpu.getUsed();
+      c.move(TOP);
+      const t2 = Game.cpu.getUsed();
+      c.move(LEFT);
+      const t3 = Game.cpu.getUsed();
+      c.cancelOrder('move');
+      const t4 = Game.cpu.getUsed();
+      console.log(JSON.stringify({
+        sayFree: t1 - t0 < 0.1,
+        moveCharged: t2 - t1 >= 0.2 && t2 - t1 < 0.3,
+        repeatFree: t3 - t2 < 0.1,
+        cancelRefund: t4 - t3 < -0.1,
+      }));
+    };
+    "#;
+    let res = run_js(&world, user, src);
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "{:?}", res.logs);
+    assert_eq!(
+        res.logs,
+        vec![r#"{"sayFree":true,"moveCharged":true,"repeatFree":true,"cancelRefund":true}"#]
+    );
+}
+
+#[test]
+fn timeout_keeps_tick_results_and_negative_bucket_skips_next_tick() {
+    let (mut world, user) = runtime_parity_world(1);
+    let src = r#"
+    module.exports.loop = function() {
+      Memory.t = Game.time;
+      Game.creeps.mover.move(TOP);
+      if (Game.time === 1) while (true) {}
+    };
+    "#;
+    let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
+    bot.set_cpu_bucket(0.0);
+    let started = Instant::now();
+    let r1 = bot.run_tick(&world, user).unwrap();
+    // tickLimit 20 -> official wall-clock timeout max(20 + 5, 30) ms.
+    assert!(started.elapsed().as_millis() < 500);
+    assert_eq!(r1.outcome, V8TickOutcome::TimedOut);
+    assert!(!r1.intents.is_empty(), "official runtime stores intents after a timeout");
+    assert_eq!(r1.updated_raw_memory.as_deref(), Some(br#"{"t":1}"#.as_slice()));
+    assert!(r1.cpu_bucket < 0.0 && r1.cpu_bucket.fract() == 0.0, "bucket {}", r1.cpu_bucket);
+
+    world.time = 2;
+    let r2 = bot.run_tick(&world, user).unwrap();
+    assert_eq!(
+        r2.outcome,
+        V8TickOutcome::Exception(
+            "Script execution has been terminated: CPU bucket is empty".to_owned()
+        )
+    );
+    assert!(r2.intents.is_empty() && r2.updated_raw_memory.is_none());
+    assert_eq!(r2.cpu_bucket, r1.cpu_bucket + 20.0);
+}
+
+#[test]
+fn segment_rule_violation_discards_whole_tick() {
+    let (world, user) = runtime_parity_world(1);
+    for (setup, message) in [
+        (
+            "for (let i = 0; i < 11; i++) RawMemory.segments[i] = 'x';",
+            "Cannot save more than 10 memory segments on the same tick",
+        ),
+        ("RawMemory.segments.junk = 'x';", r#""junk" is not a valid memory segment ID"#),
+        ("RawMemory.segments[4] = 5;", "Memory segment #4 is not a string"),
+    ] {
+        let src = format!(
+            "module.exports.loop = function() {{ Memory.a = 1; Game.creeps.mover.move(TOP); {setup} }};"
+        );
+        let res = run_js(&world, user, &src);
+        assert_eq!(res.outcome, V8TickOutcome::Exception(message.to_owned()));
+        assert!(res.intents.is_empty() && res.updated_raw_memory.is_none());
+        assert!(res.updated_segments.is_empty());
+    }
+}
+
+#[test]
+fn raw_memory_set_reparses_lazily_and_oversized_memory_is_dropped_silently() {
+    let (world, user) = runtime_parity_world(1);
+    let lazy = run_js(
+        &world,
+        user,
+        r#"module.exports.loop = function() { RawMemory.set('{"a":1}'); Memory.b = 2; };"#,
+    );
+    assert_eq!(lazy.updated_raw_memory.as_deref(), Some(br#"{"a":1,"b":2}"#.as_slice()));
+
+    let pinned = run_js(
+        &world,
+        user,
+        r#"module.exports.loop = function() {
+          Memory.x = 1;
+          RawMemory.set('{"raw":true}');
+          Memory.y = 2;
+          console.log(String(Memory.x));
+        };"#,
+    );
+    assert_eq!(pinned.logs, vec!["1"]);
+    assert_eq!(pinned.updated_raw_memory.as_deref(), Some(br#"{"raw":true}"#.as_slice()));
+
+    let huge = run_js(
+        &world,
+        user,
+        r#"module.exports.loop = function() {
+          Memory.big = 'x'.repeat(2 * 1024 * 1024);
+          Game.creeps.mover.move(TOP);
+        };"#,
+    );
+    assert_eq!(huge.outcome, V8TickOutcome::Ok);
+    assert!(huge.updated_raw_memory.is_none());
+    assert!(!huge.intents.is_empty());
+    assert!(huge.logs.is_empty());
+}
+
+#[test]
+fn console_formatting_and_commands_follow_engine_console() {
+    let (world, user) = runtime_parity_world(1);
+    let ok_src = r#"
+    module.exports.loop = function() {
+      console.log(null, false, 0, '', undefined, { a: 1 }, [1, 2], Object.create(null));
+    };
+    "#;
+    let mut bot = V8BotInstance::from_main_js(ok_src, V8SandboxConfig::default()).unwrap();
+    let snap = overtick_engine::WorldSnapshot::for_user(&world, user);
+    let res = bot
+        .run_owned_snapshot_with_console(
+            snap.to_tick_snapshot(),
+            snap.all_terrains(),
+            Vec::new(),
+            &["({ a: 1 })".to_owned(), "[1, 2]".to_owned()],
+        )
+        .unwrap();
+    assert_eq!(res.logs, vec![r#"null false 0 "" undefined [object Object] 1,2 {}"#]);
+    assert_eq!(res.console_results, vec!["[object Object]", "1,2"]);
+
+    let mut throwing = V8BotInstance::from_main_js(
+        "module.exports.loop = () => { throw new Error('boom'); };",
+        V8SandboxConfig::default(),
+    )
+    .unwrap();
+    let res = throwing
+        .run_owned_snapshot_with_console(
+            snap.to_tick_snapshot(),
+            snap.all_terrains(),
+            Vec::new(),
+            &["1 + 1".to_owned()],
+        )
+        .unwrap();
+    assert!(matches!(res.outcome, V8TickOutcome::Exception(_)));
+    assert!(res.console_results.is_empty(), "console commands are skipped after a loop error");
+}
+
+#[test]
+fn pathfinder_validates_positions_and_empty_goals_like_driver() {
+    let (world, user) = runtime_parity_world(1);
+    let src = r#"
+    module.exports.loop = function() {
+      const origin = new RoomPosition(10, 10, 'W0N0');
+      const errs = [];
+      for (const [o, g] of [
+        [{ x: 10, y: 10, roomName: 'bogus' }, origin],
+        [origin, { x: 1, y: 1, roomName: 'W200N0' }],
+        [{ x: 60, y: 10, roomName: 'W0N0' }, origin],
+      ]) {
+        try { PathFinder.search(o, g); errs.push('none'); } catch (e) { errs.push(e.message); }
+      }
+      console.log(JSON.stringify({ errs, empty: PathFinder.search(origin, []) }));
+    };
+    "#;
+    let res = run_js(&world, user, src);
+    assert_eq!(
+        res.logs,
+        vec![
+            r#"{"errs":["Invalid room name","Invalid room name","Invalid room position"],"empty":{"path":[],"ops":0}}"#
+        ]
+    );
+}
+
+#[test]
+fn return_codes_follow_official_check_order() {
+    let (world, user) = runtime_parity_world(1);
+    let src = r#"
+    module.exports.loop = function() {
+      const mover = Game.creeps.mover;
+      const tired = Game.creeps.tired;
+      const spawn = Game.spawns.Spawn100;
+      console.log(JSON.stringify({
+        harvestNoWork: mover.harvest(null),
+        pickupBadTarget: mover.pickup(null),
+        moveBadDirTired: tired.move('nope'),
+        moveNonCreepObject: mover.move(spawn),
+        transferBadResource: mover.transfer(null, 'nope'),
+        nameBeforeLength: spawn.canCreateCreep([MOVE], 'mover'),
+        emptyDirections: spawn.spawnCreep([MOVE], 'x', { directions: [] }),
+      }));
+    };
+    "#;
+    let res = run_js(&world, user, src);
+    let mut bytes = res.logs[0].as_bytes().to_vec();
+    let val = simd_json::to_owned_value(&mut bytes).unwrap();
+    assert_eq!(
+        val,
+        simd_json::json!({
+            "harvestNoWork": ErrorCode::NoBodypart.as_i8(),
+            "pickupBadTarget": ErrorCode::InvalidTarget.as_i8(),
+            "moveBadDirTired": ErrorCode::Tired.as_i8(),
+            "moveNonCreepObject": ErrorCode::InvalidArgs.as_i8(),
+            "transferBadResource": ErrorCode::InvalidArgs.as_i8(),
+            "nameBeforeLength": ErrorCode::NameExists.as_i8(),
+            "emptyDirections": ErrorCode::InvalidArgs.as_i8(),
+        })
+    );
+}
+
+#[test]
+fn targets_in_other_visible_rooms_return_not_in_range() {
+    let user = UserId(1);
+    let mut world = World::new(1);
+    world.register_user(user, "hive");
+    world.insert_room(make_colony_room("W0N0".parse().unwrap(), 100, user));
+    let mut remote = make_colony_room("W1N0".parse().unwrap(), 200, user);
+    let mut hauler = Creep::new(
+        ObjId::from_u64(801),
+        "hauler",
+        user,
+        Pos::new(10, 10).unwrap(),
+        &[BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
+    );
+    hauler.store.add_unchecked(ResourceType::Energy, 50);
+    remote.creeps.push(hauler);
+    world.insert_room(remote);
+    let src = r#"
+    module.exports.loop = function() {
+      const c = Game.creeps.hauler;
+      const home = Game.rooms.W0N0;
+      console.log(JSON.stringify([
+        c.transfer(Game.spawns.Spawn100, RESOURCE_ENERGY),
+        c.upgradeController(home.controller),
+        c.harvest(home.find(FIND_SOURCES)[0]),
+      ]));
+    };
+    "#;
+    let res = run_js(&world, user, src);
+    let nir = ErrorCode::NotInRange.as_i8();
+    assert_eq!(res.logs[0], format!("[{nir},{nir},{nir}]"));
 }

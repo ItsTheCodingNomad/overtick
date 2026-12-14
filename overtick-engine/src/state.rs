@@ -120,6 +120,9 @@ pub struct World {
     /// Season 12 commodity trader scores per user (`Season12Mod`).
     #[serde(default)]
     pub season12_scores: BTreeMap<UserId, u64>,
+    /// Official `rooms.invaderGoal`: harvested energy that triggers the next raid.
+    #[serde(default)]
+    pub invader_goal: BTreeMap<RoomName, u32>,
     #[serde(default)]
     next_global_seq: u32,
 }
@@ -143,16 +146,15 @@ impl World {
             terminal_network: None,
             room_status: BTreeMap::new(),
             season12_scores: BTreeMap::new(),
+            invader_goal: BTreeMap::new(),
             next_global_seq: 1,
         }
     }
 
+    /// Status in effect at `self.time` (expired novice/respawn areas are `Normal`).
     #[must_use]
     pub fn room_status_of(&self, room: RoomName) -> RoomStatusInfo {
-        self.room_status
-            .get(&room)
-            .copied()
-            .unwrap_or(RoomStatusInfo { status: RoomStatusKind::Normal, end_time: None })
+        self.room_status.get(&room).copied().unwrap_or_default().at(self.time)
     }
 
     pub fn set_room_status(
@@ -300,8 +302,8 @@ impl World {
         crate::processor::terminal_nodes::rebuild_terminal_network(self);
     }
 
-    /// Official Screeps vision rule: a user sees any room containing their creep,
-    /// their owned structure, or a room observed by their Observer on the previous tick.
+    /// Official driver `data.js` grants vision through every object carrying
+    /// `user` except flags and construction sites, so tombstones and ruins count.
     #[must_use]
     pub fn has_vision(&self, user: UserId, room_name: RoomName) -> bool {
         if self.observed_rooms.get(&user).is_some_and(|set| set.contains(&room_name)) {
@@ -313,6 +315,8 @@ impl World {
         room.creeps.iter().any(|c| c.owner == user)
             || room.power_creeps.iter().any(|p| p.owner == user)
             || room.structures.iter().any(|s| s.owner == Some(user))
+            || room.tombstones.iter().any(|t| t.creep_owner == user)
+            || room.ruins.iter().any(|r| r.structure_owner == Some(user))
     }
 
     pub fn step(&mut self, intents: &BTreeMap<RoomName, Vec<(UserId, Intent)>>) -> TickReport {
@@ -342,5 +346,65 @@ impl World {
         rule_mod: &dyn RuleMod,
     ) -> TickReport {
         crate::processor::step_world(self, intents, global_intents, rule_mod)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use overtick_types::{Ruin, Store, StructureType, Terrain, Tombstone};
+
+    use super::*;
+
+    #[test]
+    fn tombstones_and_ruins_grant_vision_to_their_owner() {
+        let user = UserId(7);
+        let tomb_room: RoomName = "W1N1".parse().unwrap();
+        let ruin_room: RoomName = "W2N1".parse().unwrap();
+        let mut world = World::new(1);
+        let mut tomb = RoomState::empty(tomb_room, Terrain::plain());
+        tomb.tombstones.push(Tombstone {
+            id: ObjId::from_u64(1),
+            pos: Pos::new(10, 10).unwrap(),
+            creep_id: ObjId::from_u64(2),
+            creep_name: "c".into(),
+            creep_owner: user,
+            creep_body: Vec::new(),
+            creep_ticks_to_live: 0,
+            creep_saying: None,
+            power_creep: None,
+            death_time: 1,
+            decay_time: 10,
+            store: Store::with_general_capacity(0),
+        });
+        let mut ruin = RoomState::empty(ruin_room, Terrain::plain());
+        ruin.ruins.push(Ruin {
+            id: ObjId::from_u64(3),
+            pos: Pos::new(10, 10).unwrap(),
+            structure_id: ObjId::from_u64(4),
+            structure_type: StructureType::Spawn,
+            structure_owner: Some(user),
+            structure_hits_max: 5000,
+            destroy_time: 1,
+            decay_time: 10,
+            store: Store::with_general_capacity(0),
+        });
+        world.insert_room(tomb);
+        world.insert_room(ruin);
+        assert!(world.has_vision(user, tomb_room));
+        assert!(world.has_vision(user, ruin_room));
+        assert!(!world.has_vision(UserId(8), tomb_room));
+        assert!(!world.has_vision(UserId(8), ruin_room));
+    }
+
+    #[test]
+    fn room_status_of_reads_expired_protection_as_normal() {
+        let room: RoomName = "W1N1".parse().unwrap();
+        let mut world = World::new(10);
+        world.set_room_status(room, RoomStatusKind::Novice, Some(11));
+        assert_eq!(world.room_status_of(room).status, RoomStatusKind::Novice);
+        world.time = 11;
+        assert_eq!(world.room_status_of(room).status, RoomStatusKind::Normal);
+        world.set_room_status(room, RoomStatusKind::Closed, None);
+        assert_eq!(world.room_status_of(room).status, RoomStatusKind::Closed);
     }
 }

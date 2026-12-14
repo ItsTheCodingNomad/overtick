@@ -33,6 +33,19 @@ pub fn needed_gpl(level: u32) -> u64 {
         as u64
 }
 
+/// GPL power removed when a power creep is deleted (backend `cronjobs.js` `deletePowerCreeps`):
+/// drops the account back one level, keeping its relative progress.
+#[must_use]
+pub fn power_creep_delete_cost(power: u64) -> i64 {
+    let base =
+        |level: f64| level.powf(f64::from(POWER_LEVEL_POW)) * f64::from(POWER_LEVEL_MULTIPLY);
+    let p = power as f64;
+    let level = f64::from(power_level(power));
+    let (prev, cur, next) = (base(level - 1.0), base(level), base(level + 1.0));
+    // JS `Math.round` rounds halves toward +inf.
+    (p - prev - (p - cur) * (cur - prev) / (next - cur) + 0.5).floor() as i64
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PowerClass {
@@ -459,4 +472,19 @@ pub enum PowerCreepGlobalAction {
     Delete { id: ObjId },
     CancelDelete { id: ObjId },
     Rename { id: ObjId, name: SmolStr },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::power_creep_delete_cost;
+
+    #[test]
+    fn delete_cost_matches_backend_cronjob_samples() {
+        // Values computed with backend `cronjobs.js` `deletePowerCreeps` in Node.
+        for (power, cost) in
+            [(0, -1000), (500, 0), (1000, 1000), (1500, 1333), (4500, 3200), (1_234_567, 69_269)]
+        {
+            assert_eq!(power_creep_delete_cost(power), cost, "power {power}");
+        }
+    }
 }

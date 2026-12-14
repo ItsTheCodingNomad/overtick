@@ -512,6 +512,11 @@ fn normalize_event(ev: &RoomEvent) -> Value {
                 "amount": amount,
             },
         }),
+        EventKind::Exit { room, pos } => json!({
+            "event": 10,
+            "objectId": ev.object_id.to_string(),
+            "data": { "room": room.to_string(), "x": pos.x(), "y": pos.y() },
+        }),
         _ => panic!("unexpected event in power_creep_oracle_diff: {ev:?}"),
     }
 }
@@ -2256,4 +2261,143 @@ fn phase4_pc_upgrade_no_zero_pollution_and_cross_room_claim_and_safemode() {
         .filter(|r| world.rooms[r].safe_mode_owner(world.time) == Some(U1))
         .collect();
     assert_eq!(active_sm, vec![r2], "only the last room's activateSafeMode must activate");
+}
+
+#[test]
+fn diff_dying_power_creep_on_exit_tile_leaves_tombstone_in_source_room() {
+    let rname: RoomName = "E0N0".parse().unwrap();
+    let west: RoomName = "W0N0".parse().unwrap();
+    let mut world = World::new(200);
+    world.register_user(U1, "alice");
+    let (mut room, _ctrl_id, _ps_id) = rcl8_room_with_power_spawn(rname);
+    let pc_id = ObjId::from_u64(500);
+    room.power_creeps.push(PowerCreep {
+        id: pc_id,
+        name: "Op".into(),
+        owner: U1,
+        class: PowerClass::Operator,
+        pos: Pos::new(1, 25).unwrap(),
+        level: 1,
+        hits: 1000,
+        hits_max: 1000,
+        age_time: 201,
+        store: Store::with_general_capacity(100),
+        powers: BTreeMap::new(),
+        say: None,
+    });
+    world.power_creeps.insert(
+        pc_id,
+        PowerCreepAccount {
+            id: pc_id,
+            name: "Op".into(),
+            owner: U1,
+            class: PowerClass::Operator,
+            level: 1,
+            hits_max: 1000,
+            store_capacity: 100,
+            powers: BTreeMap::new(),
+            room: Some(rname),
+            spawn_cooldown_time: None,
+            delete_time: None,
+        },
+    );
+    world.rooms.insert(rname, room);
+    world.rooms.insert(west, RoomState::empty(west, Terrain::plain()));
+
+    let after = assert_power_parity(
+        &world,
+        rname,
+        &[(
+            vec![(
+                U1,
+                Intent::PowerCreep {
+                    actor: pc_id,
+                    action: PowerCreepAction::Move(Direction::Left),
+                },
+            )],
+            vec![],
+        )],
+    );
+    let tomb = after.rooms[&rname].tombstones.iter().find(|t| t.creep_id == pc_id).unwrap();
+    assert_eq!(tomb.pos, Pos::new(0, 25).unwrap());
+    assert!(after.rooms[&west].tombstones.is_empty());
+}
+
+#[test]
+fn diff_power_creep_names_truncate_to_50_utf16_units() {
+    let rname: RoomName = "E0N0".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(U1, "alice");
+    world.users.get_mut(&U1).unwrap().power = 1_000_000;
+    let (room, _ctrl, _ps) = rcl8_room_with_power_spawn(rname);
+    world.rooms.insert(rname, room);
+    let pc0 = ObjId::from_u64(500);
+    world.power_creeps.insert(
+        pc0,
+        PowerCreepAccount {
+            id: pc0,
+            name: "Op0".into(),
+            owner: U1,
+            class: PowerClass::Operator,
+            level: 0,
+            hits_max: 1000,
+            store_capacity: 100,
+            powers: BTreeMap::new(),
+            spawn_cooldown_time: Some(0),
+            delete_time: None,
+            room: None,
+        },
+    );
+    // 26 astral-plane chars = 52 UTF-16 units: official `substring(0, 50)` keeps 25.
+    assert_power_parity(
+        &world,
+        rname,
+        &[(
+            vec![],
+            vec![
+                (
+                    U1,
+                    GlobalIntent::PowerCreep(PowerCreepGlobalAction::Create {
+                        name: "\u{1F600}".repeat(26).into(),
+                        class: PowerClass::Operator,
+                    }),
+                ),
+                (
+                    U1,
+                    GlobalIntent::PowerCreep(PowerCreepGlobalAction::Rename {
+                        id: pc0,
+                        name: "\u{1F680}".repeat(26).into(),
+                    }),
+                ),
+            ],
+        )],
+    );
+}
+
+#[test]
+fn deleting_power_creep_drops_gpl_like_backend_cronjob() {
+    let mut world = World::new(100);
+    world.register_user(U1, "alice");
+    world.users.get_mut(&U1).unwrap().power = 4500;
+    let pc = ObjId::from_u64(500);
+    world.power_creeps.insert(
+        pc,
+        PowerCreepAccount {
+            id: pc,
+            name: "Op0".into(),
+            owner: U1,
+            class: PowerClass::Operator,
+            level: 1,
+            hits_max: 2000,
+            store_capacity: 200,
+            powers: BTreeMap::new(),
+            spawn_cooldown_time: Some(0),
+            delete_time: Some(100),
+            room: None,
+        },
+    );
+    world.step_with_global(&BTreeMap::new(), &[]);
+    assert!(world.power_creeps.is_empty());
+    // Backend `deletePowerCreeps`: change = round(4500 - 1000 - 500 * 3000 / 5000) = 3200.
+    assert_eq!(world.users[&U1].power, 1300);
 }

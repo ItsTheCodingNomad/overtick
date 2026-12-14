@@ -287,6 +287,14 @@ fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 obj.insert("store", store_to_json(&st.store)).unwrap();
                 obj.insert("decayTime", *decay_time).unwrap();
             }
+            StructureData::ConstructedWall { decay_time, newbie_wall } => {
+                if let Some(dt) = decay_time {
+                    obj.insert("decayTime", *dt).unwrap();
+                }
+                if *newbie_wall {
+                    obj.insert("newbieWall", true).unwrap();
+                }
+            }
             StructureData::Portal { destination_room, destination_pos, decay_time, .. } => {
                 obj.insert(
                     "destination",
@@ -6360,4 +6368,260 @@ fn diff_p1_npc_order_spawn_validation_intershard_drop_and_ctrl_sleep_parity() {
         w.rooms[&rname].structure(ObjId::from_u64(5002)).unwrap().off,
         "spawn.off must become true after unclaim without waking externally"
     );
+}
+
+#[test]
+fn diff_cross_room_targets_resolve_globally_then_fail_range() {
+    use overtick_engine::validate::{IntentValidationCtx, validate_visible_intent};
+
+    let home: RoomName = "W1N1".parse().unwrap();
+    let away: RoomName = "W2N1".parse().unwrap();
+    let mut a = RoomState::empty(home, Terrain::plain());
+    let mut b = RoomState::empty(away, Terrain::plain());
+    let at = |x, y| Pos::new(x, y).unwrap();
+
+    let mut worker = Creep::new(
+        ObjId::from_u64(10),
+        "w",
+        U1,
+        at(25, 25),
+        &[
+            BodyPartType::Work,
+            BodyPartType::Carry,
+            BodyPartType::Carry,
+            BodyPartType::Attack,
+            BodyPartType::RangedAttack,
+            BodyPartType::Heal,
+            BodyPartType::Claim,
+            BodyPartType::Move,
+        ],
+    );
+    worker.store.add(ResourceType::Energy, 50);
+    a.creeps.push(worker);
+    a.structures.push(make_spawn(30, at(40, 40), U2, "Foe1", 300, false));
+
+    let src = |id, energy| Source {
+        id: ObjId::from_u64(id),
+        pos: at(25, 25),
+        energy,
+        energy_capacity: 3000,
+        next_regeneration_time: None,
+        invader_harvested: 0,
+    };
+    b.sources.push(src(20, 0));
+    b.sources.push(src(21, 100));
+    b.minerals.push(Mineral {
+        id: ObjId::from_u64(22),
+        pos: at(24, 24),
+        mineral_type: ResourceType::Hydrogen,
+        amount: 0,
+        density: 2,
+        next_regeneration_time: None,
+    });
+    b.structures.push(make_controller(23, at(26, 26), None, 0, None));
+    b.creeps.push(Creep::new(ObjId::from_u64(24), "foe", U2, at(25, 24), &[BodyPartType::Move]));
+    let mut unborn =
+        Creep::new(ObjId::from_u64(25), "unborn", U2, at(24, 25), &[BodyPartType::Move]);
+    unborn.spawning = true;
+    b.creeps.push(unborn);
+    let mut cont_store = Store::with_general_capacity(CONTAINER_CAPACITY);
+    cont_store.add(ResourceType::Energy, 100);
+    b.structures.push(Structure {
+        id: ObjId::from_u64(26),
+        pos: at(26, 25),
+        owner: None,
+        hits: CONTAINER_HITS,
+        hits_max: CONTAINER_HITS,
+        store: cont_store,
+        off: false,
+        data: StructureData::Container { next_decay_time: 500 },
+    });
+    b.sites.push(ConstructionSite {
+        id: ObjId::from_u64(27),
+        pos: at(27, 25),
+        owner: U1,
+        structure_type: StructureType::Road,
+        progress: 0,
+        progress_total: 300,
+        name: None,
+    });
+    b.resources.push(DroppedResource {
+        id: ObjId::from_u64(28),
+        pos: at(27, 26),
+        resource_type: ResourceType::Energy,
+        amount: 10,
+    });
+    b.structures.push(make_extension(29, at(28, 25), U2, 0));
+
+    let id = |n: u64| ObjId::from_u64(n);
+    let cases: Vec<(&str, CreepAction)> = vec![
+        ("harvest(o(20))", CreepAction::Harvest(id(20))),
+        ("harvest(o(21))", CreepAction::Harvest(id(21))),
+        ("harvest(o(22))", CreepAction::Harvest(id(22))),
+        ("upgradeController(o(23))", CreepAction::UpgradeController(id(23))),
+        ("claimController(o(23))", CreepAction::ClaimController(id(23))),
+        ("reserveController(o(23))", CreepAction::ReserveController(id(23))),
+        ("attackController(o(23))", CreepAction::AttackController(id(23))),
+        (
+            "signController(o(23), 'x')",
+            CreepAction::SignController { target: id(23), text: "x".into() },
+        ),
+        ("attack(o(24))", CreepAction::Attack(id(24))),
+        ("rangedAttack(o(24))", CreepAction::RangedAttack(id(24))),
+        ("heal(o(24))", CreepAction::Heal(id(24))),
+        ("rangedHeal(o(24))", CreepAction::RangedHeal(id(24))),
+        ("pull(o(24))", CreepAction::Pull(id(24))),
+        ("move(o(24))", CreepAction::MoveToCreep(id(24))),
+        ("pull(o(25))", CreepAction::Pull(id(25))),
+        (
+            "transfer(o(25), 'energy')",
+            CreepAction::Transfer { target: id(25), resource: ResourceType::Energy, amount: None },
+        ),
+        (
+            "withdraw(o(26), 'energy')",
+            CreepAction::Withdraw { target: id(26), resource: ResourceType::Energy, amount: None },
+        ),
+        (
+            "transfer(o(26), 'energy')",
+            CreepAction::Transfer { target: id(26), resource: ResourceType::Energy, amount: None },
+        ),
+        (
+            "transfer(o(23), 'energy')",
+            CreepAction::Transfer { target: id(23), resource: ResourceType::Energy, amount: None },
+        ),
+        (
+            "transfer(o(29), 'H')",
+            CreepAction::Transfer {
+                target: id(29),
+                resource: ResourceType::Hydrogen,
+                amount: None,
+            },
+        ),
+        ("dismantle(o(26))", CreepAction::Dismantle(id(26))),
+        ("repair(o(26))", CreepAction::Repair(id(26))),
+        ("build(o(27))", CreepAction::Build(id(27))),
+        ("pickup(o(28))", CreepAction::Pickup(id(28))),
+    ];
+
+    let mut objs = room_to_oracle_objects(&a);
+    objs.extend(room_to_oracle_objects(&b));
+    let room_objs: Map =
+        objs.into_iter().map(|o| (o.get_str("_id").unwrap().to_owned(), o)).collect();
+    let mut cases: Vec<(String, Intent)> = cases
+        .into_iter()
+        .map(|(js, action)| (format!("c.{js}"), Intent::Creep { actor: id(10), action }))
+        .collect();
+    // `spawnCreep` rejects empty `directions` before the ownership check.
+    cases.push((
+        "o(30).spawnCreep([MOVE], 'x', {directions: []})".to_owned(),
+        Intent::Spawn {
+            actor: id(30),
+            action: SpawnAction::SpawnCreep {
+                name: "x".into(),
+                body: vec![BodyPartType::Move],
+                directions: Some(SmallVec::new()),
+                energy_structures: None,
+            },
+        },
+    ));
+    let calls = cases.iter().map(|(js, _)| js.as_str()).collect::<Vec<_>>().join(",");
+    let probe_fn = format!(
+        "function() {{ const o = (n) => Game.getObjectById(n.toString(16).padStart(24, '0')); \
+         const c = Game.creeps.w; return [{calls}]; }}"
+    );
+    assert_eq!(id(28).to_string(), format!("{:024x}", 28), "probe id encoding");
+    let req = json!({
+        "mode": "game_api",
+        "time": 100,
+        "roomName": home.to_string(),
+        "extraRooms": [{ "name": away.to_string(), "terrain": b.terrain.to_screeps_str() }],
+        "userId": uid_str(U1),
+        "users": {
+            uid_str(U1): { "_id": uid_str(U1), "username": "p1", "gcl": 1_000_000_000, "power": 0, "rooms": [] },
+            uid_str(U2): { "_id": uid_str(U2), "username": "p2", "gcl": 0, "power": 0, "rooms": [] }
+        },
+        "terrain": a.terrain.to_screeps_str(),
+        "roomObjects": Value::from(room_objs),
+        "probeFn": probe_fn,
+    })
+    .encode();
+    let mut child = Command::new("node")
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/api_diff_probe.cjs"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(req.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "oracle stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let mut bytes = out.stdout;
+    let oracle = simd_json::to_owned_value(&mut bytes).unwrap();
+
+    let codes: Vec<i64> =
+        oracle.as_array().unwrap().iter().filter_map(ValueAsScalar::as_i64).collect();
+    for code in [-6, -7, -9] {
+        assert!(codes.contains(&code), "oracle probe lacks {code}: {codes:?}");
+    }
+    let visible: BTreeMap<RoomName, RoomState> = [(home, a.clone()), (away, b)].into();
+    let ctx = IntentValidationCtx::default();
+    for (i, (js, intent)) in cases.into_iter().enumerate() {
+        let ours = validate_visible_intent(&a, &visible, 100, U1, &intent, &ctx, None)
+            .err()
+            .map_or(0, |e| i64::from(e.as_i8()));
+        assert_eq!(Some(ours), oracle[i].as_i64(), "{js}");
+    }
+}
+
+#[test]
+fn diff_timed_walls_hits_max_unowned_controller_removal_and_any_hit_clears() {
+    let timed = |id, x, owner| Structure {
+        id: ObjId::from_u64(id),
+        pos: Pos::new(x, 30).unwrap(),
+        owner,
+        hits: 1000,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::ConstructedWall { decay_time: Some(5000), newbie_wall: false },
+    };
+
+    // Owned RCL2 room: timed walls get WALL_HITS_MAX; hitting an ownerless one clears owned ones.
+    let mut owned = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    owned.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 2, None));
+    owned.structures.push(timed(2, 10, None));
+    owned.structures.push(timed(3, 20, Some(U2)));
+    let mut atk = Creep::new(
+        ObjId::from_u64(4),
+        "atk",
+        U1,
+        Pos::new(10, 31).unwrap(),
+        &[BodyPartType::Attack, BodyPartType::Move],
+    );
+    atk.age_time = Some(1000);
+    owned.creeps.push(atk);
+    assert_parity(&owned, 100, &[vec![]]);
+    assert_parity(
+        &owned,
+        100,
+        &[vec![(
+            U1,
+            Intent::Creep {
+                actor: ObjId::from_u64(4),
+                action: CreepAction::Attack(ObjId::from_u64(2)),
+            },
+        )]],
+    );
+
+    // Unowned controller removes every timed wall, owned or not.
+    let mut unowned = RoomState::empty("W2N1".parse().unwrap(), Terrain::plain());
+    unowned.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), None, 0, None));
+    unowned.structures.push(timed(2, 10, None));
+    unowned.structures.push(timed(3, 20, Some(U2)));
+    assert_parity(&unowned, 100, &[vec![]]);
+
+    // No controller: timed walls stay until decay.
+    let mut bare = RoomState::empty("W3N1".parse().unwrap(), Terrain::plain());
+    bare.structures.push(timed(2, 10, None));
+    bare.structures.push(timed(3, 20, Some(U2)));
+    assert_parity(&bare, 100, &[vec![]]);
 }

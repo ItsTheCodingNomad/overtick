@@ -1,5 +1,5 @@
 use overtick_types::{
-    AttackType, DestroyedObjectType, EffectId, EventKind, Nuke, ObjId, Pos, ResourceType,
+    AttackType, DestroyedObjectType, EffectId, EventKind, Nuke, ObjId, Pos, PowerId, ResourceType,
     RoomEvent, RoomName, StructureData, StructureType,
     commodities::commodity_recipe,
     constants::{
@@ -47,7 +47,7 @@ pub(crate) fn exec_process_power(
         .and_then(|list| {
             list.iter().find(|e| e.id == EffectId::PWR_OPERATE_POWER && e.end_time >= time)
         })
-        .map_or(0, |e| u32::from(e.level));
+        .map_or(0, |e| PowerId::OperatePower.info().effect_for(e.level) as u32);
     let amount = if bonus > 0 { held_power.min(1 + bonus) } else { 1 };
     let energy_needed = amount * POWER_SPAWN_ENERGY_RATIO;
     if held_power < amount
@@ -283,12 +283,9 @@ fn damage_structure_by_nuke(room: &mut RoomState, nuke_id: ObjId, target_id: Obj
         room.structures[idx].data,
         StructureData::ConstructedWall { decay_time: Some(_), .. }
     );
-    let is_player_newbie_wall = is_timed_wall && room.structures[idx].owner.is_some();
     if is_timed_wall {
         room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
-        if is_player_newbie_wall {
-            crate::processor::structures::clear_newbie_walls(room);
-        }
+        crate::processor::structures::clear_newbie_walls(room);
     } else if room.structures[idx].hits <= damage {
         room.structures.remove(idx);
         room.effects.remove(&target_id);

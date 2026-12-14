@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use overtick_engine::{
     Bot, GlobalValidationCtx, IntentSink, IntentValidationCtx, World, WorldSnapshot,
-    validate_global_intent_snapshot, validate_intent_with_network,
+    validate_global_intent_snapshot, validate_visible_intent,
 };
 use overtick_sdk::wasm_abi::{
     ABI_MODULE, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED, FN_GET_TERRAIN, FN_LOG,
@@ -417,8 +417,9 @@ fn validate_and_record_intent(
     let active = state.active.as_mut().ok_or(ErrorCode::Busy)?;
     let user = active.snapshot.user;
     if let Some(room) = active.snapshot.rooms.get(&envelope.room) {
-        validate_intent_with_network(
+        validate_visible_intent(
             room,
+            &active.snapshot.rooms,
             active.snapshot.time,
             user,
             &envelope.intent,

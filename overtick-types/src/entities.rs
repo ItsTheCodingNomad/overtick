@@ -242,6 +242,11 @@ pub enum StructureData {
         deposit_type: Option<ResourceType>,
         #[serde(default)]
         spawning: Option<SpawningCreep>,
+        /// Official `strongholdId`, shared by a stronghold core and its satellite cores.
+        #[serde(default)]
+        stronghold_id: Option<ObjId>,
+        #[serde(default)]
+        next_expand_time: Option<u32>,
     },
     PowerBank {
         decay_time: u32,

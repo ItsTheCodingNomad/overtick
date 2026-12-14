@@ -3,9 +3,11 @@ use std::borrow::Cow;
 use overtick_engine::runtime::{Bot, IntentSink, WorldSnapshot};
 use overtick_pathfinder::TerrainProvider;
 use overtick_types::{
-    ErrorCode, Flag, GlobalIntent, Intent, MarketOrder, RoomName, RoomState, Terrain, UserId,
+    ConstructionSite, ErrorCode, Flag, GlobalIntent, Intent, MarketHistoryEntry, MarketOrder,
+    MarketTransaction, PowerCreepAccount, RoomName, RoomState, RoomStatusInfo, Terrain, UserId,
     UserState,
 };
+use smol_str::SmolStr;
 
 use crate::{GameCtx, HostBackend, SdkBot};
 
@@ -72,6 +74,34 @@ impl HostBackend for NativeBackend<'_, '_, '_> {
 
     fn flags(&self) -> Vec<Flag> {
         self.snapshot.my_flags()
+    }
+
+    fn power_creeps(&self) -> Vec<PowerCreepAccount> {
+        self.snapshot.my_power_creeps()
+    }
+
+    fn transactions(&self) -> Vec<MarketTransaction> {
+        self.snapshot.my_transactions()
+    }
+
+    fn room_status(&self, room: RoomName) -> Option<RoomStatusInfo> {
+        self.snapshot.room_status(room)
+    }
+
+    fn my_construction_sites(&self) -> Vec<(RoomName, ConstructionSite)> {
+        self.snapshot.my_construction_sites()
+    }
+
+    fn market_history(&self) -> Vec<MarketHistoryEntry> {
+        self.snapshot.market_history()
+    }
+
+    fn username(&self, user: UserId) -> Option<SmolStr> {
+        self.snapshot.username(user)
+    }
+
+    fn season12_score(&self) -> u64 {
+        self.snapshot.season12_score()
     }
 
     fn submit_intent(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode> {

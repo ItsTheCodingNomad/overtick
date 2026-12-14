@@ -443,11 +443,11 @@ fn tick_ramparts(room: &mut RoomState, time: u32) {
     }
 }
 
-fn prune_expired_timed_walls(room: &mut RoomState, time: u32, unowned_room: bool) {
+fn prune_expired_timed_walls(room: &mut RoomState, time: u32, unowned_controller: bool) {
     let mut expired_walls = Vec::new();
     room.structures.retain(|s| match s.data {
         StructureData::ConstructedWall { decay_time: Some(dt), .. }
-            if time >= dt.saturating_sub(1) || (s.owner.is_some() && unowned_room) =>
+            if time >= dt.saturating_sub(1) || unowned_controller =>
         {
             expired_walls.push(s.id);
             false
@@ -464,7 +464,7 @@ fn tick_extensions_terminals_factories_walls(room: &mut RoomState, time: u32) {
         StructureData::Controller { level, .. } => (c.owner, level),
         _ => (c.owner, 0),
     });
-    prune_expired_timed_walls(room, time, ctrl_info.is_none_or(|(owner, _)| owner.is_none()));
+    prune_expired_timed_walls(room, time, ctrl_info.is_some_and(|(owner, _)| owner.is_none()));
 
     let Some((ctrl_owner, level)) = ctrl_info else {
         return;
@@ -495,7 +495,7 @@ fn tick_extensions_terminals_factories_walls(room: &mut RoomState, time: u32) {
                 let cap = if active { overtick_types::constants::FACTORY_CAPACITY } else { 0 };
                 s.store.set_general_capacity(cap);
             }
-            StructureData::ConstructedWall { decay_time: None, newbie_wall: false } => {
+            StructureData::ConstructedWall { newbie_wall: false, .. } => {
                 s.hits_max = wall_max;
             }
             _ => {}

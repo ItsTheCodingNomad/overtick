@@ -23,9 +23,10 @@ pub struct ForeignSegment {
 /// Resource limits and CPU metering configuration for a V8 JS bot isolate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct V8SandboxConfig {
-    /// Soft CPU limit reported in `Game.cpu.limit` and enforced on intent submission.
+    /// `Game.cpu.limit`, refilling the bucket each tick.
     pub cpu_limit: f64,
-    /// Hard wall-clock timeout in milliseconds before `IsolateHandle::terminate_execution`.
+    /// Hard wall-clock cap in milliseconds on top of the official `tickLimit + 5` loop
+    /// timeout; also bounds end-of-tick Memory/segment work.
     pub timeout_ms: u64,
     /// Maximum V8 old-space heap size in bytes.
     pub max_heap_bytes: usize,
@@ -39,7 +40,7 @@ impl Default for V8SandboxConfig {
     fn default() -> Self {
         Self {
             cpu_limit: 20.0,
-            timeout_ms: 500,
+            timeout_ms: 5_000,
             max_heap_bytes: 64 * 1024 * 1024,
             max_logs_per_tick: 64,
             max_log_bytes: 1024,

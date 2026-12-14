@@ -252,7 +252,7 @@ impl RoomState {
     }
 }
 
-const fn default_cpu_bucket_milli() -> u32 {
+const fn default_cpu_bucket_milli() -> i64 {
     10_000_000
 }
 
@@ -269,9 +269,10 @@ pub struct UserState {
     /// Inter-shard account resources (`token`, `cpuUnlock`, `pixel`, `accessKey`).
     #[serde(default)]
     pub resources: BTreeMap<crate::ResourceType, u32>,
-    /// Persisted CPU bucket in millicpu (`10_000_000 == 10_000.0` CPU).
+    /// Persisted CPU bucket in millicpu (`10_000_000 == 10_000.0` CPU); negative after
+    /// overspending, which skips the next tick (driver `make.js`).
     #[serde(default = "default_cpu_bucket_milli")]
-    pub cpu_bucket_milli: u32,
+    pub cpu_bucket_milli: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -302,6 +303,25 @@ pub struct RoomStatusInfo {
     /// Expiry tick for `Novice` or `Respawn` protection (`None` for `Normal`/`Closed`).
     #[serde(default)]
     pub end_time: Option<u32>,
+}
+
+impl RoomStatusInfo {
+    /// The status in effect at `time`: expired novice/respawn protection reads as `Normal`.
+    #[must_use]
+    pub fn at(self, time: u32) -> Self {
+        if matches!(self.status, RoomStatusKind::Novice | RoomStatusKind::Respawn)
+            && self.end_time.is_some_and(|end| end <= time)
+        {
+            return Self::default();
+        }
+        self
+    }
+
+    /// Active novice or respawn protection at `time`.
+    #[must_use]
+    pub fn is_protected(self, time: u32) -> bool {
+        matches!(self.at(time).status, RoomStatusKind::Novice | RoomStatusKind::Respawn)
+    }
 }
 
 /// Vision-isolated snapshot serialized into sandboxed runtimes each tick.

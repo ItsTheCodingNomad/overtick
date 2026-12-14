@@ -6,7 +6,10 @@ use std::{
 };
 
 use overtick_engine::{Bot, IntentSink, World, WorldSnapshot};
-use overtick_types::{RoomName, Terrain, TickSnapshot, UserId};
+use overtick_types::{
+    RoomName, Terrain, TickSnapshot, UserId,
+    constants::{CPU_BUCKET_SIZE, cpu_bucket_after_run, cpu_bucket_after_skip, cpu_tick_limit},
+};
 
 use crate::{
     callbacks::{ActiveV8Tick, V8HostSlot, install_host_callbacks},
@@ -80,7 +83,7 @@ impl V8BotInstance {
             state: Some(state),
             modules: modules.clone(),
             config,
-            cpu_bucket: 10_000.0,
+            cpu_bucket: CPU_BUCKET_SIZE,
             inter_shard_memory: None,
             segments: BTreeMap::new(),
             active_segments: Vec::new(),
@@ -118,7 +121,7 @@ impl V8BotInstance {
     }
 
     pub fn set_cpu_bucket(&mut self, bucket: f64) {
-        self.cpu_bucket = bucket.clamp(0.0, 10_000.0);
+        self.cpu_bucket = bucket.min(CPU_BUCKET_SIZE);
     }
 
     #[must_use]
@@ -170,16 +173,29 @@ impl V8BotInstance {
         console_commands: &[String],
         foreign_segment: Option<ForeignSegment>,
     ) -> Result<V8TickResult, V8Error> {
+        if let Some(next) = cpu_bucket_after_skip(self.cpu_bucket, self.config.cpu_limit) {
+            self.cpu_bucket = next;
+            let mut result = empty_result(
+                V8TickOutcome::Exception(
+                    "Script execution has been terminated: CPU bucket is empty".to_owned(),
+                ),
+                self.cpu_bucket,
+            );
+            result.cpu_used = 0.0;
+            self.last_result = Some(result.clone());
+            return Ok(result);
+        }
         let snapshot_json = simd_json::to_string(&tick_snapshot)?;
         let console_json = simd_json::to_string(console_commands)?;
 
+        // Driver data.js loads every active segment, "" when never written.
         let active_segs: BTreeMap<u8, String> = self
             .active_segments
             .iter()
-            .filter_map(|id| self.segments.get(id).map(|v| (*id, v.clone())))
+            .map(|id| (*id, self.segments.get(id).cloned().unwrap_or_default()))
             .collect();
 
-        let tick_limit = (self.config.cpu_limit + self.cpu_bucket).clamp(0.0, 500.0);
+        let tick_limit = cpu_tick_limit(self.cpu_bucket, self.config.cpu_limit);
         let state = self
             .state
             .as_mut()
@@ -206,11 +222,11 @@ impl V8BotInstance {
                 accepted: BTreeMap::new(),
                 global_accepted: Vec::new(),
                 accepted_count: 0,
+                intent_cpu: Default::default(),
                 cpu_limit: self.config.cpu_limit,
-                cpu_bucket: self.cpu_bucket,
+                cpu_bucket: self.cpu_bucket.max(0.0),
                 tick_limit,
                 halt_requested: false,
-                cpu_limit_exceeded: false,
                 logs: Vec::new(),
                 console_results: Vec::new(),
                 console_error: None,
@@ -220,30 +236,23 @@ impl V8BotInstance {
             });
         }
 
-        let effective_timeout_ms = self.config.timeout_ms.min((tick_limit.ceil() as u64).max(1));
-        let watchdog = spawn_watchdog(state.isolate.thread_safe_handle(), effective_timeout_ms);
-        let raw_outcome =
-            invoke_js_tick(state, self.config.cpu_limit, &snapshot_json, &console_json);
-        watchdog.cancel();
-        let halt_active = state
+        let outcome =
+            run_guarded(state, loop_timeout_ms(tick_limit, self.config.timeout_ms), |st| {
+                invoke_js_tick(st, &snapshot_json, &console_json)
+            });
+        let halt = state
             .isolate
             .get_slot::<V8HostSlot>()
             .and_then(|s| s.active.as_ref())
             .is_some_and(|a| a.halt_requested);
-        if raw_outcome == V8TickOutcome::TimedOut {
-            state.isolate.cancel_terminate_execution();
-        }
-        let outcome = if raw_outcome == V8TickOutcome::TimedOut && halt_active {
+        let finish = if halt {
             V8TickOutcome::Ok
         } else {
-            raw_outcome
+            run_guarded(state, self.config.timeout_ms, invoke_js_finish)
         };
 
-        let (mut result, halt_requested) = self.extract_tick_result(outcome);
-        self.cpu_bucket =
-            (self.cpu_bucket + self.config.cpu_limit - result.cpu_used).clamp(0.0, 10_000.0);
-        result.cpu_bucket = self.cpu_bucket;
-        if halt_requested {
+        let result = self.extract_tick_result(outcome, &finish, halt);
+        if halt {
             // Drop the old isolate BEFORE creating the new one (V8 enforces strict LIFO isolate exit).
             self.state = None;
             if let Ok(fresh) = build_isolate_state(&self.modules, self.config) {
@@ -254,74 +263,40 @@ impl V8BotInstance {
         Ok(result)
     }
 
-    fn extract_tick_result(&mut self, outcome: V8TickOutcome) -> (V8TickResult, bool) {
+    /// A halt or a throw after the loop (driver make.js rejects) leaves the bucket
+    /// untouched and drops intents, Memory, and segments; `InterShardMemory`
+    /// survives a halt. A loop error or timeout keeps everything.
+    fn extract_tick_result(
+        &mut self,
+        outcome: V8TickOutcome,
+        finish: &V8TickOutcome,
+        halt: bool,
+    ) -> V8TickResult {
         let Some(active) = self
             .state
             .as_mut()
             .and_then(|st| st.isolate.get_slot_mut::<V8HostSlot>())
             .and_then(|s| s.active.take())
         else {
-            return (
-                V8TickResult {
-                    outcome,
-                    cpu_used: 0.0,
-                    cpu_bucket: self.cpu_bucket,
-                    accepted_intents: 0,
-                    intents: BTreeMap::new(),
-                    global_intents: Vec::new(),
-                    logs: Vec::new(),
-                    console_results: Vec::new(),
-                    console_error: None,
-                    visuals: BTreeMap::new(),
-                    map_visual: None,
-                    updated_raw_memory: None,
-                    updated_inter_shard_memory: None,
-                    updated_segments: BTreeMap::new(),
-                    active_segments: None,
-                    public_segments: None,
-                    default_public_segment: None,
-                    active_foreign_segment: None,
-                },
-                false,
-            );
+            return empty_result(outcome, self.cpu_bucket);
         };
-        let cpu_used = active.cpu_used();
-        let halt = active.halt_requested;
-        let exceeded = active.cpu_limit_exceeded || (!halt && cpu_used > active.tick_limit);
-        let effective_outcome = if exceeded { V8TickOutcome::TimedOut } else { outcome };
-        if effective_outcome == V8TickOutcome::TimedOut || halt {
-            // `Game.cpu.halt()` discards tick intents, Memory, segments, and visuals,
-            // while preserving `InterShardMemory.setLocal` across the isolate reset.
-            let updated_ism = if halt {
-                if let Some(ref next_ism) = active.updated_inter_shard_memory {
-                    self.inter_shard_memory = next_ism.clone();
-                }
-                active.updated_inter_shard_memory
-            } else {
-                None
-            };
-            let res = V8TickResult {
-                outcome: effective_outcome,
-                cpu_used,
-                cpu_bucket: self.cpu_bucket,
-                accepted_intents: 0,
-                intents: BTreeMap::new(),
-                global_intents: Vec::new(),
-                logs: active.logs,
-                console_results: active.console_results,
-                console_error: active.console_error,
-                visuals: BTreeMap::new(),
-                map_visual: None,
-                updated_raw_memory: None,
-                updated_inter_shard_memory: updated_ism,
-                updated_segments: BTreeMap::new(),
-                active_segments: None,
-                public_segments: None,
-                default_public_segment: None,
-                active_foreign_segment: None,
-            };
-            return (res, halt);
+        let cpu_used = active.billed_cpu();
+        if halt || *finish != V8TickOutcome::Ok {
+            let mut res = empty_result(
+                if halt { V8TickOutcome::Ok } else { finish.clone() },
+                self.cpu_bucket,
+            );
+            if halt && let Some(ref next_ism) = active.updated_inter_shard_memory {
+                self.inter_shard_memory = next_ism.clone();
+                res.updated_inter_shard_memory = active.updated_inter_shard_memory;
+            }
+            res.cpu_used = cpu_used;
+            res.logs = active.logs;
+            res.console_results = active.console_results;
+            res.console_error = active.console_error;
+            return res;
         }
+        self.cpu_bucket = cpu_bucket_after_run(self.cpu_bucket, active.cpu_limit, cpu_used);
         for (&id, val) in &active.updated_segments {
             self.segments.insert(id, val.clone());
         }
@@ -331,9 +306,9 @@ impl V8BotInstance {
         if let Some(ref next_ism) = active.updated_inter_shard_memory {
             self.inter_shard_memory = next_ism.clone();
         }
-        let res = V8TickResult {
-            outcome: effective_outcome,
-            cpu_used: active.cpu_used(),
+        V8TickResult {
+            outcome,
+            cpu_used,
             cpu_bucket: self.cpu_bucket,
             accepted_intents: active.accepted_count,
             intents: active.accepted,
@@ -350,9 +325,50 @@ impl V8BotInstance {
             public_segments: active.public_segments,
             default_public_segment: active.default_public_segment,
             active_foreign_segment: active.active_foreign_segment,
-        };
-        (res, halt)
+        }
     }
+}
+
+fn empty_result(outcome: V8TickOutcome, cpu_bucket: f64) -> V8TickResult {
+    V8TickResult {
+        outcome,
+        cpu_used: 0.0,
+        cpu_bucket,
+        accepted_intents: 0,
+        intents: BTreeMap::new(),
+        global_intents: Vec::new(),
+        logs: Vec::new(),
+        console_results: Vec::new(),
+        console_error: None,
+        visuals: BTreeMap::new(),
+        map_visual: None,
+        updated_raw_memory: None,
+        updated_inter_shard_memory: None,
+        updated_segments: BTreeMap::new(),
+        active_segments: None,
+        public_segments: None,
+        default_public_segment: None,
+        active_foreign_segment: None,
+    }
+}
+
+/// Driver runtime-driver.js: the loop gets `tickLimit + 5` ms of wall clock, at least 30.
+fn loop_timeout_ms(tick_limit: f64, hard_cap_ms: u64) -> u64 {
+    ((tick_limit.ceil() as u64) + 5).max(30).min(hard_cap_ms)
+}
+
+/// Runs `f` under a watchdog and clears any pending termination before returning,
+/// so a late watchdog fire cannot poison the next call.
+fn run_guarded(
+    state: &mut V8IsolateState,
+    timeout_ms: u64,
+    f: impl FnOnce(&mut V8IsolateState) -> V8TickOutcome,
+) -> V8TickOutcome {
+    let watchdog = spawn_watchdog(state.isolate.thread_safe_handle(), timeout_ms);
+    let outcome = f(state);
+    watchdog.cancel();
+    state.isolate.cancel_terminate_execution();
+    outcome
 }
 
 fn build_isolate_state(
@@ -371,8 +387,11 @@ fn build_isolate_state(
         let global = ctx.global(&scope);
         install_host_callbacks(&mut scope, global);
         eval_script(&mut scope, LODASH_SOURCE)?;
+        eval_script(
+            &mut scope,
+            &format!("Object.assign(globalThis, {});", screeps_constants_json()),
+        )?;
         eval_script(&mut scope, SHIM_SOURCE)?;
-        init_js_constants(&mut scope, global, &screeps_constants_json())?;
         for (name, entry) in modules {
             match entry {
                 JsModule::Text(src) => {
@@ -396,34 +415,37 @@ fn build_isolate_state(
 
 fn invoke_js_tick(
     state: &mut V8IsolateState,
-    cpu_limit: f64,
     snapshot_json: &str,
     console_json: &str,
 ) -> V8TickOutcome {
+    invoke_global_fn(state, "__overtick_run_tick", &[snapshot_json, console_json])
+}
+
+fn invoke_js_finish(state: &mut V8IsolateState) -> V8TickOutcome {
+    invoke_global_fn(state, "__overtick_finish_tick", &[])
+}
+
+fn invoke_global_fn(state: &mut V8IsolateState, name: &str, args: &[&str]) -> V8TickOutcome {
     v8::scope!(let handle_scope, &mut state.isolate);
     let ctx = v8::Local::new(handle_scope, &state.context);
     let scope = &mut v8::ContextScope::new(handle_scope, ctx);
     v8::tc_scope!(let tc, scope);
 
     let global = ctx.global(tc);
-    let Some(fn_key) = v8::String::new(tc, "__overtick_run_tick") else {
-        return V8TickOutcome::Exception("failed to allocate fn key".to_owned());
-    };
-    let Some(run_fn) =
-        global.get(tc, fn_key.into()).and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+    let Some(func) = v8::String::new(tc, name)
+        .and_then(|key| global.get(tc, key.into()))
+        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
     else {
-        return V8TickOutcome::Exception("missing __overtick_run_tick".to_owned());
+        return V8TickOutcome::Exception(format!("missing {name}"));
     };
-    let Some(arg_json) = v8::String::new(tc, snapshot_json) else {
-        return V8TickOutcome::Exception("failed to allocate snapshot string".to_owned());
-    };
-    let arg_limit = v8::Number::new(tc, cpu_limit);
-    let Some(arg_console) = v8::String::new(tc, console_json) else {
-        return V8TickOutcome::Exception("failed to allocate console string".to_owned());
-    };
-    let call_args: [v8::Local<'_, v8::Value>; 3] =
-        [arg_json.into(), arg_limit.into(), arg_console.into()];
-    let _ = run_fn.call(tc, global.into(), &call_args);
+    let mut call_args: Vec<v8::Local<'_, v8::Value>> = Vec::with_capacity(args.len());
+    for arg in args {
+        let Some(s) = v8::String::new(tc, arg) else {
+            return V8TickOutcome::Exception("failed to allocate argument string".to_owned());
+        };
+        call_args.push(s.into());
+    }
+    let _ = func.call(tc, global.into(), &call_args);
 
     if tc.is_execution_terminating() {
         return V8TickOutcome::TimedOut;
@@ -444,9 +466,6 @@ impl Bot for V8BotInstance {
 }
 
 fn forward_v8_result(res: V8TickResult, sink: &mut IntentSink<'_>) {
-    if res.outcome == V8TickOutcome::TimedOut {
-        return;
-    }
     if let Some(mem) = res.updated_raw_memory {
         let _ = sink.set_raw_memory(mem);
     }
@@ -470,25 +489,6 @@ fn eval_script(
     let script = v8::Script::compile(tc, code, None)
         .ok_or_else(|| V8Error::Compile(extract_tc_error(tc)))?;
     let _ = script.run(tc).ok_or_else(|| V8Error::Runtime(extract_tc_error(tc)))?;
-    Ok(())
-}
-
-fn init_js_constants(
-    scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>,
-    global: v8::Local<'_, v8::Object>,
-    constants_json: &str,
-) -> Result<(), V8Error> {
-    v8::tc_scope!(let tc, scope);
-    let key = v8::String::new(tc, "__overtick_init_constants")
-        .ok_or_else(|| V8Error::Init("alloc".to_owned()))?;
-    let func = global
-        .get(tc, key.into())
-        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-        .ok_or_else(|| V8Error::Init("missing init_constants".to_owned()))?;
-    let arg = v8::String::new(tc, constants_json)
-        .ok_or_else(|| V8Error::Init("alloc constants".to_owned()))?;
-    func.call(tc, global.into(), &[arg.into()])
-        .ok_or_else(|| V8Error::Runtime(extract_tc_error(tc)))?;
     Ok(())
 }
 

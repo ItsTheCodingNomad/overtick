@@ -320,6 +320,8 @@ fn invader_core_reserve_tower_defense_destroy_and_collapse() {
             template_name: None,
             deposit_type: None,
             spawning: None,
+            stronghold_id: None,
+            next_expand_time: None,
         },
     });
     room.effects.insert(
@@ -403,6 +405,8 @@ fn invader_core_reserve_tower_defense_destroy_and_collapse() {
             template_name: None,
             deposit_type: None,
             spawning: None,
+            stronghold_id: None,
+            next_expand_time: None,
         },
     });
     rm.effects.insert(

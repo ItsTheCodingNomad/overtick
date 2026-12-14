@@ -196,19 +196,9 @@ fn generate_room(name: RoomName, cfg: SectorConfig) -> RoomState {
                 populate_highway_lair(&mut room, &mut terrain, &mut id_gen, &mut rng);
             }
         }
-        RoomKind::Normal => populate_normal_room(&mut room, &mut terrain, &mut id_gen, &mut rng),
-        RoomKind::SourceKeeper => populate_sk_room(&mut room, &mut terrain, &mut id_gen, &mut rng),
-        RoomKind::Center => populate_center_room(&mut room, &mut terrain, &mut id_gen, &mut rng),
-    }
-    // Official Screeps mapgen places natural obstacles on wall tiles so PathFinder routes around them.
-    for s in &room.sources {
-        terrain.set(s.pos, TileTerrain::Wall);
-    }
-    for m in &room.minerals {
-        terrain.set(m.pos, TileTerrain::Wall);
-    }
-    if let Some(ctrl) = room.controller() {
-        terrain.set(ctrl.pos, TileTerrain::Wall);
+        RoomKind::Normal => populate_normal_room(&mut room, &terrain, &mut id_gen, &mut rng),
+        RoomKind::SourceKeeper => populate_sk_room(&mut room, &terrain, &mut id_gen, &mut rng),
+        RoomKind::Center => populate_center_room(&mut room, &terrain, &mut id_gen, &mut rng),
     }
     room.terrain = terrain;
 
@@ -348,38 +338,39 @@ fn carve_cross_corridors(terrain: &mut Terrain) {
         set_plain(terrain, 24, i);
         set_plain(terrain, 25, i);
     }
-    for i in 1..(ROOM_SIZE - 1) {
-        carve_vertical_if_open(terrain, i, 0, 1..=25);
-        carve_vertical_if_open(terrain, i, ROOM_SIZE - 1, 24..=(ROOM_SIZE - 2));
-        carve_horizontal_if_open(terrain, 0, i, 1..=25);
-        carve_horizontal_if_open(terrain, ROOM_SIZE - 1, i, 24..=(ROOM_SIZE - 2));
+    // One lane per exit gap keeps interior walls available for wall-mounted sources.
+    for i in exit_gap_midpoints(terrain, |i| (i, 0)) {
+        (1..=25).for_each(|y| set_plain(terrain, i, y));
+    }
+    for i in exit_gap_midpoints(terrain, |i| (i, ROOM_SIZE - 1)) {
+        (24..=(ROOM_SIZE - 2)).for_each(|y| set_plain(terrain, i, y));
+    }
+    for i in exit_gap_midpoints(terrain, |i| (0, i)) {
+        (1..=25).for_each(|x| set_plain(terrain, x, i));
+    }
+    for i in exit_gap_midpoints(terrain, |i| (ROOM_SIZE - 1, i)) {
+        (24..=(ROOM_SIZE - 2)).for_each(|x| set_plain(terrain, x, i));
     }
 }
 
-fn carve_vertical_if_open(
-    terrain: &mut Terrain,
-    x: u8,
-    edge_y: u8,
-    ys: std::ops::RangeInclusive<u8>,
-) {
-    if tile_at(terrain, x, edge_y) == TileTerrain::Plain {
-        for y in ys {
-            set_plain(terrain, x, y);
+fn exit_gap_midpoints(terrain: &Terrain, edge: impl Fn(u8) -> (u8, u8)) -> Vec<u8> {
+    let mut mids = Vec::new();
+    let mut run_start = None;
+    for i in 0..=ROOM_SIZE {
+        let open = i < ROOM_SIZE && {
+            let (x, y) = edge(i);
+            tile_at(terrain, x, y) == TileTerrain::Plain
+        };
+        match (open, run_start) {
+            (true, None) => run_start = Some(i),
+            (false, Some(start)) => {
+                mids.push(start + (i - start) / 2);
+                run_start = None;
+            }
+            _ => {}
         }
     }
-}
-
-fn carve_horizontal_if_open(
-    terrain: &mut Terrain,
-    edge_x: u8,
-    y: u8,
-    xs: std::ops::RangeInclusive<u8>,
-) {
-    if tile_at(terrain, edge_x, y) == TileTerrain::Plain {
-        for x in xs {
-            set_plain(terrain, x, y);
-        }
-    }
+    mids
 }
 
 fn paint_disc(terrain: &mut Terrain, cx: u8, cy: u8, rx: u8, ry: u8, tile: TileTerrain) {
@@ -441,30 +432,21 @@ fn populate_highway_lair(
 
 fn populate_normal_room(
     room: &mut RoomState,
-    terrain: &mut Terrain,
+    terrain: &Terrain,
     id_gen: &mut RoomIdGen,
     rng: &mut SplitMix64,
 ) {
-    let source_count = if rng.next_u8(4) == 0 { 1 } else { 2 };
-    let mut used = Vec::new();
+    let source_count = if rng.next_f64() > 0.5 { 1 } else { 2 };
+    let mut placer = Placer::new(terrain);
     for _ in 0..source_count {
-        if let Some(pos) = pick_poi_pos(terrain, &used, rng) {
-            used.push(pos);
-            room.sources.push(Source {
-                id: id_gen.alloc(),
-                pos,
-                energy: SOURCE_ENERGY_NEUTRAL_CAPACITY,
-                energy_capacity: SOURCE_ENERGY_NEUTRAL_CAPACITY,
-                next_regeneration_time: None,
-                invader_harvested: 0,
-            });
+        if let Some(pos) = placer.place_source(rng, false) {
+            room.sources.push(new_source(id_gen, pos, SOURCE_ENERGY_NEUTRAL_CAPACITY));
         }
     }
-    if let Some(ctrl_pos) = pick_poi_pos(terrain, &used, rng) {
-        used.push(ctrl_pos);
+    if let Some(pos) = placer.place_controller(rng) {
         room.structures.push(Structure {
             id: id_gen.alloc(),
-            pos: ctrl_pos,
+            pos,
             owner: None,
             hits: 0,
             hits_max: 0,
@@ -483,116 +465,270 @@ fn populate_normal_room(
             },
         });
     }
-    spawn_room_mineral(room, terrain, &mut used, id_gen, rng);
+    spawn_room_mineral(room, &mut placer, id_gen, rng, false);
 }
 
 fn populate_sk_room(
     room: &mut RoomState,
-    terrain: &mut Terrain,
+    terrain: &Terrain,
     id_gen: &mut RoomIdGen,
     rng: &mut SplitMix64,
 ) {
-    let mut used = Vec::new();
+    let mut placer = Placer::new(terrain);
     for _ in 0..3 {
-        if let Some(pos) = pick_poi_pos(terrain, &used, rng) {
-            used.push(pos);
-            room.sources.push(Source {
-                id: id_gen.alloc(),
-                pos,
-                energy: SOURCE_ENERGY_KEEPER_CAPACITY,
-                energy_capacity: SOURCE_ENERGY_KEEPER_CAPACITY,
-                next_regeneration_time: None,
-                invader_harvested: 0,
-            });
-            spawn_keeper_lair_near(room, terrain, pos, &mut used, id_gen);
+        if let Some(pos) = placer.place_source(rng, true) {
+            room.sources.push(new_source(id_gen, pos, SOURCE_ENERGY_KEEPER_CAPACITY));
         }
     }
-    if let Some(min_pos) = spawn_room_mineral(room, terrain, &mut used, id_gen, rng) {
-        spawn_keeper_lair_near(room, terrain, min_pos, &mut used, id_gen);
+    spawn_room_mineral(room, &mut placer, id_gen, rng, true);
+    for &pos in &placer.lairs {
+        room.structures.push(Structure {
+            id: id_gen.alloc(),
+            pos,
+            owner: None,
+            hits: 0,
+            hits_max: 0,
+            store: Store::default(),
+            off: false,
+            data: StructureData::KeeperLair { next_spawn_time: Some(1) },
+        });
     }
 }
 
 fn populate_center_room(
     room: &mut RoomState,
-    terrain: &mut Terrain,
+    terrain: &Terrain,
     id_gen: &mut RoomIdGen,
     rng: &mut SplitMix64,
 ) {
-    let mut used = Vec::new();
-    if let Some(center) = Pos::new(25, 25) {
-        used.push(center);
-    }
+    let mut placer = Placer::new(terrain);
     for _ in 0..3 {
-        if let Some(pos) = pick_poi_pos(terrain, &used, rng) {
-            used.push(pos);
-            room.sources.push(Source {
-                id: id_gen.alloc(),
-                pos,
-                energy: SOURCE_ENERGY_KEEPER_CAPACITY,
-                energy_capacity: SOURCE_ENERGY_KEEPER_CAPACITY,
-                next_regeneration_time: None,
-                invader_harvested: 0,
-            });
+        if let Some(pos) = placer.place_source(rng, false) {
+            room.sources.push(new_source(id_gen, pos, SOURCE_ENERGY_KEEPER_CAPACITY));
         }
     }
-    spawn_room_mineral(room, terrain, &mut used, id_gen, rng);
+    spawn_room_mineral(room, &mut placer, id_gen, rng, false);
+}
+
+fn new_source(id_gen: &mut RoomIdGen, pos: Pos, capacity: u32) -> Source {
+    Source {
+        id: id_gen.alloc(),
+        pos,
+        energy: capacity,
+        energy_capacity: capacity,
+        next_regeneration_time: None,
+        invader_harvested: 0,
+    }
+}
+
+/// Official `cli/map.js` mineral roll: H/O 6/25, Z/K/U/L 3/25, X 1/25.
+const MINERAL_WEIGHTS: [(ResourceType, u8); 7] = [
+    (ResourceType::Hydrogen, 6),
+    (ResourceType::Oxygen, 6),
+    (ResourceType::Zynthium, 3),
+    (ResourceType::Keanium, 3),
+    (ResourceType::Utrium, 3),
+    (ResourceType::Lemergium, 3),
+    (ResourceType::Catalyst, 1),
+];
+
+fn roll_mineral_type(rng: &mut SplitMix64) -> ResourceType {
+    let mut roll = rng.below(25) as u8;
+    for (mineral, weight) in MINERAL_WEIGHTS {
+        if roll < weight {
+            return mineral;
+        }
+        roll -= weight;
+    }
+    ResourceType::Catalyst
 }
 
 fn spawn_room_mineral(
     room: &mut RoomState,
-    terrain: &mut Terrain,
-    used: &mut Vec<Pos>,
+    placer: &mut Placer<'_>,
     id_gen: &mut RoomIdGen,
     rng: &mut SplitMix64,
-) -> Option<Pos> {
-    const MINERALS: [ResourceType; 7] = [
-        ResourceType::Hydrogen,
-        ResourceType::Oxygen,
-        ResourceType::Utrium,
-        ResourceType::Lemergium,
-        ResourceType::Keanium,
-        ResourceType::Zynthium,
-        ResourceType::Catalyst,
-    ];
-    let pos = pick_poi_pos(terrain, used, rng)?;
-    used.push(pos);
-    let mtype = MINERALS[usize::from(rng.next_u8(7))];
-    let roll = (rng.next_u64() as f64) / ((u64::MAX as f64) + 1.0);
+    keeper_lair: bool,
+) {
+    let mineral_type = roll_mineral_type(rng);
+    let Some(pos) = placer.place_mineral(rng, keeper_lair) else {
+        return;
+    };
+    let roll = rng.next_f64();
     let density =
-        (1u8..=4).find(|&d| roll < MINERAL_DENSITY_PROBABILITY[usize::from(d)]).unwrap_or(4);
+        (1u8..=4).find(|&d| roll <= MINERAL_DENSITY_PROBABILITY[usize::from(d)]).unwrap_or(4);
     room.minerals.push(Mineral {
         id: id_gen.alloc(),
         pos,
-        mineral_type: mtype,
+        mineral_type,
         amount: MINERAL_DENSITY[usize::from(density)],
         density,
         next_regeneration_time: None,
     });
-    Some(pos)
 }
 
-fn spawn_keeper_lair_near(
-    room: &mut RoomState,
-    terrain: &mut Terrain,
-    anchor: Pos,
-    used: &mut Vec<Pos>,
-    id_gen: &mut RoomIdGen,
-) {
-    let lx = if anchor.x() > 25 { anchor.x() - 3 } else { anchor.x() + 3 };
-    let ly = if anchor.y() > 25 { anchor.y() - 3 } else { anchor.y() + 3 };
-    let pos = Pos::new(lx.clamp(5, 44), ly.clamp(5, 44)).unwrap_or(anchor);
-    clear_neighborhood(terrain, pos);
-    used.push(pos);
-    room.structures.push(Structure {
-        id: id_gen.alloc(),
-        pos,
-        owner: None,
-        hits: 0,
-        hits_max: 0,
-        store: Store::default(),
-        off: false,
-        data: StructureData::KeeperLair { next_spawn_time: Some(1) },
-    });
+const PLACE_TRIES: u32 = 1000;
+
+/// Places natural objects on wall tiles with a walkable neighbour like official `cli/map.js`.
+struct Placer<'a> {
+    terrain: &'a Terrain,
+    /// Walkable tiles connected to the room centre: map.js regenerates disconnected terrain, the
+    /// synthetic generator instead refuses spots whose only open neighbours are sealed pockets.
+    reachable: Vec<bool>,
+    sources: Vec<Pos>,
+    lairs: Vec<Pos>,
+    controller: Option<Pos>,
+}
+
+impl<'a> Placer<'a> {
+    fn new(terrain: &'a Terrain) -> Self {
+        Self {
+            terrain,
+            reachable: flood_reachable(terrain),
+            sources: Vec::new(),
+            lairs: Vec::new(),
+            controller: None,
+        }
+    }
+
+    fn is_open_spot(&self, pos: Pos) -> bool {
+        self.terrain.get(pos) == TileTerrain::Wall
+            && overtick_types::Direction::ALL
+                .into_iter()
+                .filter_map(|d| pos.step(d))
+                .any(|n| self.reachable[n.index()])
+    }
+
+    fn taken(&self, pos: Pos) -> bool {
+        self.sources.contains(&pos) || self.lairs.contains(&pos) || self.controller == Some(pos)
+    }
+
+    /// Rolls `lo + floor(rand * span)` per axis until `ok`, then falls back to a scan.
+    fn pick(
+        &self,
+        rng: &mut SplitMix64,
+        lo: u8,
+        span: u8,
+        ok: impl Fn(&Self, Pos) -> bool,
+    ) -> Option<Pos> {
+        for _ in 0..PLACE_TRIES {
+            let x = lo + rng.below(u64::from(span)) as u8;
+            let y = lo + rng.below(u64::from(span)) as u8;
+            if let Some(pos) = Pos::new(x, y)
+                && ok(self, pos)
+            {
+                return Some(pos);
+            }
+        }
+        (lo..lo + span)
+            .flat_map(|y| (lo..lo + span).filter_map(move |x| Pos::new(x, y)))
+            .find(|&pos| ok(self, pos))
+    }
+
+    fn place_source(&mut self, rng: &mut SplitMix64, keeper_lair: bool) -> Option<Pos> {
+        let ok = |p: &Self, pos: Pos| {
+            p.is_open_spot(pos) && !p.taken(pos) && (!keeper_lair || !p.lair_spots(pos).is_empty())
+        };
+        let pos = self.pick(rng, 3, 44, ok)?;
+        self.sources.push(pos);
+        if keeper_lair {
+            self.add_lair(pos, rng);
+        }
+        Some(pos)
+    }
+
+    fn place_controller(&mut self, rng: &mut SplitMix64) -> Option<Pos> {
+        let pos = self.pick(rng, 5, 40, |p, pos| p.is_open_spot(pos) && !p.taken(pos))?;
+        self.controller = Some(pos);
+        Some(pos)
+    }
+
+    fn place_mineral(&mut self, rng: &mut SplitMix64, keeper_lair: bool) -> Option<Pos> {
+        let ok = |p: &Self, pos: Pos, spacing: u8| {
+            p.is_open_spot(pos)
+                && !p.taken(pos)
+                && !p.sources.iter().chain(&p.controller).any(|o| o.range_to(pos) < spacing)
+                && (!keeper_lair || !p.lair_spots(pos).is_empty())
+        };
+        // Synthetic terrain has few walls; relax map.js's 5-tile spacing rather than regenerate.
+        let pos = self
+            .pick(rng, 4, 42, |p, pos| ok(p, pos, 5))
+            .or_else(|| self.pick(rng, 4, 42, |p, pos| ok(p, pos, 1)))?;
+        if keeper_lair {
+            self.add_lair(pos, rng);
+        }
+        Some(pos)
+    }
+
+    fn add_lair(&mut self, anchor: Pos, rng: &mut SplitMix64) {
+        let spots = self.lair_spots(anchor);
+        if !spots.is_empty() {
+            let lair = spots[rng.below(spots.len() as u64) as usize];
+            self.lairs.push(lair);
+        }
+    }
+
+    /// Official `map.js` lair search: a depth-first walk over walkable tiles from the anchor,
+    /// collecting walls first reached at walk distance 3..=5.
+    fn lair_spots(&self, anchor: Pos) -> Vec<Pos> {
+        let mut visited = [u8::MAX; 2500];
+        visited[anchor.index()] = 0;
+        let mut stack = vec![anchor];
+        let mut spots = Vec::new();
+        while let Some(cur) = stack.pop() {
+            let distance = visited[cur.index()] + 1;
+            for next in neighbors_with_self(cur) {
+                if visited[next.index()] != u8::MAX {
+                    continue;
+                }
+                visited[next.index()] = distance;
+                let wall = self.terrain.get(next) == TileTerrain::Wall;
+                if wall && (3..=5).contains(&distance) && self.is_free_lair_spot(next) {
+                    spots.push(next);
+                }
+                if !wall && distance < 5 {
+                    stack.push(next);
+                }
+            }
+        }
+        spots
+    }
+
+    fn is_free_lair_spot(&self, pos: Pos) -> bool {
+        !self.sources.contains(&pos) && !self.lairs.contains(&pos) && !pos.is_edge()
+    }
+}
+
+/// `map.js` walks all 9 offsets, the tile itself included; the visited mark makes it a no-op.
+fn neighbors_with_self(cur: Pos) -> impl Iterator<Item = Pos> {
+    (-1i16..=1).flat_map(move |dx| {
+        (-1i16..=1).filter_map(move |dy| {
+            let x = u8::try_from(i16::from(cur.x()) + dx).ok()?;
+            let y = u8::try_from(i16::from(cur.y()) + dy).ok()?;
+            Pos::new(x, y)
+        })
+    })
+}
+
+fn flood_reachable(terrain: &Terrain) -> Vec<bool> {
+    let mut seen = vec![false; 2500];
+    let Some(start) = Pos::new(25, 25) else {
+        return seen;
+    };
+    let mut stack = vec![start];
+    seen[start.index()] = terrain.get(start) != TileTerrain::Wall;
+    while let Some(cur) = stack.pop() {
+        if !seen[cur.index()] {
+            continue;
+        }
+        for next in overtick_types::Direction::ALL.into_iter().filter_map(|d| cur.step(d)) {
+            if !seen[next.index()] && terrain.get(next) != TileTerrain::Wall {
+                seen[next.index()] = true;
+                stack.push(next);
+            }
+        }
+    }
+    seen
 }
 
 fn pick_poi_pos(terrain: &mut Terrain, used: &[Pos], rng: &mut SplitMix64) -> Option<Pos> {
@@ -672,16 +808,27 @@ pub(crate) const fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-struct SplitMix64(u64);
+/// Seeded stand-in for official `Math.random()` calls.
+pub(crate) struct SplitMix64(u64);
 
 impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         Self(seed)
     }
 
-    const fn next_u64(&mut self) -> u64 {
+    pub(crate) const fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         mix64(self.0)
+    }
+
+    /// Uniform in `[0, 1)` like `Math.random()`.
+    pub(crate) fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// `Math.floor(Math.random() * n)`; `0` when `n == 0`.
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
+        if n == 0 { 0 } else { self.next_u64() % n }
     }
 
     const fn next_u8(&mut self, bound: u8) -> u8 {
@@ -817,5 +964,45 @@ mod tests {
         assert!(portals_a.iter().all(|&d| d == centers[1]));
         assert_eq!(portals_b.len(), 5);
         assert!(portals_b.iter().all(|&d| d == centers[0]));
+    }
+
+    #[test]
+    fn natural_objects_follow_map_js_odds_and_lair_rules() {
+        let mut rng = SplitMix64::new(5);
+        let mut counts = std::collections::BTreeMap::new();
+        for _ in 0..25_000 {
+            *counts.entry(format!("{:?}", roll_mineral_type(&mut rng))).or_insert(0u32) += 1;
+        }
+        let share = |name: &str| f64::from(counts[name]) / 25_000.0;
+        assert!((share("Hydrogen") - 0.24).abs() < 0.02);
+        assert!((share("Zynthium") - 0.12).abs() < 0.02);
+        assert!((share("Catalyst") - 0.04).abs() < 0.01);
+
+        let world = generate_sector_world(SectorConfig::multi_sector(2, 2, 11));
+        let normals: Vec<&RoomState> = world
+            .rooms
+            .iter()
+            .filter(|(n, _)| classify_room(**n) == RoomKind::Normal)
+            .map(|(_, r)| r)
+            .collect();
+        let singles = normals.iter().filter(|r| r.sources.len() == 1).count();
+        assert!((singles * 100 / normals.len()).abs_diff(50) <= 10, "{singles}/{}", normals.len());
+        for (&name, room) in &world.rooms {
+            if classify_room(name) != RoomKind::SourceKeeper {
+                continue;
+            }
+            let anchors: Vec<Pos> = room
+                .sources
+                .iter()
+                .map(|s| s.pos)
+                .chain(room.minerals.iter().map(|m| m.pos))
+                .collect();
+            for lair in
+                room.structures.iter().filter(|s| s.structure_type() == StructureType::KeeperLair)
+            {
+                assert_eq!(room.terrain.get(lair.pos), TileTerrain::Wall, "lair on wall in {name}");
+                assert!(anchors.iter().any(|a| (1..=5).contains(&a.range_to(lair.pos))));
+            }
+        }
     }
 }

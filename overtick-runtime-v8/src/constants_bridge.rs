@@ -1,6 +1,7 @@
 use overtick_types::{
-    BodyPartType, BoostAction, COMMODITIES, EffectId, ErrorCode, POWER_INFO, REACTIONS,
-    ResourceType, StructureType, boost_multiplier, can_boost_part,
+    AttackType, BodyPartType, BoostAction, COMMODITIES, Color, Direction, EffectId, ErrorCode,
+    EventKind, HealType, POWER_INFO, REACTIONS, ResourceType, StructureType, boost_multiplier,
+    can_boost_part,
     constants::{
         ATTACK_POWER, BUILD_POWER, CARRY_CAPACITY, CONSTRUCTION_COST_ROAD_SWAMP_RATIO,
         CONSTRUCTION_COST_ROAD_WALL_RATIO, CONTAINER_CAPACITY, CONTAINER_DECAY,
@@ -13,26 +14,27 @@ use overtick_types::{
         DENSITY_ULTRA, DEPOSIT_DECAY_TIME, DEPOSIT_EXHAUST_MULTIPLY, DEPOSIT_EXHAUST_POW,
         DISMANTLE_COST, DISMANTLE_POWER, ENERGY_DECAY, ENERGY_REGEN_TIME,
         EXTENSION_ENERGY_CAPACITY, EXTENSION_HITS, EXTRACTOR_COOLDOWN, EXTRACTOR_HITS,
-        FACTORY_CAPACITY, FACTORY_HITS, FLAGS_LIMIT, GCL_MULTIPLY, GCL_NOVICE, GCL_POW,
-        HARVEST_DEPOSIT_POWER, HARVEST_MINERAL_POWER, HARVEST_POWER, HEAL_POWER,
+        FACTORY_CAPACITY, FACTORY_HITS, FIND_CONSTANTS, FLAGS_LIMIT, GCL_MULTIPLY, GCL_NOVICE,
+        GCL_POW, HARVEST_DEPOSIT_POWER, HARVEST_MINERAL_POWER, HARVEST_POWER, HEAL_POWER,
         INTERSHARD_RESOURCES, INVADER_CORE_CONTROLLER_DOWNGRADE, INVADER_CORE_CONTROLLER_POWER,
         INVADER_CORE_CREEP_SPAWN_TIME, INVADER_CORE_EXPAND_TIME, INVADER_CORE_HITS,
         INVADERS_ENERGY_GOAL, LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, LAB_COOLDOWN,
         LAB_ENERGY_CAPACITY, LAB_HITS, LAB_MINERAL_CAPACITY, LAB_REACTION_AMOUNT,
         LAB_UNBOOST_ENERGY, LAB_UNBOOST_MINERAL, LINK_CAPACITY, LINK_COOLDOWN, LINK_HITS,
-        LINK_HITS_MAX, LINK_LOSS_RATIO, MARKET_FEE, MARKET_MAX_ORDERS, MARKET_ORDER_LIFE_TIME,
-        MAX_CONSTRUCTION_SITES, MAX_CREEP_SIZE, MINERAL_DENSITY, MINERAL_DENSITY_CHANGE,
-        MINERAL_DENSITY_PROBABILITY, MINERAL_MIN_AMOUNT_VALUE, MINERAL_RANDOM_FACTOR,
-        MINERAL_REGEN_TIME, NUKE_DAMAGE_CENTER, NUKE_DAMAGE_SPLASH, NUKE_LAND_TIME, NUKE_RANGE,
-        NUKER_COOLDOWN, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS,
-        OBSERVER_RANGE, PIXEL_CPU_COST, PORTAL_DECAY, PORTAL_MAX_TIMEOUT, PORTAL_MIN_TIMEOUT,
-        PORTAL_UNSTABLE, POWER_BANK_CAPACITY_CRIT, POWER_BANK_CAPACITY_MAX,
-        POWER_BANK_CAPACITY_MIN, POWER_BANK_DECAY, POWER_BANK_HIT_BACK, POWER_BANK_HITS,
-        POWER_BANK_RESPAWN_TIME, POWER_CREEP_DELETE_COOLDOWN, POWER_CREEP_LIFE_TIME,
-        POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN, POWER_LEVEL_MULTIPLY, POWER_LEVEL_POW,
-        POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_ENERGY_RATIO, POWER_SPAWN_HITS,
-        POWER_SPAWN_POWER_CAPACITY, RAMPART_DECAY_AMOUNT, RAMPART_DECAY_TIME, RAMPART_HITS,
-        RAMPART_HITS_MAX, RANGED_ATTACK_POWER, RANGED_HEAL_POWER, REPAIR_COST, REPAIR_POWER,
+        LINK_HITS_MAX, LINK_LOSS_RATIO, LOOK_CONSTANTS, MARKET_FEE, MARKET_MAX_ORDERS,
+        MARKET_ORDER_LIFE_TIME, MAX_CONSTRUCTION_SITES, MAX_CREEP_SIZE, MINERAL_DENSITY,
+        MINERAL_DENSITY_CHANGE, MINERAL_DENSITY_PROBABILITY, MINERAL_MIN_AMOUNT_VALUE,
+        MINERAL_RANDOM_FACTOR, MINERAL_REGEN_TIME, NUKE_DAMAGE_CENTER, NUKE_DAMAGE_SPLASH,
+        NUKE_LAND_TIME, NUKE_RANGE, NUKER_COOLDOWN, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY,
+        NUKER_HITS, OBSERVER_HITS, OBSERVER_RANGE, PIXEL_CPU_COST, PORTAL_DECAY,
+        PORTAL_MAX_TIMEOUT, PORTAL_MIN_TIMEOUT, PORTAL_UNSTABLE, POWER_BANK_CAPACITY_CRIT,
+        POWER_BANK_CAPACITY_MAX, POWER_BANK_CAPACITY_MIN, POWER_BANK_DECAY, POWER_BANK_HIT_BACK,
+        POWER_BANK_HITS, POWER_BANK_RESPAWN_TIME, POWER_CREEP_DELETE_COOLDOWN,
+        POWER_CREEP_LIFE_TIME, POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN,
+        POWER_LEVEL_MULTIPLY, POWER_LEVEL_POW, POWER_SPAWN_ENERGY_CAPACITY,
+        POWER_SPAWN_ENERGY_RATIO, POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY,
+        RAMPART_DECAY_AMOUNT, RAMPART_DECAY_TIME, RAMPART_HITS, RAMPART_HITS_MAX,
+        RANGED_ATTACK_POWER, RANGED_HEAL_POWER, REPAIR_COST, REPAIR_POWER, RESOURCES_ALL,
         ROAD_DECAY_AMOUNT, ROAD_DECAY_TIME, ROAD_HITS, ROAD_WEAROUT, ROAD_WEAROUT_POWER_CREEP,
         RUIN_DECAY, RUIN_DECAY_POWER_BANK, SAFE_MODE_COOLDOWN, SAFE_MODE_COST, SAFE_MODE_DURATION,
         SIGN_PLANNED_AREA, SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_KEEPER_CAPACITY,
@@ -143,7 +145,6 @@ fn insert_core_tables(map: &mut Map) {
         ALL_BODY_PARTS.iter().map(|p| Value::String(p.screeps_name().to_owned())).collect();
     map.insert("BODYPART_COST".to_owned(), Value::from(body_cost));
     map.insert("BODYPARTS_ALL".to_owned(), Value::from(body_all));
-    map.insert("COLORS_ALL".to_owned(), json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
     map.insert("CONSTRUCTION_COST".to_owned(), Value::from(construction_cost));
     map.insert("CONTROLLER_STRUCTURES".to_owned(), Value::from(ctrl_structs));
     map.insert("CONTROLLER_LEVELS".to_owned(), Value::from(nonzero_index_map(&CONTROLLER_LEVELS)));
@@ -164,6 +165,7 @@ fn insert_core_tables(map: &mut Map) {
     map.insert("REACTION_TIME".to_owned(), Value::from(reaction_times));
     map.insert("BOOSTS".to_owned(), Value::from(build_boosts()));
     insert_event_constants(map);
+    insert_enum_constants(map);
 }
 
 fn insert_creep_and_combat_constants(map: &mut Map) {
@@ -184,13 +186,10 @@ fn insert_creep_and_combat_constants(map: &mut Map) {
         ("RANGED_ATTACK_POWER", RANGED_ATTACK_POWER),
         ("HEAL_POWER", HEAL_POWER),
         ("RANGED_HEAL_POWER", RANGED_HEAL_POWER),
-        ("EFFECT_INVULNERABILITY", 1001),
-        ("EFFECT_COLLAPSE_TIMER", 1002),
     ];
     for &(k, v) in entries {
         map.insert(k.to_owned(), json!(v));
     }
-    map.insert("ERR_NOT_ENOUGH_EXTENSIONS".to_owned(), json!(ErrorCode::NotEnough.as_i8()));
     map.insert("CREEP_CORPSE_RATE".to_owned(), json!(CREEP_CORPSE_RATE));
     map.insert("CREEP_PART_MAX_ENERGY".to_owned(), json!(CREEP_PART_MAX_ENERGY));
     map.insert("REPAIR_COST".to_owned(), json!(REPAIR_COST));
@@ -358,10 +357,6 @@ fn insert_world_misc_constants(map: &mut Map) {
     map.insert("MARKET_FEE".to_owned(), json!(MARKET_FEE));
     map.insert("ORDER_BUY".to_owned(), json!("buy"));
     map.insert("ORDER_SELL".to_owned(), json!("sell"));
-    map.insert(
-        "STRUCTURE_TERMINAL_NODE".to_owned(),
-        json!(StructureType::TerminalNode.screeps_name()),
-    );
     map.insert("SUBSCRIPTION_TOKEN".to_owned(), json!(res_str(ResourceType::SubscriptionToken)));
     map.insert("CPU_UNLOCK".to_owned(), json!(res_str(ResourceType::CpuUnlock)));
     map.insert("PIXEL".to_owned(), json!(res_str(ResourceType::Pixel)));
@@ -611,31 +606,86 @@ fn insert_power_id_constants(map: &mut Map) {
 }
 
 fn insert_event_constants(map: &mut Map) {
-    let entries: &[(&str, u32)] = &[
-        ("EVENT_ATTACK", 1),
-        ("EVENT_OBJECT_DESTROYED", 2),
-        ("EVENT_ATTACK_CONTROLLER", 3),
-        ("EVENT_BUILD", 4),
-        ("EVENT_HARVEST", 5),
-        ("EVENT_HEAL", 6),
-        ("EVENT_REPAIR", 7),
-        ("EVENT_RESERVE_CONTROLLER", 8),
-        ("EVENT_UPGRADE_CONTROLLER", 9),
-        ("EVENT_EXIT", 10),
-        ("EVENT_POWER", 11),
-        ("EVENT_TRANSFER", 12),
-        ("EVENT_ATTACK_TYPE_MELEE", 1),
-        ("EVENT_ATTACK_TYPE_RANGED", 2),
-        ("EVENT_ATTACK_TYPE_RANGED_MASS", 3),
-        ("EVENT_ATTACK_TYPE_DISMANTLE", 4),
-        ("EVENT_ATTACK_TYPE_HIT_BACK", 5),
-        ("EVENT_ATTACK_TYPE_NUKE", 6),
-        ("EVENT_HEAL_TYPE_MELEE", 1),
-        ("EVENT_HEAL_TYPE_RANGED", 2),
-    ];
-    for &(k, v) in entries {
-        map.insert(k.to_owned(), json!(v));
+    for (id, name) in (1u8..).zip(EventKind::SCREEPS_NAMES) {
+        map.insert(name.to_owned(), json!(id));
     }
+    for t in AttackType::ALL {
+        map.insert(format!("EVENT_ATTACK_TYPE_{}", screaming_snake(&t)), json!(t as u8));
+    }
+    for t in HealType::ALL {
+        map.insert(format!("EVENT_HEAL_TYPE_{}", screaming_snake(&t)), json!(t as u8));
+    }
+}
+
+fn insert_enum_constants(map: &mut Map) {
+    let errors = [
+        ("OK", ErrorCode::Ok),
+        ("ERR_NOT_OWNER", ErrorCode::NotOwner),
+        ("ERR_NO_PATH", ErrorCode::NoPath),
+        ("ERR_NAME_EXISTS", ErrorCode::NameExists),
+        ("ERR_BUSY", ErrorCode::Busy),
+        ("ERR_NOT_FOUND", ErrorCode::NotFound),
+        ("ERR_NOT_ENOUGH_ENERGY", ErrorCode::NotEnough),
+        ("ERR_NOT_ENOUGH_RESOURCES", ErrorCode::NotEnough),
+        ("ERR_NOT_ENOUGH_EXTENSIONS", ErrorCode::NotEnough),
+        ("ERR_INVALID_TARGET", ErrorCode::InvalidTarget),
+        ("ERR_FULL", ErrorCode::Full),
+        ("ERR_NOT_IN_RANGE", ErrorCode::NotInRange),
+        ("ERR_INVALID_ARGS", ErrorCode::InvalidArgs),
+        ("ERR_TIRED", ErrorCode::Tired),
+        ("ERR_NO_BODYPART", ErrorCode::NoBodypart),
+        ("ERR_RCL_NOT_ENOUGH", ErrorCode::RclNotEnough),
+        ("ERR_GCL_NOT_ENOUGH", ErrorCode::GclNotEnough),
+        ("ERR_ACCESS_DENIED", ErrorCode::AccessDenied),
+    ];
+    for (name, code) in errors {
+        map.insert(name.to_owned(), json!(code.as_i8()));
+    }
+    for d in Direction::ALL {
+        map.insert(screaming_snake(&d), json!(d as u8));
+    }
+    for p in ALL_BODY_PARTS {
+        map.insert(p.screeps_name().to_ascii_uppercase(), json!(p.screeps_name()));
+    }
+    for st in ALL_STRUCTURES {
+        let suffix = match st {
+            StructureType::ConstructedWall => "WALL".to_owned(),
+            other => screaming_snake(&other),
+        };
+        map.insert(format!("STRUCTURE_{suffix}"), json!(st.screeps_name()));
+    }
+    for r in RESOURCES_ALL {
+        map.insert(format!("RESOURCE_{}", screaming_snake(&r)), json!(res_str(r)));
+    }
+    let all: Vec<Value> = RESOURCES_ALL.iter().map(|&r| Value::String(res_str(r))).collect();
+    map.insert("RESOURCES_ALL".to_owned(), Value::from(all));
+    let colors: Vec<Color> = (1..=10).filter_map(Color::from_u8).collect();
+    for &c in &colors {
+        map.insert(format!("COLOR_{}", screaming_snake(&c)), json!(c.as_u8()));
+    }
+    map.insert(
+        "COLORS_ALL".to_owned(),
+        Value::from(colors.iter().map(|c| json!(c.as_u8())).collect::<Vec<_>>()),
+    );
+    for (name, id) in FIND_CONSTANTS {
+        map.insert(name.to_owned(), json!(id));
+    }
+    for (name, look) in LOOK_CONSTANTS {
+        map.insert(name.to_owned(), json!(look));
+    }
+}
+
+/// `RangedMass` -> `RANGED_MASS`: JS constant suffixes follow the Rust variant names.
+fn screaming_snake(v: &impl std::fmt::Debug) -> String {
+    let name = format!("{v:?}");
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, ch) in name.chars().enumerate() {
+        if ch.is_ascii_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_uppercase());
+    }
+    out
 }
 
 fn nonzero_index_map(arr: &[u32; 9]) -> Map {

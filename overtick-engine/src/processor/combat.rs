@@ -385,12 +385,9 @@ pub(crate) fn apply_structure_damage_at(
         room.structures[idx].data,
         overtick_types::StructureData::ConstructedWall { decay_time: Some(_), .. }
     );
-    let is_player_newbie_wall = is_timed_wall && room.structures[idx].owner.is_some();
     room.structures[idx].hits = room.structures[idx].hits.saturating_sub(damage);
     if is_timed_wall {
-        if is_player_newbie_wall {
-            clear_newbie_walls(room);
-        }
+        clear_newbie_walls(room);
     } else if room.structures[idx].hits == 0 {
         destroy_structure(room, id_gen, target_id, time, true);
     }

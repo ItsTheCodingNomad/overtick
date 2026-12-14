@@ -2,6 +2,34 @@ use serde::{Deserialize, Serialize};
 
 pub const INTENT_CPU_COST: f64 = 0.2;
 pub const RAW_MEMORY_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const MEMORY_SEGMENT_COUNT: usize = 100;
+pub const MEMORY_SEGMENT_MAX_LENGTH: usize = 100 * 1024;
+/// Both the active-segment and the saved-per-tick limit.
+pub const MEMORY_SEGMENTS_PER_TICK: usize = 10;
+pub const CPU_BUCKET_SIZE: f64 = 10_000.0;
+pub const CPU_MAX_PER_TICK: f64 = 500.0;
+
+/// `Game.cpu.tickLimit` (driver `data.js`): a negative bucket counts as empty.
+#[must_use]
+pub fn cpu_tick_limit(bucket: f64, limit: f64) -> f64 {
+    (bucket.max(0.0) + limit).min(CPU_MAX_PER_TICK)
+}
+
+/// Bucket after a run (driver `make.js`): usage rounds up and may drive it negative.
+#[must_use]
+pub fn cpu_bucket_after_run(bucket: f64, limit: f64, used: f64) -> f64 {
+    (bucket + limit - used.ceil()).min(CPU_BUCKET_SIZE)
+}
+
+/// `None` when the tick runs; otherwise the bucket after the skipped
+/// "CPU bucket is empty" tick, floored at `-2 * limit` (driver `make.js`).
+#[must_use]
+pub fn cpu_bucket_after_skip(bucket: f64, limit: f64) -> Option<f64> {
+    if bucket >= 0.0 {
+        return None;
+    }
+    Some(if bucket < -2.0 * limit { -2.0 * limit } else { bucket + limit })
+}
 
 pub const CREEP_LIFE_TIME: u32 = 1500;
 pub const CREEP_CLAIM_LIFE_TIME: u32 = 600;
@@ -523,6 +551,144 @@ pub enum ResourceType {
     /// Escape hatch for Season / RuleMod custom resources.
     Custom(u16),
 }
+
+/// Official `@screeps/common` `RESOURCES_ALL` order.
+pub const RESOURCES_ALL: [ResourceType; 84] = [
+    ResourceType::Energy,
+    ResourceType::Power,
+    ResourceType::Hydrogen,
+    ResourceType::Oxygen,
+    ResourceType::Utrium,
+    ResourceType::Keanium,
+    ResourceType::Lemergium,
+    ResourceType::Zynthium,
+    ResourceType::Catalyst,
+    ResourceType::Ghodium,
+    ResourceType::Hydroxide,
+    ResourceType::ZynthiumKeanite,
+    ResourceType::UtriumLemergite,
+    ResourceType::UtriumHydride,
+    ResourceType::UtriumOxide,
+    ResourceType::KeaniumHydride,
+    ResourceType::KeaniumOxide,
+    ResourceType::LemergiumHydride,
+    ResourceType::LemergiumOxide,
+    ResourceType::ZynthiumHydride,
+    ResourceType::ZynthiumOxide,
+    ResourceType::GhodiumHydride,
+    ResourceType::GhodiumOxide,
+    ResourceType::UtriumAcid,
+    ResourceType::UtriumAlkalide,
+    ResourceType::KeaniumAcid,
+    ResourceType::KeaniumAlkalide,
+    ResourceType::LemergiumAcid,
+    ResourceType::LemergiumAlkalide,
+    ResourceType::ZynthiumAcid,
+    ResourceType::ZynthiumAlkalide,
+    ResourceType::GhodiumAcid,
+    ResourceType::GhodiumAlkalide,
+    ResourceType::CatalyzedUtriumAcid,
+    ResourceType::CatalyzedUtriumAlkalide,
+    ResourceType::CatalyzedKeaniumAcid,
+    ResourceType::CatalyzedKeaniumAlkalide,
+    ResourceType::CatalyzedLemergiumAcid,
+    ResourceType::CatalyzedLemergiumAlkalide,
+    ResourceType::CatalyzedZynthiumAcid,
+    ResourceType::CatalyzedZynthiumAlkalide,
+    ResourceType::CatalyzedGhodiumAcid,
+    ResourceType::CatalyzedGhodiumAlkalide,
+    ResourceType::Ops,
+    ResourceType::Silicon,
+    ResourceType::Metal,
+    ResourceType::Biomass,
+    ResourceType::Mist,
+    ResourceType::UtriumBar,
+    ResourceType::LemergiumBar,
+    ResourceType::ZynthiumBar,
+    ResourceType::KeaniumBar,
+    ResourceType::GhodiumMelt,
+    ResourceType::Oxidant,
+    ResourceType::Reductant,
+    ResourceType::Purifier,
+    ResourceType::Battery,
+    ResourceType::Composite,
+    ResourceType::Crystal,
+    ResourceType::Liquid,
+    ResourceType::Wire,
+    ResourceType::Switch,
+    ResourceType::Transistor,
+    ResourceType::Microchip,
+    ResourceType::Circuit,
+    ResourceType::Device,
+    ResourceType::Cell,
+    ResourceType::Phlegm,
+    ResourceType::Tissue,
+    ResourceType::Muscle,
+    ResourceType::Organoid,
+    ResourceType::Organism,
+    ResourceType::Alloy,
+    ResourceType::Tube,
+    ResourceType::Fixtures,
+    ResourceType::Frame,
+    ResourceType::Hydraulics,
+    ResourceType::Machine,
+    ResourceType::Condensate,
+    ResourceType::Concentrate,
+    ResourceType::Extract,
+    ResourceType::Spirit,
+    ResourceType::Emanation,
+    ResourceType::Essence,
+];
+
+/// JS `FIND_*` query constants (`@screeps/common`).
+pub const FIND_CONSTANTS: [(&str, u8); 28] = [
+    ("FIND_EXIT_TOP", 1),
+    ("FIND_EXIT_RIGHT", 3),
+    ("FIND_EXIT_BOTTOM", 5),
+    ("FIND_EXIT_LEFT", 7),
+    ("FIND_EXIT", 10),
+    ("FIND_CREEPS", 101),
+    ("FIND_MY_CREEPS", 102),
+    ("FIND_HOSTILE_CREEPS", 103),
+    ("FIND_SOURCES_ACTIVE", 104),
+    ("FIND_SOURCES", 105),
+    ("FIND_DROPPED_RESOURCES", 106),
+    ("FIND_STRUCTURES", 107),
+    ("FIND_MY_STRUCTURES", 108),
+    ("FIND_HOSTILE_STRUCTURES", 109),
+    ("FIND_FLAGS", 110),
+    ("FIND_CONSTRUCTION_SITES", 111),
+    ("FIND_MY_SPAWNS", 112),
+    ("FIND_HOSTILE_SPAWNS", 113),
+    ("FIND_MY_CONSTRUCTION_SITES", 114),
+    ("FIND_HOSTILE_CONSTRUCTION_SITES", 115),
+    ("FIND_MINERALS", 116),
+    ("FIND_NUKES", 117),
+    ("FIND_TOMBSTONES", 118),
+    ("FIND_POWER_CREEPS", 119),
+    ("FIND_MY_POWER_CREEPS", 120),
+    ("FIND_HOSTILE_POWER_CREEPS", 121),
+    ("FIND_DEPOSITS", 122),
+    ("FIND_RUINS", 123),
+];
+
+/// JS `LOOK_*` constants (`@screeps/common`).
+pub const LOOK_CONSTANTS: [(&str, &str); 14] = [
+    ("LOOK_CREEPS", "creep"),
+    ("LOOK_ENERGY", "energy"),
+    ("LOOK_RESOURCES", "resource"),
+    ("LOOK_SOURCES", "source"),
+    ("LOOK_MINERALS", "mineral"),
+    ("LOOK_DEPOSITS", "deposit"),
+    ("LOOK_STRUCTURES", "structure"),
+    ("LOOK_FLAGS", "flag"),
+    ("LOOK_CONSTRUCTION_SITES", "constructionSite"),
+    ("LOOK_NUKES", "nuke"),
+    ("LOOK_TERRAIN", "terrain"),
+    ("LOOK_TOMBSTONES", "tombstone"),
+    ("LOOK_POWER_CREEPS", "powerCreep"),
+    ("LOOK_RUINS", "ruin"),
+];
 
 pub const INTERSHARD_RESOURCES: [ResourceType; 4] = [
     ResourceType::SubscriptionToken,

@@ -1,16 +1,25 @@
-use std::{cell::Cell, collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 use overtick_engine::{
     GlobalValidationCtx, IntentValidationCtx, validate_global_intent_snapshot,
-    validate_intent_with_network,
+    validate_visible_intent,
 };
 use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchAbort, SearchOpts, WorldPos, search_checked,
 };
 use overtick_types::{
-    ControllerAction, CreepAction, ErrorCode, GlobalIntent, Intent, ObjId, Pos, PowerCreepAction,
-    ROOM_SIZE, RoomAction, RoomName, RoomStatusKind, Terrain, TickSnapshot, TileTerrain, UserId,
-    constants::{INTENT_CPU_COST, RAW_MEMORY_MAX_BYTES},
+    ControllerAction, CreepAction, ErrorCode, GlobalIntent, Intent, LabAction, ObjId, Pos,
+    PowerCreepAction, ROOM_SIZE, RoomAction, RoomName, RoomStatusKind, SpawnAction, Terrain,
+    TickSnapshot, TileTerrain, TowerAction, UserId,
+    constants::{
+        INTENT_CPU_COST, MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK,
+        RAW_MEMORY_MAX_BYTES,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,11 +44,11 @@ pub(crate) struct ActiveV8Tick {
     pub accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     pub global_accepted: Vec<(UserId, GlobalIntent)>,
     pub accepted_count: u32,
+    pub intent_cpu: IntentCpu,
     pub cpu_limit: f64,
     pub cpu_bucket: f64,
     pub tick_limit: f64,
     pub halt_requested: bool,
-    pub cpu_limit_exceeded: bool,
     pub logs: Vec<String>,
     pub console_results: Vec<String>,
     pub console_error: Option<String>,
@@ -49,9 +58,54 @@ pub(crate) struct ActiveV8Tick {
 }
 
 impl ActiveV8Tick {
+    fn compute_ms(&self) -> f64 {
+        self.start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// `Game.cpu.getUsed()`: the running intent charge, refunds included (runtime.js).
     pub(crate) fn cpu_used(&self) -> f64 {
-        let compute_ms = self.start.elapsed().as_secs_f64() * 1000.0;
-        compute_ms + f64::from(self.accepted_count) * INTENT_CPU_COST
+        self.compute_ms() + self.intent_cpu.running
+    }
+
+    /// Bucket charge: intents still standing at tick end (make.js `intentsCount`).
+    pub(crate) fn billed_cpu(&self) -> f64 {
+        self.compute_ms() + self.intent_cpu.billed()
+    }
+}
+
+/// Official runtime `intents` CPU: per-object intents replace each other and
+/// `say`/`pull` are free; room and global pushes are charged each time.
+#[derive(Default)]
+pub(crate) struct IntentCpu {
+    running: f64,
+    slots: HashSet<(ObjId, &'static str)>,
+    pushes: u32,
+}
+
+impl IntentCpu {
+    fn charge(&mut self, slot: Option<(ObjId, &'static str)>) {
+        match slot {
+            Some((_, "say" | "pull")) => {}
+            Some(key) => {
+                if self.slots.insert(key) {
+                    self.running += INTENT_CPU_COST;
+                }
+            }
+            None => {
+                self.pushes += 1;
+                self.running += INTENT_CPU_COST;
+            }
+        }
+    }
+
+    /// `intents.remove` refunds even free methods.
+    fn refund(&mut self, actor: ObjId, name: &'static str) {
+        self.slots.remove(&(actor, name));
+        self.running -= INTENT_CPU_COST;
+    }
+
+    fn billed(&self) -> f64 {
+        (self.slots.len() + self.pushes as usize) as f64 * INTENT_CPU_COST
     }
 }
 
@@ -137,15 +191,11 @@ fn submit_validated_intent(
 ) -> Result<(), ErrorCode> {
     let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
     let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
-    if active.cpu_used() >= active.tick_limit {
-        active.cpu_limit_exceeded = true;
-        scope.terminate_execution();
-        return Err(ErrorCode::Busy);
-    }
     let user = active.snapshot.user;
     if let Some(room) = active.snapshot.rooms.get(&room_name) {
-        validate_intent_with_network(
+        validate_visible_intent(
             room,
+            &active.snapshot.rooms,
             active.snapshot.time,
             user,
             &intent,
@@ -158,6 +208,7 @@ fn submit_validated_intent(
         return Err(ErrorCode::NotFound);
     }
     active.accepted_count += 1;
+    active.intent_cpu.charge(intent_cpu_slot(&intent));
     active.accepted.entry(room_name).or_default().push((user, intent));
     Ok(())
 }
@@ -223,9 +274,16 @@ fn cancel_actor_order(
     let Some(list) = active.accepted.get_mut(&room_name) else {
         return false;
     };
-    let before = list.len();
-    list.retain(|(_, intent)| !intent_matches_cancel(intent, actor_id, action_name));
-    if list.len() < before {
+    let mut removed = None;
+    list.retain(|(_, intent)| {
+        let hit = intent_matches_cancel(intent, actor_id, action_name);
+        if hit {
+            removed = intent_cpu_slot(intent);
+        }
+        !hit
+    });
+    if let Some((_, name)) = removed {
+        active.intent_cpu.refund(actor_id, name);
         // Rebuild `validation_ctx` so reverted intents (e.g. `claimController`) free GCL/site slots.
         let mut rebuilt = overtick_engine::IntentValidationCtx::from_snapshot(&active.snapshot);
         for (&rname, intents) in &active.accepted {
@@ -239,6 +297,57 @@ fn cancel_actor_order(
         return true;
     }
     false
+}
+
+/// Official `intents.set(id, name)` key; `None` for `push`/`pushByName` intents.
+fn intent_cpu_slot(intent: &Intent) -> Option<(ObjId, &'static str)> {
+    let (actor, name) = match intent {
+        Intent::Creep { actor, action } => (*actor, creep_action_name(action)),
+        Intent::PowerCreep { actor, action } => (*actor, power_creep_action_name(action)),
+        Intent::Spawn { actor, action } => (
+            *actor,
+            match action {
+                SpawnAction::SpawnCreep { .. } => "createCreep",
+                SpawnAction::RenewCreep(_) => "renewCreep",
+                SpawnAction::RecycleCreep(_) => "recycleCreep",
+                SpawnAction::CancelSpawning => "cancelSpawning",
+                SpawnAction::SetDirections(_) => "setSpawnDirections",
+            },
+        ),
+        Intent::Tower { actor, action } => (
+            *actor,
+            match action {
+                TowerAction::Attack(_) => "attack",
+                TowerAction::Heal(_) => "heal",
+                TowerAction::Repair(_) => "repair",
+            },
+        ),
+        Intent::Lab { actor, action } => (
+            *actor,
+            match action {
+                LabAction::RunReaction { .. } => "runReaction",
+                LabAction::ReverseReaction { .. } => "reverseReaction",
+                LabAction::BoostCreep { .. } => "boostCreep",
+                LabAction::UnboostCreep(_) => "unboostCreep",
+            },
+        ),
+        Intent::Controller { actor, action } => (
+            *actor,
+            match action {
+                ControllerAction::Unclaim => "unclaim",
+                ControllerAction::ActivateSafeMode => "activateSafeMode",
+            },
+        ),
+        Intent::LinkTransfer { actor, .. } => (*actor, "transfer"),
+        Intent::TerminalSend { actor, .. } => (*actor, "send"),
+        Intent::ObserveRoom { actor, .. } => (*actor, "observeRoom"),
+        Intent::ProcessPower { actor } => (*actor, "processPower"),
+        Intent::LaunchNuke { actor, .. } => (*actor, "launchNuke"),
+        Intent::FactoryProduce { actor, .. } => (*actor, "produce"),
+        Intent::SetPublic { actor, .. } => (*actor, "setPublic"),
+        Intent::Room(_) => return None,
+    };
+    Some((actor, name))
 }
 
 fn intent_matches_cancel(intent: &Intent, actor_id: ObjId, action_name: &str) -> bool {
@@ -318,15 +427,11 @@ fn submit_validated_global_intent(
 ) -> Result<(), ErrorCode> {
     let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
     let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
-    if active.cpu_used() >= active.tick_limit {
-        active.cpu_limit_exceeded = true;
-        scope.terminate_execution();
-        return Err(ErrorCode::Busy);
-    }
     validate_global_intent_snapshot(&active.snapshot, &intent, &active.global_ctx)?;
     let user = active.snapshot.user;
     active.global_ctx.record(user, &intent);
     active.accepted_count += 1;
+    active.intent_cpu.charge(None);
     active.global_accepted.push((user, intent));
     Ok(())
 }
@@ -658,18 +763,21 @@ fn cb_set_raw_memory(
     mut rv: v8::ReturnValue<'_>,
 ) {
     let text = args.get(0).to_rust_string_lossy(scope);
+    let end_of_tick = args.get(1).boolean_value(scope);
+    let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) else {
+        rv.set_int32(i32::from(ErrorCode::Busy.as_i8()));
+        return;
+    };
     if text.encode_utf16().count() > RAW_MEMORY_MAX_BYTES {
+        // Driver `saveUserMemory` rejects an oversized end-of-tick Memory, keeping the stored one.
+        if end_of_tick {
+            active.updated_raw_memory = None;
+        }
         rv.set_int32(i32::from(ErrorCode::InvalidArgs.as_i8()));
         return;
     }
-    let code =
-        if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
-            active.updated_raw_memory = Some(text.into_bytes());
-            0
-        } else {
-            i32::from(ErrorCode::Busy.as_i8())
-        };
-    rv.set_int32(code);
+    active.updated_raw_memory = Some(text.into_bytes());
+    rv.set_int32(0);
 }
 
 fn cb_get_room_terrain(
@@ -771,8 +879,8 @@ fn cb_set_active_segments(
 ) {
     let mut raw = args.get(0).to_rust_string_lossy(scope).into_bytes();
     if let Ok(ids) = simd_json::from_slice::<Vec<u8>>(&mut raw)
-        && ids.len() <= 10
-        && ids.iter().all(|&id| id < 100)
+        && ids.len() <= MEMORY_SEGMENTS_PER_TICK
+        && ids.iter().all(|&id| usize::from(id) < MEMORY_SEGMENT_COUNT)
         && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
     {
         active.active_segments = Some(ids);
@@ -782,24 +890,59 @@ fn cb_set_active_segments(
 fn cb_save_segments(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
-    _rv: v8::ReturnValue<'_>,
+    mut rv: v8::ReturnValue<'_>,
 ) {
     let mut raw = args.get(0).to_rust_string_lossy(scope).into_bytes();
-    if let Ok(map) = simd_json::from_slice::<BTreeMap<String, String>>(&mut raw)
-        && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
-    {
-        for (key, val) in map {
-            if active.updated_segments.len() >= 10 {
-                break;
-            }
-            if let Ok(id) = key.parse::<u8>()
-                && id < 100
-                && val.encode_utf16().count() <= 100 * 1024
+    let entries =
+        simd_json::from_slice::<Vec<(String, Option<String>)>>(&mut raw).unwrap_or_default();
+    let err = match validate_segments(entries) {
+        Ok(segments) => {
+            if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
             {
-                active.updated_segments.insert(id, val);
+                active.updated_segments = segments;
             }
+            String::new()
         }
+        Err(msg) => msg,
+    };
+    if let Some(s) = v8::String::new(scope, &err) {
+        rv.set(s.into());
     }
+}
+
+/// Driver runtime.js segment rules; the message becomes the tick-aborting throw.
+fn validate_segments(
+    entries: Vec<(String, Option<String>)>,
+) -> Result<BTreeMap<u8, String>, String> {
+    if entries.len() > MEMORY_SEGMENTS_PER_TICK {
+        return Err("Cannot save more than 10 memory segments on the same tick".to_owned());
+    }
+    let mut out = BTreeMap::new();
+    for (key, val) in entries {
+        let id = js_parse_int(&key)
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|&n| usize::from(n) < MEMORY_SEGMENT_COUNT)
+            .ok_or_else(|| format!("\"{key}\" is not a valid memory segment ID"))?;
+        let val = val.ok_or_else(|| format!("Memory segment #{key} is not a string"))?;
+        if val.encode_utf16().count() > MEMORY_SEGMENT_MAX_LENGTH {
+            return Err(format!("Memory segment #{key} has exceeded 100 KB length limit"));
+        }
+        out.insert(id, val);
+    }
+    Ok(out)
+}
+
+/// JS `parseInt(s)` restricted to the integer prefix; `None` stands for `NaN`.
+fn js_parse_int(s: &str) -> Option<i64> {
+    let t = s.trim_start();
+    let (neg, digits) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let end = digits.bytes().take_while(u8::is_ascii_digit).count();
+    let n = digits[..end.min(18)].parse::<i64>().ok()?;
+    Some(if neg { -n } else { n })
 }
 
 fn cb_get_intershard_memory(
@@ -879,8 +1022,8 @@ fn cb_set_public_segments(
 ) {
     let mut raw = args.get(0).to_rust_string_lossy(scope).into_bytes();
     if let Ok(ids) = simd_json::from_slice::<Vec<u8>>(&mut raw)
-        && ids.len() <= 100
-        && ids.iter().all(|&id| id < 100)
+        && ids.len() <= MEMORY_SEGMENT_COUNT
+        && ids.iter().all(|&id| usize::from(id) < MEMORY_SEGMENT_COUNT)
         && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
     {
         active.public_segments = Some(ids);
@@ -896,7 +1039,7 @@ fn cb_set_default_public_segment(
     let id_opt = if val.is_null_or_undefined() {
         None
     } else if let Some(n) = val.uint32_value(scope)
-        && n < 100
+        && (n as usize) < MEMORY_SEGMENT_COUNT
     {
         Some(n as u8)
     } else {
@@ -922,7 +1065,9 @@ fn cb_set_active_foreign_segment(
     let id_opt = if id_val.is_null_or_undefined() {
         None
     } else {
-        id_val.uint32_value(scope).and_then(|n| (n < 100).then_some(n as u8))
+        id_val
+            .uint32_value(scope)
+            .and_then(|n| ((n as usize) < MEMORY_SEGMENT_COUNT).then_some(n as u8))
     };
     if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
         active.active_foreign_segment = Some((username, id_opt));

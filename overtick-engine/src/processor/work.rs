@@ -3,13 +3,14 @@ use overtick_types::{
     RoomEvent, Store, Structure, StructureData, StructureType, TileTerrain, UserId,
     boosts::boost_multiplier,
     constants::{
-        BUILD_POWER, CONTAINER_CAPACITY, CONTAINER_DECAY_TIME, CONTAINER_HITS, DISMANTLE_POWER,
-        EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS, LAB_HITS, LINK_CAPACITY,
-        LINK_HITS, NUKER_COOLDOWN, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS,
-        OBSERVER_HITS, POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY,
-        RAMPART_DECAY_TIME, RAMPART_HITS, RAMPART_HITS_MAX, REPAIR_POWER, ROAD_DECAY_TIME,
-        ROAD_HITS, SPAWN_ENERGY_CAPACITY, SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS,
-        TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_CAPACITY, TOWER_HITS, WALL_HITS, WALL_HITS_MAX,
+        BUILD_POWER, CONTAINER_CAPACITY, CONTAINER_DECAY_TIME, CONTAINER_HITS, DISMANTLE_COST,
+        DISMANTLE_POWER, EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS, LAB_HITS,
+        LINK_CAPACITY, LINK_HITS, NUKER_COOLDOWN, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY,
+        NUKER_HITS, OBSERVER_HITS, POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_HITS,
+        POWER_SPAWN_POWER_CAPACITY, RAMPART_DECAY_TIME, RAMPART_HITS, RAMPART_HITS_MAX,
+        REPAIR_COST, REPAIR_POWER, ROAD_DECAY_TIME, ROAD_HITS, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
+        STORAGE_CAPACITY, STORAGE_HITS, TERMINAL_CAPACITY, TERMINAL_HITS, TOWER_CAPACITY,
+        TOWER_HITS, WALL_HITS, WALL_HITS_MAX,
     },
 };
 use smallvec::SmallVec;
@@ -309,7 +310,7 @@ pub(crate) fn exec_repair(room: &mut RoomState, creep_id: ObjId, target_id: ObjI
     }
 
     let power = room.creeps[c_idx].active_parts(BodyPartType::Work) * REPAIR_POWER;
-    let energy_hits = energy.saturating_mul(REPAIR_POWER);
+    let energy_hits = (f64::from(energy) / REPAIR_COST) as u32;
     let missing = target.hits_max - target.hits;
     let base_effect = power.min(energy_hits).min(missing);
     let bonus =
@@ -318,7 +319,7 @@ pub(crate) fn exec_repair(room: &mut RoomState, creep_id: ObjId, target_id: ObjI
     if effect == 0 {
         return;
     }
-    let cost = energy.min(base_effect.div_ceil(REPAIR_POWER));
+    let cost = energy.min((f64::from(base_effect) * REPAIR_COST).ceil() as u32);
 
     room.structures[s_idx].hits += effect;
     room.creeps[c_idx].store.remove(ResourceType::Energy, cost);
@@ -380,7 +381,6 @@ pub(crate) fn exec_dismantle(
     if amount == 0 {
         return;
     }
-    // DISMANTLE_COST = 0.005 -> floor(amount * 0.005) == amount / 200
     let energy_blocked = room.effects.get(&resolved_id).is_some_and(|list| {
         list.iter().any(|e| {
             e.end_time >= time
@@ -390,7 +390,8 @@ pub(crate) fn exec_dismantle(
                 )
         })
     });
-    let energy_gain = if energy_blocked { 0 } else { amount / 200 };
+    let energy_gain =
+        if energy_blocked { 0 } else { (f64::from(amount) * DISMANTLE_COST).floor() as u32 };
     if energy_gain > 0 {
         room.creeps[c_idx].store.add_unchecked(ResourceType::Energy, energy_gain);
     }

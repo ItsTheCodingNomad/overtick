@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+mod badge;
 pub mod diff;
 pub mod gzip;
 pub mod http;
 mod http_extra;
+mod http_game;
 pub mod hub;
 pub mod persistence;
 pub mod runtime;

@@ -36,13 +36,14 @@ impl RoomDiffTracker {
         room_name: RoomName,
         viewer: Option<UserId>,
         visual: &str,
+        badges: &BTreeMap<UserId, Value>,
     ) -> Option<Value> {
         let room = world.rooms.get(&room_name)?;
         self.baselines.entry(room_name).or_insert_with(|| serialize_room_objects_public(room));
         let viewer_objs = serialize_room_objects_for_viewer(room, viewer);
         let flags = serialize_room_flags_for_user(world, room_name, viewer);
         let vis_opt = (!visual.is_empty()).then(|| visual.to_owned());
-        let users = collect_room_users(world, room);
+        let users = collect_room_users_with_badges(world, room, badges);
         Some(build_room_frame(
             map_to_json_obj(&viewer_objs),
             world.time,
@@ -57,6 +58,7 @@ impl RoomDiffTracker {
         &mut self,
         world: &World,
         room_name: RoomName,
+        badges: &BTreeMap<UserId, Value>,
     ) -> Option<Value> {
         let room = world.rooms.get(&room_name)?;
         let next = serialize_room_objects_public(room);
@@ -68,7 +70,8 @@ impl RoomDiffTracker {
         if patch.is_empty() && !room_has_active_timers(room, world.time) {
             return None;
         }
-        let users = (!patch.is_empty()).then(|| collect_room_users(world, room));
+        let users =
+            (!patch.is_empty()).then(|| collect_room_users_with_badges(world, room, badges));
         Some(build_room_frame(patch, world.time, users, None, None))
     }
 
@@ -557,8 +560,11 @@ fn collect_reciprocal_action_log(
 ) {
     use overtick_types::EventKind;
     let pos_of_key = |key: &str| -> Option<(u8, u8)> {
-        let obj = out.get(key)?;
-        Some((obj.get("x")?.as_u64()? as u8, obj.get("y")?.as_u64()? as u8))
+        if let Some(obj) = out.get(key) {
+            return Some((obj.get("x")?.as_u64()? as u8, obj.get("y")?.as_u64()? as u8));
+        }
+        let oid = key.parse::<overtick_types::ObjId>().ok()?;
+        lookup_target_pos(room, out, oid)
     };
     match *kind {
         EventKind::Attack { target_id, .. } => {
@@ -570,13 +576,9 @@ fn collect_reciprocal_action_log(
                             t,
                             "creep"
                                 | "powerCreep"
-                                | "spawn"
                                 | "tower"
                                 | "link"
                                 | "lab"
-                                | "observer"
-                                | "powerSpawn"
-                                | "nuker"
                                 | "factory"
                                 | "invaderCore"
                         )
@@ -788,7 +790,16 @@ fn serialize_structure(s: &Structure, room_str: &str, power_enabled: bool) -> Va
     if let Some(owner) = s.owner {
         let _ = obj.insert("user", format_user_id(owner));
     }
-    attach_store_fields(&mut obj, &s.store);
+    if stype != overtick_types::StructureType::PowerBank {
+        let always_store = matches!(
+            stype,
+            overtick_types::StructureType::Storage
+                | overtick_types::StructureType::Terminal
+                | overtick_types::StructureType::Factory
+                | overtick_types::StructureType::Container
+        );
+        attach_store_fields_ex(&mut obj, &s.store, always_store);
+    }
     attach_structure_fields(&mut obj, s, power_enabled);
     obj
 }
@@ -818,7 +829,9 @@ fn attach_structure_fields(obj: &mut Value, s: &Structure, power_enabled: bool) 
             let _ = obj.insert("cooldownTime", *cooldown_time);
         }
         StructureData::Factory { level, cooldown_time } => {
-            let _ = obj.insert("level", *level);
+            if *level > 0 {
+                let _ = obj.insert("level", *level);
+            }
             let _ = obj.insert("cooldownTime", *cooldown_time);
         }
         _ => attach_special_structure_fields(obj, s),
@@ -861,23 +874,7 @@ fn attach_special_structure_fields(obj: &mut Value, s: &Structure) {
         StructureData::TerminalNode { active } => {
             let _ = obj.insert("active", *active);
         }
-        StructureData::InvaderCore {
-            level,
-            deploy_time,
-            template_name,
-            deposit_type,
-            spawning,
-            ..
-        } => {
-            attach_invader_core_fields(
-                obj,
-                *level,
-                *deploy_time,
-                template_name.as_deref(),
-                *deposit_type,
-                spawning.as_ref(),
-            );
-        }
+        StructureData::InvaderCore { .. } => attach_invader_core_fields(obj, &s.data),
         _ => {}
     }
 }
@@ -897,27 +894,39 @@ fn attach_spawning(obj: &mut Value, spawning: Option<&overtick_types::SpawningCr
     }
 }
 
-fn attach_invader_core_fields(
-    obj: &mut Value,
-    level: u8,
-    deploy_time: Option<u32>,
-    template_name: Option<&str>,
-    deposit_type: Option<ResourceType>,
-    spawning: Option<&overtick_types::SpawningCreep>,
-) {
-    let _ = obj.insert("level", level);
+fn attach_invader_core_fields(obj: &mut Value, data: &StructureData) {
+    let StructureData::InvaderCore {
+        level,
+        deploy_time,
+        template_name,
+        deposit_type,
+        spawning,
+        stronghold_id,
+        next_expand_time,
+        ..
+    } = data
+    else {
+        return;
+    };
+    let _ = obj.insert("level", *level);
     if let Some(dt) = deploy_time {
-        let _ = obj.insert("deployTime", dt);
+        let _ = obj.insert("deployTime", *dt);
     }
     if let Some(tpl) = template_name {
-        let _ = obj.insert("templateName", tpl);
+        let _ = obj.insert("templateName", tpl.as_str());
     }
     if let Some(dt) = deposit_type
-        && let Some(key) = resource_key(dt)
+        && let Some(key) = resource_key(*dt)
     {
         let _ = obj.insert("depositType", key);
     }
-    attach_spawning(obj, spawning);
+    if let Some(id) = stronghold_id {
+        let _ = obj.insert("strongholdId", id.to_string());
+    }
+    if let Some(t) = next_expand_time {
+        let _ = obj.insert("nextExpandTime", *t);
+    }
+    attach_spawning(obj, spawning.as_ref());
 }
 
 fn attach_controller_fields(obj: &mut Value, data: &StructureData, power_enabled: bool) {
@@ -971,8 +980,12 @@ fn attach_controller_fields(obj: &mut Value, data: &StructureData, power_enabled
 }
 
 fn attach_store_fields(obj: &mut Value, store: &Store) {
+    attach_store_fields_ex(obj, store, false);
+}
+
+fn attach_store_fields_ex(obj: &mut Value, store: &Store, always_general: bool) {
     match store.capacity_mode() {
-        StoreCapacity::General(cap) if *cap > 0 || !store.is_empty() => {
+        StoreCapacity::General(cap) if always_general || *cap > 0 || !store.is_empty() => {
             let _ = obj.insert("store", serialize_store(store));
             let _ = obj.insert("storeCapacity", *cap);
         }
@@ -1068,6 +1081,16 @@ pub fn default_user_badge(uid: UserId) -> Value {
 /// Collects user records (`_id`, `username`, `badge`) for every user referenced in `room`.
 #[must_use]
 pub fn collect_room_users(world: &World, room: &RoomState) -> Map {
+    collect_room_users_with_badges(world, room, &BTreeMap::new())
+}
+
+/// Collects user records applying custom user badges where configured.
+#[must_use]
+pub fn collect_room_users_with_badges(
+    world: &World,
+    room: &RoomState,
+    badges: &BTreeMap<UserId, Value>,
+) -> Map {
     let mut out = Map::new();
     for uid in collect_room_user_ids(room) {
         let key = format_user_id(uid);
@@ -1078,10 +1101,8 @@ pub fn collect_room_users(world: &World, room: &RoomState) -> Map {
         } else {
             world.users.get(&uid).map_or("", |u| u.username.as_str())
         };
-        out.insert(
-            key.clone(),
-            json!({ "_id": key, "username": username, "badge": default_user_badge(uid) }),
-        );
+        let badge = badges.get(&uid).cloned().unwrap_or_else(|| default_user_badge(uid));
+        out.insert(key.clone(), json!({ "_id": key, "username": username, "badge": badge }));
     }
     out
 }
@@ -1206,7 +1227,11 @@ impl RoomMap2Buckets {
             return;
         }
         if let Some(uid) = st.owner {
-            if !matches!(st.data, StructureData::Rampart { is_public: true, .. }) {
+            if !matches!(
+                st.data,
+                StructureData::Rampart { is_public: true, .. }
+                    | StructureData::ConstructedWall { newbie_wall: true, .. }
+            ) {
                 self.by_user.entry(format_user_id(uid)).or_default().push(pt);
             }
             return;

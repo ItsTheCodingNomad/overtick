@@ -12,7 +12,7 @@ use axum::{
 use cyper_axum::ws::{Message, WebSocket, WebSocketUpgrade};
 use futures_channel::mpsc;
 use futures_util::{FutureExt as _, StreamExt as _};
-use overtick_types::{Pos, RoomName, RoomStatusKind, StructureData, StructureType, UserId};
+use overtick_types::{Pos, RoomName, RoomStatusKind, StructureData, UserId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 use tower_http::cors::{Any, CorsLayer};
@@ -100,7 +100,7 @@ pub fn build_router(state: ServerState) -> Router {
             HeaderName::from_static("x-username"),
         ])
         .expose_headers([HeaderName::from_static("x-token")]);
-    mount_extra_routes(router)
+    crate::http_game::mount_game_routes(mount_extra_routes(router))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), token_middleware))
         .layer(cors)
@@ -163,7 +163,7 @@ async fn api_version(State(state): State<ServerState>) -> Json<Value> {
         "serverData": {
             "welcomeText": state.config().welcome_text,
             "customObjectTypes": {},
-            "historyChunkSize": 20,
+            "historyChunkSize": crate::runtime::HISTORY_CHUNK_SIZE,
             "socketUpdateThrottle": 200,
             "shards": ["shard0"],
         }
@@ -174,8 +174,9 @@ async fn api_game_time(State(state): State<ServerState>) -> Json<Value> {
     Json(json!({ "ok": 1, "time": state.time() }))
 }
 
+/// Official `calcWorldSizeFromBounds`: a square of `max(width, height, 1 - minX, 1 - minY)`.
 async fn api_world_size(State(state): State<ServerState>) -> Json<Value> {
-    let (width, height) = state
+    let size = state
         .with_world(|world| {
             let bounds = world.rooms.keys().fold(None, |acc: Option<(i32, i32, i32, i32)>, r| {
                 let (x, y) = (i32::from(r.wx), i32::from(r.wy));
@@ -184,10 +185,12 @@ async fn api_world_size(State(state): State<ServerState>) -> Json<Value> {
                     Some((mnx, mxx, mny, mxy)) => (mnx.min(x), mxx.max(x), mny.min(y), mxy.max(y)),
                 })
             });
-            bounds.map_or((0, 0), |(mnx, mxx, mny, mxy)| (mxx - mnx + 1, mxy - mny + 1))
+            bounds.map(|(mnx, mxx, mny, mxy)| {
+                (mxx - mnx + 1).max(mxy - mny + 1).max(1 - mnx).max(1 - mny)
+            })
         })
-        .unwrap_or((0, 0));
-    Json(json!({ "ok": 1, "width": width, "height": height }))
+        .flatten();
+    Json(json!({ "ok": 1, "width": size, "height": size }))
 }
 
 #[derive(Deserialize)]
@@ -209,7 +212,7 @@ async fn api_room_terrain(
         return (StatusCode::OK, Json(json!({ "error": "invalid room" })));
     };
     let Some(terrain) = state.room_terrain_encoded(name) else {
-        return (StatusCode::OK, Json(json!({ "error": "room not found" })));
+        return (StatusCode::OK, Json(json!({ "error": "invalid room" })));
     };
     let want_encoded = q
         .encoded
@@ -320,17 +323,16 @@ async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> im
                 "ok": 1,
                 "_id": format_user_id(uid),
                 "username": user.username,
-                "usernameLower": user.username.to_lowercase(),
                 "password": has_password,
                 "gcl": user.gcl,
                 "power": user.power,
                 "money": (user.credits_milli as f64) / 1000.0,
-                "resources": user.resources,
                 "cpu": cpu_limit,
                 "cpuShard": { "shard0": cpu_limit },
-                "active": 10000,
                 "badge": badge,
                 "notifyPrefs": notify_prefs,
+                "powerExperimentations": 0,
+                "powerExperimentationTime": 0,
             });
             if let Some(ref em) = email {
                 let _ = obj.insert("email", em.as_str());
@@ -348,6 +350,8 @@ async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> im
 struct JsCodeUpload {
     branch: Option<String>,
     modules: std::collections::BTreeMap<String, Option<overtick_runtime_v8::JsModule>>,
+    #[serde(rename = "_hash")]
+    hash: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -363,7 +367,10 @@ async fn api_get_user_code(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let (branch, modules) = state.user_js_branch_modules(uid, q.branch.as_deref());
+    let Some(name) = state.resolve_branch(uid, q.branch.as_deref()) else {
+        return (StatusCode::OK, Json(json!({ "error": "no code" })));
+    };
+    let (branch, modules) = state.user_js_branch_modules(uid, Some(&name));
     (StatusCode::OK, Json(json!({ "ok": 1, "branch": branch, "modules": modules })))
 }
 
@@ -374,19 +381,20 @@ async fn api_user_branches(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let (active, names) = state.user_branches_info(uid);
-    let fallback_ts =
-        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u64, |d| d.as_millis() as u64);
+    let (active, active_sim, names) = state.user_branches_info(uid);
+    let fallback_ts = now_ms();
     let list: Vec<Value> = names
         .into_iter()
         .map(|b| {
             let saved = state.branch_timestamp(uid, &b);
             let ts = if saved > 0 { saved } else { fallback_ts };
+            let (_, modules) = state.user_js_branch_modules(uid, Some(&b));
             json!({
                 "_id": format!("{}:{b}", format_user_id(uid)),
                 "branch": b,
+                "modules": modules,
                 "activeWorld": b == active,
-                "activeSim": false,
+                "activeSim": b == active_sim,
                 "timestamp": ts,
             })
         })
@@ -412,7 +420,7 @@ async fn api_clone_branch(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
     match state.clone_user_branch(uid, req.branch.as_deref(), &req.new_name, req.default_modules) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        Ok(ts) => (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": ts }))),
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
     }
 }
@@ -433,7 +441,7 @@ async fn api_delete_branch(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
     match state.delete_user_branch(uid, &req.branch) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": now_ms() }))),
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
     }
 }
@@ -446,10 +454,12 @@ async fn api_set_active_branch(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    if req.active_name.as_deref() == Some("activeSim") {
-        return (StatusCode::OK, Json(json!({ "ok": 1 })));
-    }
-    match state.set_active_branch(uid, &req.branch) {
+    let sim = match req.active_name.as_deref() {
+        Some("activeWorld") => false,
+        Some("activeSim") => true,
+        _ => return (StatusCode::OK, Json(json!({ "error": "invalid params" }))),
+    };
+    match state.set_active_branch_named(uid, &req.branch, sim) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
     }
@@ -462,6 +472,9 @@ async fn api_user_respawn(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
+    if state.user_world_status(uid) == "empty" {
+        return (StatusCode::OK, Json(json!({ "error": "invalid status" })));
+    }
     match state.respawn_user(uid) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
@@ -477,24 +490,22 @@ async fn api_user_code(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
     let result = if body.starts_with(b"\0asm") {
-        state.upload_user_wasm(uid, &body).map_err(|e| e.to_string())
+        state.upload_user_wasm(uid, &body).map(|()| now_ms()).map_err(|e| e.to_string())
     } else {
         let mut raw = body.to_vec();
         simd_json::from_slice::<JsCodeUpload>(&mut raw)
             .map_err(|e| format!("expected raw .wasm or JSON {{ modules }}: {e}"))
             .and_then(|req| {
-                let branch = req.branch.unwrap_or_else(|| state.active_branch_name(uid));
+                let branch = state
+                    .resolve_branch(uid, req.branch.as_deref())
+                    .ok_or_else(|| "branch does not exist".to_owned())?;
                 state
-                    .upload_user_js_branch_patch(uid, &branch, &req.modules)
+                    .upload_user_js_branch_patch(uid, &branch, &req.modules, req.hash)
                     .map_err(|e| e.to_string())
             })
     };
     match result {
-        Ok(()) => {
-            let ts_ms =
-                SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u64, |d| d.as_millis() as u64);
-            (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": ts_ms })))
-        }
+        Ok(ts_ms) => (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": ts_ms }))),
         Err(msg) => (StatusCode::OK, Json(json!({ "error": msg }))),
     }
 }
@@ -526,9 +537,12 @@ async fn api_post_console(
     (StatusCode::OK, Json(json!({ "ok": 1 })))
 }
 
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u64, |d| d.as_millis() as u64)
+}
+
 pub(crate) fn tick_to_epoch_ms(target_tick: u32, cur_tick: u32, tick_ms: u64) -> u64 {
-    let now_ms =
-        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u64, |d| d.as_millis() as u64);
+    let now_ms = now_ms();
     let step = tick_ms.max(1);
     if target_tick >= cur_tick {
         now_ms.saturating_add(u64::from(target_tick - cur_tick).saturating_mul(step))
@@ -624,7 +638,7 @@ async fn api_room_overview(
                     })
                 })
             });
-            Some(json!({ "ok": 1, "owner": owner, "stats": {}, "totals": {} }))
+            Some(json!({ "ok": 1, "owner": owner, "stats": {}, "statsMax": {}, "totals": {} }))
         })
         .flatten();
     match found {
@@ -648,7 +662,8 @@ async fn api_map_stats(
             let mut rooms_out = Map::new();
             let mut users_out = Map::new();
             for rstr in req.rooms.iter().take(500) {
-                if let Ok(rname) = rstr.parse::<RoomName>()
+                let raw_name = rstr.rsplit('/').next().unwrap_or(rstr);
+                if let Ok(rname) = raw_name.parse::<RoomName>()
                     && let Some(room) = world.rooms.get(&rname)
                 {
                     let info =
@@ -656,7 +671,13 @@ async fn api_map_stats(
                     rooms_out.insert(rstr.clone(), info);
                 }
             }
-            json!({ "ok": 1, "stats": rooms_out, "users": users_out, "gameTime": world.time })
+            json!({
+                "ok": 1,
+                "stats": rooms_out,
+                "statsMax": {},
+                "users": users_out,
+                "gameTime": world.time,
+            })
         })
         .unwrap_or_else(|| json!({ "ok": 1, "stats": {}, "users": {}, "gameTime": 0 }));
     Json(body)
@@ -677,6 +698,15 @@ fn build_map_stat_entry(
     if let Some(ctrl) = room.controller() {
         attach_map_stat_controller(state, &mut info, world, ctrl, users_out);
     }
+    for core in room.structures.iter() {
+        if let StructureData::InvaderCore { level, .. } = core.data
+            && level > 0
+            && let Some(uid) = core.owner
+        {
+            let _ = info.insert("own", json!({ "user": format_user_id(uid), "level": level }));
+            insert_map_stat_user(state, world, uid, users_out);
+        }
+    }
     info
 }
 
@@ -687,9 +717,13 @@ fn attach_map_stat_controller(
     ctrl: &overtick_types::Structure,
     users_out: &mut Map,
 ) {
-    let StructureData::Controller { level, ref reservation, ref sign, .. } = ctrl.data else {
+    let StructureData::Controller { level, ref reservation, ref sign, safe_mode, .. } = ctrl.data
+    else {
         return;
     };
+    if safe_mode.is_some_and(|t| t > world.time) {
+        let _ = info.insert("safeMode", true);
+    }
     let own_pair =
         ctrl.owner.map(|uid| (uid, level)).or_else(|| reservation.as_ref().map(|r| (r.user, 0)));
     if let Some((uid, lvl)) = own_pair {
@@ -738,9 +772,25 @@ fn insert_map_stat_user(
 #[derive(Deserialize)]
 struct PlaceSpawnRequest {
     room: String,
-    name: String,
-    x: u8,
-    y: u8,
+    name: Option<String>,
+    x: Value,
+    y: Value,
+}
+
+/// Official `parseRoomCoordinate`: an integer number or a decimal-digit string.
+pub(crate) fn parse_room_coordinate(raw: &Value) -> Option<u8> {
+    let n = match raw.as_str() {
+        Some(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
+        Some(_) => return None,
+        None => raw.as_u64()?,
+    };
+    u8::try_from(n).ok()
+}
+
+/// Interior coordinates `1..=48` accepted by `place-spawn` / `create-construction`.
+pub(crate) fn parse_interior_pos(x: &Value, y: &Value) -> Option<Pos> {
+    let (x, y) = (parse_room_coordinate(x)?, parse_room_coordinate(y)?);
+    ((1..=48).contains(&x) && (1..=48).contains(&y)).then(|| Pos::new(x, y)).flatten()
 }
 
 async fn api_place_spawn(
@@ -751,11 +801,17 @@ async fn api_place_spawn(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let (Ok(room), Some(pos)) = (req.room.parse::<RoomName>(), Pos::new(req.x, req.y)) else {
-        return (StatusCode::OK, Json(json!({ "error": "invalid room or position" })));
+    let room_str = req.room.rsplit('/').next().unwrap_or(&req.room);
+    let name = req.name.filter(|n| !n.is_empty());
+    let (Ok(room), Some(pos)) = (room_str.parse::<RoomName>(), parse_interior_pos(&req.x, &req.y))
+    else {
+        return (StatusCode::OK, Json(json!({ "error": "invalid params" })));
     };
-    match state.place_spawn(uid, room, pos, &req.name) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+    if name.as_ref().is_some_and(|n| n.encode_utf16().count() > 50) {
+        return (StatusCode::OK, Json(json!({ "error": "invalid params" })));
+    }
+    match state.place_spawn(uid, room, pos, name.as_deref()) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1, "newbie": true }))),
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
     }
 }
@@ -767,27 +823,7 @@ async fn api_world_status(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let world = state.world_clone();
-    let has_any_object = world.rooms.values().any(|r| {
-        r.creeps.iter().any(|c| c.owner == uid)
-            || r.power_creeps.iter().any(|p| p.owner == uid)
-            || r.sites.iter().any(|s| s.owner == uid)
-            || r.structures.iter().any(|s| s.owner == Some(uid))
-    });
-    let has_active_spawn = world.rooms.values().any(|r| {
-        r.controller().is_some_and(|c| c.owner == Some(uid))
-            && r.structures
-                .iter()
-                .any(|s| s.owner == Some(uid) && s.structure_type() == StructureType::Spawn)
-    });
-    let status = if !has_any_object {
-        "empty"
-    } else if has_active_spawn {
-        "normal"
-    } else {
-        "lost"
-    };
-    (StatusCode::OK, Json(json!({ "ok": 1, "status": status })))
+    (StatusCode::OK, Json(json!({ "ok": 1, "status": state.user_world_status(uid) })))
 }
 
 async fn api_world_start_room(
@@ -817,7 +853,9 @@ async fn api_world_start_room(
             .map(|r| r.name.to_string())
     });
     match room {
-        Some(name) => (StatusCode::OK, Json(json!({ "ok": 1, "room": [name] }))),
+        Some(name) => {
+            (StatusCode::OK, Json(json!({ "ok": 1, "room": [format!("shard0/{name}")] })))
+        }
         None => (StatusCode::OK, Json(json!({ "error": "no claimable room available" }))),
     }
 }
@@ -838,11 +876,15 @@ async fn api_get_memory(
     };
     let raw = state.raw_memory(uid);
     let payload: Vec<u8> = if let Some(path) = q.path.as_deref().filter(|p| !p.is_empty()) {
-        let mut buf = raw;
-        simd_json::to_owned_value(&mut buf)
-            .ok()
-            .and_then(|v| crate::hub::resolve_json_path(&v, path).cloned())
-            .map_or_else(|| b"null".to_vec(), |v| v.encode().into_bytes())
+        let mut buf = if raw.is_empty() { b"{}".to_vec() } else { raw };
+        let root = simd_json::to_owned_value(&mut buf).ok();
+        match root.as_ref().map(|v| crate::hub::lookup_memory_path(v, path)) {
+            Some(Ok(Some(v))) => v.encode().into_bytes(),
+            Some(Ok(None)) => return (StatusCode::OK, Json(json!({ "ok": 1 }))),
+            _ => {
+                return (StatusCode::OK, Json(json!({ "ok": 1, "data": "Incorrect memory path" })));
+            }
+        }
     } else if raw.is_empty() {
         b"{}".to_vec()
     } else {
@@ -1044,7 +1086,17 @@ async fn api_user_rooms(
 
 #[derive(Deserialize)]
 struct SegmentQuery {
-    segment: u8,
+    segment: Option<String>,
+}
+
+/// Official `parseInt(segment)` accepting `0..=99`.
+fn parse_segment_id(raw: &Value) -> Option<u8> {
+    let parsed = raw.as_u64().or_else(|| {
+        let s = raw.as_str()?.trim_start();
+        let digits = s.find(|c: char| !c.is_ascii_digit()).map_or(s, |end| &s[..end]);
+        digits.parse::<u64>().ok()
+    })?;
+    u8::try_from(parsed).ok().filter(|&id| id < 100)
 }
 
 async fn api_get_memory_segment(
@@ -1055,10 +1107,10 @@ async fn api_get_memory_segment(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    if q.segment >= 100 {
-        return (StatusCode::OK, Json(json!({ "error": "invalid segment" })));
-    }
-    let data = state.get_user_segment(uid, q.segment);
+    let Some(segment) = q.segment.map(Value::from).as_ref().and_then(parse_segment_id) else {
+        return (StatusCode::OK, Json(json!({ "error": "invalid segment ID" })));
+    };
+    let data = state.get_user_segment(uid, segment);
     (StatusCode::OK, Json(json!({ "ok": 1, "data": data })))
 }
 
@@ -1076,14 +1128,12 @@ async fn api_set_memory_segment(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let seg_opt = req
-        .segment
-        .as_u64()
-        .and_then(|n| u8::try_from(n).ok())
-        .or_else(|| req.segment.as_str().and_then(|s| s.parse::<u8>().ok()));
-    let Some(seg) = seg_opt else {
-        return (StatusCode::OK, Json(json!({ "error": "invalid segment" })));
+    let Some(seg) = parse_segment_id(&req.segment) else {
+        return (StatusCode::OK, Json(json!({ "error": "invalid segment ID" })));
     };
+    if req.data.as_ref().is_some_and(|d| d.encode_utf16().count() > 100 * 1024) {
+        return (StatusCode::OK, Json(json!({ "error": "length limit exceeded" })));
+    }
     match state.set_user_segment(uid, seg, req.data) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
@@ -1130,7 +1180,7 @@ async fn api_market_my_orders(
         .filter(|o| o.user == Some(uid))
         .map(|o| order_to_json(o, world.time, tick_ms))
         .collect();
-    (StatusCode::OK, Json(json!({ "ok": 1, "list": list })))
+    (StatusCode::OK, Json(json!({ "ok": 1, "list": { "shard0": list } })))
 }
 
 async fn sockjs_info() -> Json<Value> {
@@ -1228,7 +1278,7 @@ async fn send_ws_handshake(socket: &mut WebSocket, sockjs: bool) -> Result<(), a
         socket.send(Message::Text("o".into())).await?;
     }
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    for frame in [format!("time {now_ms}"), "protocol 14".to_owned(), "package 4.0.0".to_owned()] {
+    for frame in [format!("time {now_ms}"), "protocol 14".to_owned()] {
         socket.send(Message::Text(format_outbound(&frame, sockjs, false).into())).await?;
     }
     Ok(())
@@ -1323,10 +1373,14 @@ fn handle_unsubscribe(state: &ServerState, client_id: u64, authed_user: Option<U
         "code" => state.unsubscribe_code(client_id, uid),
         "set-active-branch" => state.unsubscribe_branch(client_id, uid),
         "newMessage" => state.unsubscribe_new_message(client_id, uid),
-        t if t == "memory" || t.starts_with("memory/") => {
-            state.unsubscribe_memory(client_id, uid, ch);
+        "money" => state.unsubscribe_money(client_id, uid),
+        "resources" => state.unsubscribe_resources(client_id, uid),
+        t if t.starts_with("memory/") => state.unsubscribe_memory(client_id, uid, ch),
+        t => {
+            if let Some(respondent) = t.strip_prefix("message:").and_then(parse_user_id) {
+                state.unsubscribe_respondent(client_id, uid, respondent);
+            }
         }
-        _ => {}
     }
 }
 
@@ -1377,28 +1431,45 @@ fn handle_subscribe(
     let Some((uid, topic)) = parse_authed_user_channel(channel, authed_user) else {
         return;
     };
+    handle_subscribe_user_topic(state, client_id, uid, topic, channel, tx);
+}
+
+fn handle_subscribe_user_topic(
+    state: &ServerState,
+    client_id: u64,
+    uid: UserId,
+    topic: &str,
+    channel: &str,
+    tx: &mpsc::UnboundedSender<String>,
+) {
     match topic {
         "console" => state.subscribe_console(client_id, uid, tx.clone()),
         "cpu" => state.subscribe_cpu(client_id, uid, tx.clone()),
         "code" => state.subscribe_code(client_id, uid, tx.clone()),
         "set-active-branch" => state.subscribe_branch(client_id, uid, tx.clone()),
         "newMessage" => state.subscribe_new_message(client_id, uid, tx.clone()),
-        "memory" => {
-            let val = state.subscribe_memory(
-                client_id,
-                uid,
-                String::new(),
-                channel.to_owned(),
-                tx.clone(),
-            );
-            let _ = tx.unbounded_send(json!([channel, val]).encode());
+        "money" => {
+            let credits = state.subscribe_money(client_id, uid, tx.clone());
+            let _ = tx.unbounded_send(json!([channel, credits]).encode());
         }
-        t if t.starts_with("memory/") => {
-            let raw_path = t.strip_prefix("memory/").unwrap_or("");
-            let path = raw_path.strip_prefix("shard0/").unwrap_or(raw_path).to_owned();
-            let val = state.subscribe_memory(client_id, uid, path, channel.to_owned(), tx.clone());
-            let _ = tx.unbounded_send(json!([channel, val]).encode());
+        "resources" => state.subscribe_resources(client_id, uid, tx.clone()),
+        t => {
+            // Shard-mode clients prefix the watched path with the shard name.
+            if let Some(path) = t
+                .strip_prefix("memory/")
+                .map(|p| p.strip_prefix("shard0/").unwrap_or(p))
+                .filter(|p| !p.is_empty())
+            {
+                state.subscribe_memory(
+                    client_id,
+                    uid,
+                    path.to_owned(),
+                    channel.to_owned(),
+                    tx.clone(),
+                );
+            } else if let Some(respondent) = t.strip_prefix("message:").and_then(parse_user_id) {
+                state.subscribe_respondent(client_id, uid, respondent, tx.clone());
+            }
         }
-        _ => {}
     }
 }

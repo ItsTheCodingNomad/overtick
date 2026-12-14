@@ -5,7 +5,8 @@ use overtick_types::{
     POWER_CREEP_LIFE_TIME, POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN_TICKS, Pos,
     PowerCreep, PowerCreepAccount, PowerCreepGlobalAction, PowerCreepTombstone, PowerId,
     PowerState, ResourceType, RoomEvent, RoomName, Say, Store, Structure, StructureData,
-    StructureType, TOMBSTONE_DECAY_POWER_CREEP, Tombstone, UserId, power_level,
+    StructureType, TOMBSTONE_DECAY_POWER_CREEP, Tombstone, UserId, power_creep_delete_cost,
+    power_level,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -123,7 +124,7 @@ fn exec_create_power_creep(
     if user_used_power_levels(world, user) >= max_levels {
         return;
     }
-    let trimmed: SmolStr = name.chars().take(50).collect();
+    let trimmed = truncate_utf16(name, 50);
     if trimmed.is_empty()
         || world.power_creeps.values().any(|pc| pc.owner == user && pc.name == trimmed)
     {
@@ -249,7 +250,7 @@ fn exec_spawn_power_creep(
 }
 
 fn exec_rename_power_creep(world: &mut World, user: UserId, id: ObjId, name: &SmolStr) {
-    let trimmed: SmolStr = name.chars().take(50).collect();
+    let trimmed = truncate_utf16(name, 50);
     if trimmed.is_empty()
         || world.power_creeps.values().any(|pc| pc.owner == user && pc.name == trimmed)
     {
@@ -263,11 +264,15 @@ fn exec_rename_power_creep(world: &mut World, user: UserId, id: ObjId, name: &Sm
     }
 }
 
+fn is_dying(pc: &PowerCreep, time: u32) -> bool {
+    pc.hits == 0 || time >= pc.age_time.saturating_sub(1)
+}
+
 fn sweep_dying_power_creeps(world: &mut World, time: u32, nuked_pcs: &BTreeSet<ObjId>) {
     let mut dying = Vec::new();
     for room in world.rooms.values() {
         for pc in &room.power_creeps {
-            if pc.hits == 0 || time >= pc.age_time.saturating_sub(1) {
+            if is_dying(pc, time) {
                 dying.push(pc.id);
             }
         }
@@ -275,9 +280,19 @@ fn sweep_dying_power_creeps(world: &mut World, time: u32, nuked_pcs: &BTreeSet<O
     for id in dying {
         die_power_creep(world, time, id, nuked_pcs.contains(&id));
     }
-    world
+    let deleted: Vec<(ObjId, UserId)> = world
         .power_creeps
-        .retain(|_, pc| !(pc.room.is_none() && pc.delete_time.is_some_and(|dt| dt <= time)));
+        .values()
+        .filter(|pc| pc.room.is_none() && pc.delete_time.is_some_and(|dt| dt <= time))
+        .map(|pc| (pc.id, pc.owner))
+        .collect();
+    for (id, owner) in deleted {
+        world.power_creeps.remove(&id);
+        if let Some(u) = world.users.get_mut(&owner) {
+            let cost = power_creep_delete_cost(u.power);
+            u.power = u.power.saturating_add_signed(-cost);
+        }
+    }
 }
 
 fn die_power_creep(world: &mut World, time: u32, id: ObjId, killed_by_nuke: bool) {
@@ -421,15 +436,20 @@ pub(crate) fn tick_power_creeps(
             room.power_creeps[i].hits = hits;
         }
 
-        // Official `power-creeps/tick.js:16-67` + `global.js:35-48`: edge/portal transfer
-        // runs even for dying/expiring PowerCreeps, so `_diePowerCreep` sees the destination room.
+        // Official `global.js` moves the DB copy across rooms, but `_diePowerCreep` builds the
+        // tombstone from the pre-move object, so a dying PowerCreep stays in its source room.
+        let dying = is_dying(&room.power_creeps[i], time);
         if let Some((dest_room, dest_pos)) = room.name.exit_transition(room.power_creeps[i].pos) {
             room.events.push(RoomEvent {
                 object_id: pc_id,
                 kind: EventKind::Exit { room: dest_room, pos: dest_pos },
             });
-            pending_pc_exits.push((pc_id, dest_room, dest_pos));
-        } else if let Some((dest_room, dest_pos)) = pc_portal_exit(room, room.power_creeps[i].pos) {
+            if !dying {
+                pending_pc_exits.push((pc_id, dest_room, dest_pos));
+            }
+        } else if let Some((dest_room, dest_pos)) = pc_portal_exit(room, room.power_creeps[i].pos)
+            && !dying
+        {
             pending_pc_exits.push((pc_id, dest_room, dest_pos));
         }
     }

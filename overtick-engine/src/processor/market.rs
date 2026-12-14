@@ -448,6 +448,19 @@ fn clamp_by_buyer_credits(
     Some((final_amount, deal_cost))
 }
 
+fn settle_deal_credits(world: &mut World, plan: &DealPlan) {
+    if let Some(uid) = plan.seller_user
+        && let Some(u) = world.users.get_mut(&uid)
+    {
+        u.credits_milli = u.credits_milli.saturating_add(plan.deal_cost);
+    }
+    if let Some(uid) = plan.buyer_user
+        && let Some(u) = world.users.get_mut(&uid)
+    {
+        u.credits_milli = u.credits_milli.saturating_sub(plan.deal_cost);
+    }
+}
+
 fn commit_deal(world: &mut World, time: u32, plan: &DealPlan) {
     if plan.seller_user.is_some()
         && let Some(seller) = find_room_terminal_mut(world, plan.seller_room)
@@ -465,23 +478,17 @@ fn commit_deal(world: &mut World, time: u32, plan: &DealPlan) {
             *cooldown_time = time + plan.cooldown;
         }
     }
-    if let Some(uid) = plan.seller_user
-        && let Some(u) = world.users.get_mut(&uid)
-    {
-        u.credits_milli = u.credits_milli.saturating_add(plan.deal_cost);
-    }
-    if let Some(uid) = plan.buyer_user
-        && let Some(u) = world.users.get_mut(&uid)
-    {
-        u.credits_milli = u.credits_milli.saturating_sub(plan.deal_cost);
-    }
+    settle_deal_credits(world, plan);
     if let Some(order) = world.orders.get_mut(&plan.order_id) {
         order.amount = order.amount.saturating_sub(plan.amount);
         order.remaining_amount = order.remaining_amount.saturating_sub(plan.amount);
     }
     world.active_rooms.insert(plan.seller_room);
     world.active_rooms.insert(plan.buyer_room);
-    record_market_history(world, time, plan.resource, plan.amount, plan.order_price_milli);
+    // Backend `calcMarketStats` aggregates only users' `market.sell` money entries.
+    if plan.seller_user.is_some() {
+        record_market_history(world, time, plan.resource, plan.amount, plan.order_price_milli);
+    }
     world.transactions.push(MarketTransaction {
         time,
         sender: plan.seller_user,

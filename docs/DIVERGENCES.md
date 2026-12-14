@@ -43,12 +43,19 @@ ordering:
 | Mechanic | Official Screeps | Overtick | Source |
 | :--- | :--- | :--- | :--- |
 | Stronghold collapse & refill cadence | `Math.random()` jitter on collapse timer and tower refill timing | Fixed collapse window (`STRONGHOLD_DECAY_TICKS = 75_000`) and deterministic tick cadence | `overtick-engine/src/stronghold.rs` |
-| Stronghold loot & guard selection | `Math.random()` reward/template rolls | Seeded `mix64` deterministic rolls from `(room, time, id)` | `overtick-engine/src/stronghold.rs` |
-| `WorldDirectorMod` spawns | Unseeded random raid/deposit/PowerBank/Stronghold timers | Deterministic seeded rolls with weighted stronghold levels, SK large squads, and RCL 8 T3 boosts | `overtick-engine/src/director.rs` |
+| Stronghold loot & guard selection | `Math.random()` reward/template rolls | Official algorithms ported with seeded `SplitMix64` stand-ins for `Math.random` | `overtick-engine/src/stronghold.rs` |
+| `WorldDirectorMod` cadence | Wall-clock cron (5/15 min); per-bus-room `powerBankTime`; deposit throughput gate; `genInvaders` only on inactive rooms | Per-tick checks; one PowerBank/Deposit room per configured interval; raids checked in every room (raid bodies, squads and goals follow `createRaid`) | `overtick-engine/src/director.rs` |
+| Stronghold antinuke `hitsTarget` | Stored every 10 ticks | Recomputed from nukes alive at the last 10th tick; nukes that landed since drop out early | `overtick-engine/src/stronghold.rs` |
+| Worldgen terrain | `cli/map.js` cellular terrain, regenerated on failure | Synthetic blobs/corridors (object placement, source count and mineral weights follow `map.js`); mineral spacing relaxed if no spot; SK minerals also get lairs | `overtick-engine/src/worldgen.rs` |
 | Legacy `Spawn.createCreep` auto-name | `Math.random()` suffix | Deterministic `${spawn.name}_${Game.time}_${seq}` | `overtick-runtime-v8/src/shim.js` |
 | `MovementPlanner` pull-chain deadlock tie-break | JS object insertion order | Sorted `Pos` order (identical on all valid moves; only affects rare simultaneous pull-chain deadlocks) | `overtick-engine/src/processor/movement.rs` |
 | Cross-user Market stage order | Single user loop (allows tick-order `changeOrderPrice` front-running against `deal`) | Stage-ordered across all users (`create` -> `changePrice` -> `extend` -> `cancel` -> `deal`) to prevent order-dependent front-running | `overtick-engine/src/processor/market.rs` |
-| NPC (`SourceKeeper` / `Invader` / `Stronghold`) pathing | Stale 5/50-tick `memory_move` cache + random tie-breaks | Live deterministic pathing (no stale path cache) and closest-resource SK binding; Stronghold uses deterministic focused target selection | `overtick-engine/src/npc.rs`, `overtick-engine/src/stronghold.rs` |
+| Inter-shard `directDeals` order | `_.shuffle(directDeals)` | Deterministic user/intent submission order | `overtick-engine/src/processor/market.rs` |
+| `TerminalNode` placement & `Mineral` density roll | `Math.random()` sampling | Deterministic seeded selection (`deterministic_index`, `next_mineral_density`) | `overtick-engine/src/processor/terminal_nodes.rs`, `overtick-engine/src/processor/harvest.rs` |
+| Room tick phase ordering | Single pass over `roomObjects` in DB insertion order | Fixed type-grouped SoA phases (controller -> resources -> sources -> deposits -> minerals -> structure decay -> keeper lairs -> nukes -> ruins -> spawns -> creeps -> power creeps -> links -> tombstones); matches the dominant worldgen-before-creeps ordering while preserving typed SoA throughput, differing by 1 tick only when a newly created structure/nuke/pile interacts with an older entity | `overtick-engine/src/processor/mod.rs` |
+| NPC (`SourceKeeper` / `Invader` / `Stronghold`) pathing | Stale 5/50-tick `memory_move` cache + random tie-breaks | Live deterministic pathing (no stale path cache) and closest-resource SK binding; stronghold simple-melee targets the closest hostile by range instead of `findClosestByPath` | `overtick-engine/src/processor/npc.rs`, `overtick-engine/src/stronghold.rs` |
+| `rangedMassAttack` target order | `roomObjects` insertion order, rampart cover re-checked per target | Type-grouped (structures -> creeps -> power creeps); differs only in event order and when the same RMA destroys a covering rampart first | `overtick-engine/src/processor/combat.rs` |
+| Corpse store into a container | Store key insertion order | `RESOURCES_ALL` order; only decides what overflows into the tombstone | `overtick-engine/src/processor/combat.rs` |
 
 ---
 
@@ -56,10 +63,14 @@ ordering:
 
 | Mechanic | Official Screeps | Overtick | Source |
 | :--- | :--- | :--- | :--- |
-| `POWER_BANK_HIT_BACK` fractional damage | IEEE-754 float `hits` (e.g., `100 - 0.5 = 99.5`; `1 - 0.5 = 0.5` survives 1 tick) | Integer `u32` `hits`: floors fractional damage while clamping surviving creeps to `>= 1` HP (preventing 0-HP living creeps) | `overtick-engine/src/processor/combat.rs` |
+| `POWER_BANK_HIT_BACK` fractional damage | IEEE-754 float `hits` (e.g., `100 - 0.5 = 99.5`; `1 - 0.5 = 0.5` survives 1 tick) | Integer `u32` `hits`: floors fractional damage while clamping surviving creeps to `>= 1` HP (preventing 0-HP living creeps); the hit-back event `damage` is truncated too | `overtick-engine/src/processor/combat.rs` |
 | Market order price & fee accounting | JS IEEE-754 `Number` credits | Unsigned integer millicredits (`u64`, `1000 = 1.000` credit); prices `< 0.0005` credit round to `0` (`ERR_INVALID_ARGS`) and expired-order fee refunds truncate cleanly to integer millicredits | `overtick-types/src/market.rs`, `overtick-engine/src/processor/market.rs`, `overtick-runtime-v8/src/shim.js` |
 | `needed_gcl` threshold | Unrounded float `pow(level - 1, 2.4) * 1_000_000` | Integer `u64` via `.ceil() as u64` | `overtick-types/src/constants.rs` |
-| `RoomName::from_str` | Accepts lowercase (`w0n0`) in some internal helpers | Strict uppercase Screeps canonical format (`[WE]\d+[NS]\d+`) | `overtick-types/src/coords.rs` |
+| `RoomName::from_str` | Accepts lowercase (`w0n0`) and `'sim'` in some internal helpers | Strict uppercase Screeps canonical format (`[WE]\d+[NS]\d+`); `'sim'` accepted only in V8 `RoomPosition` | `overtick-types/src/coords.rs`, `overtick-runtime-v8/src/shim.js` |
+| `RoomName::distance_to_continuous` | Unbounded `Math.min(worldSize - dx, dx)` (can go negative out-of-bounds) | Guards `dx <= world_size` to prevent `u32` underflow | `overtick-types/src/coords.rs` |
+| Negative `amount` / `totalAmount` on `createOrder`/`terminal.send`/`creep.drop` | JS API returns `OK` (charging `0.2 CPU`), processor silently drops | Typed `u32` rejects negative arguments synchronously with `ERR_INVALID_ARGS` | `overtick-types/src/intent.rs`, `overtick-runtime-v8/src/shim.js` |
+| `say` / `signController` truncation | `substring` on UTF-16 units, may split a surrogate pair | Stops before a pair that does not fit (Rust strings cannot hold lone surrogates) | `overtick-engine/src/processor/controller.rs` |
+| `spawnCreep` with foreign `energyStructures` | API counts them, processor then fails silently | Only owned `energyStructures` count at validation (`ERR_NOT_ENOUGH_ENERGY`) | `overtick-engine/src/validate.rs` |
 
 ---
 
@@ -69,9 +80,11 @@ ordering:
 | :--- | :--- | :--- | :--- |
 | Nuke `upgradeBlocked` operator-precedence typo (`user && !invulnerable && !upgradeBlocked \|\| upgradeBlocked < gameTime`) | `nukes/tick.js:70-72` | Applies full `CONTROLLER_NUKE_BLOCKED_UPGRADE` (`200`) consistently only on owned, non-invulnerable controllers | `overtick-engine/src/processor/endgame.rs` |
 | `attackController` JS falsy check (`!object.downgradeTime` resets timer if it lands on exact tick `0`) | `controllers/tick.js:33` | Explicit `Option<u32>` (`None` vs `Some(0)`) | `overtick-engine/src/processor/controller.rs` |
-| Stronghold tower repair typo (`damagedRoads[0]` instead of `damagedStructures[0]`) | `stronghold.js:194` | Repairs the damaged structure list accurately | `overtick-engine/src/stronghold.rs` |
+| Nuke landing on a PowerBank throws (nuke has no `actionLog` for the hit-back) | `_damage.js` | Applies the damage without hit-back | `overtick-engine/src/processor/endgame.rs` |
 | `_diePowerCreep` container-drop scope omission (`global.js:47` omits `roomObjects`, skipping container transfer) | `processor/global.js:47`, `_diePowerCreep.js:39-57` | Transfers dead PowerCreep store into a container on the same tile before placing remainder in tombstone | `overtick-engine/src/processor/power_creeps.rs` |
 | `Tombstone.creep` PowerCreep `level` off-by-one (`level * 1000` / `level * 100` instead of `(level + 1) * ...`) | `game/tombstones.js:195,215` | Exposes accurate `(level + 1) * 1000` `hitsMax` and `(level + 1) * 100` `storeCapacity` | `overtick-runtime-v8/src/shim.js` |
+| Same-tick `createPowerCreep` duplicate names & `spawn`+`upgrade` stale room object | `global-intents/power/{create,spawn,upgrade}PowerCreep.js` | Rejects same-tick duplicate names and syncs `level`/`hitsMax`/`storeCapacity` onto newly spawned room object | `overtick-engine/src/processor/power_creeps.rs` |
+| Same-tick `Flag.setPosition` + `setColor` collision & multi-room double `activateSafeMode` | `game/flags.js:63-91`, `controllers/activateSafeMode.js` | Applies both flag updates cleanly; suppresses cross-room duplicate `activateSafeMode` deterministically (last room wins) | `overtick-engine/src/processor/mod.rs` |
 
 ---
 
@@ -79,5 +92,26 @@ ordering:
 
 - **Terminal Nodes (`StructureTerminalNode`)**: Disabled by default (`World::terminal_nodes_enabled == false`) for classic MMO parity; opt-in via `World::enable_terminal_nodes()`.
 - **Season 12 (`Season12Mod`)**: Optional `RuleMod` (`--season12` / `ServerConfig::enable_season12`), keeping classic rules untouched when off.
-- **CPU Metering (`CpuMeter`)**: Native headless simulation uses `UnlimitedMeter`; Wasmtime uses deterministic `CalibratedFuel`; V8 uses wall-clock + `0.2 CPU/intent` + `TerminateExecution` watchdog.
-- **Steam Auth (`POST /api/auth/steam-ticket`)**: Private-server/local-dev compatible ticket login mapping into local user accounts without requiring Valve Steamworks servers.
+- **CPU Metering (`CpuMeter`)**: Native headless simulation uses `UnlimitedMeter`; Wasmtime uses a fixed deterministic `CalibratedFuel` budget per tick (no bucket, `tickLimit` or segments API); V8 follows the official bucket/`tickLimit`/intent-cost rules on wall-clock CPU, and its timeout also covers building the game snapshot.
+- **Single-Shard Scope**: Single shard (`shard0`) only — inter-shard `Portal` destinations (`{ shard, room }`), system `Controller.hardSign`, `Game.cpu.generatePixel()`, and `Game.cpu.unlock()` are intentionally omitted.
+
+---
+
+## 6. Runtime & Server Protocol
+
+| Area | Official | Overtick | Source |
+| :--- | :--- | :--- | :--- |
+| Shards | Private backend has no shards | Advertises single `shard0`; MMO single-shard response shapes; `shard` param accepted | `overtick-server/src/http.rs` |
+| Steam auth | Ticket verified with Steam | `POST /api/auth/steam-ticket` always errors (no Steam verification available); password login only | `overtick-server/src/http_extra.rs` |
+| Auth token | `X-Token` rotated on responses | Fixed per session | `overtick-server/src/auth.rs` |
+| Room/map subscriptions | Require auth; limit per user | Work without auth; limit per connection | `overtick-server/src/hub.rs` |
+| Diff nested removals | Removed key dropped | Sent as `null` (our serializer omits zero subkeys official keeps, so dropping would leave stale client values) | `overtick-server/src/diff.rs` |
+| `create-construction` | Returns site `_id` | `{ok:1}`; the site is created at the next tick | `overtick-server/src/http.rs` |
+| `notifyWhenAttacked` | Flag stored, attack e-mails sent | Validated only; no notifications | `overtick-runtime-v8/src/shim.js`, `overtick-server/src/http_game.rs` |
+| Room `openTime`, power experimentations | Supported | Not reported; experimentation returns "no power resets" | `overtick-server/src/http_game.rs` |
+| `set-username` | Steam-created accounts set it once | Every account already has a name ("username already set") | `overtick-server/src/http_extra.rs` |
+| Summoned invaders, CPU bucket | Stored in the DB | Invader ownership in memory; bucket saved with periodic snapshots | `overtick-server/src/runtime.rs` |
+| `Memory = x` after first read | Ignored | Persists | `overtick-runtime-v8/src/shim.js` |
+| Console | `console.log` only; command errors abort output | Also `console.warn`/`console.error`; command errors reported separately | `overtick-runtime-v8/src/shim.js` |
+| Power creep deletion GPL loss | Wall-clock backend cron | Applied at the tick `delete_time` expires, accounts in id order | `overtick-engine/src/processor/power_creeps.rs` |
+| Room exits | Only `accessibleRooms` checked; novice/respawn split by border walls | Crossings between novice/respawn and other rooms (and into Closed rooms) also blocked | `overtick-engine/src/processor/mod.rs` |

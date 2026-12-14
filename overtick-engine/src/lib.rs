@@ -32,8 +32,9 @@ pub use stronghold::{
     spawn_stronghold, stronghold_template, stronghold_template_for_level,
 };
 pub use validate::{
-    GlobalValidationCtx, IntentValidationCtx, validate_global_intent,
+    GlobalValidationCtx, IntentValidationCtx, VisibleRooms, validate_global_intent,
     validate_global_intent_snapshot, validate_intent, validate_intent_with_network,
+    validate_visible_intent,
 };
 pub use worldgen::{
     RoomKind, SectorConfig, classify_room, generate_sector_world, is_highway_corridor,

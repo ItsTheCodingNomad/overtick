@@ -4,10 +4,11 @@ use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
 };
 use overtick_types::{
-    BodyPartType, Color, Creep, CreepAction, Direction, ErrorCode, Flag, FlagAction, GlobalIntent,
-    Intent, MarketAction, MarketOrder, ObjId, OrderType, Pos, PowerClass, PowerCreepAction,
-    PowerCreepGlobalAction, PowerId, ResourceType, RoomAction, RoomName, RoomState, Source,
-    SpawnAction, Structure, StructureType, Terrain, TowerAction, UserId, UserState,
+    BodyPartType, Color, ConstructionSite, Creep, CreepAction, Direction, ErrorCode, Flag,
+    FlagAction, GlobalIntent, Intent, MarketAction, MarketHistoryEntry, MarketOrder,
+    MarketTransaction, ObjId, OrderType, Pos, PowerClass, PowerCreepAccount, PowerCreepAction,
+    PowerCreepGlobalAction, PowerId, ResourceType, RoomAction, RoomName, RoomState, RoomStatusInfo,
+    Source, SpawnAction, Structure, StructureType, Terrain, TowerAction, UserId, UserState,
     constants::gcl_level,
 };
 use smallvec::SmallVec;
@@ -29,6 +30,27 @@ pub trait HostBackend {
     }
     fn flags(&self) -> Vec<Flag> {
         Vec::new()
+    }
+    fn power_creeps(&self) -> Vec<PowerCreepAccount> {
+        Vec::new()
+    }
+    fn transactions(&self) -> Vec<MarketTransaction> {
+        Vec::new()
+    }
+    fn room_status(&self, _room: RoomName) -> Option<RoomStatusInfo> {
+        None
+    }
+    fn my_construction_sites(&self) -> Vec<(RoomName, ConstructionSite)> {
+        Vec::new()
+    }
+    fn market_history(&self) -> Vec<MarketHistoryEntry> {
+        Vec::new()
+    }
+    fn username(&self, _user: UserId) -> Option<SmolStr> {
+        None
+    }
+    fn season12_score(&self) -> u64 {
+        0
     }
     fn submit_intent(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode>;
     fn submit_global(&mut self, _intent: GlobalIntent) -> Result<(), ErrorCode> {
@@ -190,6 +212,41 @@ impl<'a> GameCtx<'a> {
         self.backend.market_orders()
     }
 
+    #[must_use]
+    pub fn power_creeps(&self) -> Vec<PowerCreepAccount> {
+        self.backend.power_creeps()
+    }
+
+    #[must_use]
+    pub fn transactions(&self) -> Vec<MarketTransaction> {
+        self.backend.transactions()
+    }
+
+    #[must_use]
+    pub fn room_status(&self, room: RoomName) -> Option<RoomStatusInfo> {
+        self.backend.room_status(room)
+    }
+
+    #[must_use]
+    pub fn my_construction_sites(&self) -> Vec<(RoomName, ConstructionSite)> {
+        self.backend.my_construction_sites()
+    }
+
+    #[must_use]
+    pub fn market_history(&self) -> Vec<MarketHistoryEntry> {
+        self.backend.market_history()
+    }
+
+    #[must_use]
+    pub fn username(&self, user: UserId) -> Option<SmolStr> {
+        self.backend.username(user)
+    }
+
+    #[must_use]
+    pub fn season12_score(&self) -> u64 {
+        self.backend.season12_score()
+    }
+
     pub fn submit_global(&mut self, intent: GlobalIntent) -> Result<(), ErrorCode> {
         self.backend.submit_global(intent)
     }
@@ -200,14 +257,14 @@ impl<'a> GameCtx<'a> {
         resource_type: ResourceType,
         price_milli: u64,
         total_amount: u32,
-        room_name: RoomName,
+        room_name: impl Into<Option<RoomName>>,
     ) -> Result<(), ErrorCode> {
         self.submit_global(GlobalIntent::Market(MarketAction::CreateOrder {
             order_type,
             resource_type,
             price_milli,
             total_amount,
-            room_name: Some(room_name),
+            room_name: room_name.into(),
         }))
     }
 
@@ -238,12 +295,12 @@ impl<'a> GameCtx<'a> {
         &mut self,
         order_id: ObjId,
         amount: u32,
-        target_room: RoomName,
+        target_room: impl Into<Option<RoomName>>,
     ) -> Result<(), ErrorCode> {
         self.submit_global(GlobalIntent::Market(MarketAction::Deal {
             order_id,
             amount,
-            target_room: Some(target_room),
+            target_room: target_room.into(),
         }))
     }
 

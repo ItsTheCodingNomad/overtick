@@ -154,11 +154,20 @@ pub enum AttackType {
     Nuke = 6,
 }
 
+impl AttackType {
+    pub const ALL: [Self; 6] =
+        [Self::Melee, Self::Ranged, Self::RangedMass, Self::Dismantle, Self::HitBack, Self::Nuke];
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum HealType {
     Melee = 1,
     Ranged = 2,
+}
+
+impl HealType {
+    pub const ALL: [Self; 2] = [Self::Melee, Self::Ranged];
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +225,22 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    /// JS `EVENT_*` names, indexed by `event_id() - 1`.
+    pub const SCREEPS_NAMES: [&str; 12] = [
+        "EVENT_ATTACK",
+        "EVENT_OBJECT_DESTROYED",
+        "EVENT_ATTACK_CONTROLLER",
+        "EVENT_BUILD",
+        "EVENT_HARVEST",
+        "EVENT_HEAL",
+        "EVENT_REPAIR",
+        "EVENT_RESERVE_CONTROLLER",
+        "EVENT_UPGRADE_CONTROLLER",
+        "EVENT_EXIT",
+        "EVENT_POWER",
+        "EVENT_TRANSFER",
+    ];
+
     /// Official `@screeps/common` numeric `EVENT_*` identifier (`1..=12`).
     #[must_use]
     pub const fn event_id(&self) -> u8 {

@@ -14,7 +14,7 @@ use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 
 use crate::{
     diff::{format_user_id, parse_user_id},
-    http::{Json, build_room_status_doc, extract_auth_user, tick_to_epoch_ms},
+    http::{Json, build_room_status_doc, extract_auth_user, parse_interior_pos, tick_to_epoch_ms},
     runtime::ServerState,
 };
 
@@ -31,6 +31,10 @@ pub(crate) fn mount_extra_routes(router: Router<ServerState>) -> Router<ServerSt
         .route("/api/game/add-object-intent", post(api_add_object_intent))
         .route("/api/game/check-unique-object-name", post(api_check_unique_object_name))
         .route("/api/game/gen-unique-object-name", post(api_gen_unique_object_name))
+        .route("/api/game/check-unique-flag-name", post(api_check_unique_flag_name))
+        .route("/api/game/gen-unique-flag-name", post(api_gen_unique_flag_name))
+        .route("/api/game/room-decorations", get(api_room_decorations))
+        .route("/api/game/user-power-creeps", get(api_user_power_creeps))
         .route("/api/game/create-flag", post(api_create_flag))
         .route("/api/game/remove-flag", post(api_remove_flag))
         .route("/api/game/change-flag-color", post(api_change_flag_color))
@@ -52,6 +56,7 @@ pub(crate) fn mount_extra_routes(router: Router<ServerState>) -> Router<ServerSt
         .route("/api/user/badge-svg", get(api_badge_svg))
         .route("/api/user/notify-prefs", post(api_set_notify_prefs))
         .route("/api/user/tutorial-done", post(api_ok_authed))
+        .route("/room-history", get(api_room_history_query))
         .route("/room-history/{room}/{tick}", get(api_room_history))
         .route("/room-history/{shard}/{room}/{tick}", get(api_room_history_shard))
 }
@@ -80,33 +85,10 @@ async fn api_auth_query_token(
     )
 }
 
-#[derive(Deserialize)]
-struct SteamTicketReq {
-    ticket: Option<String>,
-    steamid: Option<String>,
-}
-
-async fn api_auth_steam_ticket(
-    State(state): State<ServerState>,
-    Json(req): Json<SteamTicketReq>,
-) -> impl IntoResponse {
-    let uname = if let Some(sid) = req.steamid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let suffix: String = sid.chars().filter(char::is_ascii_alphanumeric).take(24).collect();
-        if suffix.is_empty() {
-            return (StatusCode::OK, Json(json!({ "error": "invalid ticket" })));
-        }
-        format!("steam_{suffix}")
-    } else if let Some(ticket) = req.ticket.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        format!("steam_{}", crate::auth::stable_ticket_fingerprint(ticket))
-    } else {
-        return (StatusCode::OK, Json(json!({ "error": "invalid ticket" })));
-    };
-    match state.signin_steam_user(&uname) {
-        Ok((uid, token)) => {
-            (StatusCode::OK, Json(json!({ "ok": 1, "_id": format_user_id(uid), "token": token })))
-        }
-        Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
-    }
+// Steam Web API ticket verification needs an outbound HTTP client and an API key; without them,
+// trusting a client-supplied steamid or ticket fingerprint would let anyone impersonate any account.
+async fn api_auth_steam_ticket() -> Json<Value> {
+    Json(json!({ "error": "authentication method is not supported" }))
 }
 
 #[derive(Deserialize)]
@@ -181,8 +163,8 @@ async fn api_rooms_status(
 #[derive(Deserialize)]
 struct CreateConstructionReq {
     room: String,
-    x: u8,
-    y: u8,
+    x: Value,
+    y: Value,
     #[serde(rename = "structureType")]
     structure_type: String,
     #[serde(default)]
@@ -200,14 +182,19 @@ async fn api_create_construction(
     let Ok(room) = req.room.parse::<RoomName>() else {
         return (StatusCode::OK, Json(json!({ "error": "invalid room" })));
     };
-    let Some(pos) = Pos::new(req.x, req.y) else {
+    let pos = parse_interior_pos(&req.x, &req.y);
+    let st = simd_json::serde::from_owned_value::<StructureType>(json!(req.structure_type))
+        .ok()
+        .filter(|st| st.is_constructible());
+    let name = req.name.filter(|s| !s.is_empty());
+    let name_ok = name.as_ref().is_none_or(|n| n.encode_utf16().count() <= 50);
+    let (Some(pos), Some(st), true) = (pos, st, name_ok) else {
         return (StatusCode::OK, Json(json!({ "error": "invalid params" })));
     };
-    let Ok(st) = simd_json::serde::from_owned_value::<StructureType>(json!(req.structure_type))
-    else {
+    if st == StructureType::Spawn && name.is_none() {
         return (StatusCode::OK, Json(json!({ "error": "invalid params" })));
-    };
-    let name = req.name.filter(|s| !s.is_empty()).map(Into::into);
+    }
+    let name = name.map(Into::into);
     let intent = Intent::Room(RoomAction::CreateConstructionSite { pos, structure_type: st, name });
     match state.queue_ui_intent(uid, room, intent) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
@@ -445,20 +432,112 @@ async fn api_gen_unique_object_name(
 }
 
 #[derive(Deserialize)]
+struct CheckFlagNameReq {
+    name: String,
+}
+
+async fn api_check_unique_flag_name(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<CheckFlagNameReq>,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    let exists = state
+        .with_world(|world| world.flags.contains_key(&(uid, req.name.as_str().into())))
+        .unwrap_or(false);
+    if exists {
+        (StatusCode::OK, Json(json!({ "error": "exists" })))
+    } else {
+        (StatusCode::OK, Json(json!({ "ok": 1 })))
+    }
+}
+
+async fn api_gen_unique_flag_name(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    let candidate = state
+        .with_world(|world| {
+            let mut n = 1u32;
+            loop {
+                let candidate = format!("Flag{n}");
+                if !world.flags.contains_key(&(uid, candidate.as_str().into())) {
+                    return candidate;
+                }
+                n += 1;
+            }
+        })
+        .unwrap_or_else(|| "Flag1".to_owned());
+    (StatusCode::OK, Json(json!({ "ok": 1, "name": candidate })))
+}
+
+async fn api_room_decorations() -> Json<Value> {
+    Json(json!({ "ok": 1, "decorations": [] }))
+}
+
+pub(crate) async fn api_user_power_creeps(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    let tick_ms = state.last_tick_duration_ms();
+    let list: Vec<Value> = state
+        .with_world(|w| {
+            w.power_creeps
+                .values()
+                .filter(|pc| pc.owner == uid)
+                .map(|pc| {
+                    let mut powers = Map::new();
+                    for (&pid, st) in &pc.powers {
+                        powers.insert(
+                            (pid as u16).to_string(),
+                            json!({ "level": st.level, "cooldownTime": st.cooldown_time }),
+                        );
+                    }
+                    let mut doc = json!({
+                        "_id": pc.id.to_string(),
+                        "name": pc.name.as_str(),
+                        "className": "operator",
+                        "user": format_user_id(pc.owner),
+                        "level": pc.level,
+                        "hitsMax": pc.hits_max,
+                        "storeCapacity": pc.store_capacity,
+                        "powers": Value::from(powers),
+                        "shard": pc.room.map(|_| "shard0"),
+                    });
+                    if let Some(cd) = pc.spawn_cooldown_time {
+                        let _ =
+                            doc.insert("spawnCooldownTime", tick_to_epoch_ms(cd, w.time, tick_ms));
+                    }
+                    if let Some(dt) = pc.delete_time {
+                        let _ = doc.insert("deleteTime", tick_to_epoch_ms(dt, w.time, tick_ms));
+                    }
+                    doc
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (StatusCode::OK, Json(json!({ "ok": 1, "list": list })))
+}
+
+#[derive(Deserialize)]
 struct CreateFlagReq {
     room: String,
     x: u8,
     y: u8,
     #[serde(default)]
-    name: String,
-    #[serde(default = "default_white")]
-    color: u8,
+    name: Option<String>,
+    #[serde(default)]
+    color: Option<u8>,
     #[serde(rename = "secondaryColor")]
     secondary_color: Option<u8>,
-}
-
-const fn default_white() -> u8 {
-    10
 }
 
 async fn api_create_flag(
@@ -469,15 +548,17 @@ async fn api_create_flag(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
+    let color_num = req.color.unwrap_or(10);
     let (Ok(room), Some(pos), Some(c1), Some(c2)) = (
         req.room.parse::<RoomName>(),
         Pos::new(req.x, req.y),
-        Color::from_u8(req.color),
-        Color::from_u8(req.secondary_color.unwrap_or(req.color)),
+        Color::from_u8(color_num),
+        Color::from_u8(req.secondary_color.unwrap_or(color_num)),
     ) else {
         return (StatusCode::OK, Json(json!({ "error": "invalid params" })));
     };
-    match state.create_flag_direct(uid, room, pos, &req.name, c1, c2) {
+    let name_str = req.name.as_deref().unwrap_or("");
+    match state.create_flag_direct(uid, room, pos, name_str, c1, c2) {
         Ok(name) => (StatusCode::OK, Json(json!({ "ok": 1, "result": { "name": name } }))),
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
     }
@@ -628,7 +709,24 @@ async fn api_user_overview(
         .filter(|r| r.controller().is_some_and(|c| c.owner == Some(uid)))
         .map(|r| r.name.to_string())
         .collect();
-    (StatusCode::OK, Json(json!({ "ok": 1, "rooms": rooms, "stats": {}, "totals": {} })))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": 1,
+            "rooms": rooms,
+            "stats": {},
+            "statsMax": {},
+            "totals": {},
+            "shards": {
+                "shard0": {
+                    "rooms": rooms,
+                    "stats": {},
+                    "statsMax": {},
+                    "totals": {},
+                }
+            }
+        })),
+    )
 }
 
 async fn api_user_stats() -> Json<Value> {
@@ -727,25 +825,35 @@ async fn api_money_history(
             let start = page.saturating_mul(page_size);
             let slice = matching.get(start..).unwrap_or(&[]);
             let has_more = slice.len() > page_size;
+            let cur_balance = w.users.get(&uid).map_or(0.0, |u| (u.credits_milli as f64) / 1000.0);
             let items: Vec<Value> = slice
                 .iter()
                 .take(page_size)
                 .map(|t| {
                     let price = t.order_price_milli.unwrap_or(0) as f64 / 1000.0;
-                    let change = if t.sender == Some(uid) {
+                    let is_sale = t.sender == Some(uid);
+                    let change = if is_sale {
                         price * f64::from(t.amount)
                     } else {
                         -price * f64::from(t.amount)
                     };
+                    let kind = match (t.order_id.is_some(), is_sale) {
+                        (true, true) => "market.sell",
+                        (true, false) => "market.buy",
+                        (false, _) => "market.transfer",
+                    };
                     json!({
                         "date": tick_to_epoch_ms(t.time, w.time, tick_ms),
                         "tick": t.time,
-                        "type": if t.order_id.is_some() { "market.buy" } else { "market.transfer" },
+                        "type": kind,
+                        "balance": cur_balance,
                         "change": change,
                         "market": {
                             "resourceType": t.resource_type,
                             "amount": t.amount,
                             "price": price,
+                            "roomName": t.from.map(|r| r.to_string()),
+                            "targetRoomName": t.to.map(|r| r.to_string()),
                         }
                     })
                 })
@@ -759,6 +867,37 @@ async fn api_money_history(
 #[derive(Deserialize)]
 struct SetUsernameReq {
     username: String,
+    email: Option<String>,
+}
+
+/// Official `set-username` only names accounts created without one (Steam sign-ups).
+fn check_set_username(req: &SetUsernameReq, has_username: bool) -> Result<(), &'static str> {
+    if req.email.as_deref().is_some_and(|e| !is_valid_email(e)) {
+        return Err("invalid email");
+    }
+    if has_username {
+        return Err("username already set");
+    }
+    let valid = req.username.len() >= 3
+        && req.username.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if valid { Ok(()) } else { Err("invalid username") }
+}
+
+/// Official `/^[\w\d-\.\+&]+\@[\w\d\-\.&]+\.[\w\d\-\.&]{2,}$/`.
+fn is_valid_email(email: &str) -> bool {
+    let word = |b: u8, extra: &[u8]| b.is_ascii_alphanumeric() || b == b'_' || extra.contains(&b);
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    let Some((host, tld)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    !local.is_empty()
+        && local.bytes().all(|b| word(b, b"-.+&"))
+        && !host.is_empty()
+        && host.bytes().all(|b| word(b, b"-.&"))
+        && tld.len() >= 2
+        && tld.bytes().all(|b| word(b, b"-.&"))
 }
 
 async fn api_set_username(
@@ -769,6 +908,12 @@ async fn api_set_username(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
+    let has_username = state
+        .with_world(|w| w.users.get(&uid).is_some_and(|u| !u.username.is_empty()))
+        .unwrap_or(true);
+    if let Err(e) = check_set_username(&req, has_username) {
+        return (StatusCode::OK, Json(json!({ "error": e })));
+    }
     match state.rename_user(uid, &req.username) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
@@ -788,13 +933,75 @@ async fn api_set_badge(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    state.set_user_badge(uid, req.badge);
-    (StatusCode::OK, Json(json!({ "ok": 1 })))
+    match normalize_badge(&req.badge) {
+        Some(badge) => {
+            state.set_user_badge(uid, badge);
+            (StatusCode::OK, Json(json!({ "ok": 1 })))
+        }
+        None => (StatusCode::OK, Json(json!({ "error": "invalid params" }))),
+    }
+}
+
+/// JS unary `+value` for the scalar JSON types (`NaN` for objects and unparsable strings).
+fn js_to_number(v: &Value) -> f64 {
+    match v {
+        Value::Static(simd_json::StaticNode::Null) => 0.0,
+        Value::Static(simd_json::StaticNode::Bool(b)) => f64::from(u8::from(*b)),
+        Value::String(s) if s.trim().is_empty() => 0.0,
+        Value::String(s) => s.trim().parse().unwrap_or(f64::NAN),
+        other => other.cast_f64().unwrap_or(f64::NAN),
+    }
+}
+
+fn js_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Static(simd_json::StaticNode::Null)) => false,
+        Some(Value::Static(simd_json::StaticNode::Bool(b))) => *b,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(other) => other.cast_f64().is_none_or(|n| n != 0.0 && !n.is_nan()),
+    }
+}
+
+/// Official `POST /api/user/badge` validation (`user.js`); custom (non-numeric) badge types are
+/// only accepted when absent because no account carries a `customBadge`.
+fn normalize_badge(badge: &Value) -> Option<Value> {
+    badge.as_object()?;
+    let param =
+        js_to_number(badge.get("param").unwrap_or(&Value::Static(simd_json::StaticNode::Null)));
+    if badge.get("param").is_none() || param.is_nan() || !(-100.0..=100.0).contains(&param) {
+        return None;
+    }
+    let is_color = |k: &str| {
+        badge.get(k).and_then(Value::as_str).is_some_and(|c| {
+            c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    };
+    if !["color1", "color2", "color3"].into_iter().all(is_color) {
+        return None;
+    }
+    let ty = badge.get("type");
+    match ty.and_then(Value::as_f64) {
+        Some(t) if !(1.0..=24.0).contains(&t) => return None,
+        None if ty.is_some() => return None,
+        _ => {}
+    }
+    let mut out = json!({
+        "color1": badge.get("color1").cloned(),
+        "color2": badge.get("color2").cloned(),
+        "color3": badge.get("color3").cloned(),
+        "param": if param.fract() == 0.0 { Value::from(param as i64) } else { Value::from(param) },
+        "flip": js_truthy(badge.get("flip")),
+    });
+    if let Some(t) = ty {
+        let _ = out.insert("type", t.clone());
+    }
+    Some(out)
 }
 
 #[derive(Deserialize)]
 struct BadgeSvgQuery {
     username: String,
+    border: Option<String>,
 }
 
 async fn api_badge_svg(
@@ -809,12 +1016,11 @@ async fn api_badge_svg(
                 .map(|u| u.id)
         })
         .flatten();
-    let hue = uid.map_or(0, |u| (u.0 * 47) % 360);
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="48" fill="hsl({hue},60%,40%)"/><polygon points="50,18 82,50 50,82 18,50" fill="hsl({},75%,65%)"/></svg>"#,
-        (hue + 120) % 360
-    );
-    (StatusCode::OK, [(header::CONTENT_TYPE, "image/svg+xml")], svg)
+    let Some(uid) = uid else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let svg = crate::badge::badge_svg(&state.user_badge(uid), q.border.as_deref() == Some("1"));
+    (StatusCode::OK, [(header::CONTENT_TYPE, "image/svg+xml")], svg).into_response()
 }
 
 async fn api_set_notify_prefs(
@@ -852,18 +1058,7 @@ async fn api_messages_index(
                     json!({ "_id": oid, "username": uname, "badge": state.user_badge(other) }),
                 );
             }
-            json!({
-                "_id": oid,
-                "message": {
-                    "_id": m.id,
-                    "user": format_user_id(uid),
-                    "respondent": oid,
-                    "date": m.date_ms,
-                    "type": if m.sender == uid { "out" } else { "in" },
-                    "text": m.text,
-                    "unread": m.unread && m.recipient == uid,
-                }
-            })
+            json!({ "_id": oid, "message": m.client_json(uid) })
         })
         .collect();
     (StatusCode::OK, Json(json!({ "ok": 1, "messages": messages, "users": users })))
@@ -885,21 +1080,8 @@ async fn api_messages_list(
     let Some(resp_uid) = parse_user_id(&q.respondent) else {
         return (StatusCode::OK, Json(json!({ "error": "invalid respondent" })));
     };
-    let list: Vec<Value> = state
-        .list_user_messages(uid, resp_uid)
-        .into_iter()
-        .map(|m| {
-            json!({
-                "_id": m.id,
-                "user": format_user_id(uid),
-                "respondent": format_user_id(resp_uid),
-                "date": m.date_ms,
-                "type": if m.sender == uid { "out" } else { "in" },
-                "text": m.text,
-                "unread": m.unread && m.recipient == uid,
-            })
-        })
-        .collect();
+    let list: Vec<Value> =
+        state.list_user_messages(uid, resp_uid).iter().map(|m| m.client_json(uid)).collect();
     (StatusCode::OK, Json(json!({ "ok": 1, "messages": list })))
 }
 
@@ -917,14 +1099,15 @@ async fn api_messages_send(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let Some(resp_uid) = parse_user_id(&req.respondent) else {
+    if req.text.encode_utf16().count() > 100 * 1024 {
+        return (StatusCode::OK, Json(json!({ "error": "text too long" })));
+    }
+    let resp_uid = parse_user_id(&req.respondent)
+        .filter(|r| state.with_world(|w| w.users.contains_key(r)).unwrap_or(false));
+    let Some(resp_uid) = resp_uid else {
         return (StatusCode::OK, Json(json!({ "error": "invalid respondent" })));
     };
-    let text = req.text.trim();
-    if text.is_empty() || text.len() > 100 * 1024 {
-        return (StatusCode::OK, Json(json!({ "error": "invalid text" })));
-    }
-    let id = state.send_user_message(uid, resp_uid, text);
+    let id = state.send_user_message(uid, resp_uid, &req.text);
     (StatusCode::OK, Json(json!({ "ok": 1, "_id": id })))
 }
 
@@ -941,8 +1124,32 @@ async fn api_messages_mark_read(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    state.mark_message_read(uid, &req.id);
+    if !state.mark_message_read(uid, &req.id) {
+        return (StatusCode::OK, Json(json!({ "error": "invalid id" })));
+    }
     (StatusCode::OK, Json(json!({ "ok": 1 })))
+}
+
+#[derive(Deserialize)]
+struct RoomHistoryQuery {
+    room: Option<String>,
+    time: Option<String>,
+}
+
+/// Official `GET /room-history?room=&time=` (`config.backend.onGetRoomHistory`, 500 on error).
+async fn api_room_history_query(
+    State(state): State<ServerState>,
+    Query(q): Query<RoomHistoryQuery>,
+) -> impl IntoResponse {
+    let chunk = q
+        .room
+        .and_then(|r| r.parse::<RoomName>().ok())
+        .zip(q.time.and_then(|t| t.parse::<u32>().ok()))
+        .and_then(|(room, time)| state.room_history_chunk(room, time));
+    match chunk {
+        Some(c) => (StatusCode::OK, Json(c)).into_response(),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, "history not found").into_response(),
+    }
 }
 
 async fn api_room_history(

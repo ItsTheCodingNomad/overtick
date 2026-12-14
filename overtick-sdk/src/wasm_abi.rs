@@ -118,6 +118,34 @@ mod guest {
             self.snapshot.flags.clone()
         }
 
+        fn power_creeps(&self) -> Vec<overtick_types::PowerCreepAccount> {
+            self.snapshot.power_creeps.clone()
+        }
+
+        fn transactions(&self) -> Vec<overtick_types::MarketTransaction> {
+            self.snapshot.transactions.clone()
+        }
+
+        fn room_status(&self, room: RoomName) -> Option<overtick_types::RoomStatusInfo> {
+            self.snapshot.room_status.get(&room).copied()
+        }
+
+        fn my_construction_sites(&self) -> Vec<(RoomName, overtick_types::ConstructionSite)> {
+            self.snapshot.my_construction_sites.clone()
+        }
+
+        fn market_history(&self) -> Vec<overtick_types::MarketHistoryEntry> {
+            self.snapshot.market_history.clone()
+        }
+
+        fn username(&self, user: UserId) -> Option<smol_str::SmolStr> {
+            self.snapshot.usernames.get(&user).cloned()
+        }
+
+        fn season12_score(&self) -> u64 {
+            self.snapshot.season12_score
+        }
+
         fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
             self.snapshot.terminal_network.as_ref().is_none_or(|net| net.is_connected(from, to))
         }

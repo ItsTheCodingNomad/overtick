@@ -960,3 +960,47 @@ fn market_order_expiration_refund_and_inactive_recipient_terminal_send() {
         "NPC deal in room without terminal must not execute"
     );
 }
+
+#[test]
+fn market_history_counts_only_user_seller_deals() {
+    let mut world = World::new(200);
+    world.register_user(U1, "buyer");
+    world.register_user(U2, "seller");
+    world.users.get_mut(&U1).unwrap().credits_milli = 10_000_000;
+    let (r0, _) =
+        add_terminal_room(&mut world, "W0N0", 1, Some(U1), &[(ResourceType::Energy, 5000)]);
+    let (r0b, _) =
+        add_terminal_room(&mut world, "W0N1", 4, Some(U1), &[(ResourceType::Energy, 5000)]);
+    let (r_npc, _) = add_terminal_room(&mut world, "W1N0", 2, None, &[]);
+    let (r_user, _) =
+        add_terminal_room(&mut world, "W2N0", 3, Some(U2), &[(ResourceType::Utrium, 1000)]);
+    let order = |id, user, resource, room| MarketOrder {
+        id: ObjId::from_u64(id),
+        user,
+        order_type: OrderType::Sell,
+        resource_type: resource,
+        room_name: Some(room),
+        price_milli: 1_000,
+        total_amount: 1_000,
+        remaining_amount: 1_000,
+        amount: 1_000,
+        active: true,
+        created: 100,
+    };
+    world.orders.insert(ObjId::from_u64(10), order(10, None, ResourceType::Keanium, r_npc));
+    world.orders.insert(ObjId::from_u64(11), order(11, Some(U2), ResourceType::Utrium, r_user));
+    let deal = |id, room| {
+        (
+            U1,
+            GlobalIntent::Market(MarketAction::Deal {
+                order_id: ObjId::from_u64(id),
+                amount: 100,
+                target_room: Some(room),
+            }),
+        )
+    };
+    world.step_with_global(&BTreeMap::new(), &[deal(10, r0), deal(11, r0b)]);
+    assert_eq!(world.users[&U1].credits_milli, 9_800_000, "both deals executed");
+    let traded: Vec<_> = world.market_history.iter().map(|h| h.resource_type).collect();
+    assert_eq!(traded, [ResourceType::Utrium], "backend calcMarketStats skips NPC sellers");
+}

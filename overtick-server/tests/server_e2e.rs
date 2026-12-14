@@ -467,7 +467,8 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let room_str = start_rm["room"][0].as_str().unwrap().to_owned();
+    let sharded_room = start_rm["room"][0].as_str().unwrap().to_owned();
+    let room_str = sharded_room.strip_prefix("shard0/").expect("sharded start room").to_owned();
 
     // 2. Place initial spawn on the guaranteed plain center corridor (25, 25)
     let (st, ps) = http_call(
@@ -701,15 +702,16 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     let state = ServerState::new(world, Some(store), ServerConfig::default()).unwrap();
     let app = build_router(state.clone());
 
-    // 1. world-size bounding box excludes phantom (0, 0)
+    // 1. world-size: official `calcWorldSizeFromBounds` square, `max(w, h, 1 - minX, 1 - minY)`
+    // with E5N5 = (5, -6) and E6N6 = (6, -7).
     let (st, sz) = http_call(
         app.clone(),
         Request::builder().uri("/api/game/world-size").body(Body::empty()).unwrap(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(sz["width"], 2);
-    assert_eq!(sz["height"], 2);
+    assert_eq!(sz["width"], 8);
+    assert_eq!(sz["height"], 8);
 
     // 2. map-stats reports real novice/closed statuses
     let (st, ms) = http_call(
@@ -819,7 +821,7 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
         .unwrap();
     let (cpu_tx, mut cpu_rx) = mpsc::unbounded();
     state.subscribe_cpu(cid, uid, cpu_tx);
-    state.place_spawn(uid, r_open, Pos::new(25, 25).unwrap(), "Home").unwrap();
+    state.place_spawn(uid, r_open, Pos::new(25, 25).unwrap(), Some("Home")).unwrap();
     let mut seg_mods = std::collections::BTreeMap::new();
     seg_mods.insert(
         "main".to_owned(),
@@ -949,7 +951,7 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = http_call(
+    let (st, body) = http_call(
         app.clone(),
         Request::builder()
             .method("POST")
@@ -961,6 +963,23 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["error"], "invalid params");
+    for active_name in ["activeWorld", "activeSim"] {
+        let (st, body) = http_call(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/user/set-active-branch")
+                .header("x-token", &token)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "branch": "dev", "activeName": active_name }).encode()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["ok"], 1);
+    }
+    // Official delete silently skips active branches.
     let (st_del_active, body_del_active) = http_call(
         app.clone(),
         Request::builder()
@@ -973,7 +992,7 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     )
     .await;
     assert_eq!(st_del_active, StatusCode::OK);
-    assert!(body_del_active["error"].as_str().is_some());
+    assert_eq!(body_del_active["ok"], 1);
     let (st, _) = http_call(
         app.clone(),
         Request::builder()
@@ -999,6 +1018,7 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     assert_eq!(br_list["list"].as_array().unwrap().len(), 1);
     assert_eq!(br_list["list"][0]["branch"], "dev");
     assert_eq!(br_list["list"][0]["activeWorld"], true);
+    assert_eq!(br_list["list"][0]["activeSim"], true);
 
     let mut w = state.world_clone();
     w.season12_scores.insert(uid, 777);
@@ -1088,8 +1108,8 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     };
     assert_eq!(status_of(alice_tok.clone()).await, "empty");
 
-    state.place_spawn(alice, r1, Pos::new(25, 25).unwrap(), "A1").unwrap();
-    state.place_spawn(bob, r2, Pos::new(25, 25).unwrap(), "B1").unwrap();
+    state.place_spawn(alice, r1, Pos::new(25, 25).unwrap(), Some("A1")).unwrap();
+    state.place_spawn(bob, r2, Pos::new(25, 25).unwrap(), Some("B1")).unwrap();
     assert_eq!(status_of(alice_tok.clone()).await, "normal");
 
     // Remove Alice's spawn while keeping her owned controller -> "lost"
@@ -1117,7 +1137,7 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     assert_eq!(status_of(alice_tok.clone()).await, "empty");
 
     // Re-place Alice spawn for visual & WS tests
-    state.place_spawn(alice, r1, Pos::new(25, 25).unwrap(), "A1").unwrap();
+    state.place_spawn(alice, r1, Pos::new(25, 25).unwrap(), Some("A1")).unwrap();
 
     // 2. Per-user RoomVisual isolation + Game.map.visual streaming
     let cid_alice = state.alloc_client_id();
@@ -1171,9 +1191,8 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     state.subscribe_code(cid_alice, alice, code_tx);
     state.subscribe_branch(cid_alice, alice, br_tx);
     let mem_ch = format!("user:{:024x}/memory/stats.ticks", alice.0);
-    let init_val =
-        state.subscribe_memory(cid_alice, alice, "stats.ticks".to_owned(), mem_ch.clone(), mem_tx);
-    assert_eq!(init_val.as_str(), Some("Incorrect memory path"));
+    state.subscribe_memory(cid_alice, alice, "stats.ticks".to_owned(), mem_ch.clone(), mem_tx);
+    assert!(mem_rx.try_recv().is_err(), "official watch sends nothing until the next tick");
 
     // Upload Alice & Bob bots drawing distinct visuals + Alice mutating Memory.stats.ticks
     let mut a_mods = std::collections::BTreeMap::new();
@@ -1212,9 +1231,9 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     assert!(mv_msg.contains(&mv_ch) && mv_msg.contains("MAP_ALICE"), "mv_msg={mv_msg}");
 
     let mem_msg = mem_rx.try_recv().unwrap();
-    assert!(mem_msg.contains(&mem_ch) && mem_msg.contains(",1]"), "mem_msg={mem_msg}");
+    assert!(mem_msg.contains(&mem_ch) && mem_msg.contains(r#","1"]"#), "mem_msg={mem_msg}");
 
-    // HTTP POST /api/user/memory also pushes to subscribed memory path
+    // Official watches re-send `""+value` every tick rather than on change.
     let (st, _) = http_call(
         app.clone(),
         Request::builder()
@@ -1227,11 +1246,10 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let mem_http_msg = mem_rx.try_recv().unwrap();
-    assert!(
-        mem_http_msg.contains(&mem_ch) && mem_http_msg.contains(",99]"),
-        "mem_http_msg={mem_http_msg}"
-    );
+    assert!(mem_rx.try_recv().is_err());
+    state.step_once();
+    let mem_next = mem_rx.try_recv().unwrap();
+    assert!(mem_next.contains(&mem_ch) && mem_next.contains(r#","2"]"#), "mem_next={mem_next}");
 }
 
 #[compio::test]
@@ -1633,22 +1651,27 @@ async fn audit_server_auth_endpoints_memory_null_atomic_reg_and_ui_intents() {
     assert!(parsed_mem.get("b").is_none());
     assert_eq!(parsed_mem["arr"][1], 99);
 
-    // H21: steam-ticket + add-object-intent
-    let (st_steam, steam_body) = http_call(
-        app.clone(),
-        Request::builder()
-            .method("POST")
-            .uri("/api/auth/steam-ticket")
-            .header("content-type", "application/json")
-            .body(Body::from(json!({ "ticket": "steam12345" }).encode()))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_steam, StatusCode::OK);
-    assert!(steam_body["token"].as_str().is_some());
+    // H21: unverifiable steam tickets never mint tokens or accounts; add-object-intent
+    let users_before = state.with_world(|w| w.users.len()).unwrap();
+    for body in [json!({ "ticket": "steam12345" }), json!({ "steamid": "76561198000000000" })] {
+        let (st_steam, steam_body) = http_call(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/steam-ticket")
+                .header("content-type", "application/json")
+                .body(Body::from(body.encode()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_steam, StatusCode::OK);
+        assert_eq!(steam_body["error"], "authentication method is not supported");
+        assert!(steam_body.get("token").is_none());
+    }
+    assert_eq!(state.with_world(|w| w.users.len()).unwrap(), users_before);
 
     let uid = state.authenticate(&tok).unwrap();
-    state.place_spawn(uid, r0, Pos::new(25, 25).unwrap(), "Spawn1").unwrap();
+    state.place_spawn(uid, r0, Pos::new(25, 25).unwrap(), Some("Spawn1")).unwrap();
     let (st_ui, _) = http_call(
         app.clone(),
         Request::builder()
@@ -1725,8 +1748,8 @@ async fn audit_place_spawn_safety_steam_auth_history_messages_and_room_ui_intent
     world.register_user(bystander, "bystander");
     room.creeps.push(overtick_types::Creep::new(
         ObjId::from_u64(3),
-        "remote_miner",
-        bystander,
+        "raider",
+        UserId::INVADER,
         Pos::new(10, 10).unwrap(),
         &[overtick_types::BodyPartType::Move],
     ));
@@ -1803,15 +1826,24 @@ async fn audit_place_spawn_safety_steam_auth_history_messages_and_room_ui_intent
     );
 
     // H28: /room-history, /api/register/set-username, /api/user/badge-svg, /api/user/messages/*
+    // Official `history.upload` drops chunks lacking the base tick (21 is not a base).
     state.step_once();
+    assert!(state.room_history_chunk(r0, 20).is_none());
+    while state.time() < 41 {
+        let mut w = state.world_clone();
+        w.active_rooms.insert(r0);
+        state.sync_world_snapshot(w);
+        state.step_once();
+    }
     let (st_hist, hist_body) = http_call(
         app.clone(),
-        Request::builder().uri("/room-history/E0N0/20.json").body(Body::empty()).unwrap(),
+        Request::builder().uri("/room-history?room=E0N0&time=40").body(Body::empty()).unwrap(),
     )
     .await;
     assert_eq!(st_hist, StatusCode::OK);
     assert_eq!(hist_body["room"], "E0N0");
-    assert_eq!(hist_body["base"], 20);
+    assert_eq!(hist_body["base"], 40);
+    assert!(hist_body["ticks"]["40"].is_object() && hist_body["ticks"]["41"].is_object());
 
     let (st_rename, rename_body) = http_call(
         app.clone(),
@@ -1825,7 +1857,7 @@ async fn audit_place_spawn_safety_steam_auth_history_messages_and_room_ui_intent
     )
     .await;
     assert_eq!(st_rename, StatusCode::OK);
-    assert_eq!(rename_body["ok"], 1);
+    assert_eq!(rename_body["error"], "username already set");
 
     let (st_msg, msg_body) = http_call(
         app.clone(),
@@ -1972,4 +2004,369 @@ fn early_registration_before_first_snapshot_preserves_rooms_in_redb() {
     assert!(loaded.users.values().any(|u| u.username == "earlybird"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[compio::test]
+async fn batch3_sharded_protocol_flag_helpers_power_creeps_and_place_spawn_safety() {
+    let r0: RoomName = "E0N0".parse().unwrap();
+    let r1: RoomName = "E1N0".parse().unwrap();
+    let mut world = World::new(50);
+    let mut room0 = RoomState::empty(r0, Terrain::plain());
+    room0.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 0,
+            progress: 0,
+            downgrade_time: None,
+            safe_mode: None,
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+    let mut room1 = room0.clone();
+    room1.name = r1;
+    world.insert_room(room0);
+    world.insert_room(room1);
+
+    let state = ServerState::new(world, None, ServerConfig::default()).expect("state");
+    let (u1, tok1) = state.register_or_signin("alice").expect("u1");
+    let (_u2, tok2) = state.register_or_signin("bob").expect("u2");
+    let app = build_router(state.clone());
+
+    // Sharded world-start-room returns "shard0/..."
+    let (st, sr) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/world-start-room")
+            .header("x-token", &tok1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let start_room = sr["room"][0].as_str().unwrap();
+    assert!(start_room.starts_with("shard0/"), "expected sharded room, got {start_room}");
+
+    // Sharded my-orders returns { ok: 1, list: { shard0: [...] } }
+    let (st_mo, mo) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/game/market/my-orders")
+            .header("x-token", &tok1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_mo, StatusCode::OK);
+    assert!(mo["list"]["shard0"].is_array());
+
+    // Missing HTTP memory path returns "Incorrect memory path"
+    let (st_mp, mp) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/memory?path=does.not.exist")
+            .header("x-token", &tok1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_mp, StatusCode::OK);
+    assert_eq!(mp["data"], "Incorrect memory path");
+
+    // Flag name helpers + null-tolerant create-flag + room-decorations + user-power-creeps
+    let (st_gf, gf) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/gen-unique-flag-name")
+            .header("x-token", &tok1)
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_gf, StatusCode::OK);
+    assert_eq!(gf["name"], "Flag1");
+
+    let (st_cf, cf) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/create-flag")
+            .header("x-token", &tok1)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "room": "E0N0", "x": 20, "y": 20, "name": null, "color": null }).encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_cf, StatusCode::OK);
+    assert_eq!(cf["ok"], 1);
+
+    let (st_ck, ck) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/check-unique-flag-name")
+            .header("x-token", &tok1)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "name": "Flag1" }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ck, StatusCode::OK);
+    assert_eq!(ck["error"], "exists");
+
+    let (st_dec, dec) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/game/room-decorations").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st_dec, StatusCode::OK);
+    assert_eq!(dec["ok"], 1);
+
+    let (st_pc, pc) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/game/user-power-creeps")
+            .header("x-token", &tok1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_pc, StatusCode::OK);
+    assert!(pc["list"].is_array());
+
+    // branches includes modules after uploading code
+    let _ = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/code")
+            .header("x-token", &tok1)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "branch": "default", "modules": { "main": "module.exports.loop = () => {};" } })
+                    .encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    let (st_br, br) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/branches")
+            .header("x-token", &tok1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_br, StatusCode::OK);
+    assert!(br["list"][0].get("modules").is_some());
+
+    // place-spawn rejects room containing another player's remote creep
+    state.place_spawn(u1, r0, Pos::new(25, 25).unwrap(), Some("Home1")).expect("u1 spawn");
+    {
+        let mut w = state.world_clone();
+        w.rooms.get_mut(&r1).unwrap().creeps.push(overtick_types::Creep::new(
+            ObjId::from_u64(99),
+            "remote1",
+            u1,
+            Pos::new(15, 15).unwrap(),
+            &[overtick_types::BodyPartType::Move],
+        ));
+        state.sync_world_snapshot(w);
+    }
+    let (st_ps2, ps2) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/place-spawn")
+            .header("x-token", &tok2)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "room": "shard0/E1N0", "name": "Bob1", "x": 25, "y": 25 }).encode(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ps2, StatusCode::OK);
+    assert!(ps2.get("error").is_some(), "cannot place spawn in room with another player's creep");
+}
+
+async fn post_json(app: &axum::Router, token: &str, uri: &str, body: &Value) -> Value {
+    let (st, resp) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("x-token", token)
+            .header("content-type", "application/json")
+            .body(Body::from(body.encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{uri}");
+    resp
+}
+
+async fn get_json(app: &axum::Router, uri: &str) -> Value {
+    let (st, resp) =
+        http_call(app.clone(), Request::builder().uri(uri).body(Body::empty()).unwrap()).await;
+    assert_eq!(st, StatusCode::OK, "{uri}");
+    resp
+}
+
+#[compio::test]
+async fn power_creep_leaderboard_invader_notify_and_global_intent_endpoints() {
+    let alice = UserId(10);
+    let (mut world, r1, _) = make_server_world(alice);
+    world.users.get_mut(&alice).unwrap().power = 10_000_000;
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let app = build_router(state.clone());
+    let (_, tok) = state.register_or_signin("alice").unwrap();
+
+    let lb = get_json(&app, "/api/leaderboard/list?mode=world&season=x").await;
+    assert_eq!((lb["count"].as_u64(), lb["list"].as_array().map(Vec::len)), (Some(0), Some(0)));
+    let find = get_json(&app, "/api/leaderboard/find?mode=world&username=alice&season=2020").await;
+    assert_eq!(find["error"], "result not found");
+    let seasons = get_json(&app, "/api/leaderboard/seasons").await;
+    assert_eq!(seasons["seasons"][0]["_id"], "empty1");
+
+    let pc = |body: Value, path: &'static str| {
+        let (app, tok) = (app.clone(), tok.clone());
+        async move { post_json(&app, &tok, &format!("/api/game/power-creeps/{path}"), &body).await }
+    };
+    let bad_class = pc(json!({ "name": "Pc1", "className": "warrior" }), "create").await;
+    assert_eq!(bad_class["error"], "invalid class");
+    assert_eq!(pc(json!({ "name": "Pc1", "className": "operator" }), "create").await["ok"], 1);
+    state.step_once();
+    let dup = pc(json!({ "name": "Pc1", "className": "operator" }), "create").await;
+    assert_eq!(dup["error"], "name already exists");
+    let pcs = state.world_clone().power_creeps;
+    let (pc_id, _) = pcs.iter().find(|(_, p)| p.name == "Pc1").unwrap();
+    let id = pc_id.to_string();
+
+    let bad_power = pc(json!({ "id": id, "powers": { "999": 1 } }), "upgrade").await;
+    assert_eq!(bad_power["error"], "invalid power 999");
+    // GENERATE_OPS level 2 needs creep level 2 first (`POWER_INFO.level`).
+    let early = pc(json!({ "id": id, "powers": { "1": 2 } }), "upgrade").await;
+    assert_eq!(early["error"], "powers set is not valid");
+    let up = pc(json!({ "id": id, "powers": { "1": 1 } }), "upgrade").await;
+    assert_eq!(up["ok"], 1, "{up:?}");
+    state.step_once();
+    assert_eq!(state.world_clone().power_creeps[pc_id].level, 1);
+    let downgrade = pc(json!({ "id": id, "powers": { "1": 0 } }), "upgrade").await;
+    assert_eq!(downgrade["error"], "cannot downgrade power 1");
+
+    assert_eq!(pc(json!({ "id": id, "name": "Renamed" }), "rename").await["ok"], 1);
+    assert_eq!(pc(json!({ "id": id }), "delete").await["ok"], 1);
+    state.step_once();
+    let after = state.world_clone().power_creeps[pc_id].clone();
+    assert_eq!(after.name, "Renamed");
+    assert!(after.delete_time.is_some());
+    assert_eq!(pc(json!({ "id": id }), "delete").await["error"], "already being deleted");
+    assert_eq!(pc(json!({ "id": id }), "cancel-delete").await["ok"], 1);
+    assert_eq!(pc(json!({}), "experimentation").await["error"], "no power resets");
+    let listed = get_json_auth(&app, &tok, "/api/game/power-creeps/list").await;
+    assert_eq!(listed["list"][0]["name"], "Renamed");
+
+    let gi = post_json(
+        &app,
+        &tok,
+        "/api/game/add-global-intent",
+        &json!({ "name": "bogus", "intent": {} }),
+    )
+    .await;
+    assert_eq!(gi["error"], "invalid params");
+    let gi = post_json(
+        &app,
+        &tok,
+        "/api/game/add-global-intent",
+        &json!({ "name": "createPowerCreep", "intent": { "name": "Pc2", "className": "operator" } }),
+    )
+    .await;
+    assert_eq!(gi["ok"], 1);
+    state.step_once();
+    assert!(state.world_clone().power_creeps.values().any(|p| p.name == "Pc2"));
+
+    let spawn_id = ObjId::from_u64(2).to_string();
+    let notify = |id: String| {
+        let (app, tok) = (app.clone(), tok.clone());
+        async move {
+            post_json(
+                &app,
+                &tok,
+                "/api/game/set-notify-when-attacked",
+                &json!({ "_id": id, "enabled": false }),
+            )
+            .await
+        }
+    };
+    assert_eq!(notify(spawn_id).await["ok"], 1);
+    assert_eq!(notify(ObjId::from_u64(999).to_string()).await["error"], "invalid id");
+
+    let invader = |room: &str, size: &str| {
+        let body = json!({ "room": room, "x": 30, "y": 30, "size": size, "type": "Melee" });
+        let (app, tok) = (app.clone(), tok.clone());
+        async move { post_json(&app, &tok, "/api/game/create-invader", &body).await }
+    };
+    assert_eq!(invader("W0N0", "huge").await["error"], "invalid params");
+    assert_eq!(invader("E0N0", "small").await["error"], "not owned");
+    let created = invader("W0N0", "small").await;
+    let inv_id = created["_id"].as_str().unwrap().to_owned();
+    assert!(state.world_clone().rooms[&r1].creeps.iter().any(|c| c.owner == UserId::INVADER));
+    let remove = |id: String| {
+        let (app, tok) = (app.clone(), tok.clone());
+        async move { post_json(&app, &tok, "/api/game/remove-invader", &json!({ "_id": id })).await }
+    };
+    assert_eq!(remove(inv_id.clone()).await["ok"], 1);
+    assert_eq!(remove(inv_id).await["error"], "invalid object");
+
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder().uri("/api/user/badge-svg?username=nobody").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[compio::test]
+async fn negative_cpu_bucket_skips_tick_and_refills() {
+    let alice = UserId(10);
+    let (mut world, ..) = make_server_world(alice);
+    world.users.get_mut(&alice).unwrap().cpu_bucket_milli = -1_000;
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let mut mods = std::collections::BTreeMap::new();
+    mods.insert(
+        "main".to_owned(),
+        "module.exports.loop = function() { Memory.ran = 1; };".to_owned(),
+    );
+    state.upload_user_js(alice, &mods).unwrap();
+    state.step_once();
+    let bucket = state.world_clone().users[&alice].cpu_bucket_milli;
+    assert!(bucket > -1_000 && bucket < 10_000_000, "bucket={bucket}");
+    let (_, tok) = state.register_or_signin("alice").unwrap();
+    let mem = get_json_auth(&build_router(state.clone()), &tok, "/api/user/memory?path=ran").await;
+    assert!(mem.get("data").is_none(), "skipped tick must not run the loop: {mem:?}");
+}
+
+async fn get_json_auth(app: &axum::Router, token: &str, uri: &str) -> Value {
+    let (st, resp) = http_call(
+        app.clone(),
+        Request::builder().uri(uri).header("x-token", token).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{uri}");
+    resp
 }
