@@ -8,11 +8,10 @@ use overtick_types::{
         POWER_SPAWN_ENERGY_RATIO,
     },
 };
-use rustc_hash::FxHashSet;
 
 use crate::{
     processor::intents::RoomIntentTable,
-    state::{NukeLaunch, Outbox, RoomState},
+    state::{NukeLaunch, Outbox, RoomIdGen, RoomState},
 };
 
 /// Official `nukes/pretick.js`: clears `spawnCreep` intents on the detonation tick (`land_time == time + 1`).
@@ -173,8 +172,7 @@ fn factory_can_afford_and_fit(
 pub(crate) fn tick_nukes(
     room: &mut RoomState,
     outbox: &mut Outbox,
-    pre_tick_tombstones: &FxHashSet<ObjId>,
-    pre_tick_ruins: &FxHashSet<ObjId>,
+    id_gen: &RoomIdGen,
     time: u32,
     is_protected_area: bool,
 ) {
@@ -188,7 +186,7 @@ pub(crate) fn tick_nukes(
     let detonating: Vec<Nuke> =
         room.nukes.iter().filter(|n| n.land_time == time + 1).cloned().collect();
     for nuke in detonating {
-        detonate_nuke(room, outbox, &nuke, pre_tick_tombstones, pre_tick_ruins, time);
+        detonate_nuke(room, outbox, &nuke, id_gen, time);
     }
     room.nukes.retain(|n| time < n.land_time);
 }
@@ -197,8 +195,7 @@ fn detonate_nuke(
     room: &mut RoomState,
     outbox: &mut Outbox,
     nuke: &Nuke,
-    pre_tick_tombstones: &FxHashSet<ObjId>,
-    pre_tick_ruins: &FxHashSet<ObjId>,
+    id_gen: &RoomIdGen,
     time: u32,
 ) {
     let killed_creeps: Vec<ObjId> = room.creeps.drain(..).map(|c| c.id).collect();
@@ -212,23 +209,24 @@ fn detonate_nuke(
         pc.hits = 0;
         outbox.nuked_power_creeps.push(pc.id);
     }
-    room.sites.clear();
+    // Official `bulk.remove(target._id)` misses objects inserted this tick, which have no `_id`
+    // yet; only `_create-energy` gives its piles one.
+    let fresh = |id: ObjId| id_gen.allocated_this_tick(id);
     room.resources.clear();
-    // Official `_die.js` and `_destroy.js` only `bulk.insert` tombstones/ruins, so same-tick
-    // tombstones and ruins are not yet in `roomObjects` when `nukes/tick.js` sweeps.
-    room.tombstones.retain(|t| !pre_tick_tombstones.contains(&t.id));
-    room.ruins.retain(|r| !pre_tick_ruins.contains(&r.id));
+    room.sites.retain(|s| fresh(s.id));
+    room.tombstones.retain(|t| fresh(t.id));
+    room.ruins.retain(|r| fresh(r.id));
     for s in &mut room.structures {
         if let StructureData::Spawn { ref mut spawning, .. } = s.data {
             *spawning = None;
         }
     }
 
-    apply_nuke_splash_damage(room, nuke);
+    apply_nuke_splash_damage(room, nuke, id_gen);
     apply_nuke_controller_effects(room, time);
 }
 
-fn apply_nuke_splash_damage(room: &mut RoomState, nuke: &Nuke) {
+fn apply_nuke_splash_damage(room: &mut RoomState, nuke: &Nuke, id_gen: &RoomIdGen) {
     let cx = i16::from(nuke.pos.x());
     let cy = i16::from(nuke.pos.y());
     for dx in -2i16..=2 {
@@ -241,12 +239,18 @@ fn apply_nuke_splash_damage(room: &mut RoomState, nuke: &Nuke) {
             };
             let range = dx.unsigned_abs().max(dy.unsigned_abs());
             let damage = if range == 0 { NUKE_DAMAGE_CENTER } else { NUKE_DAMAGE_SPLASH };
-            apply_nuke_tile_damage(room, nuke.id, pos, damage);
+            apply_nuke_tile_damage(room, id_gen, nuke.id, pos, damage);
         }
     }
 }
 
-fn apply_nuke_tile_damage(room: &mut RoomState, nuke_id: ObjId, pos: Pos, mut damage: u32) {
+fn apply_nuke_tile_damage(
+    room: &mut RoomState,
+    id_gen: &RoomIdGen,
+    nuke_id: ObjId,
+    pos: Pos,
+    mut damage: u32,
+) {
     if let Some(rampart_id) = room
         .structures
         .iter()
@@ -254,7 +258,7 @@ fn apply_nuke_tile_damage(room: &mut RoomState, nuke_id: ObjId, pos: Pos, mut da
         .map(|s| s.id)
     {
         let rampart_hits = room.structure(rampart_id).map_or(0, |s| s.hits);
-        damage_structure_by_nuke(room, nuke_id, rampart_id, damage);
+        damage_structure_by_nuke(room, id_gen, nuke_id, rampart_id, damage);
         damage = damage.saturating_sub(rampart_hits);
     }
     if damage == 0 {
@@ -267,11 +271,21 @@ fn apply_nuke_tile_damage(room: &mut RoomState, nuke_id: ObjId, pos: Pos, mut da
         .map(|s| s.id)
         .collect();
     for target_id in targets {
-        damage_structure_by_nuke(room, nuke_id, target_id, damage);
+        damage_structure_by_nuke(room, id_gen, nuke_id, target_id, damage);
     }
 }
 
-fn damage_structure_by_nuke(room: &mut RoomState, nuke_id: ObjId, target_id: ObjId, damage: u32) {
+fn damage_structure_by_nuke(
+    room: &mut RoomState,
+    id_gen: &RoomIdGen,
+    nuke_id: ObjId,
+    target_id: ObjId,
+    damage: u32,
+) {
+    // Official `_damage` skips objects inserted this tick, though a new rampart still shields.
+    if id_gen.allocated_this_tick(target_id) {
+        return;
+    }
     let Some(idx) = room.structures.iter().position(|s| s.id == target_id) else {
         return;
     };

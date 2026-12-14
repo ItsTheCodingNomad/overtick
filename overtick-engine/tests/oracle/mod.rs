@@ -982,6 +982,19 @@ pub(crate) fn run_oracle(
     })
 }
 
+/// A power bank's hit-back is half the hit; overtick's integer hits drop the odd half
+/// (docs/DIVERGENCES.md §3).
+fn floor_hit_back(mut e: Value) -> Value {
+    let hit_back = u64::from(overtick_types::AttackType::HitBack as u8);
+    if let Some(data) = e.get_mut("data").and_then(Value::as_object_mut)
+        && data.get("attackType").and_then(Value::as_u64) == Some(hit_back)
+        && let Some(d) = data.get("damage").and_then(Value::as_f64)
+    {
+        data.insert("damage".into(), Value::from(d.floor() as u64));
+    }
+    e
+}
+
 pub(crate) fn normalize_event(ev: &RoomEvent) -> Value {
     match &ev.kind {
         EventKind::Attack { target_id, damage, attack_type } => json!({
@@ -1154,7 +1167,7 @@ pub(crate) fn parity_diff(
             .as_array()
             .unwrap()
             .iter()
-            .map(|e| mask_new_ids(e.clone(), &known))
+            .map(|e| mask_new_ids(floor_hit_back(e.clone()), &known))
             .collect();
         rust_events.sort_by_key(canonical_json);
         oracle_events.sort_by_key(canonical_json);
@@ -1335,6 +1348,23 @@ pub(crate) fn normalize_object(o: &Value, time: u64, known: &[Value]) -> Map {
             // A power creep below 0 hits dies in the same tick's global phase, which a room run
             // skips; overtick's unsigned hits stop at 0.
             "hits" if v.as_i64().is_some_and(|h| h < 0) => Value::from(0),
+            // Power bank hit-back halves land on integer hits in overtick (docs/DIVERGENCES.md §3).
+            "hits" if v.as_f64().is_some_and(|h| h.fract() != 0.0) => {
+                Value::from(v.as_f64().unwrap().floor().max(1.0) as u64)
+            }
+            "body" => Value::from(
+                v.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|part| {
+                        let mut part = part.clone();
+                        if let Some(h) = part.get("hits").and_then(Value::as_f64) {
+                            part.insert("hits", h.floor() as u64).unwrap();
+                        }
+                        part
+                    })
+                    .collect::<Vec<_>>(),
+            ),
             "creepId" | "powerCreepId" => mask_new_id(v.clone(), known),
             "structure" => {
                 let mut st = v.clone();
@@ -1363,9 +1393,7 @@ pub(crate) fn full_state_diffs(
     known: &[Value],
 ) -> Vec<String> {
     let rust = room_to_oracle_objects(room);
-    // Terminal nodes are opt-in in overtick (`docs/DIVERGENCES.md` §5).
-    let mut oracle_left: Vec<&Value> =
-        oracle_objs.iter().filter(|o| o["type"] != "terminalNode").collect();
+    let mut oracle_left: Vec<&Value> = oracle_objs.iter().collect();
     let mut diffs = Vec::new();
     for r in &rust {
         let pos = oracle_left
@@ -1377,7 +1405,13 @@ pub(crate) fn full_state_diffs(
             continue;
         };
         let o = oracle_left.remove(i);
-        let (ro, oo) = (normalize_object(r, time, known), normalize_object(o, time, known));
+        let (ro, mut oo) = (normalize_object(r, time, known), normalize_object(o, time, known));
+        // overtick ties a structure to its stronghold through the core only; once the core is
+        // gone, official reads the leftover's `strongholdId` only when clearing a new deploy's
+        // tiles, where overtick goes by owner.
+        if stronghold_core(room).is_none() && o.get_str("type") != Some("creep") {
+            oo.remove("strongholdId");
+        }
         let mut keys: Vec<&String> = ro.keys().chain(oo.keys()).collect();
         keys.sort();
         keys.dedup();

@@ -15,8 +15,9 @@ use overtick_engine::{stronghold_population, stronghold_template_for_level};
 use overtick_types::{
     SpawningCreep,
     constants::{
-        EXTENSION_HITS, INVADER_CORE_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_HITS_MAX,
-        ROAD_HITS, STRONGHOLD_RAMPART_HITS, TOWER_ENERGY_COST, WALL_HITS_MAX,
+        EXTENSION_HITS, INVADER_CORE_HITS, NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY,
+        NUKER_GHODIUM_CAPACITY, NUKER_HITS, POWER_BANK_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS,
+        RAMPART_HITS_MAX, ROAD_HITS, STRONGHOLD_RAMPART_HITS, TOWER_ENERGY_COST, WALL_HITS_MAX,
     },
 };
 
@@ -236,17 +237,8 @@ fn gen_npcs(g: &mut Gen, room: &mut RoomState) {
         c.age_time = Some(START + g.rng.range(1, 1500));
         room.creeps.push(c);
     }
-    if g.rng.chance(30) {
-        let (id, pos) = (g.id(), g.tile());
-        let next_spawn_time = g.rng.chance(50).then(|| START + g.rng.range(1, 5));
-        room.structures.push(plain_structure(
-            id,
-            pos,
-            None,
-            0,
-            0,
-            StructureData::KeeperLair { next_spawn_time },
-        ));
+    let lair = room.structures.iter().find(|s| s.structure_type() == StructureType::KeeperLair);
+    if let Some(&Structure { id, pos, .. }) = lair {
         // Spawned on its lair and named after it (`keeper-lairs/tick.js`).
         if g.rng.chance(70) {
             let body = [
@@ -263,7 +255,14 @@ fn gen_npcs(g: &mut Gen, room: &mut RoomState) {
     }
 }
 
-/// A deployed stronghold: core, towers, ramparts and some of its `defender{i}` population.
+fn gen_lair(g: &mut Gen, room: &mut RoomState) {
+    let (id, pos) = (g.id(), g.tile());
+    let next_spawn_time = g.rng.chance(50).then(|| START + g.rng.range(1, 5));
+    let data = StructureData::KeeperLair { next_spawn_time };
+    room.structures.push(plain_structure(id, pos, None, 0, 0, data));
+}
+
+/// A stronghold core, deployed with towers and ramparts or still deploying.
 fn gen_stronghold(g: &mut Gen, room: &mut RoomState) {
     let level = g.rng.range(0, 5) as u8;
     let (core_id, core_pos) = (g.id(), g.tile());
@@ -336,6 +335,18 @@ fn gen_stronghold(g: &mut Gen, room: &mut RoomState) {
         let pos = g.tile();
         rampart_at(g, room, pos);
     }
+}
+
+/// Part of a deployed core's `defender{i}` population, one of them perhaps mid-spawn.
+fn gen_stronghold_defenders(g: &mut Gen, room: &mut RoomState) {
+    let core = room.structures.iter().find_map(|s| match s.data {
+        StructureData::InvaderCore { level, deploy_time: None, .. } => Some((s.id, s.pos, level)),
+        _ => None,
+    });
+    let Some((core_id, core_pos, level)) = core else {
+        return;
+    };
+    let collapse = room.effects[&core_id][0].end_time;
     let mut spawning = None;
     for (i, d) in stronghold_population(level, core_id).into_iter().enumerate() {
         if !g.rng.chance(70) {
@@ -556,6 +567,33 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
         s.store.add_unchecked(g.rng.pick(&MINERALS), g.rng.range(0, 500));
         room.structures.push(s);
     }
+    if owned && g.rng.chance(40) {
+        let (id, pos) = (g.id(), g.tile());
+        let cooldown_time = if g.rng.chance(70) { 0 } else { START + g.rng.range(0, 3) };
+        let data = StructureData::Nuker { cooldown_time };
+        let mut s = plain_structure(id, pos, Some(U1), NUKER_HITS, NUKER_HITS, data);
+        s.store = Store::with_resource_capacity(ResourceType::Energy, NUKER_ENERGY_CAPACITY);
+        s.store.set_resource_capacity(ResourceType::Ghodium, NUKER_GHODIUM_CAPACITY);
+        let fill = |g: &mut Gen, cap: u32| if g.rng.chance(70) { cap } else { g.rng.range(0, cap) };
+        let (energy, ghodium) =
+            (fill(&mut g, NUKER_ENERGY_CAPACITY), fill(&mut g, NUKER_GHODIUM_CAPACITY));
+        s.store.add_unchecked(ResourceType::Energy, energy);
+        s.store.add_unchecked(ResourceType::Ghodium, ghodium);
+        room.structures.push(s);
+    }
+    if !owned && g.rng.chance(30) {
+        let (id, pos) = (g.id(), g.tile());
+        let decay_time = if g.rng.chance(30) {
+            START + g.rng.range(1, 5)
+        } else {
+            START + g.rng.range(100, 5000)
+        };
+        let hits = if g.rng.chance(50) { g.rng.range(1, 2000) } else { POWER_BANK_HITS };
+        let data = StructureData::PowerBank { decay_time };
+        let mut s = plain_structure(id, pos, None, hits, POWER_BANK_HITS, data);
+        s.store.add_unchecked(ResourceType::Power, g.rng.range(500, 5000));
+        room.structures.push(s);
+    }
     for _ in 0..g.rng.range(0, 1) {
         let (id, pos) = (g.id(), g.tile());
         let mut store = Store::default();
@@ -609,6 +647,26 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
     if !owned && g.rng.chance(60) {
         gen_stronghold(&mut g, &mut room);
     }
+    if g.rng.chance(30) {
+        gen_lair(&mut g, &mut room);
+    }
+    // A nuke flies 50 000 ticks: it is newer than the room's structures and older than any
+    // creep, the order overtick's typed phases assume (docs/DIVERGENCES.md).
+    for _ in 0..g.rng.range(0, 2) {
+        let (id, pos) = (g.id(), g.tile());
+        // Official throws when a nuke hits a power bank (docs/DIVERGENCES.md §4).
+        let bank = |s: &Structure| s.structure_type() == StructureType::PowerBank;
+        if room.structures.iter().any(|s| bank(s) && s.pos.in_range_to(pos, 2)) {
+            continue;
+        }
+        let land_time = if g.rng.chance(60) {
+            START + g.rng.range(1, 4)
+        } else {
+            START + g.rng.range(10, NUKE_LAND_TIME)
+        };
+        room.nukes.push(Nuke { id, pos, launch_room: "W3N3".parse().unwrap(), land_time });
+    }
+    gen_stronghold_defenders(&mut g, &mut room);
     for i in 0..g.rng.range(2, 7) as usize {
         let owner = if g.rng.chance(60) { U1 } else { U2 };
         let c = gen_creep(&mut g, i, owner);
@@ -753,6 +811,11 @@ fn structure_intent(
             actor,
             target,
             amount: rng.chance(50).then(|| rng.range(1, 400)),
+        },
+        StructureData::Nuker { .. } => Intent::LaunchNuke {
+            actor,
+            target_room: rng.pick(&["W1N1", "W2N1", "W20N1"]).parse().unwrap(),
+            target_pos: Pos::new(rng.range(18, 31) as u8, rng.range(18, 31) as u8).unwrap(),
         },
         StructureData::Lab { .. } if labs.len() >= 3 && rng.chance(50) => {
             let (lab1, lab2) = (rng.pick(labs), rng.pick(labs));
@@ -902,11 +965,16 @@ fn reductions(case: &Case) -> Vec<Case> {
             out.push(c);
         }
     }
-    for i in 0..case.room.creeps.len() {
-        let mut c = case.clone();
-        c.room.creeps.remove(i);
-        out.push(c);
+    macro_rules! drop_each {
+        ($($field:ident),*) => {$(
+            for i in 0..case.room.$field.len() {
+                let mut c = case.clone();
+                c.room.$field.remove(i);
+                out.push(c);
+            }
+        )*};
     }
+    drop_each!(creeps, power_creeps, nukes);
     // The controller stays: the room's rules depend on it; lairs anchor their keepers.
     for i in 1..case.room.structures.len() {
         if matches!(case.room.structures[i].data, StructureData::KeeperLair { .. }) {
@@ -916,16 +984,7 @@ fn reductions(case: &Case) -> Vec<Case> {
         c.room.structures.remove(i);
         out.push(c);
     }
-    for i in 0..case.room.sites.len() {
-        let mut c = case.clone();
-        c.room.sites.remove(i);
-        out.push(c);
-    }
-    for i in 0..case.room.resources.len() {
-        let mut c = case.clone();
-        c.room.resources.remove(i);
-        out.push(c);
-    }
+    drop_each!(sites, resources, tombstones, ruins);
     out
 }
 

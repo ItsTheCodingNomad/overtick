@@ -5846,3 +5846,99 @@ fn diff_deploy_kills_a_keeper_before_it_is_born() {
     });
     assert_parity(&room, 1000, &[vec![], vec![]]);
 }
+
+fn incoming_nuke(id: u64, pos: Pos, land_time: u32) -> Nuke {
+    Nuke { id: ObjId::from_u64(id), pos, launch_room: "W3N3".parse().unwrap(), land_time }
+}
+
+#[test]
+fn diff_spawns_tick_before_a_landing_nuke() {
+    // RCL 2 allows one spawn; until the nuke lands, Spawn1 (nearer the controller) is the one
+    // that refills, so Spawn0 must not refill on the landing tick either.
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(25, 30).unwrap(), Some(U1), 2, None));
+    room.structures.push(make_spawn(2, Pos::new(23, 19).unwrap(), U1, "Spawn0", 109, false));
+    room.structures.push(make_spawn(3, Pos::new(24, 29).unwrap(), U1, "Spawn1", 200, false));
+    room.nukes.push(incoming_nuke(10, Pos::new(22, 29).unwrap(), 1002));
+    assert_parity(&room, 1000, &[vec![], vec![]]);
+}
+
+#[test]
+fn diff_landing_nuke_spares_a_site_placed_that_tick() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(22, 27).unwrap(), Some(U1), 7, None));
+    room.nukes.push(incoming_nuke(10, Pos::new(26, 21).unwrap(), 1001));
+    let site = Intent::Room(RoomAction::CreateConstructionSite {
+        pos: Pos::new(30, 31).unwrap(),
+        structure_type: StructureType::Road,
+        name: None,
+    });
+    assert_parity(&room, 1000, &[vec![(U1, site)]]);
+}
+
+#[test]
+fn diff_landing_nuke_spares_structures_deployed_that_tick() {
+    let mut room = deploying_room(1, Pos::new(25, 25).unwrap(), 1001);
+    room.nukes.push(incoming_nuke(90, Pos::new(26, 25).unwrap(), 1001));
+    assert_parity(&room, 1000, &[vec![]]);
+}
+
+#[test]
+fn diff_npc_paths_over_a_road_newer_than_the_wall_under_it() {
+    // The keeper's way to its source is a long detour round the wall, or the road laid over
+    // the wall at (24,25) later.
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), None, 0, None));
+    room.sources.push(Source {
+        id: ObjId::from_u64(2),
+        pos: Pos::new(27, 25).unwrap(),
+        energy: 3000,
+        energy_capacity: 3000,
+        next_regeneration_time: None,
+        invader_harvested: 0,
+    });
+    for y in 10..=40 {
+        room.structures.push(Structure {
+            id: ObjId::from_u64(10 + u64::from(y)),
+            pos: Pos::new(24, y).unwrap(),
+            owner: None,
+            hits: 10_000,
+            hits_max: overtick_types::constants::WALL_HITS_MAX,
+            store: Store::default(),
+            off: false,
+            data: StructureData::ConstructedWall { decay_time: None, newbie_wall: false },
+        });
+    }
+    let road = |id: u64| Structure {
+        id: ObjId::from_u64(id),
+        pos: Pos::new(24, 25).unwrap(),
+        owner: None,
+        hits: overtick_types::constants::ROAD_HITS,
+        hits_max: overtick_types::constants::ROAD_HITS,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Road { next_decay_time: 5000 },
+    };
+    room.structures.push(road(60));
+    let lair = Pos::new(22, 25).unwrap();
+    room.structures.push(Structure {
+        id: ObjId::from_u64(61),
+        pos: lair,
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::KeeperLair { next_spawn_time: None },
+    });
+    let mut keeper = Creep::new(
+        ObjId::from_u64(70),
+        "Keeper00000000000000000000003d",
+        UserId::SOURCE_KEEPER,
+        lair,
+        &[BodyPartType::Attack, BodyPartType::Move],
+    );
+    keeper.age_time = Some(1300);
+    room.creeps.push(keeper);
+    assert_parity(&room, 1000, &[vec![]]);
+}

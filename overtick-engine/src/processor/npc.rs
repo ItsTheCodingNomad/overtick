@@ -8,6 +8,7 @@ use overtick_types::{
     NpcRoute, ObjId, Pos, RoomName, StructureData, StructureType, Terrain, UserId,
     constants::ENERGY_REGEN_TIME,
 };
+use rustc_hash::FxHashMap;
 
 use crate::{
     processor::intents::RoomIntentTable,
@@ -68,53 +69,84 @@ pub(crate) fn default_npc_matrix(room: &RoomState, user: UserId) -> CostMatrix {
 }
 
 fn npc_cost_matrix(room: &RoomState, user: UserId, opts: PathOpts) -> CostMatrix {
-    let mut cm = CostMatrix::new();
-    mark_npc_static_obstacles(room, user, opts, &mut cm);
-    mark_npc_units(room, opts, &mut cm);
-    mark_npc_roads_and_fortifications(room, opts, &mut cm);
+    let mut obstacles = NpcObstacles::default();
+    mark_npc_static_obstacles(room, user, opts, &mut obstacles);
+    mark_npc_units(room, opts, &mut obstacles);
+    let mut cm = obstacles.cm;
+    mark_npc_roads_and_fortifications(room, opts, &obstacles.newest, &mut cm);
     cm
 }
 
-fn mark_npc_static_obstacles(room: &RoomState, user: UserId, opts: PathOpts, cm: &mut CostMatrix) {
+/// Impassable tiles, and the newest obstacle on each of them.
+#[derive(Default)]
+struct NpcObstacles {
+    cm: CostMatrix,
+    newest: FxHashMap<Pos, ObjId>,
+}
+
+impl NpcObstacles {
+    fn block(&mut self, pos: Pos, id: ObjId) {
+        self.cm.set(pos, CostMatrix::IMPASSABLE);
+        let newest = self.newest.entry(pos).or_insert(id);
+        *newest = (*newest).max(id);
+    }
+}
+
+fn mark_npc_static_obstacles(
+    room: &RoomState,
+    user: UserId,
+    opts: PathOpts,
+    obstacles: &mut NpcObstacles,
+) {
     for s in &room.structures {
         if is_npc_blocking_structure(s, user, opts) {
-            cm.set(s.pos, CostMatrix::IMPASSABLE);
+            obstacles.block(s.pos, s.id);
         }
     }
     if !opts.ignore_destructible {
         for site in &room.sites {
             if site.owner == user && site.structure_type.is_obstacle() {
-                cm.set(site.pos, CostMatrix::IMPASSABLE);
+                obstacles.block(site.pos, site.id);
             }
         }
     }
-    for pos in room
+    for (pos, id) in room
         .sources
         .iter()
-        .map(|s| s.pos)
-        .chain(room.minerals.iter().map(|m| m.pos))
-        .chain(room.deposits.iter().map(|d| d.pos))
+        .map(|s| (s.pos, s.id))
+        .chain(room.minerals.iter().map(|m| (m.pos, m.id)))
+        .chain(room.deposits.iter().map(|d| (d.pos, d.id)))
     {
-        cm.set(pos, CostMatrix::IMPASSABLE);
+        obstacles.block(pos, id);
     }
 }
 
-fn mark_npc_units(room: &RoomState, opts: PathOpts, cm: &mut CostMatrix) {
+fn mark_npc_units(room: &RoomState, opts: PathOpts, obstacles: &mut NpcObstacles) {
     // Official `fake-runtime.js:118-120` only removes `'creep'` on `ignoreCreeps`, not `'powerCreep'`.
     for pc in &room.power_creeps {
-        cm.set(pc.pos, CostMatrix::IMPASSABLE);
+        obstacles.block(pc.pos, pc.id);
     }
     if !opts.ignore_creeps {
         for c in &room.creeps {
-            cm.set(c.pos, CostMatrix::IMPASSABLE);
+            obstacles.block(c.pos, c.id);
         }
     }
 }
 
-fn mark_npc_roads_and_fortifications(room: &RoomState, opts: PathOpts, cm: &mut CostMatrix) {
+fn mark_npc_roads_and_fortifications(
+    room: &RoomState,
+    opts: PathOpts,
+    newest_obstacle: &FxHashMap<Pos, ObjId>,
+    cm: &mut CostMatrix,
+) {
     if !opts.ignore_roads {
+        // Official `fake-runtime.js` sweeps `roomObjects` in id order, and its `Infinity` is
+        // stored as 255, which its `< Infinity` road check passes: a road newer than every
+        // obstacle on its tile makes the tile cost 1.
         for s in &room.structures {
-            if s.structure_type() == StructureType::Road && cm.get(s.pos) < CostMatrix::IMPASSABLE {
+            if s.structure_type() == StructureType::Road
+                && newest_obstacle.get(&s.pos).is_none_or(|&o| o < s.id)
+            {
                 cm.set(s.pos, 1);
             }
         }

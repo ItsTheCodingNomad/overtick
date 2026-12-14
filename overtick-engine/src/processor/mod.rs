@@ -853,17 +853,6 @@ fn process_room_with_context(
         maybe_respawn_terminal_node(room, &mut exec.id_gen, &mut exec.pending_structures, time);
     }
 
-    let pre_tick_tombstones: FxHashSet<ObjId> = if room.nukes.is_empty() {
-        FxHashSet::default()
-    } else {
-        room.tombstones.iter().map(|t| t.id).collect()
-    };
-    let pre_tick_ruins: FxHashSet<ObjId> = if room.nukes.is_empty() {
-        FxHashSet::default()
-    } else {
-        room.ruins.iter().map(|r| r.id).collect()
-    };
-
     exec.ledger.record_start_ttl(room, time);
     exec.fatigue.init(room);
 
@@ -896,9 +885,9 @@ fn process_room_with_context(
 
     let energy_available_snapshot = room_spawn_energy_snapshot(room);
 
-    // Official `processor.js` iterates `roomObjects` in creation order: worldgen objects
-    // (controller, sources, deposits, minerals, keeper lairs) and landing nukes tick before
-    // player spawns and creeps.
+    // Official `processor.js` iterates `roomObjects` in creation order: worldgen objects and
+    // structures (spawns included) predate a nuke, which flies 50 000 ticks, and it predates
+    // every live creep.
     tick_controller(room, &exec.ctrl_state, time, limits.is_novice);
     tick_dropped_resources(room);
     tick_sources(room, time);
@@ -912,15 +901,6 @@ fn process_room_with_context(
         &mut exec.expired_keepers,
         time,
     );
-    tick_nukes(
-        room,
-        &mut outbox,
-        &pre_tick_tombstones,
-        &pre_tick_ruins,
-        time,
-        limits.is_protected_area,
-    );
-    tick_ruins(room, &mut exec.id_gen, time);
     tick_spawns(
         room,
         &mut exec.id_gen,
@@ -929,6 +909,8 @@ fn process_room_with_context(
         energy_available_snapshot,
         time,
     );
+    tick_nukes(room, &mut outbox, &exec.id_gen, time, limits.is_protected_area);
+    tick_ruins(room, &mut exec.id_gen, time);
     tick_creeps(room, &mut exec, time);
     tick_power_creeps(
         room,
