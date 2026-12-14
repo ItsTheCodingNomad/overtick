@@ -307,6 +307,7 @@ fn move_keeper_to_guard(room: &RoomState, creep: &Creep, table: &mut RoomIntentT
     }
 }
 
+/// Ties on `hits` go to the oldest object, as official `_.min` over `roomObjects` does.
 fn engage_keeper_hostiles(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) {
     let hostiles: Vec<(ObjId, u32, u8)> = room
         .creeps
@@ -323,7 +324,7 @@ fn engage_keeper_hostiles(room: &RoomState, creep: &Creep, table: &mut RoomInten
         .collect();
 
     if let Some(&(target, ..)) =
-        hostiles.iter().filter(|&&(_, _, d)| d <= 1).min_by_key(|&&(_, h, _)| h)
+        hostiles.iter().filter(|&&(_, _, d)| d <= 1).min_by_key(|&&(id, h, _)| (h, id))
     {
         table.record_creep(creep.owner, creep.id, &CreepAction::Attack(target), false);
     }
@@ -334,7 +335,7 @@ fn engage_keeper_hostiles(room: &RoomState, creep: &Creep, table: &mut RoomInten
     let mass: u32 = hostiles.iter().map(|&(_, _, d)| MASS_BY_RANGE[usize::from(d)]).sum();
     if mass > 13 {
         table.record_creep(creep.owner, creep.id, &CreepAction::RangedMassAttack, false);
-    } else if let Some(&(target, ..)) = hostiles.iter().min_by_key(|&&(_, h, _)| h) {
+    } else if let Some(&(target, ..)) = hostiles.iter().min_by_key(|&&(id, h, _)| (h, id)) {
         table.record_creep(creep.owner, creep.id, &CreepAction::RangedAttack(target), false);
     }
 }
@@ -369,7 +370,8 @@ fn run_invader(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) -> 
 }
 
 fn invader_hostiles(room: &RoomState) -> Vec<(ObjId, Pos)> {
-    room.creeps
+    let mut hostiles: Vec<(ObjId, Pos)> = room
+        .creeps
         .iter()
         .filter(|c| !c.spawning && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
         .map(|c| (c.id, c.pos))
@@ -379,7 +381,10 @@ fn invader_hostiles(room: &RoomState) -> Vec<(ObjId, Pos)> {
                 .filter(|c| !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
                 .map(|c| (c.id, c.pos)),
         )
-        .collect()
+        .collect();
+    // Official pretick walks `roomObjects` in creation (id) order, and ties pick the last match.
+    hostiles.sort_unstable_by_key(|&(id, _)| id);
+    hostiles
 }
 
 fn run_invader_healer(room: &RoomState, creep: &Creep, table: &mut RoomIntentTable) -> bool {
@@ -639,7 +644,8 @@ fn run_invader_shoot_at_will(room: &RoomState, creep: &Creep, table: &mut RoomIn
                 })
                 .map(|c| (c.id, c.hits)),
         )
-        .min_by_key(|&(_, hits)| hits);
+        // Official `_.min` keeps the first of equal `hits` in creation (id) order.
+        .min_by_key(|&(id, hits)| (hits, id));
     if let Some((tid, _)) = target {
         table.record_creep(creep.owner, creep.id, &CreepAction::RangedAttack(tid), false);
     }

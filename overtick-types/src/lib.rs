@@ -20,8 +20,8 @@ pub use boosts::{
 };
 pub use commodities::{COMMODITIES, CommodityRecipe, commodity_recipe};
 pub use constants::{
-    BodyPartType, Color, ErrorCode, POWER_CREEP_LIFE_TIME, POWER_CREEP_MAX_LEVEL,
-    POWER_LEVEL_MULTIPLY, POWER_LEVEL_POW, ResourceType, StructureType,
+    BodyPartType, Color, ErrorCode, POWER_CREEP_CARRY, POWER_CREEP_HITS, POWER_CREEP_LIFE_TIME,
+    POWER_CREEP_MAX_LEVEL, POWER_LEVEL_MULTIPLY, POWER_LEVEL_POW, ResourceType, StructureType,
     TOMBSTONE_DECAY_POWER_CREEP,
 };
 pub use coords::{

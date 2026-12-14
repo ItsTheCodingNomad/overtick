@@ -3,6 +3,7 @@
 mod oracle;
 
 use oracle::*;
+use overtick_types::{POWER_CREEP_CARRY, POWER_CREEP_HITS};
 
 #[test]
 fn diff_movement_terrain_fatigue_road_wall_and_conflict() {
@@ -1008,6 +1009,84 @@ fn diff_piles_created_after_a_same_tick_pile_vanishes_all_survive() {
         ),
         (U1, Intent::Room(RoomAction::RemoveConstructionSite(ObjId::from_u64(2)))),
     ];
+    assert_parity(&room, 100, &[tick]);
+}
+
+#[test]
+fn diff_keeper_breaks_hits_ties_by_oldest_target() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    let lair = ObjId::from_u64(2);
+    room.structures.push(Structure {
+        id: lair,
+        pos: Pos::new(10, 10).unwrap(),
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::KeeperLair { next_spawn_time: None },
+    });
+    let body = [BodyPartType::RangedAttack, BodyPartType::Move];
+    let mut keeper = Creep::new(
+        ObjId::from_u64(3),
+        format!("Keeper{lair}"),
+        UserId::SOURCE_KEEPER,
+        Pos::new(11, 11).unwrap(),
+        &body,
+    );
+    keeper.age_time = Some(1300);
+    room.creeps.push(keeper);
+    let mut creep = Creep::new(
+        ObjId::from_u64(20),
+        "young",
+        U1,
+        Pos::new(14, 11).unwrap(),
+        &[BodyPartType::Move],
+    );
+    creep.age_time = Some(1500);
+    room.creeps.push(creep);
+    room.power_creeps.push(PowerCreep {
+        id: ObjId::from_u64(10),
+        name: "old".into(),
+        owner: U1,
+        class: PowerClass::Operator,
+        pos: Pos::new(11, 14).unwrap(),
+        level: 0,
+        hits: 100,
+        hits_max: POWER_CREEP_HITS,
+        age_time: 5000,
+        store: Store::with_general_capacity(POWER_CREEP_CARRY),
+        powers: BTreeMap::new(),
+        say: None,
+    });
+    assert_parity(&room, 1000, &[vec![]]);
+}
+
+#[test]
+fn diff_renew_keeps_capacity_of_unboosted_creep_with_broken_carry() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 3, None));
+    room.structures.push(make_spawn(2, Pos::new(20, 20).unwrap(), U1, "Spawn1", 300, false));
+    let mut c = Creep::new(
+        ObjId::from_u64(10),
+        "worn",
+        U1,
+        Pos::new(21, 20).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Carry, BodyPartType::Move],
+    );
+    c.body[0].hits = 0;
+    c.body[1].hits = 0;
+    c.hits = 100;
+    c.store.add_unchecked(ResourceType::Energy, 77);
+    c.age_time = Some(200);
+    room.creeps.push(c);
+    let tick = vec![(
+        U1,
+        Intent::Spawn {
+            actor: ObjId::from_u64(2),
+            action: SpawnAction::RenewCreep(ObjId::from_u64(10)),
+        },
+    )];
     assert_parity(&room, 100, &[tick]);
 }
 

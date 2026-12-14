@@ -227,6 +227,10 @@ fn strip_boosts_and_renew(
         return (fallback_pos, Vec::new());
     };
     creep.age_time = Some(new_age);
+    // Official `renew-creep.js` recalculates capacity only when it strips a boost.
+    if creep.body.iter().all(|p| p.boost.is_none()) {
+        return (creep.pos, Vec::new());
+    }
     for part in &mut creep.body {
         part.boost = None;
     }

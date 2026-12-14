@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 
 use overtick_types::{
-    Effect, EffectId, EventKind, GlobalIntent, ObjId, POWER_CREEP_DELETE_COOLDOWN_TICKS,
-    POWER_CREEP_LIFE_TIME, POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN_TICKS, Pos,
-    PowerCreep, PowerCreepAccount, PowerCreepGlobalAction, PowerCreepTombstone, PowerId,
-    PowerState, ResourceType, RoomEvent, RoomName, Say, Store, Structure, StructureData,
-    StructureType, TOMBSTONE_DECAY_POWER_CREEP, Tombstone, UserId, power_creep_delete_cost,
-    power_level,
+    Effect, EffectId, EventKind, GlobalIntent, ObjId, POWER_CREEP_CARRY,
+    POWER_CREEP_DELETE_COOLDOWN_TICKS, POWER_CREEP_HITS, POWER_CREEP_LIFE_TIME,
+    POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN_TICKS, Pos, PowerCreep, PowerCreepAccount,
+    PowerCreepGlobalAction, PowerCreepTombstone, PowerId, PowerState, ResourceType, RoomEvent,
+    RoomName, Say, Store, Structure, StructureData, StructureType, TOMBSTONE_DECAY_POWER_CREEP,
+    Tombstone, UserId, power_creep_delete_cost, power_level,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -139,8 +139,8 @@ fn exec_create_power_creep(
             owner: user,
             class,
             level: 0,
-            hits_max: 1000,
-            store_capacity: 100,
+            hits_max: POWER_CREEP_HITS,
+            store_capacity: POWER_CREEP_CARRY,
             powers: Default::default(),
             spawn_cooldown_time: Some(0),
             delete_time: None,
@@ -168,8 +168,8 @@ fn exec_upgrade_power_creep(world: &mut World, user: UserId, id: ObjId, power: P
             entry.level += 1;
             let p_lvl = entry.level;
             pc.level += 1;
-            pc.hits_max += 1000;
-            pc.store_capacity += 100;
+            pc.hits_max += POWER_CREEP_HITS;
+            pc.store_capacity += POWER_CREEP_CARRY;
             Some((pc.level, pc.hits_max, pc.store_capacity, p_lvl, pc.room))
         })
     else {

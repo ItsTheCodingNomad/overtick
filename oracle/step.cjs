@@ -8,7 +8,7 @@ const driver = require('./real_driver.cjs');
 const C = driver.constants;
 
 const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/package.json')), 'src');
-const { open, find, roomObjects: loadRoomObjects, usersById, runRoom } = driver._oracle;
+const { open, find, roomObjects: loadRoomObjects, usersById, runRoom, runGlobal } = driver._oracle;
 
 const gameMod = require(path.join(engineSrc, 'game/game'));
 
@@ -20,7 +20,7 @@ function terrainStringToUint8(terrainStr) {
   return arr;
 }
 
-function buildRuntimeForUser(userId, roomName, roomObjects, roomTerrain, users, gameTime) {
+function buildRuntimeForUser(userId, roomName, roomObjects, roomTerrain, users, gameTime, powerCreeps) {
   const runtimeData = {
     time: gameTime,
     user: users[userId] || { _id: userId, username: `u${userId}`, gcl: 0 },
@@ -33,7 +33,7 @@ function buildRuntimeForUser(userId, roomName, roomObjects, roomTerrain, users, 
     accessibleRooms: JSON.stringify([roomName]),
     roomStatusData: { novice: {}, respawn: {} },
     transactions: { incoming: [], outgoing: [] },
-    userPowerCreeps: {},
+    userPowerCreeps: _.indexBy(powerCreeps.filter((pc) => pc.user === userId), '_id'),
     userCodeTimestamp: 1,
     cpu: 100,
     cpuBucket: 10000,
@@ -109,6 +109,12 @@ function invokeIntent(Game, globals, roomName, intent) {
   switch (intent.method) {
     case 'move':
       return actor.move(p.direction);
+    case 'usePower':
+      return actor.usePower(p.power, p.id ? Game.getObjectById(p.id) : undefined);
+    case 'enableRoom':
+      return actor.enableRoom(Game.getObjectById(p.id));
+    case 'renew':
+      return actor.renew(Game.getObjectById(p.id));
     case 'moveToCreep':
       return actor.move(Game.getObjectById(p.id));
     case 'pull':
@@ -206,11 +212,30 @@ function invokeIntent(Game, globals, roomName, intent) {
   }
 }
 
+// overtick paths NPCs live each tick and keeps only `lastMove` (docs/DIVERGENCES.md §2,
+// NPC pathing and `walkTo` swap rows), so the cached path is dropped before every tick.
+async function dropNpcPathCache(roomName) {
+  const cached = Object.values(await loadRoomObjects(roomName))
+    .filter((o) => o.memory_move && (o.memory_move.path || o.memory_move.dest))
+    .map((o) => [o, o.memory_move.lastMove]);
+  if (!cached.length) return;
+  const clear = driver.bulkObjectsWrite();
+  for (const [o] of cached) clear.update(o, { memory_move: null });
+  await clear.execute();
+  const keep = driver.bulkObjectsWrite();
+  for (const [o, lastMove] of cached) {
+    if (lastMove) keep.update(o, { memory_move: { lastMove } });
+  }
+  await keep.execute();
+}
+
 async function stepTick(state, tickIntents) {
   const { roomName, roomTerrain } = state;
   const gameTime = state.time;
+  await dropNpcPathCache(roomName);
   const roomObjects = await loadRoomObjects(roomName);
   const users = await usersById();
+  const powerCreeps = await find('users.power_creeps', {});
 
   // 1. Validate intents per user through the official game API.
   const intentsByUser = new Map();
@@ -224,10 +249,16 @@ async function stepTick(state, tickIntents) {
   const codes = new Array(tickIntents.length);
   const recorded = [];
   for (const [user, list] of intentsByUser.entries()) {
-    const rt = buildRuntimeForUser(user, roomName, roomObjects, roomTerrain, users, gameTime);
+    const rt = buildRuntimeForUser(user, roomName, roomObjects, roomTerrain, users, gameTime, powerCreeps);
     let firstOk = Infinity;
     for (const { idx, intent } of list) {
-      codes[idx] = invokeIntent(rt.Game, rt.globals, roomName, intent);
+      try {
+        codes[idx] = invokeIntent(rt.Game, rt.globals, roomName, intent);
+      } catch (e) {
+        // An official API that throws records nothing; the Rust side must report an error code.
+        if (!(e instanceof TypeError)) throw e;
+        codes[idx] = 'throw';
+      }
       if (codes[idx] === 0) firstOk = Math.min(firstOk, idx);
     }
     // Official user order is whichever runtime saved first; overtick orders users by their
@@ -238,6 +269,7 @@ async function stepTick(state, tickIntents) {
   const intents = Object.fromEntries(recorded.map(([, user, r]) => [user, r]));
 
   const eventLog = await runRoom(roomName, gameTime, intents, roomObjects);
+  await runGlobal(gameTime);
   state.time += 1;
   return { codes, eventLog };
 }
@@ -262,6 +294,7 @@ async function run(input) {
     rooms: [{ room: roomName, terrain: input.terrain }],
     objects: input.objects.map((o) => Object.assign({ room: roomName }, _.cloneDeep(o))),
     users: Object.entries(input.users || {}).map(([id, u]) => Object.assign({ _id: id }, u)),
+    collections: { 'users.power_creeps': input.userPowerCreeps || [] },
   });
   const state = { time: input.time, roomName, roomTerrain: input.terrain };
 

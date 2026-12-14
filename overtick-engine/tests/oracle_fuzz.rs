@@ -11,7 +11,9 @@ mod oracle;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use oracle::*;
-use overtick_types::constants::{EXTENSION_HITS, RAMPART_HITS_MAX, ROAD_HITS, WALL_HITS_MAX};
+use overtick_types::constants::{
+    EXTENSION_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS, RAMPART_HITS_MAX, ROAD_HITS, WALL_HITS_MAX,
+};
 
 const START: u32 = 1000;
 const ARENA: std::ops::RangeInclusive<u8> = 18..=31;
@@ -163,6 +165,108 @@ fn gen_creep(g: &mut Gen, i: usize, owner: UserId) -> Creep {
     c
 }
 
+/// Spends `level` points like `upgradePowerCreep` does: each power level needs the
+/// creep level its `POWER_INFO` row names.
+fn gen_powers(rng: &mut Rng, level: u8) -> (u8, BTreeMap<PowerId, PowerState>) {
+    let mut powers: BTreeMap<PowerId, PowerState> = BTreeMap::new();
+    let mut spent = 0u8;
+    for _ in 0..level {
+        let open: Vec<PowerId> = (1..=19u16)
+            .filter_map(PowerId::from_u16)
+            .filter(|p| {
+                let have = powers.get(p).map_or(0, |s| s.level);
+                have < 5 && p.info().level[usize::from(have)] <= spent
+            })
+            .collect();
+        if open.is_empty() {
+            break;
+        }
+        let pid = rng.pick(&open);
+        powers.entry(pid).or_insert(PowerState { level: 0, cooldown_time: 0 }).level += 1;
+        spent += 1;
+    }
+    for st in powers.values_mut() {
+        if rng.chance(30) {
+            st.cooldown_time = START + rng.range(1, 50);
+        }
+    }
+    (spent, powers)
+}
+
+fn gen_power_creep(g: &mut Gen, i: usize, owner: UserId) -> PowerCreep {
+    let points = g.rng.range(0, 25) as u8;
+    let (level, powers) = gen_powers(&mut g.rng, points);
+    let per_level = u32::from(level) + 1;
+    let hits_max = POWER_CREEP_HITS * per_level;
+    let mut store = Store::with_general_capacity(POWER_CREEP_CARRY * per_level);
+    store.add_unchecked(ResourceType::Ops, g.rng.range(0, POWER_CREEP_CARRY * per_level));
+    PowerCreep {
+        id: g.id(),
+        name: format!("pc{i}").into(),
+        owner,
+        class: PowerClass::Operator,
+        pos: g.tile(),
+        level,
+        hits: if g.rng.chance(30) { g.rng.range(1, hits_max) } else { hits_max },
+        hits_max,
+        age_time: START + g.rng.range(1, 5000),
+        store,
+        powers,
+        say: None,
+    }
+}
+
+fn gen_npcs(g: &mut Gen, room: &mut RoomState) {
+    for i in 0..g.rng.range(0, 2) {
+        let parts = [
+            BodyPartType::Attack,
+            BodyPartType::RangedAttack,
+            BodyPartType::Heal,
+            BodyPartType::Work,
+        ];
+        let mut body: Vec<BodyPartType> =
+            (0..g.rng.range(1, 4)).map(|_| g.rng.pick(&parts)).collect();
+        body.push(BodyPartType::Move);
+        let mut c = Creep::new(g.id(), format!("invader{i}"), UserId::INVADER, g.tile(), &body);
+        c.age_time = Some(START + g.rng.range(1, 1500));
+        room.creeps.push(c);
+    }
+    if g.rng.chance(30) {
+        let (id, pos) = (g.id(), g.tile());
+        let next_spawn_time = g.rng.chance(50).then(|| START + g.rng.range(1, 5));
+        room.structures.push(plain_structure(
+            id,
+            pos,
+            None,
+            0,
+            0,
+            StructureData::KeeperLair { next_spawn_time },
+        ));
+        // Spawned beside its lair and named after it (`keeper-lairs/tick.js`). Official binds the
+        // first resource within 5 of the keeper, overtick the closest to the lair
+        // (docs/DIVERGENCES.md): keep a single candidate both agree on.
+        let resources: Vec<Pos> =
+            room.sources.iter().map(|s| s.pos).filter(|p| p.range_to(pos) <= 6).collect();
+        let keeper_pos = g.free.iter().position(|p| {
+            p.range_to(pos) == 1
+                && resources.iter().all(|r| (r.range_to(*p) <= 5) == (r.range_to(pos) <= 5))
+        });
+        if let Some(i) = keeper_pos.filter(|_| resources.len() <= 1 && g.rng.chance(70)) {
+            let keeper_pos = g.free.swap_remove(i);
+            let body = [
+                BodyPartType::Tough,
+                BodyPartType::Attack,
+                BodyPartType::RangedAttack,
+                BodyPartType::Move,
+            ];
+            let mut c =
+                Creep::new(g.id(), format!("Keeper{id}"), UserId::SOURCE_KEEPER, keeper_pos, &body);
+            c.age_time = Some(START + g.rng.range(1, 300));
+            room.creeps.push(c);
+        }
+    }
+}
+
 fn plain_structure(
     id: ObjId,
     pos: Pos,
@@ -304,6 +408,30 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
     if owned {
         room.structures.extend(gen_structures(&mut g, level));
     }
+    if owned && g.rng.chance(40) {
+        let (id, pos) = (g.id(), g.tile());
+        let mut s = plain_structure(
+            id,
+            pos,
+            Some(U1),
+            POWER_SPAWN_HITS,
+            POWER_SPAWN_HITS,
+            StructureData::PowerSpawn,
+        );
+        s.store = Store::with_resource_capacity(ResourceType::Energy, POWER_SPAWN_ENERGY_CAPACITY);
+        s.store.set_resource_capacity(ResourceType::Power, POWER_SPAWN_POWER_CAPACITY);
+        s.store.add_unchecked(ResourceType::Energy, g.rng.range(0, POWER_SPAWN_ENERGY_CAPACITY));
+        s.store.add_unchecked(ResourceType::Power, g.rng.range(0, POWER_SPAWN_POWER_CAPACITY));
+        room.structures.push(s);
+    }
+    if owned && g.rng.chance(30) {
+        let (id, pos) = (g.id(), g.tile());
+        let data = StructureData::Factory { level: 0, cooldown_time: 0 };
+        let mut s = plain_structure(id, pos, Some(U1), FACTORY_HITS, FACTORY_HITS, data);
+        s.store = Store::with_general_capacity(FACTORY_CAPACITY);
+        s.store.add_unchecked(ResourceType::Energy, g.rng.range(0, 1000));
+        room.structures.push(s);
+    }
     if owned && level >= 4 && g.rng.chance(50) {
         let (id, pos) = (g.id(), g.tile());
         let mut s =
@@ -389,6 +517,13 @@ fn gen_room(rng: Rng) -> (RoomState, Vec<ObjId>) {
             amount: g.rng.range(1, 500),
         });
     }
+    gen_npcs(&mut g, &mut room);
+    for i in 0..g.rng.range(0, 2) as usize {
+        let owner = if g.rng.chance(70) { U1 } else { U2 };
+        let pc = gen_power_creep(&mut g, i, owner);
+        room.power_creeps.push(pc);
+    }
+    room.power_enabled = g.rng.chance(60);
     let targets = room_ids(&room);
     (room, targets)
 }
@@ -398,6 +533,7 @@ fn room_ids(room: &RoomState) -> Vec<ObjId> {
         .iter()
         .map(|s| s.id)
         .chain(room.creeps.iter().map(|c| c.id))
+        .chain(room.power_creeps.iter().map(|c| c.id))
         .chain(room.sources.iter().map(|s| s.id))
         .chain(room.sites.iter().map(|s| s.id))
         .chain(room.resources.iter().map(|r| r.id))
@@ -536,6 +672,28 @@ fn room_action(rng: &mut Rng, room: &RoomState) -> RoomAction {
     }
 }
 
+fn power_creep_action(rng: &mut Rng, pc: &PowerCreep, targets: &[ObjId]) -> PowerCreepAction {
+    let target = rng.pick(targets);
+    let resource = if rng.chance(70) { ResourceType::Ops } else { ResourceType::Energy };
+    let amount = rng.chance(50).then(|| rng.range(1, 50));
+    match rng.below(9) {
+        0..=3 => {
+            let owned: Vec<PowerId> = pc.powers.keys().copied().collect();
+            let power = if owned.is_empty() || rng.chance(10) {
+                PowerId::from_u16(rng.range(1, 19) as u16).unwrap()
+            } else {
+                rng.pick(&owned)
+            };
+            PowerCreepAction::UsePower { power, target: rng.chance(85).then_some(target) }
+        }
+        4 => PowerCreepAction::EnableRoom(target),
+        5 => PowerCreepAction::Renew(target),
+        6 => PowerCreepAction::Transfer { target, resource, amount },
+        7 => PowerCreepAction::Withdraw { target, resource, amount },
+        _ => PowerCreepAction::Drop { resource, amount },
+    }
+}
+
 fn gen_case(seed: u64) -> Case {
     let (room, targets) = gen_room(Rng(seed));
     let mut rng = Rng(seed ^ 0x5151_5151);
@@ -548,7 +706,8 @@ fn gen_case(seed: u64) -> Case {
     let mut ticks = Vec::new();
     for tick in 0..rng.range(1, 8) as usize {
         let mut batch = Vec::new();
-        for c in &room.creeps {
+        // NPCs act only through the processor's pretick AI.
+        for c in room.creeps.iter().filter(|c| matches!(c.owner, U1 | U2)) {
             if rng.chance(60) {
                 let dir = rng.pick(&Direction::ALL);
                 batch
@@ -559,6 +718,17 @@ fn gen_case(seed: u64) -> Case {
                 let action = creep_action(&mut rng, target);
                 batch.push((c.owner, Intent::Creep { actor: c.id, action }));
             }
+        }
+        for pc in &room.power_creeps {
+            if rng.chance(50) {
+                let dir = rng.pick(&Direction::ALL);
+                batch.push((
+                    pc.owner,
+                    Intent::PowerCreep { actor: pc.id, action: PowerCreepAction::Move(dir) },
+                ));
+            }
+            let action = power_creep_action(&mut rng, pc, &targets);
+            batch.push((pc.owner, Intent::PowerCreep { actor: pc.id, action }));
         }
         for s in &room.structures {
             if rng.chance(50)
@@ -575,6 +745,10 @@ fn gen_case(seed: u64) -> Case {
     Case { room, ticks }
 }
 
+thread_local! {
+    static PANIC_AT: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
 fn diverges(case: &Case) -> Option<String> {
     catch_unwind(AssertUnwindSafe(|| parity_diff(&case.room, START, &case.ticks))).unwrap_or_else(
         |e| {
@@ -582,7 +756,8 @@ fn diverges(case: &Case) -> Option<String> {
                 .downcast_ref::<String>()
                 .cloned()
                 .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()));
-            Some(format!("harness panicked: {}", msg.unwrap_or_default()))
+            let at = PANIC_AT.with(std::cell::Cell::take).unwrap_or_default();
+            Some(format!("harness panicked at {at}: {}", msg.unwrap_or_default()))
         },
     )
 }
@@ -607,8 +782,11 @@ fn reductions(case: &Case) -> Vec<Case> {
         c.room.creeps.remove(i);
         out.push(c);
     }
-    // The controller stays: the room's rules depend on it.
+    // The controller stays: the room's rules depend on it; lairs anchor their keepers.
     for i in 1..case.room.structures.len() {
+        if matches!(case.room.structures[i].data, StructureData::KeeperLair { .. }) {
+            continue;
+        }
         let mut c = case.clone();
         c.room.structures.remove(i);
         out.push(c);
@@ -652,7 +830,9 @@ fn fuzz_rooms_against_official_engine() {
     let failure = std::sync::Mutex::new(None::<(u64, Case, String)>);
     // Harness panics are caught and reported as divergences; their default output is noise.
     let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    std::panic::set_hook(Box::new(|info| {
+        PANIC_AT.with(|p| p.set(info.location().map(ToString::to_string)));
+    }));
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {

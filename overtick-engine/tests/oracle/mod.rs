@@ -13,7 +13,8 @@ pub(crate) use overtick_engine::{RoomState, World, processor::process_room};
 pub(crate) use overtick_types::{
     BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, Deposit,
     DestroyedObjectType, Direction, DroppedResource, Effect, EffectId, ErrorCode, EventKind,
-    Intent, LabAction, Mineral, Nuke, ObjId, Pos, Reservation, ResourceType, RoomAction, RoomEvent,
+    Intent, LabAction, Mineral, Nuke, ObjId, Pos, PowerClass, PowerCreep, PowerCreepAccount,
+    PowerCreepAction, PowerId, PowerState, Reservation, ResourceType, RoomAction, RoomEvent,
     RoomName, Ruin, Source, SpawnAction, Store, Structure, StructureData, StructureType, Terrain,
     TileTerrain, Tombstone, TowerAction, UserId,
     constants::{
@@ -30,6 +31,7 @@ pub(crate) use smallvec::SmallVec;
 
 pub(crate) const U1: UserId = UserId(10);
 pub(crate) const U2: UserId = UserId(20);
+const PLAYER_GCL: u64 = 1_000_000;
 
 pub(crate) fn uid_str(u: UserId) -> String {
     if u == UserId::INVADER {
@@ -77,6 +79,32 @@ pub(crate) fn store_to_json(store: &Store) -> Value {
     Value::from(map)
 }
 
+pub(crate) fn effects_to_json(effects: &[Effect]) -> Value {
+    effects
+        .iter()
+        .map(|e| {
+            // Natural effects (`EFFECT_*` >= 1000) carry no `power` key; power effects carry both.
+            if e.id.0 >= 1000 {
+                json!({ "effect": e.id.0, "level": e.level, "endTime": e.end_time })
+            } else {
+                json!({ "effect": e.id.0, "power": e.id.0, "level": e.level, "endTime": e.end_time })
+            }
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
+pub(crate) fn powers_to_json(powers: &BTreeMap<PowerId, PowerState>) -> Value {
+    let mut map = Map::new();
+    for (&pid, st) in powers {
+        map.insert(
+            pid.as_u16().to_string(),
+            json!({ "level": st.level, "cooldownTime": st.cooldown_time }),
+        );
+    }
+    Value::from(map)
+}
+
 pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
     let room_name = room.name.to_string();
     let mut objs = Vec::new();
@@ -98,16 +126,7 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             obj.insert("invaderHarvested", s.invader_harvested).unwrap();
         }
         if let Some(effects) = room.effects.get(&s.id) {
-            obj.insert(
-                "effects",
-                json!(
-                    effects
-                        .iter()
-                        .map(|e| json!({ "effect": e.id.0, "power": e.id.0, "level": e.level, "endTime": e.end_time }))
-                        .collect::<Vec<_>>()
-                ),
-            )
-            .unwrap();
+            obj.insert("effects", effects_to_json(effects)).unwrap();
         }
         objs.push(obj);
     }
@@ -127,16 +146,7 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             obj.insert("nextRegenerationTime", regen).unwrap();
         }
         if let Some(effects) = room.effects.get(&m.id) {
-            obj.insert(
-                "effects",
-                json!(
-                    effects
-                        .iter()
-                        .map(|e| json!({ "effect": e.id.0, "power": e.id.0, "level": e.level, "endTime": e.end_time }))
-                        .collect::<Vec<_>>()
-                ),
-            )
-            .unwrap();
+            obj.insert("effects", effects_to_json(effects)).unwrap();
         }
         objs.push(obj);
     }
@@ -289,7 +299,11 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             }
             StructureData::Factory { level, cooldown_time } => {
                 obj.insert("store", store_to_json(&st.store)).unwrap();
-                obj.insert("storeCapacity", FACTORY_CAPACITY).unwrap();
+                obj.insert(
+                    "storeCapacity",
+                    st.store.capacity_for(ResourceType::Energy).unwrap_or(0),
+                )
+                .unwrap();
                 obj.insert("level", *level).unwrap();
                 obj.insert("cooldownTime", *cooldown_time).unwrap();
             }
@@ -340,6 +354,7 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                 obj.insert("level", *level).unwrap();
                 obj.insert("progress", *progress).unwrap();
                 obj.insert("safeModeAvailable", *safe_mode_available).unwrap();
+                obj.insert("isPowerEnabled", room.power_enabled).unwrap();
                 if let Some(dt) = downgrade_time {
                     obj.insert("downgradeTime", *dt).unwrap();
                 }
@@ -370,22 +385,32 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             _ => {}
         }
         if let Some(effects) = room.effects.get(&st.id) {
-            obj.insert(
-                "effects",
-                json!(
-                    effects
-                        .iter()
-                        .map(|e| {
-                            if e.id.0 >= 1000 {
-                                json!({ "effect": e.id.0, "level": e.level, "endTime": e.end_time })
-                            } else {
-                                json!({ "power": e.id.0, "level": e.level, "endTime": e.end_time })
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                ),
-            )
-            .unwrap();
+            obj.insert("effects", effects_to_json(effects)).unwrap();
+        }
+        objs.push(obj);
+    }
+
+    for pc in &room.power_creeps {
+        let mut obj = json!({
+            "_id": pc.id.to_string(),
+            "type": "powerCreep",
+            "room": room_name,
+            "x": pc.pos.x(),
+            "y": pc.pos.y(),
+            "user": uid_str(pc.owner),
+            "name": pc.name,
+            "className": pc.class.screeps_name(),
+            "level": pc.level,
+            "hits": pc.hits,
+            "hitsMax": pc.hits_max,
+            "ageTime": pc.age_time,
+            "store": store_to_json(&pc.store),
+            "storeCapacity": pc.store.capacity_for(ResourceType::Ops).unwrap_or(0),
+            "powers": powers_to_json(&pc.powers),
+            "shard": "shard0",
+        });
+        if let Some(effects) = room.effects.get(&pc.id) {
+            obj.insert("effects", effects_to_json(effects)).unwrap();
         }
         objs.push(obj);
     }
@@ -455,22 +480,46 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
     }
 
     for tomb in &room.tombstones {
-        objs.push(json!({
+        let mut obj = json!({
             "_id": tomb.id.to_string(),
             "type": "tombstone",
             "room": room_name,
             "x": tomb.pos.x(),
             "y": tomb.pos.y(),
             "user": uid_str(tomb.creep_owner),
-            "creepId": tomb.creep_id.to_string(),
-            "creepName": tomb.creep_name,
-            "creepBody": tomb.creep_body.iter().map(|p| p.screeps_name()).collect::<Vec<_>>(),
-            "creepTicksToLive": tomb.creep_ticks_to_live,
             "deathTime": tomb.death_time,
             "decayTime": tomb.decay_time,
             "store": store_to_json(&tomb.store),
-            "creepSaying": tomb.creep_saying.as_deref().map_or(Value::null(), Value::from),
-        }));
+        });
+        let saying = tomb.creep_saying.as_deref().map_or(Value::null(), Value::from);
+        let fields = if let Some(pc) = &tomb.power_creep {
+            let powers: Map = pc
+                .powers
+                .iter()
+                .map(|(p, st)| (p.as_u16().to_string(), json!({ "level": st.level })))
+                .collect();
+            json!({
+                "powerCreepId": tomb.creep_id.to_string(),
+                "powerCreepName": tomb.creep_name,
+                "powerCreepTicksToLive": tomb.creep_ticks_to_live,
+                "powerCreepClassName": pc.class.screeps_name(),
+                "powerCreepLevel": pc.level,
+                "powerCreepPowers": powers,
+                "powerCreepSaying": saying,
+            })
+        } else {
+            json!({
+                "creepId": tomb.creep_id.to_string(),
+                "creepName": tomb.creep_name,
+                "creepBody": tomb.creep_body.iter().map(|p| p.screeps_name()).collect::<Vec<_>>(),
+                "creepTicksToLive": tomb.creep_ticks_to_live,
+                "creepSaying": saying,
+            })
+        };
+        for (k, v) in fields.as_object().unwrap() {
+            obj.insert(k.clone(), v.clone()).unwrap();
+        }
+        objs.push(obj);
     }
 
     for ruin in &room.ruins {
@@ -721,8 +770,35 @@ pub(crate) fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
                 "payload": {},
             })
         }
-        Intent::PowerCreep { .. } => {
-            panic!("power creep intents are verified in power_creep_oracle_diff")
+        Intent::PowerCreep { actor, action } => {
+            let id = |id: &ObjId| json!({ "id": id.to_string() });
+            let res = |r: &ResourceType| simd_json::serde::to_owned_value(r).unwrap();
+            let (method, payload) = match action {
+                PowerCreepAction::Move(dir) => ("move", json!({ "direction": dir.as_u8() })),
+                PowerCreepAction::MoveToCreep(t) => ("moveToCreep", id(t)),
+                PowerCreepAction::EnableRoom(t) => ("enableRoom", id(t)),
+                PowerCreepAction::Renew(t) => ("renew", id(t)),
+                PowerCreepAction::UsePower { power, target } => (
+                    "usePower",
+                    json!({ "power": power.as_u16(), "id": target.map(|t| t.to_string()) }),
+                ),
+                PowerCreepAction::Transfer { target, resource, amount } => (
+                    "transfer",
+                    json!({ "id": target.to_string(), "resourceType": res(resource), "amount": amount }),
+                ),
+                PowerCreepAction::Withdraw { target, resource, amount } => (
+                    "withdraw",
+                    json!({ "id": target.to_string(), "resourceType": res(resource), "amount": amount }),
+                ),
+                PowerCreepAction::Pickup(t) => ("pickup", id(t)),
+                PowerCreepAction::Drop { resource, amount } => {
+                    ("drop", json!({ "resourceType": res(resource), "amount": amount }))
+                }
+                PowerCreepAction::Say { message, is_public } => {
+                    ("say", json!({ "message": message, "isPublic": is_public }))
+                }
+            };
+            json!({ "user": uid_str(user), "actor": actor.to_string(), "method": method, "payload": payload })
         }
         Intent::Room(action) => match action {
             RoomAction::CreateConstructionSite { pos, structure_type, name } => json!({
@@ -760,18 +836,33 @@ pub(crate) fn run_oracle(
     let mut users = Map::new();
     users.insert(
         uid_str(U1),
-        json!({ "_id": uid_str(U1), "username": "alice", "gcl": 1_000_000, "rooms": [] }),
+        json!({ "_id": uid_str(U1), "username": "alice", "gcl": PLAYER_GCL, "rooms": [] }),
     );
     users.insert(
         uid_str(U2),
-        json!({ "_id": uid_str(U2), "username": "bob", "gcl": 1_000_000, "rooms": [] }),
+        json!({ "_id": uid_str(U2), "username": "bob", "gcl": PLAYER_GCL, "rooms": [] }),
     );
+    for (npc, name) in [(UserId::INVADER, "Invader"), (UserId::SOURCE_KEEPER, "Source Keeper")] {
+        users.insert(uid_str(npc), json!({ "_id": uid_str(npc), "username": name }));
+    }
     let payload = json!({
         "time": start_time,
         "roomName": room.name.to_string(),
         "terrain": room.terrain.to_screeps_str(),
         "users": Value::from(users),
         "objects": room_to_oracle_objects(room),
+        "userPowerCreeps": room.power_creeps.iter().map(|pc| json!({
+            "_id": pc.id.to_string(),
+            "user": uid_str(pc.owner),
+            "name": pc.name,
+            "className": pc.class.screeps_name(),
+            "level": pc.level,
+            "hitsMax": pc.hits_max,
+            "store": {},
+            "storeCapacity": pc.store.capacity_for(ResourceType::Ops).unwrap_or(0),
+            "powers": powers_to_json(&pc.powers),
+            "shard": "shard0",
+        })).collect::<Vec<_>>(),
         "tickIntents": tick_intents
             .iter()
             .map(|batch| batch.iter().map(|(u, i)| intent_to_oracle(*u, i)).collect::<Vec<_>>())
@@ -864,11 +955,13 @@ pub(crate) fn normalize_event(ev: &RoomEvent) -> Value {
             "objectId": ev.object_id.to_string(),
             "data": { "room": room.to_string(), "x": pos.x(), "y": pos.y() },
         }),
-        EventKind::Power { power, target_id } => json!({
-            "event": 11,
-            "objectId": ev.object_id.to_string(),
-            "data": { "power": power.as_u16(), "targetId": target_id.map(|id| id.to_string()) },
-        }),
+        EventKind::Power { power, target_id } => {
+            let mut data = json!({ "power": power.as_u16() });
+            if let Some(id) = target_id {
+                data.insert("targetId", id.to_string()).unwrap();
+            }
+            json!({ "event": 11, "objectId": ev.object_id.to_string(), "data": data })
+        }
         EventKind::Transfer { target_id, resource_type, amount } => json!({
             "event": 12,
             "objectId": ev.object_id.to_string(),
@@ -892,37 +985,73 @@ pub(crate) fn assert_parity(
 }
 
 /// `None` when overtick and the official engine agree on codes, events and full state.
+/// A one-room world, so the global phase (power creep deaths, nuke landings) runs as in
+/// the official `global.js` the oracle also runs.
+fn world_of(room: &RoomState, start_time: u32) -> World {
+    let mut world = World::new(start_time);
+    for (user, name) in [(U1, "alice"), (U2, "bob")] {
+        world.register_user(user, name);
+        if let Some(u) = world.users.get_mut(&user) {
+            u.gcl = PLAYER_GCL;
+        }
+    }
+    for pc in &room.power_creeps {
+        world.power_creeps.insert(
+            pc.id,
+            PowerCreepAccount {
+                id: pc.id,
+                name: pc.name.clone(),
+                owner: pc.owner,
+                class: pc.class,
+                level: pc.level,
+                hits_max: pc.hits_max,
+                store_capacity: pc.store.capacity_for(ResourceType::Ops).unwrap_or(0),
+                powers: pc.powers.clone(),
+                spawn_cooldown_time: None,
+                delete_time: None,
+                room: Some(room.name),
+            },
+        );
+    }
+    world.insert_room(room.clone());
+    world
+}
+
 pub(crate) fn parity_diff(
     initial: &RoomState,
     start_time: u32,
     tick_intents: &[Vec<(UserId, Intent)>],
 ) -> Option<String> {
     let oracle = run_oracle(initial, start_time, tick_intents);
-    let mut room = initial.clone();
+    let name = initial.name;
+    let mut world = world_of(initial, start_time);
     let known: Vec<Value> =
         room_to_oracle_objects(initial).into_iter().map(|o| o["_id"].clone()).collect();
 
     for (tick_idx, batch) in tick_intents.iter().enumerate() {
-        let (codes, outbox) = process_room(&mut room, start_time + tick_idx as u32, batch);
-        for (seq, launch) in outbox.nuke_launches.into_iter().enumerate() {
-            if launch.target_room == room.name {
-                room.nukes.push(Nuke {
-                    id: ObjId::from_u64(0x9000_0000 + tick_idx as u64 * 100 + seq as u64),
-                    pos: launch.target_pos,
-                    launch_room: launch.launch_room,
-                    land_time: launch.land_time,
-                });
-            }
-        }
+        let batch = as_runtime_sees(&world.rooms[&name], batch);
+        let report = world.step(&BTreeMap::from([(name, batch)]));
+        let room = &world.rooms[&name];
 
-        let rust_codes: Vec<i64> = codes.iter().map(|c| i64::from(c.as_i8())).collect();
-        let oracle_codes: Vec<i64> = oracle["ticks"][tick_idx]["codes"]
+        let rust_codes: Vec<i64> = report
+            .codes
+            .get(&name)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(|c| i64::from(c.as_i8()))
+            .collect();
+        let oracle_codes: Vec<Option<i64>> = oracle["ticks"][tick_idx]["codes"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|v| v.as_i64().unwrap())
+            .map(|v| {
+                v.as_i64().or_else(|| (v.as_str() != Some("throw")).then(|| panic!("bad code {v}")))
+            })
             .collect();
-        if rust_codes != oracle_codes {
+        // `None`: the official API threw (docs/DIVERGENCES.md §4); any error code matches it.
+        let codes_match = rust_codes.len() == oracle_codes.len()
+            && rust_codes.iter().zip(&oracle_codes).all(|(r, o)| o.map_or(*r < 0, |o| o == *r));
+        if !codes_match {
             return Some(format!(
                 "tick {tick_idx} sync error codes diverged: rust={rust_codes:?} oracle={oracle_codes:?}"
             ));
@@ -948,15 +1077,44 @@ pub(crate) fn parity_diff(
     }
 
     let oracle_objs = oracle["objects"].as_array().unwrap();
-    let diffs = full_state_diffs(&room, oracle_objs, oracle["time"].as_u64().unwrap());
+    let diffs = full_state_diffs(
+        &world.rooms[&name],
+        oracle_objs,
+        oracle["time"].as_u64().unwrap(),
+        &known,
+    );
     (!diffs.is_empty()).then(|| format!("full state diverged:\n{}", diffs.join("\n")))
 }
 
+/// `usePower` takes `Game.getObjectById(id)`, so a target that no longer exists reaches the
+/// official API as `undefined`; a shrunk case can leave such dangling ids behind.
+fn as_runtime_sees(room: &RoomState, batch: &[(UserId, Intent)]) -> Vec<(UserId, Intent)> {
+    let live: Vec<Value> =
+        room_to_oracle_objects(room).into_iter().map(|o| o["_id"].clone()).collect();
+    batch
+        .iter()
+        .cloned()
+        .map(|(user, mut intent)| {
+            if let Intent::PowerCreep { action: PowerCreepAction::UsePower { target, .. }, .. } =
+                &mut intent
+                && target.is_some_and(|t| !live.contains(&Value::from(t.to_string())))
+            {
+                *target = None;
+            }
+            (user, intent)
+        })
+        .collect()
+}
+
 /// Objects created during the run get different ids on each side.
+fn mask_new_id(id: Value, known: &[Value]) -> Value {
+    if id.is_str() && !known.contains(&id) { Value::from("<new>") } else { id }
+}
+
 fn mask_new_ids(mut event: Value, known: &[Value]) -> Value {
     let mask = |slot: Option<&mut Value>| {
-        if let Some(slot) = slot.filter(|v| v.is_str() && !known.contains(v)) {
-            *slot = Value::from("<new>");
+        if let Some(slot) = slot {
+            *slot = mask_new_id(slot.clone(), known);
         }
     };
     mask(event.get_mut("objectId"));
@@ -968,12 +1126,13 @@ fn mask_new_ids(mut event: Value, known: &[Value]) -> Value {
 pub(crate) fn object_identity(o: &Value) -> String {
     let field = |k: &str| o.get(k).map_or_else(String::new, canonical_json);
     format!(
-        "{}@{},{}#{}{}{}{}",
+        "{}@{},{}#{}{}{}{}{}",
         field("type"),
         field("x"),
         field("y"),
         field("name"),
         field("creepName"),
+        field("powerCreepName"),
         field("structureType"),
         field("resourceType")
     )
@@ -987,7 +1146,7 @@ pub(crate) fn ignored_key(key: &str) -> bool {
 
 /// Official storage keeps `null` fields, zero store entries and expired effects; overtick
 /// drops them. Sign `datetime` is wall-clock in official code.
-pub(crate) fn normalize_object(o: &Value, time: u64) -> Map {
+pub(crate) fn normalize_object(o: &Value, time: u64, known: &[Value]) -> Map {
     let mut out = Map::new();
     for (k, v) in o.as_object().unwrap() {
         let k = k.as_str();
@@ -995,7 +1154,7 @@ pub(crate) fn normalize_object(o: &Value, time: u64) -> Map {
             continue;
         }
         let v = match k {
-            "off" | "isPowerEnabled" if v.as_bool() == Some(false) => continue,
+            "off" | "isPowerEnabled" | "isPublic" if v.as_bool() == Some(false) => continue,
             "store" => {
                 let kept: Map = v
                     .as_object()
@@ -1007,17 +1166,39 @@ pub(crate) fn normalize_object(o: &Value, time: u64) -> Map {
                 Value::from(kept)
             }
             "effects" => {
-                let live: Vec<Value> = v
-                    .as_array()
-                    .unwrap()
-                    .iter()
+                // Official bulk diffs store a rewritten array as an index-keyed object.
+                let list: Vec<&Value> = v.as_array().map_or_else(
+                    || v.as_object().unwrap().values().collect(),
+                    |a| a.iter().collect(),
+                );
+                let live: Vec<Value> = list
+                    .into_iter()
                     .filter(|e| e["endTime"].as_u64().is_some_and(|t| t > time))
-                    .cloned()
+                    .map(|e| {
+                        // The game API reads `effect || power`, so a power effect may omit `effect`.
+                        let mut e = e.clone();
+                        let o = e.as_object_mut().unwrap();
+                        if o.get("effect").is_some_and(|x| Some(x) == o.get("power")) {
+                            o.remove("effect");
+                        }
+                        e
+                    })
                     .collect();
                 if live.is_empty() {
                     continue;
                 }
                 Value::from(live)
+            }
+            // A power creep below 0 hits dies in the same tick's global phase, which a room run
+            // skips; overtick's unsigned hits stop at 0.
+            "hits" if v.as_i64().is_some_and(|h| h < 0) => Value::from(0),
+            "creepId" | "powerCreepId" => mask_new_id(v.clone(), known),
+            "structure" => {
+                let mut st = v.clone();
+                if let Some(id) = st.get_mut("id") {
+                    *id = mask_new_id(id.clone(), known);
+                }
+                st
             }
             "sign" => {
                 let mut sign = v.clone();
@@ -1032,7 +1213,12 @@ pub(crate) fn normalize_object(o: &Value, time: u64) -> Map {
 }
 
 /// Every field of every object must match, not only the ones a test looks at.
-pub(crate) fn full_state_diffs(room: &RoomState, oracle_objs: &[Value], time: u64) -> Vec<String> {
+pub(crate) fn full_state_diffs(
+    room: &RoomState,
+    oracle_objs: &[Value],
+    time: u64,
+    known: &[Value],
+) -> Vec<String> {
     let rust = room_to_oracle_objects(room);
     // Terminal nodes are opt-in in overtick (`docs/DIVERGENCES.md` §5).
     let mut oracle_left: Vec<&Value> =
@@ -1048,7 +1234,7 @@ pub(crate) fn full_state_diffs(room: &RoomState, oracle_objs: &[Value], time: u6
             continue;
         };
         let o = oracle_left.remove(i);
-        let (ro, oo) = (normalize_object(r, time), normalize_object(o, time));
+        let (ro, oo) = (normalize_object(r, time, known), normalize_object(o, time, known));
         let mut keys: Vec<&String> = ro.keys().chain(oo.keys()).collect();
         keys.sort();
         keys.dedup();
