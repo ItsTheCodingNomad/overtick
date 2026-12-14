@@ -87,6 +87,12 @@ pub struct SearchResult {
     pub incomplete: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchAbort {
+    CallbackAborted,
+    MissingTerrain(RoomName),
+}
+
 pub trait TerrainProvider {
     fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>>;
 }
@@ -125,22 +131,27 @@ struct SearchState<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> {
     parents: Vec<u32>,
     open_closed: OpenClosed,
     heap: Heap,
+    abort_on_missing_terrain: bool,
+    abort: Option<SearchAbort>,
 }
 
 impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a, T, F> {
-    fn run(mut self, origin: WorldPos) -> SearchResult {
+    fn run(mut self, origin: WorldPos) -> Result<SearchResult, SearchAbort> {
         if self.goals.is_empty() {
-            return SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: false };
+            return Ok(SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: false });
         }
         let origin = WPos::from_world(origin);
         if heuristic(&self.goals, self.opts.flee, origin) == 0 {
-            return SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: false };
+            return Ok(SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: false });
         }
         if self.room_index(origin) == 0 {
-            return SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: true };
+            if let Some(err) = self.abort {
+                return Err(err);
+            }
+            return Ok(SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: true });
         }
         let Some(origin_idx) = self.index_from_pos(origin) else {
-            return SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: true };
+            return Ok(SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: true });
         };
 
         let mut ops_remaining = self.opts.max_ops;
@@ -148,8 +159,11 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
         let mut min_node_h = u32::MAX;
         let mut min_node_g = u32::MAX;
 
-        self.open_closed.close(origin_idx as usize);
+        // Official `pf.cc` leaves `origin` unclosed before `astar`.
         self.astar(origin_idx, origin, 0);
+        if let Some(err) = self.abort {
+            return Err(err);
+        }
 
         while ops_remaining > 0
             && let Some((index, f_cost)) = self.heap.pop()
@@ -159,9 +173,6 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
             let h_cost = heuristic(&self.goals, self.opts.flee, pos);
             let g_cost = f_cost.wrapping_sub(self.weighted(h_cost));
 
-            if g_cost.saturating_add(h_cost) > self.opts.max_cost {
-                break;
-            }
             if h_cost == 0 {
                 min_node = index;
                 min_node_h = 0;
@@ -172,18 +183,24 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
                 min_node_h = h_cost;
                 min_node_g = g_cost;
             }
+            if g_cost.saturating_add(h_cost) > self.opts.max_cost {
+                break;
+            }
 
             self.jps(index, pos, g_cost);
+            if let Some(err) = self.abort {
+                return Err(err);
+            }
             ops_remaining -= 1;
         }
 
         let path = self.reconstruct(origin, min_node);
-        SearchResult {
+        Ok(SearchResult {
             path,
             ops: self.opts.max_ops - ops_remaining,
             cost: min_node_g,
             incomplete: min_node_h != 0,
-        }
+        })
     }
 
     #[inline]
@@ -216,7 +233,7 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
 
     #[cold]
     fn alloc_room(&mut self, rx: u32, ry: u32) -> usize {
-        if self.rooms.len() >= self.opts.max_rooms {
+        if self.abort.is_some() || self.rooms.len() >= self.opts.max_rooms {
             return 0;
         }
         let Some(name) = room_name_from_plane(rx, ry) else {
@@ -224,11 +241,19 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
             return 0;
         };
         let Some(terrain) = self.terrains.terrain(name) else {
+            if self.abort_on_missing_terrain {
+                self.abort = Some(SearchAbort::MissingTerrain(name));
+            }
             self.room_map.insert((rx, ry), BLOCKED_ROOM);
             return 0;
         };
         let matrix = match (self.room_callback)(name) {
             RoomDecision::Blocked => {
+                self.room_map.insert((rx, ry), BLOCKED_ROOM);
+                return 0;
+            }
+            RoomDecision::Abort => {
+                self.abort = Some(SearchAbort::CallbackAborted);
                 self.room_map.insert((rx, ry), BLOCKED_ROOM);
                 return 0;
             }
@@ -549,14 +574,14 @@ fn border_delta(v: u32) -> i32 {
     }
 }
 
-/// Runs official Screeps JPS (`PathFinder.search`) across one or more rooms.
-pub fn search<T, F>(
+fn run_search<T, F>(
     origin: WorldPos,
     goals: &[Goal],
     opts: &SearchOpts,
     terrains: &T,
     room_callback: F,
-) -> SearchResult
+    abort_on_missing_terrain: bool,
+) -> Result<SearchResult, SearchAbort>
 where
     T: TerrainProvider,
     F: FnMut(RoomName) -> RoomDecision,
@@ -564,18 +589,19 @@ where
     let room_limit = opts.max_rooms.clamp(1, MAX_ROOMS_HARD_CAP);
     let plain_cost = opts.plain_cost.clamp(1, 254);
     let swamp_cost = opts.swamp_cost.clamp(1, 254);
+    let heuristic_weight = if opts.heuristic_weight.is_nan() {
+        1.2
+    } else {
+        opts.heuristic_weight.clamp(1.0, 9.0)
+    };
     let clamped_opts = SearchOpts {
         plain_cost,
         swamp_cost,
         flee: opts.flee,
         max_ops: opts.max_ops.max(1),
         max_rooms: room_limit,
-        max_cost: opts.max_cost,
-        heuristic_weight: if opts.heuristic_weight.is_finite() {
-            opts.heuristic_weight.clamp(1.0, 9.0)
-        } else {
-            1.2
-        },
+        max_cost: opts.max_cost.max(1),
+        heuristic_weight,
     };
     let jump_goals =
         goals.iter().map(|g| JumpGoal { pos: WPos::from_world(g.pos), range: g.range }).collect();
@@ -592,8 +618,41 @@ where
         parents: Vec::new(),
         open_closed: OpenClosed::new(),
         heap: Heap::new(),
+        abort_on_missing_terrain,
+        abort: None,
     };
     state.run(origin)
+}
+
+/// Runs official Screeps JPS (`PathFinder.search`) across one or more rooms.
+pub fn search<T, F>(
+    origin: WorldPos,
+    goals: &[Goal],
+    opts: &SearchOpts,
+    terrains: &T,
+    room_callback: F,
+) -> SearchResult
+where
+    T: TerrainProvider,
+    F: FnMut(RoomName) -> RoomDecision,
+{
+    run_search(origin, goals, opts, terrains, room_callback, false)
+        .unwrap_or_else(|_| SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: true })
+}
+
+/// Strict variant matching `@screeps/driver` `pf.cc`: aborts on callback errors or missing terrain.
+pub fn search_checked<T, F>(
+    origin: WorldPos,
+    goals: &[Goal],
+    opts: &SearchOpts,
+    terrains: &T,
+    room_callback: F,
+) -> Result<SearchResult, SearchAbort>
+where
+    T: TerrainProvider,
+    F: FnMut(RoomName) -> RoomDecision,
+{
+    run_search(origin, goals, opts, terrains, room_callback, true)
 }
 
 #[cfg(test)]
@@ -909,7 +968,7 @@ mod tests {
         let mut terrains = BTreeMap::new();
         terrains.insert(r, Terrain::plain());
 
-        // Goal at distance 10 requires cost 10; max_cost = 5 must report incomplete!
+        // Official `pf.cc` updates `min_node` before checking `g_cost + h_cost > max_cost`.
         let capped = search(
             WorldPos::new(r, pos(10, 25)),
             &[Goal { pos: WorldPos::new(r, pos(20, 25)), range: 0 }],
@@ -918,8 +977,41 @@ mod tests {
             |_| RoomDecision::Default,
         );
         assert!(capped.incomplete);
-        assert!(capped.path.is_empty());
-        assert_eq!(capped.cost, u32::MAX);
+        assert_eq!(capped.path.len(), 1);
+        assert_eq!(capped.path[0].pos.x(), 11);
+        assert_eq!(capped.cost, 1);
+
+        // Reaching goal with `g_cost > max_cost` still returns complete path (`h_cost == 0` first).
+        let reached = search(
+            WorldPos::new(r, pos(10, 25)),
+            &[Goal { pos: WorldPos::new(r, pos(11, 25)), range: 0 }],
+            &SearchOpts { plain_cost: 10, max_cost: 5, ..SearchOpts::default() },
+            &terrains,
+            |_| RoomDecision::Default,
+        );
+        assert!(!reached.incomplete);
+        assert_eq!(reached.path, vec![WorldPos::new(r, pos(11, 25))]);
+        assert_eq!(reached.cost, 10);
+
+        // `search_checked` aborts immediately on `RoomDecision::Abort` or missing terrain.
+        let aborted = super::search_checked(
+            WorldPos::new(r, pos(10, 25)),
+            &[Goal { pos: WorldPos::new(r, pos(20, 25)), range: 0 }],
+            &SearchOpts::default(),
+            &terrains,
+            |_| RoomDecision::Abort,
+        );
+        assert_eq!(aborted, Err(super::SearchAbort::CallbackAborted));
+
+        let missing_room = room("E9S9");
+        let missing = super::search_checked(
+            WorldPos::new(missing_room, pos(10, 25)),
+            &[Goal { pos: WorldPos::new(missing_room, pos(20, 25)), range: 0 }],
+            &SearchOpts::default(),
+            &terrains,
+            |_| RoomDecision::Default,
+        );
+        assert_eq!(missing, Err(super::SearchAbort::MissingTerrain(missing_room)));
 
         // Diagonal jump across a cost-transition stripe must notice the cheaper corridor
         let mut cm = CostMatrix::new();

@@ -7,4 +7,6 @@ mod jps;
 mod search;
 
 pub use cost_matrix::{CostMatrix, RoomDecision};
-pub use search::{Goal, SearchOpts, SearchResult, TerrainProvider, WorldPos, search};
+pub use search::{
+    Goal, SearchAbort, SearchOpts, SearchResult, TerrainProvider, WorldPos, search, search_checked,
+};

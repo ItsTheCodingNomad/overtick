@@ -51,4 +51,6 @@ pub enum RoomDecision {
     Default,
     /// Apply per-tile cost overrides on top of terrain.
     Matrix(CostMatrix),
+    /// Immediately abort the search (e.g., JS `roomCallback` threw an exception).
+    Abort,
 }

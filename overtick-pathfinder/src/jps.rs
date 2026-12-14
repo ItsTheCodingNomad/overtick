@@ -75,10 +75,11 @@ fn axis_edge_blocked(a: u32, na: u32, b: u32, nb: u32) -> Option<bool> {
     }
 }
 
-/// Official `pf.cc` origin-step edge rule: forbids sliding along an exit edge or crossing diagonally.
+/// Official `pf.cc` origin-step edge rule: `x` takes precedence on corners (`if / else if`).
 pub(crate) fn is_blocked_edge_step(pos: WPos, n: WPos) -> bool {
-    axis_edge_blocked(pos.x, n.x, pos.y, n.y).unwrap_or(false)
-        || axis_edge_blocked(pos.y, n.y, pos.x, n.x).unwrap_or(false)
+    axis_edge_blocked(pos.x, n.x, pos.y, n.y)
+        .or_else(|| axis_edge_blocked(pos.y, n.y, pos.x, n.x))
+        .unwrap_or(false)
 }
 
 fn x_border_neighbors(pos: WPos, dx: i32, exit_dir: i32) -> ([WPos; 3], usize) {
@@ -103,20 +104,14 @@ fn y_border_neighbors(pos: WPos, dy: i32, exit_dir: i32) -> ([WPos; 3], usize) {
 
 /// Official `pf.cc` border-tile expansion: only moves through or away from the exit are legal.
 pub(crate) fn border_neighbors(pos: WPos, dx: i32, dy: i32) -> ([WPos; 3], usize) {
-    let x_res = match pos.x % 50 {
-        0 => Some(x_border_neighbors(pos, dx, -1)),
-        49 => Some(x_border_neighbors(pos, dx, 1)),
-        _ => None,
-    };
-    if let Some(res) = x_res
-        && res.1 > 0
-    {
-        return res;
-    }
-    match pos.y % 50 {
-        0 => y_border_neighbors(pos, dy, -1),
-        49 => y_border_neighbors(pos, dy, 1),
-        _ => x_res.unwrap_or(([WPos::NULL; 3], 0)),
+    match pos.x % 50 {
+        0 => x_border_neighbors(pos, dx, -1),
+        49 => x_border_neighbors(pos, dx, 1),
+        _ => match pos.y % 50 {
+            0 => y_border_neighbors(pos, dy, -1),
+            49 => y_border_neighbors(pos, dy, 1),
+            _ => ([WPos::NULL; 3], 0),
+        },
     }
 }
 
@@ -226,10 +221,8 @@ fn diag_has_forced(env: &JumpEnv<'_>, i: usize, step: (isize, isize), prev: (u8,
 #[inline]
 fn diag_has_cardinal_jump(env: &JumpEnv<'_>, pos: WPos, dir: (i32, i32), prev: (u8, u8)) -> bool {
     let (dx, dy) = dir;
-    (prev.1 != WALL
-        && (prev.1 != env.cost || !jump_axis::<true>(env, pos.add(dx, 0), dx).is_null()))
-        || (prev.0 != WALL
-            && (prev.0 != env.cost || !jump_axis::<false>(env, pos.add(0, dy), dy).is_null()))
+    (prev.1 != WALL && !jump_axis::<true>(env, pos.add(dx, 0), dx).is_null())
+        || (prev.0 != WALL && !jump_axis::<false>(env, pos.add(0, dy), dy).is_null())
 }
 
 fn jump_xy(env: &JumpEnv<'_>, mut pos: WPos, dx: i32, dy: i32) -> WPos {
