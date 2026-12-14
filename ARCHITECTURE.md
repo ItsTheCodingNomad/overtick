@@ -84,3 +84,6 @@ Official `@screeps/engine` running under `oracle/` is the behavioral oracle.
 Every engine rule is verified with differential tests feeding identical initial
 states and intents to both `overtick-engine` and `@screeps/engine`, asserting
 exact parity on synchronous `ErrorCode`, post-tick state, and `EventLog`.
+
+Intentional divergences retained for determinism, integer typing, or fixes to
+confirmed official JS bugs are documented in [docs/DIVERGENCES.md](docs/DIVERGENCES.md).
