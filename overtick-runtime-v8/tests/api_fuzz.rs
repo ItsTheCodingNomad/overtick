@@ -144,7 +144,7 @@ const CREEP: &[(&str, &[Arg])] = &[
     ("attackController", &[Target]),
     ("generateSafeMode", &[Target]),
     ("signController", &[Target, Text]),
-    ("drop", &[Resource, Amount]),
+    ("drop", &[Resource, Signed]),
     ("pickup", &[Target]),
     ("transfer", &[Target, Resource, Signed]),
     ("withdraw", &[Target, Resource, Signed]),
@@ -168,7 +168,7 @@ const POWER_CREEP: &[(&str, &[Arg])] = &[
     ("transfer", &[Target, Resource, Signed]),
     ("withdraw", &[Target, Resource, Signed]),
     ("pickup", &[Target]),
-    ("drop", &[Resource, Amount]),
+    ("drop", &[Resource, Signed]),
     ("say", &[Text, Bool]),
     ("cancelOrder", &[Intent]),
 ];
@@ -188,7 +188,7 @@ fn structure_methods(kind: &str) -> &'static [(&'static str, &'static [Arg])] {
             ("unboostCreep", &[Target]),
         ],
         "link" => &[("transferEnergy", &[Target, Signed])],
-        "terminal" => &[("send", &[Resource, Amount, Room, Text])],
+        "terminal" => &[("send", &[Resource, Signed, Room, Text])],
         "observer" => &[("observeRoom", &[Room])],
         "powerSpawn" => &[("processPower", &[])],
         "nuker" => &[("launchNuke", &[At])],
@@ -319,8 +319,8 @@ impl Draw<'_> {
                 _ => json!({ "$id": self.rng.pick_ref(self.ids).as_str() }),
             },
             Resource => self.pick(&RESOURCES).into(),
-            // Other negative amounts fail early in overtick (docs/DIVERGENCES.md §3).
-            Signed if self.rng.chance(10) => Value::from(-5),
+            // Negative counts and order amounts fail early in overtick (docs/DIVERGENCES.md §3).
+            Signed if self.rng.chance(20) => Value::from(-5),
             // Fractions (§3) and numeric strings (§4) are divergences apart (docs/DIVERGENCES.md).
             Amount | Signed => match self.rng.below(10) {
                 0..=3 => Value::from(1_000_000_000),
@@ -577,7 +577,20 @@ fn overtick_intents(out: &Value) -> Vec<Entry> {
 
 /// `None` when both runtimes recorded the same intents. An amount overtick leaves to the
 /// processor is one the official API works out at the call.
-fn intents_diff(ours: Vec<Entry>, mut theirs: Vec<Entry>) -> Option<String> {
+fn intents_diff(mut ours: Vec<Entry>, mut theirs: Vec<Entry>) -> Option<String> {
+    // A drop or send of no positive amount does nothing; overtick queues the send as 0 and the
+    // drop not at all, so an earlier drop it overwrites officially stays (docs/DIVERGENCES.md §3).
+    let positive = |d: &Value| d.get("amount").and_then(Value::as_f64).is_some_and(|a| a > 0.0);
+    let idle: Vec<(String, String)> = theirs
+        .iter()
+        .filter(|(_, name, data)| matches!(name.as_str(), "drop" | "send") && !positive(data))
+        .map(|(actor, name, _)| (actor.clone(), name.clone()))
+        .collect();
+    let busy = |(actor, name, data): &Entry| {
+        !idle.iter().any(|(a, m)| a == actor && m == name) && !(name == "send" && !positive(data))
+    };
+    theirs.retain(busy);
+    ours.retain(busy);
     for (actor, name, data) in &mut theirs {
         let open = ours
             .iter()

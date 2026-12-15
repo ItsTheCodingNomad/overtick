@@ -2443,6 +2443,11 @@ fn js_arguments_look_flags_exits_and_constants_match_official_engine_oracle() {
                     "user": "u1", "off": true, "hits": 1000, "hitsMax": 1000,
                     "store": {}, "storeCapacityResource": { "energy": 200 }
                 },
+                {
+                    "_id": "00000000000000000000010d", "type": "terminal", "x": 31, "y": 30,
+                    "user": "u1", "hits": 3000, "hitsMax": 3000, "store": { "energy": 5000 },
+                    "storeCapacity": 300000
+                },
                 creep("000000000000000000000106", "foe", "u2", 11, 11),
                 {
                     "_id": "000000000000000000000107", "type": "energy", "x": 10, "y": 11,
@@ -2518,6 +2523,8 @@ fn js_arguments_look_flags_exits_and_constants_match_official_engine_oracle() {
       t('lookAtAreaArray', () => r.lookAtArea(9, 9, 11, 11, true).map(e => e.type).join());
       t('lookOutOfBounds', () => r.lookAt(50, 1));
       t('flagOffRoom', () => Game.flags.Home.setPosition(60, 5));
+      t('sendIdle', () => [-5, 0, undefined, 'x'].map((a) => r.terminal.send(RESOURCE_ENERGY, a, 'W0N1')));
+      t('sendIdleUnheld', () => r.terminal.send(RESOURCE_HYDROGEN, -5, 'W0N1'));
       t('newFlag', () => r.createFlag(5, 5, 'Fresh'));
       t('newFlagVisible', () => [r.find(FIND_FLAGS).length, r.lookForAt(LOOK_FLAGS, 5, 5).length, !!Game.flags.Fresh]);
       t('exits', () => Game.map.describeExits('W0N0'));

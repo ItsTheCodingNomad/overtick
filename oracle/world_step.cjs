@@ -12,7 +12,7 @@ const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/packag
 const gameMod = require(path.join(engineSrc, 'game/game'));
 const terminalNetwork = require(path.join(engineSrc, 'terminal-network'));
 const utils = require(path.join(engineSrc, 'utils'));
-const { invokeIntent, cleanObject } = require('./common.cjs');
+const { invokeIntent, cleanObject, buildFullGrid } = require('./common.cjs');
 
 // stdout carries the result; official `deletePowerCreep` logs to the console.
 console.log = (...args) => console.error(...args);
@@ -26,18 +26,6 @@ function terrainStringToUint8(terrainStr) {
     arr[i] = terrainStr.charCodeAt(i) - 48;
   }
   return arr;
-}
-
-// The driver-side grid is not part of the official packages: active, alive nodes over the
-// rectangle spanned by the scenario rooms.
-function buildFullGrid() {
-  const rooms = [];
-  for (let x = -10; x < 10; x++) {
-    for (let y = -10; y < 10; y++) {
-      rooms.push(`${x < 0 ? `W${-x - 1}` : `E${x}`}${y < 0 ? `N${-y - 1}` : `S${y}`}`);
-    }
-  }
-  return terminalNetwork.buildGrid(rooms, { x: -10, y: -10, width: 20, height: 20 });
 }
 
 function buildTerminalGrid(roomNames, objects) {

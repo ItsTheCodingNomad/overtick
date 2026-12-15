@@ -119,6 +119,7 @@ pub(crate) fn install_host_callbacks(
     global: v8::Local<'_, v8::Object>,
 ) {
     bind_fn(scope, global, "__overtick_submit_intent", cb_submit_intent);
+    bind_fn(scope, global, "__overtick_check_intent", cb_check_intent);
     bind_fn(scope, global, "__overtick_submit_global_intent", cb_submit_global_intent);
     bind_fn(scope, global, "__overtick_cancel_order", cb_cancel_order);
     bind_fn(scope, global, "__overtick_charge_intent", cb_charge_intent);
@@ -168,14 +169,45 @@ fn bind_fn(
 fn cb_submit_intent(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<'_>,
+) {
+    on_intent(scope, args, rv, submit_validated_intent);
+}
+
+/// Validates an intent without queueing or billing it.
+fn cb_check_intent(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<'_>,
+) {
+    on_intent(scope, args, rv, |scope, room_name, intent| {
+        let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
+        let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
+        let room = active.snapshot.rooms.get(&room_name).ok_or(ErrorCode::NotFound)?;
+        validate_visible_intent(
+            room,
+            &active.snapshot.rooms,
+            active.snapshot.time,
+            active.snapshot.user,
+            &intent,
+            &active.validation_ctx,
+            active.snapshot.terminal_network.as_ref(),
+        )
+    });
+}
+
+fn on_intent(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
+    handle: impl FnOnce(&mut v8::PinScope<'_, '_>, RoomName, Intent) -> Result<(), ErrorCode>,
 ) {
     let room_str = args.get(0).to_rust_string_lossy(scope);
     let mut intent_bytes = args.get(1).to_rust_string_lossy(scope).into_bytes();
 
     let code =
         match (room_str.parse::<RoomName>(), simd_json::from_slice::<Intent>(&mut intent_bytes)) {
-            (Ok(room_name), Ok(intent)) => submit_validated_intent(scope, room_name, intent),
+            (Ok(room_name), Ok(intent)) => handle(scope, room_name, intent),
             _ => Err(ErrorCode::InvalidArgs),
         };
     let ret = match code {

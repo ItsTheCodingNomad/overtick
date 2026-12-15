@@ -11,7 +11,7 @@ const driver = require('./real_driver.cjs');
 const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/package.json')), 'src');
 const gameMod = require(path.join(engineSrc, 'game/game'));
 const probe = require('./api_probe.js');
-const { buildGridData } = require('./common.cjs');
+const { buildGridData, buildFullGrid } = require('./common.cjs');
 
 async function main(input) {
   const { roomName, terrain, userId, users } = input;
@@ -37,6 +37,7 @@ async function main(input) {
     },
     flags: [],
     mapGrid: { gridData: buildGridData([{ name: roomName, terrain }]) },
+    terminalConnectivity: buildFullGrid(),
     roomEventLog: {},
     accessibleRooms: JSON.stringify([roomName]),
     roomStatusData: { novice: {}, respawn: {}, closed: {} },

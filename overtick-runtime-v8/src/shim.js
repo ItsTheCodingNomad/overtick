@@ -751,6 +751,17 @@ function targetId(t) {
   return t instanceof RoomObject && t.id ? String(t.id) : MISSING_TARGET_ID;
 }
 
+// Official queues a negative drop as it is and returns OK; its processor then drops nothing.
+function submitDrop(roomName, intentOf, resource, amount) {
+  if (amount !== undefined && amount !== null && Number(amount) < 0) {
+    const all = JSON.stringify(intentOf({ Drop: { resource, amount: null } }));
+    const code = __overtick_check_intent(roomName, all);
+    if (code === OK) __overtick_charge_intent();
+    return code;
+  }
+  return submitIntent(roomName, intentOf({ Drop: { resource, amount: toUintOpt(amount) } }));
+}
+
 function creepAct(creep, action) {
   return submitIntent(creep.room.name, { Creep: { actor: creep.id, action } });
 }
@@ -815,7 +826,7 @@ Object.assign(Creep.prototype, {
   drop(resource, amount) {
     const p = checkCreepActor(this);
     if (p !== OK) return p;
-    return creepAct(this, { Drop: { resource, amount: toUintOpt(amount) } });
+    return submitDrop(this.room.name, (action) => ({ Creep: { actor: this.id, action } }), resource, amount);
   },
   pickup(t) { const p = checkCreepActor(this); return p !== OK ? p : creepAct(this, { Pickup: targetId(t) }); },
   transfer(t, resource, amount) {
@@ -1078,7 +1089,8 @@ Object.assign(StructureTerminal.prototype, {
       TerminalSend: {
         actor: this.id,
         resource,
-        amount: toUintOpt(amount),
+        // Officially any amount but a positive one passes as 0 does here, and sends nothing.
+        amount: Number(amount) > 0 ? toUintOpt(amount) : 0,
         target_room: String(targetRoom),
         description: desc,
       },
@@ -2416,7 +2428,7 @@ Object.assign(PowerCreep.prototype, {
   drop(resource, amount) {
     if (!this.room) return ERR_BUSY;
     if (!this.my) return ERR_NOT_OWNER;
-    return submitIntent(this.room.name, { PowerCreep: { actor: this.id, action: { Drop: { resource, amount: toUintOpt(amount) } } } });
+    return submitDrop(this.room.name, (action) => ({ PowerCreep: { actor: this.id, action } }), resource, amount);
   },
   say(msg, isPublic) {
     if (!this.room) return ERR_BUSY;

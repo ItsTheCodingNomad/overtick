@@ -3,7 +3,9 @@
 const driver = require('./real_driver.cjs');
 const C = driver.constants;
 const path = require('path');
-const utils = require(path.join(path.dirname(require.resolve('@screeps/engine/package.json')), 'src/utils'));
+const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/package.json')), 'src');
+const utils = require(path.join(engineSrc, 'utils'));
+const terminalNetwork = require(path.join(engineSrc, 'terminal-network'));
 
 // Shared by step.cjs and world_step.cjs.
 
@@ -168,4 +170,16 @@ function buildGridData(rooms) {
   return gridData;
 }
 
-module.exports = { invokeIntent, cleanObject, buildGridData };
+// The driver builds the terminal grid outside the official packages. With terminal nodes off,
+// as overtick's default, every room is connected: active nodes everywhere around the scenarios.
+function buildFullGrid() {
+  const rooms = [];
+  for (let x = -10; x < 10; x++) {
+    for (let y = -10; y < 10; y++) {
+      rooms.push(`${x < 0 ? `W${-x - 1}` : `E${x}`}${y < 0 ? `N${-y - 1}` : `S${y}`}`);
+    }
+  }
+  return terminalNetwork.buildGrid(rooms, { x: -10, y: -10, width: 20, height: 20 });
+}
+
+module.exports = { invokeIntent, cleanObject, buildGridData, buildFullGrid };
