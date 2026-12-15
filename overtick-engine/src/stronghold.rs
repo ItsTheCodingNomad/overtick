@@ -561,29 +561,14 @@ fn take_over_controller(room: &mut RoomState, deploy_time: u32) {
     room.effects.insert(ctrl.id, SmallVec::from_slice(&[invulnerable]));
 }
 
-/// Official centres span 4..=44; the seeded probe order replaces `_.sample` over all valid spots.
+/// Official `_.sample` over every valid centre in 4..=44, with a seeded draw.
 fn find_stronghold_center(room: &RoomState, tpl: &StrongholdTemplate, seed: u64) -> Option<Pos> {
-    let mut h = mix64(seed);
-    for _ in 0..128 {
-        h = mix64(h);
-        let x = 4 + (h % 41) as u8;
-        let y = 4 + ((h >> 8) % 41) as u8;
-        if let Some(pos) = Pos::new(x, y)
-            && footprint_clear(room, pos, tpl)
-        {
-            return Some(pos);
-        }
-    }
-    for y in 4..45 {
-        for x in 4..45 {
-            if let Some(pos) = Pos::new(x, y)
-                && footprint_clear(room, pos, tpl)
-            {
-                return Some(pos);
-            }
-        }
-    }
-    None
+    let spots: Vec<Pos> = (4..=44)
+        .flat_map(|y| (4..=44).filter_map(move |x| Pos::new(x, y)))
+        .filter(|&pos| footprint_clear(room, pos, tpl))
+        .collect();
+    let len = u64::try_from(spots.len()).ok().filter(|&n| n > 0)?;
+    spots.get(usize::try_from(mix64(seed) % len).ok()?).copied()
 }
 
 fn footprint_clear(room: &RoomState, center: Pos, tpl: &StrongholdTemplate) -> bool {
@@ -1945,6 +1930,30 @@ mod tests {
         processor::intents::RoomIntentTable,
         worldgen::{RoomKind, SectorConfig, classify_room, generate_sector_world},
     };
+
+    #[test]
+    fn stronghold_center_is_drawn_from_every_valid_spot() {
+        let tpl = &STRONGHOLD_TEMPLATES[0];
+        let spots = [Pos::new(10, 10).unwrap(), Pos::new(40, 40).unwrap()];
+        let mut terrain = overtick_types::Terrain::plain();
+        for x in 0..50 {
+            for y in 0..50 {
+                terrain.set(Pos::new(x, y).unwrap(), overtick_types::TileTerrain::Wall);
+            }
+        }
+        for c in spots {
+            for t in tpl.structures {
+                terrain.set(offset_pos(c, t.dx, t.dy).unwrap(), overtick_types::TileTerrain::Plain);
+            }
+        }
+        let room = RoomState::empty("W5N5".parse().unwrap(), terrain);
+        let drawn: Vec<Pos> =
+            (0..64).filter_map(|seed| find_stronghold_center(&room, tpl, seed)).collect();
+        assert_eq!(drawn.len(), 64);
+        // A row-major fallback would all but always pick the first spot.
+        let second = drawn.iter().filter(|&&p| p == spots[1]).count();
+        assert!((16..=48).contains(&second), "{second} of 64 draws took the second spot");
+    }
 
     #[test]
     fn stronghold_bunker2_deploys_on_timer_spawns_defender_and_drops_core_rewards() {
