@@ -26,7 +26,12 @@ impl ObjId {
 
 impl fmt::Display for ObjId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:024x}", self.0)
+        // By hand: `{:024x}` on a u128 shows in profiles of every serialized room.
+        let mut hex = [0u8; 24];
+        for (i, digit) in hex.iter_mut().enumerate() {
+            *digit = b"0123456789abcdef"[((self.0 >> (4 * (23 - i))) & 0xf) as usize];
+        }
+        f.write_str(std::str::from_utf8(&hex).map_err(|_| fmt::Error)?)
     }
 }
 

@@ -409,8 +409,8 @@ fn serialize_power_creep(pc: &PowerCreep, room_str: &str) -> Value {
         "hits": pc.hits,
         "hitsMax": pc.hits_max,
         "ageTime": pc.age_time,
-        "powers": powers_map,
     });
+    let _ = obj.insert("powers", Value::from(powers_map));
     attach_store_fields(&mut obj, &pc.store);
     obj
 }
@@ -590,8 +590,8 @@ fn serialize_tombstone(tomb: &overtick_types::Tombstone, room_str: &str) -> Valu
         "user": format_user_id(tomb.creep_owner),
         "deathTime": tomb.death_time,
         "decayTime": tomb.decay_time,
-        "store": serialize_store(&tomb.store),
     });
+    let _ = obj.insert("store", serialize_store(&tomb.store));
     if let Some(ref pc) = tomb.power_creep {
         let mut powers_map = Map::new();
         for (&pid, st) in &pc.powers {
@@ -673,11 +673,11 @@ fn serialize_ephemeral_objects(room: &RoomState, room_str: &str, out: &mut Objec
             "room": room_str,
             "x": ruin.pos.x(),
             "y": ruin.pos.y(),
-            "structure": st_obj,
             "destroyTime": ruin.destroy_time,
             "decayTime": ruin.decay_time,
-            "store": serialize_store(&ruin.store),
         });
+        let _ = obj.insert("structure", st_obj);
+        let _ = obj.insert("store", serialize_store(&ruin.store));
         if let Some(uid) = ruin.structure_owner {
             let _ = obj.insert("user", format_user_id(uid));
         }
@@ -703,13 +703,14 @@ fn serialize_creep(c: &Creep, room_str: &str) -> Value {
     let body: Vec<Value> = c
         .body
         .iter()
-        .map(|p| match p.boost {
-            Some(b) => json!({
-                "type": p.kind.screeps_name(),
-                "hits": p.hits,
-                "boost": simd_json::serde::to_owned_value(b).unwrap_or(Value::Static(StaticNode::Null)),
-            }),
-            None => json!({ "type": p.kind.screeps_name(), "hits": p.hits }),
+        .map(|p| {
+            let mut part = Map::new();
+            part.insert("type".into(), p.kind.screeps_name().into());
+            part.insert("hits".into(), p.hits.into());
+            if let Some(boost) = p.boost.and_then(resource_key) {
+                part.insert("boost".into(), boost.into());
+            }
+            Value::from(part)
         })
         .collect();
     let mut obj = json!({
@@ -724,10 +725,11 @@ fn serialize_creep(c: &Creep, room_str: &str) -> Value {
         "hitsMax": c.hits_max,
         "fatigue": c.fatigue,
         "spawning": c.spawning,
-        "store": serialize_store(&c.store),
         "storeCapacity": c.store.capacity_for(ResourceType::Energy).unwrap_or(0),
-        "body": body,
     });
+    // Built values go in whole: inside `json!` they would round-trip through serde.
+    let _ = obj.insert("store", serialize_store(&c.store));
+    let _ = obj.insert("body", Value::from(body));
     if let Some(age) = c.age_time {
         let _ = obj.insert("ageTime", age);
     }
