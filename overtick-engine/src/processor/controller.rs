@@ -438,7 +438,8 @@ pub(crate) fn exec_controller_activate_safe_mode(
     let min_dt = time
         + (CONTROLLER_DOWNGRADE[usize::from(level.min(8))] / 2)
             .saturating_sub(CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD);
-    if downgrade_time.is_none_or(|dt| dt < min_dt) {
+    // Official compares `undefined < n`, which is false: no downgradeTime passes.
+    if downgrade_time.is_some_and(|dt| dt < min_dt) {
         return;
     }
     ctrl_state.safe_mode_activated = true;

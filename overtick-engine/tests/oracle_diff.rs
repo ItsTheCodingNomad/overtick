@@ -2287,6 +2287,39 @@ fn diff_room_intents_sites_destroy_and_controller_safemode_unclaim_sign() {
 }
 
 #[test]
+fn diff_activate_safe_mode_without_downgrade_time() {
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    room.structures.push(Structure {
+        id: ObjId::from_u64(1),
+        pos: Pos::new(10, 10).unwrap(),
+        owner: Some(U1),
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Controller {
+            level: 4,
+            progress: 0,
+            downgrade_time: None,
+            safe_mode: None,
+            safe_mode_available: 1,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        },
+    });
+    let activate = vec![(
+        U1,
+        Intent::Controller {
+            actor: ObjId::from_u64(1),
+            action: ControllerAction::ActivateSafeMode,
+        },
+    )];
+    assert_parity(&room, 100, &[activate]);
+}
+
+#[test]
 fn diff_power_spawn_and_factory_production() {
     let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
     room.structures.push(Structure {
