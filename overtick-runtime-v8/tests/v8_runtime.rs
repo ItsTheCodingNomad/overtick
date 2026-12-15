@@ -1985,7 +1985,6 @@ fn v8_p1_memory_reassign_halt_isactive_terrain_nan_and_cancel_order() {
 
     let src = r#"
     module.exports.loop = function() {
-      // Read Memory first, then reassign Memory = { replaced: 42 }
       const _prev = Memory.init;
       Memory = { replaced: 42 };
 
@@ -2008,8 +2007,8 @@ fn v8_p1_memory_reassign_halt_isactive_terrain_nan_and_cancel_order() {
     assert_eq!(res.outcome, V8TickOutcome::Ok);
     assert_eq!(
         res.updated_raw_memory.as_deref(),
-        Some(br#"{"replaced":42}"#.as_slice()),
-        "reassigning Memory after reading it must persist"
+        Some(b"{}".as_slice()),
+        "reassigning Memory is ignored, as officially"
     );
     let mut bytes = res.logs[0].as_bytes().to_vec();
     let val = simd_json::to_owned_value(&mut bytes).unwrap();

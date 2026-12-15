@@ -475,7 +475,10 @@ impl Draw<'_> {
                 json!(["pos", x, y, method, self.args(kinds)])
             }
             _ => {
-                if self.rng.chance(50) {
+                if self.rng.chance(20) {
+                    let key = self.pick(&["=", "=", "a", "b"]);
+                    json!(["memory", key, { "n": self.rng.range(0, 9) }])
+                } else if self.rng.chance(50) {
                     json!(["game", self.pick(&GAME)])
                 } else {
                     let (method, kinds) = self.pick(MAP);

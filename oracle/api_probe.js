@@ -82,6 +82,11 @@ module.exports = function probe(g, ops) {
     pos: ([x, y, method, args]) => new g.RoomPosition(x, y, ops.room)[method](...arg(args)),
     map: ([method, args]) => g.Game.map[method](...arg(args)),
     game: ([path]) => path.split('.').reduce((o, k) => o[k], g.Game),
+    // `Reflect.set` reports what a sloppy-mode assignment would silently do.
+    memory: ([key, value]) => {
+      const set = key === '=' ? Reflect.set(g, 'Memory', value) : Reflect.set(g.Memory, key, value);
+      return { set, memory: g.Memory, saved: g.RawMemory._parsed };
+    },
   };
   return ops.steps.map(([kind, ...rest]) => attempt(() => ser(run[kind](rest), 1)));
 };

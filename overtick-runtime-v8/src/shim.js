@@ -2801,20 +2801,8 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
   const rawForeign = __overtick_get_foreign_segment();
   globalThis.RawMemory.foreignSegment = rawForeign ? JSON.parse(rawForeign) : undefined;
   delete globalThis.RawMemory._parsed;
-  // Official game.js pins the first parse; `RawMemory.set` only drops `_parsed`.
-  let memoryValue;
-  const pinMemory = (val) => {
-    memoryValue = val;
-    Object.defineProperty(globalThis, 'Memory', {
-      configurable: true,
-      enumerable: true,
-      get() { return memoryValue; },
-      set(v) {
-        memoryValue = v;
-        globalThis.RawMemory._parsed = v;
-      },
-    });
-  };
+  // Official game.js pins the first parse as a read-only value, so `Memory = x` never sticks;
+  // `RawMemory.set` only drops `_parsed`.
   Object.defineProperty(globalThis, 'Memory', {
     configurable: true,
     enumerable: true,
@@ -2827,12 +2815,8 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
         parsed = null;
       }
       globalThis.RawMemory._parsed = parsed;
-      pinMemory(parsed);
+      Object.defineProperty(globalThis, 'Memory', { configurable: true, enumerable: true, value: parsed });
       return parsed;
-    },
-    set(val) {
-      globalThis.RawMemory._parsed = val;
-      pinMemory(val);
     },
   });
 
