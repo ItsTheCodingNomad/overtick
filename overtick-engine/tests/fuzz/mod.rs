@@ -578,7 +578,7 @@ fn fit_part(c: &mut Creep, kind: BodyPartType) {
     c.store.set_general_capacity(carries * CARRY_CAPACITY);
 }
 
-/// A builder carries a working part and the energy to use it.
+/// A builder or upgrader carries a working part and the energy to use it.
 fn make_builder(g: &mut Gen, c: &mut Creep) {
     fit_part(c, BodyPartType::Work);
     fit_part(c, BodyPartType::Carry);
@@ -1184,6 +1184,9 @@ pub(crate) fn gen_room(rng: Rng) -> RoomState {
             && g.rng.chance(30)
         {
             c.pos = g.tile_near(foreign, 1);
+        } else if owned && g.rng.chance(35) {
+            c.pos = g.tile_near(cpos, 3);
+            make_builder(&mut g, &mut c);
         } else if !depots.is_empty() && g.rng.chance(30) {
             let depot = g.rng.pick(&depots);
             c.pos = g.tile_near(depot, 1);
@@ -1590,10 +1593,21 @@ fn gen_case(seed: u64) -> Case {
         let mut batch = gen_tick(&mut rng, &now, tick);
         batch.retain(|i| !names_a_twin_pile(&now, i, &known));
         step_room(&mut world, room.name, &batch);
+        if feeds_a_newer_pile(&world.rooms[&room.name]) {
+            break;
+        }
         let named = |id| if known.contains(&id) { id } else { late_ref(&now, id).unwrap_or(id) };
         ticks.push(map_ids(&batch, named));
     }
     Case { room, ticks }
+}
+
+/// A tombstone or ruin rotting onto a newer pile feeds it before that pile decays officially,
+/// after it in overtick (docs/DIVERGENCES.md, room tick phase ordering).
+fn feeds_a_newer_pile(room: &RoomState) -> bool {
+    let graves = room.tombstones.iter().map(|t| (t.id, t.pos));
+    let mut graves = graves.chain(room.ruins.iter().map(|r| (r.id, r.pos)));
+    graves.any(|(id, pos)| room.resources.iter().any(|p| p.pos == pos && p.id > id))
 }
 
 /// Piles spilled together on one tile come in store order, which differs officially
@@ -1695,6 +1709,12 @@ fn gen_tick(rng: &mut Rng, room: &RoomState, tick: usize) -> Vec<(UserId, Intent
             && rng.chance(30)
         {
             *pos = rng.pick(&steps);
+        }
+        // Officially another player's visible spawn names are taken too (docs/DIVERGENCES.md §4).
+        if let RoomAction::CreateConstructionSite { name: Some(name), .. } = &mut action
+            && user == U2
+        {
+            *name = "Fuzz2".into();
         }
         batch.push((user, Intent::Room(action)));
     }

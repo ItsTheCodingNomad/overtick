@@ -383,54 +383,63 @@ impl Draw<'_> {
         args.into()
     }
 
-    /// Picks an actor and one of its methods: mostly the player's own (the rest stop at the
-    /// owner check). A plausible call retries until a fitting target stands next to the actor.
+    /// Picks an actor and one of its methods, mostly the player's own (the rest stop at the
+    /// owner check). A plausible call moves to an actor of that type and owner that can make
+    /// it and has a fitting target next to it.
     fn pick_call<'o>(
         &mut self,
         objects: &'o [Value],
     ) -> (&'o Value, Option<(&'static str, &'static [Arg])>) {
         let mine: Vec<&Value> =
             objects.iter().filter(|o| o.get_str("user") == Some(uid_str(U1).as_str())).collect();
-        self.plausible = self.rng.chance(40);
-        let reach = if self.plausible { 1 } else { 3 };
-        let mut picked = None;
-        for _ in 0..if self.plausible { 8 } else { 1 } {
-            let o = if !mine.is_empty() && self.rng.chance(70) {
-                *self.rng.pick_ref(&mine)
-            } else {
-                self.rng.pick_ref(objects)
-            };
-            let kind = o.get_str("type").unwrap_or_default();
-            let mut methods: Vec<(&str, &[Arg])> = match kind {
-                "creep" => CREEP.to_vec(),
-                "powerCreep" => POWER_CREEP.to_vec(),
-                _ => structure_methods(kind).to_vec(),
-            };
-            if o.get("hitsMax").is_some() && !matches!(kind, "creep" | "powerCreep") {
-                methods.extend_from_slice(ANY_STRUCTURE);
-            }
-            if methods.is_empty() {
-                picked = picked.or(Some((o, None)));
-                continue;
-            }
-            let (method, kinds) = self.pick(&methods);
-            let near: Vec<&Value> =
-                objects.iter().filter(|n| range(o, n) <= reach && suits(method, o, n)).collect();
-            let holders = if method == "transfer" { std::slice::from_ref(&o) } else { &near };
-            self.held = holders
-                .iter()
-                .filter_map(|n| n.get("store").and_then(Value::as_object))
-                .flat_map(|store| {
-                    store.iter().filter(|(_, v)| v.as_u64() > Some(0)).map(|(k, _)| k.clone())
-                })
-                .collect();
-            self.near = near.iter().filter_map(|n| n.get_str("_id")).map(str::to_owned).collect();
-            picked = Some((o, Some((method, kinds))));
-            if !self.near.is_empty() {
-                break;
-            }
+        let o = if !mine.is_empty() && self.rng.chance(70) {
+            *self.rng.pick_ref(&mine)
+        } else {
+            self.rng.pick_ref(objects)
+        };
+        let kind = o.get_str("type").unwrap_or_default();
+        let mut methods: Vec<(&str, &[Arg])> = match kind {
+            "creep" => CREEP.to_vec(),
+            "powerCreep" => POWER_CREEP.to_vec(),
+            _ => structure_methods(kind).to_vec(),
+        };
+        if o.get("hitsMax").is_some() && !matches!(kind, "creep" | "powerCreep") {
+            methods.extend_from_slice(ANY_STRUCTURE);
         }
-        picked.unwrap()
+        if methods.is_empty() {
+            return (o, None);
+        }
+        let (method, kinds) = self.pick(&methods);
+        self.plausible = self.rng.chance(40);
+        let reach = match method {
+            _ if !self.plausible => 3,
+            "upgradeController" | "build" | "repair" | "rangedAttack" | "rangedHeal" => 3,
+            _ => 1,
+        };
+        let targets = |a: &Value| -> Vec<&'o Value> {
+            objects.iter().filter(|n| range(a, n) <= reach && suits(method, a, n)).collect()
+        };
+        let o = if self.plausible {
+            let fit: Vec<&Value> = objects
+                .iter()
+                .filter(|a| a["type"] == o["type"] && a.get("user") == o.get("user"))
+                .filter(|a| able(method, a) && !targets(a).is_empty())
+                .collect();
+            if fit.is_empty() { o } else { *self.rng.pick_ref(&fit) }
+        } else {
+            o
+        };
+        let near = targets(o);
+        let holders = if method == "transfer" { std::slice::from_ref(&o) } else { &near };
+        self.held = holders
+            .iter()
+            .filter_map(|n| n.get("store").and_then(Value::as_object))
+            .flat_map(|store| {
+                store.iter().filter(|(_, v)| v.as_u64() > Some(0)).map(|(k, _)| k.clone())
+            })
+            .collect();
+        self.near = near.iter().filter_map(|n| n.get_str("_id")).map(str::to_owned).collect();
+        (o, Some((method, kinds)))
     }
 
     fn call(&mut self, objects: &[Value]) -> Value {
@@ -599,6 +608,21 @@ fn range(a: &Value, b: &Value) -> i64 {
     let at = |o: &Value| (o.get_i64("x").unwrap(), o.get_i64("y").unwrap());
     let ((ax, ay), (bx, by)) = (at(a), at(b));
     (ax - bx).abs().max((ay - by).abs())
+}
+
+/// Whether `actor` has the body and the energy `method` takes, as far as its fields tell.
+fn able(method: &str, actor: &Value) -> bool {
+    let active = |part: &str| {
+        actor.get("body").and_then(Value::as_array).is_some_and(|body| {
+            body.iter().any(|p| p["type"] == part && p["hits"].as_u64() > Some(0))
+        })
+    };
+    let energy = actor.get("store").and_then(|s| s.get_u64("energy")) > Some(0);
+    match method {
+        "harvest" | "dismantle" => active("work"),
+        "build" | "repair" | "upgradeController" => active("work") && energy,
+        _ => true,
+    }
 }
 
 /// Whether `o` is the kind of object `actor`'s `method` acts on, as far as its type tells.
