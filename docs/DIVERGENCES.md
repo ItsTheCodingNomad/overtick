@@ -136,6 +136,5 @@ ordering:
 | Console output | Unbounded per tick | Capped at 64 lines × 1024 bytes per tick | `overtick-runtime-v8/src/config.rs` |
 | Object constructors | `new Creep(id)` etc. load the object by id | Not supported; use `Game.getObjectById` | `overtick-runtime-v8/src/shim.js` |
 | `PowerCreep.usePower` at a non-object (a `RoomPosition`, an id string) | Accepted as a target: range-checked, then an intent naming no object | `ERR_INVALID_TARGET` (an intent names objects only) | `overtick-runtime-v8/src/shim.js` |
-| `Flag.setPosition` off-room coords | Returns `OK` and queues remove+create (the create then fails) | `ERR_INVALID_TARGET` | `overtick-runtime-v8/src/shim.js` |
 | Power creep deletion GPL loss | Wall-clock backend cron | Applied at the tick `delete_time` expires, accounts in id order | `overtick-engine/src/processor/power_creeps.rs` |
 | Room exits | Only `accessibleRooms` checked; novice/respawn split by border walls | Crossings between novice/respawn and other rooms (and into Closed rooms) also blocked | `overtick-engine/src/processor/mod.rs` |

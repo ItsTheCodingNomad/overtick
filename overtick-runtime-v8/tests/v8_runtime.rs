@@ -2517,6 +2517,7 @@ fn js_arguments_look_flags_exits_and_constants_match_official_engine_oracle() {
       t('lookAt', () => r.lookAt(10, 11).map(e => e.type + ':' + (e[e.type].id || e[e.type].name || e[e.type])).join());
       t('lookAtAreaArray', () => r.lookAtArea(9, 9, 11, 11, true).map(e => e.type).join());
       t('lookOutOfBounds', () => r.lookAt(50, 1));
+      t('flagOffRoom', () => Game.flags.Home.setPosition(60, 5));
       t('newFlag', () => r.createFlag(5, 5, 'Fresh'));
       t('newFlagVisible', () => [r.find(FIND_FLAGS).length, r.lookForAt(LOOK_FLAGS, 5, 5).length, !!Game.flags.Fresh]);
       t('exits', () => Game.map.describeExits('W0N0'));
@@ -2535,6 +2536,36 @@ fn js_arguments_look_flags_exits_and_constants_match_official_engine_oracle() {
     }"#;
     let (v8_report, oracle_report) = v8_and_oracle_reports(&scenario, "u1", probe_fn);
     assert_eq!(v8_report, oracle_report, "V8 shim.js diverged from official @screeps/engine");
+}
+
+/// Official `setPosition` queues `removeFlag` then a `createFlag` that fails its range check.
+#[test]
+fn flag_set_position_off_the_room_removes_the_flag() {
+    let (mut world, user) = runtime_parity_world(1);
+    let room: RoomName = "W0N0".parse().unwrap();
+    world.flags.insert(
+        (user, "Home".into()),
+        overtick_types::Flag {
+            name: "Home".into(),
+            owner: user,
+            room,
+            pos: Pos::new(5, 5).unwrap(),
+            color: overtick_types::Color::White,
+            secondary_color: overtick_types::Color::White,
+        },
+    );
+    let src = r#"
+    module.exports.loop = function() {
+      const t = Game.cpu.getUsed();
+      const code = Game.flags.Home.setPosition(60, 6);
+      const cpu = Game.cpu.getUsed() - t;
+      console.log(JSON.stringify([code, cpu >= 0.4 && cpu < 0.6]));
+    };
+    "#;
+    let res = run_js(&world, user, src);
+    assert_eq!(res.logs, vec!["[0,true]"]);
+    world.step_with_global(&res.intents, &res.global_intents);
+    assert!(!world.flags.contains_key(&(user, "Home".into())));
 }
 
 #[test]

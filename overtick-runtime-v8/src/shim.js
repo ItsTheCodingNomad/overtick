@@ -1159,6 +1159,12 @@ Object.assign(Flag.prototype, {
     const [x, y, roomName] = fetchXYArguments(first, second);
     if (x === undefined || y === undefined) return ERR_INVALID_TARGET;
     const encoded = encodePos(x, y);
+    if (encoded === null && Number.isFinite(x) && Number.isFinite(y)) {
+      // Official removes the flag, then the create fails its range check: the flag is gone.
+      const code = this.remove();
+      if (code === OK) __overtick_charge_intent();
+      return code;
+    }
     if (encoded === null) return ERR_INVALID_TARGET;
     const code = submitGlobalIntent({ Flag: { SetPosition: { name: this.name, room: roomName || this.pos.roomName, pos: encoded } } });
     if (code === OK) __overtick_charge_intent();
