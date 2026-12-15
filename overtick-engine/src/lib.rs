@@ -19,7 +19,8 @@ pub use meter::{ChainedMod, CpuMeter, IntentBudgetMeter, NoopMod, RuleMod, Unlim
 pub use processor::structures::destroy_structure_in_room;
 pub use runtime::{Bot, IntentSink, SimRunner, SimTickStats, WorldSnapshot};
 pub use screeps_json::{
-    LoadedScreepsWorld, WorldLoadError, load_screeps_world_json, load_screeps_world_str,
+    LoadedScreepsWorld, WorldLoadError, action_log_entry, load_screeps_world_json,
+    load_screeps_world_str,
 };
 pub use season12::{
     SEASON12_TRADER_CATALOG, Season12Config, Season12Mod, highway_keeper_boosts,

@@ -1,5 +1,6 @@
 use overtick_types::{
-    BodyPartType, EffectId, ObjId, PowerId, ResourceType, Store, StructureData, StructureType,
+    BodyPartType, EffectId, LoggedActionKind, ObjId, Pos, PowerId, ResourceType, Store,
+    StructureData, StructureType,
     boosts::{
         can_boost_part, reaction_product, reaction_time, reverse_reaction_reagents,
         total_reaction_time,
@@ -53,6 +54,13 @@ pub(crate) fn exec_lab_run_reaction(
     }
     consume_lab_mineral(room, lab1_id, m1, amount);
     consume_lab_mineral(room, lab2_id, m2, amount);
+    if let Some((lab1, lab2)) = lab_pair(room, lab1_id, lab2_id) {
+        room.log_action(lab_id, LoggedActionKind::RunReaction { lab1, lab2 });
+    }
+}
+
+fn lab_pair(room: &RoomState, lab1_id: ObjId, lab2_id: ObjId) -> Option<(Pos, Pos)> {
+    Some((room.structure(lab1_id)?.pos, room.structure(lab2_id)?.pos))
 }
 
 fn validate_reaction_exec(
@@ -117,6 +125,9 @@ pub(crate) fn exec_lab_reverse_reaction(
     }
     add_lab_mineral(room, lab1_id, r1, amount);
     add_lab_mineral(room, lab2_id, r2, amount);
+    if let Some((lab1, lab2)) = lab_pair(room, lab1_id, lab2_id) {
+        room.log_action(lab_id, LoggedActionKind::ReverseReaction { lab1, lab2 });
+    }
 }
 
 fn validate_reverse_reaction_exec(
@@ -218,6 +229,7 @@ pub(crate) fn exec_lab_boost_creep(
             lab.store.unbind_lab_mineral();
         }
     }
+    room.log_action(target_id, LoggedActionKind::Healed { by: lab_pos });
 }
 
 fn select_boostable_parts(

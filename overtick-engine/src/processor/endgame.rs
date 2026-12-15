@@ -1,6 +1,6 @@
 use overtick_types::{
-    AttackType, DestroyedObjectType, EffectId, EventKind, Nuke, ObjId, Pos, PowerId, ResourceType,
-    RoomEvent, RoomName, StructureData, StructureType,
+    AttackType, DestroyedObjectType, EffectId, EventKind, LoggedActionKind, Nuke, ObjId, Pos,
+    PowerId, ResourceType, RoomEvent, RoomName, StructureData, StructureType,
     commodities::commodity_recipe,
     constants::{
         CONTROLLER_NUKE_BLOCKED_UPGRADE, NUKE_DAMAGE_CENTER, NUKE_DAMAGE_SPLASH, NUKE_LAND_TIME,
@@ -151,6 +151,8 @@ pub(crate) fn exec_factory_produce(
     room.structures[idx].store.add_unchecked(resource, recipe.amount);
     room.structures[idx].data =
         StructureData::Factory { level, cooldown_time: time + recipe.cooldown };
+    let pos = room.structures[idx].pos;
+    room.log_action(actor, LoggedActionKind::Produce { pos, resource });
 }
 
 fn factory_can_afford_and_fit(

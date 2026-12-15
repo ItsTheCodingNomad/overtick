@@ -24,6 +24,9 @@ use overtick_types::{
 use simd_json::{OwnedValue as Value, StaticNode, json, owned::Object as Map, prelude::*};
 use smallvec::SmallVec;
 
+#[path = "oracle/action_log.rs"]
+mod action_log;
+
 const U1: UserId = UserId(10);
 const U2: UserId = UserId(20);
 
@@ -605,6 +608,13 @@ fn assert_power_parity(initial: &World, room_name: RoomName, ticks: &[TickBatch]
         rust_events.sort_by_key(canonical_json);
         oracle_events.sort_by_key(canonical_json);
         assert_eq!(rust_events, oracle_events, "tick {tick_idx} eventLog diverged");
+        let (rust_logs, oracle_logs) = action_log::logged_actions(
+            room,
+            &oracle["ticks"][tick_idx]["actionLogs"],
+            |id| id,
+            canonical_json,
+        );
+        assert_eq!(rust_logs, oracle_logs, "tick {tick_idx} actionLog diverged");
     }
 
     // Compare account-level power creeps (by name)

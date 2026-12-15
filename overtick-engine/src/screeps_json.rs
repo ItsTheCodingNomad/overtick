@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_types::{
     BodyPart, BodyPartType, Color, ConstructionSite, ControllerSign, Creep, Deposit,
-    DroppedResource, Effect, EffectId, Flag, MarketOrder, Mineral, Nuke, ObjId, OrderType, Pos,
-    PowerClass, PowerCreep, PowerCreepAccount, PowerCreepTombstone, PowerId, PowerState,
-    Reservation, ResourceType, RoomName, Ruin, Say, Source, SpawningCreep, Store, StoreCapacity,
-    Structure, StructureData, StructureType, Terrain, Tombstone, UserId,
+    DroppedResource, Effect, EffectId, Flag, LoggedActionKind, MarketOrder, Mineral, Nuke, ObjId,
+    OrderType, Pos, PowerClass, PowerCreep, PowerCreepAccount, PowerCreepTombstone, PowerId,
+    PowerState, Reservation, ResourceType, RoomName, Ruin, Say, Source, SpawningCreep, Store,
+    StoreCapacity, Structure, StructureData, StructureType, Terrain, Tombstone, UserId,
     constants::{
         BODYPART_HITS, CARRY_CAPACITY, CONTAINER_CAPACITY, CONTAINER_HITS,
         EXTENSION_ENERGY_CAPACITY, EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
@@ -27,6 +27,37 @@ use crate::{
     state::{RoomState, World},
     worldgen::mix64,
 };
+
+/// The official `actionLog` key and value of a logged action.
+#[must_use]
+pub fn action_log_entry(kind: &LoggedActionKind) -> (&'static str, Value) {
+    let xy = |p: Pos| {
+        let mut o = Object::new();
+        o.insert("x".into(), Value::from(p.x()));
+        o.insert("y".into(), Value::from(p.y()));
+        o
+    };
+    let pair = |a: Pos, b: Pos| {
+        let mut o = Object::new();
+        for (k, v) in [("x1", a.x()), ("y1", a.y()), ("x2", b.x()), ("y2", b.y())] {
+            o.insert(k.into(), Value::from(v));
+        }
+        Value::from(o)
+    };
+    match *kind {
+        LoggedActionKind::RunReaction { lab1, lab2 } => ("runReaction", pair(lab1, lab2)),
+        LoggedActionKind::ReverseReaction { lab1, lab2 } => ("reverseReaction", pair(lab1, lab2)),
+        LoggedActionKind::Produce { pos, resource } => {
+            let mut o = xy(pos);
+            let name = simd_json::serde::to_owned_value(resource).unwrap_or_default();
+            o.insert("resourceType".into(), name);
+            ("produce", Value::from(o))
+        }
+        LoggedActionKind::Spawned => ("spawned", Value::from(true)),
+        LoggedActionKind::Healed { by } => ("healed", Value::from(xy(by))),
+        LoggedActionKind::Attack { target } => ("attack", Value::from(xy(target))),
+    }
+}
 
 /// Result of importing a Screeps scenario/database JSON snapshot into a strongly-typed `World`.
 #[derive(Debug, Clone)]

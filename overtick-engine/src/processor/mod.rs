@@ -439,6 +439,7 @@ fn next_room_wake_time(room: &RoomState, time: u32, terminal_nodes_enabled: bool
 
 fn room_needs_immediate_next_tick(room: &RoomState, terminal_nodes_enabled: bool) -> bool {
     if !room.events.is_empty()
+        || !room.actions.is_empty()
         || !room.creeps.is_empty()
         || !room.power_creeps.is_empty()
         || !room.sites.is_empty()
@@ -849,6 +850,7 @@ fn process_room_with_context(
     limits: &RoomWorldLimits,
 ) -> (Vec<ErrorCode>, Outbox) {
     room.events.clear();
+    room.actions.clear();
     for c in &mut room.creeps {
         c.say = None;
     }

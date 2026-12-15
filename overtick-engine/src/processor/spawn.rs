@@ -1,6 +1,6 @@
 use overtick_types::{
-    BodyPartType, Creep, Direction, ObjId, Pos, PowerId, ResourceType, SpawnAction, SpawningCreep,
-    StructureData, StructureType, TileTerrain, UserId,
+    BodyPartType, Creep, Direction, LoggedActionKind, ObjId, Pos, PowerId, ResourceType,
+    SpawnAction, SpawningCreep, StructureData, StructureType, TileTerrain, UserId,
     constants::{
         CREEP_LIFE_TIME, MAX_CREEP_SIZE, SPAWN_ENERGY_CAPACITY, body_cost, controller_structures,
         creep_spawn_time, renew_creep_cost, renew_creep_effect,
@@ -215,6 +215,7 @@ pub(crate) fn exec_spawn_renew(
     for (res, amt) in overflow {
         crate::processor::harvest::create_dropped_resource(room, id_gen, creep_pos, res, amt);
     }
+    room.log_action(target_id, LoggedActionKind::Healed { by: spawn_pos });
 }
 
 fn strip_boosts_and_renew(

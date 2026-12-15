@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use overtick_types::{
-    Effect, EffectId, EventKind, GlobalIntent, ObjId, POWER_CREEP_CARRY,
+    Effect, EffectId, EventKind, GlobalIntent, LoggedActionKind, ObjId, POWER_CREEP_CARRY,
     POWER_CREEP_DELETE_COOLDOWN_TICKS, POWER_CREEP_HITS, POWER_CREEP_LIFE_TIME,
     POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN_TICKS, Pos, PowerCreep, PowerCreepAccount,
     PowerCreepGlobalAction, PowerCreepTombstone, PowerId, PowerState, ResourceType, RoomEvent,
@@ -255,6 +255,7 @@ fn exec_spawn_power_creep(
     };
     if let Some(room) = world.rooms.get_mut(&room_name) {
         room.power_creeps.push(live);
+        room.log_action(pc_id, LoggedActionKind::Spawned);
         world.active_rooms.insert(room_name);
         just_spawned.insert(power_spawn_id);
     }
@@ -495,7 +496,9 @@ fn exec_enable_room(room: &mut RoomState, time: u32, pc_id: ObjId, ctrl_id: ObjI
     {
         return;
     }
+    let target = ctrl.pos;
     room.power_enabled = true;
+    room.log_action(pc_id, LoggedActionKind::Attack { target });
 }
 
 fn exec_renew(room: &mut RoomState, time: u32, pc_id: ObjId, target_id: ObjId) {
@@ -512,6 +515,7 @@ fn exec_renew(room: &mut RoomState, time: u32, pc_id: ObjId, target_id: ObjId) {
     });
     if valid_target && let Some(pc) = room.power_creep_mut(pc_id) {
         pc.age_time = time + POWER_CREEP_LIFE_TIME;
+        room.log_action(pc_id, LoggedActionKind::Healed { by: pc_pos });
     }
 }
 

@@ -17,7 +17,7 @@ driver.terminalNodes.findNodePosition = () => null;
 const { open, find, roomObjects: loadRoomObjects, usersById, runRoom, runGlobal } = driver._oracle;
 
 const gameMod = require(path.join(engineSrc, 'game/game'));
-const { invokeIntent, cleanObject } = require('./common.cjs');
+const { invokeIntent, cleanObject, actionLogs } = require('./common.cjs');
 
 function terrainStringToUint8(terrainStr) {
   const arr = new Uint8Array(2500);
@@ -165,7 +165,7 @@ async function stepTick(state, tickIntents) {
   const observed = Object.values(await loadRoomObjects(roomName))
     .filter((o) => o.type === 'observer' && o.observeRoom)
     .map((o) => [o.user, o.observeRoom]);
-  return { codes, eventLog, observed };
+  return { codes, eventLog, observed, actionLogs: actionLogs(await loadRoomObjects(roomName)) };
 }
 
 async function run(input) {

@@ -501,7 +501,12 @@ fn event_action_log_entry(
 fn attach_action_logs(room: &RoomState, out: &mut ObjectMap) {
     let ctrl_pos = room.controller().map(|c| c.pos);
     let mut updates: Vec<(String, &'static str, Value)> = Vec::new();
-    for ev in &room.events {
+    let mut actions = room.actions.iter().peekable();
+    for (i, ev) in room.events.iter().enumerate() {
+        while let Some(a) = actions.next_if(|a| a.after_events <= i) {
+            let (field, val) = overtick_engine::action_log_entry(&a.kind);
+            updates.push((a.object_id.to_string(), field, val));
+        }
         let actor_key = ev.object_id.to_string();
         if let Some((field, val)) =
             event_action_log_entry(room, ev.object_id, &ev.kind, ctrl_pos, out)
@@ -509,6 +514,10 @@ fn attach_action_logs(room: &RoomState, out: &mut ObjectMap) {
             updates.push((actor_key.clone(), field, val));
         }
         collect_reciprocal_action_log(room, &ev.kind, &actor_key, out, &mut updates);
+    }
+    for a in actions {
+        let (field, val) = overtick_engine::action_log_entry(&a.kind);
+        updates.push((a.object_id.to_string(), field, val));
     }
     for (obj_key, field, val) in updates {
         if let Some(log) = out.get_mut(&obj_key).and_then(|o| o.get_mut("actionLog")) {

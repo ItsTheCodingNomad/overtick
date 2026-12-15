@@ -11,6 +11,7 @@ const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/packag
 const { open, insert, find, roomObjects: loadRoomObjects, usersById, runRoom, runGlobal } = driver._oracle;
 
 const gameMod = require(path.join(engineSrc, 'game/game'));
+const { actionLogs } = require('./common.cjs');
 
 function terrainStringToUint8(terrainStr) {
   const arr = new Uint8Array(2500);
@@ -198,7 +199,7 @@ async function stepTick(state, tickSpec) {
   await runGlobal(gameTime);
 
   state.time += 1;
-  return { roomCodes, globalCodes, eventLog };
+  return { roomCodes, globalCodes, eventLog, actionLogs: actionLogs(await loadRoomObjects(state.roomName)) };
 }
 
 async function run(input) {

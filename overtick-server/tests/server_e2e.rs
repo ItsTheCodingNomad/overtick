@@ -2621,10 +2621,10 @@ fn place_spawn_checks_only_controller_and_ruins_owned_structures() {
     assert!(downgrade_time.is_some(), "the first controller tick sets downgradeTime");
 }
 
-/// Official `processor.js` null-key `actionLog`, stronghold `decayTime`, and effect `duration`.
+/// Official `processor.js` null-key `actionLog` and logged actions, stronghold `decayTime`, and effect `duration`.
 #[test]
 fn room_objects_carry_null_action_logs_decay_time_and_effect_durations() {
-    use overtick_types::{BodyPartType, Creep, Effect, EffectId, Say};
+    use overtick_types::{BodyPartType, Creep, Effect, EffectId, LoggedActionKind, Say};
 
     let r0: RoomName = "W0N0".parse().unwrap();
     let mut room = RoomState::empty(r0, Terrain::plain());
@@ -2672,6 +2672,9 @@ fn room_objects_carry_null_action_logs_decay_time_and_effect_durations() {
         ObjId::from_u64(1),
         [Effect { id: EffectId::INVULNERABILITY, level: 0, end_time: 5_100 }].into_iter().collect(),
     );
+    let lab = Pos::new(8, 8).unwrap();
+    room.log_action(ObjId::from_u64(3), LoggedActionKind::RunReaction { lab1: lab, lab2: lab });
+    room.log_action(ObjId::from_u64(5), LoggedActionKind::Healed { by: lab });
 
     let prev = overtick_server::serialize_room_objects(&room);
     let obj =
@@ -2680,6 +2683,8 @@ fn room_objects_carry_null_action_logs_decay_time_and_effect_durations() {
     assert!(["attack", "heal", "repair"].iter().all(|k| tower["actionLog"][*k].is_null()));
     assert_eq!(tower["actionLog"].as_object().unwrap().len(), 3);
     assert_eq!(obj(&prev, 3)["actionLog"].as_object().unwrap().len(), 2);
+    assert_eq!(obj(&prev, 3)["actionLog"]["runReaction"]["y2"], 8);
+    assert_eq!(obj(&prev, 5)["actionLog"]["healed"]["x"], 8);
     assert_eq!(obj(&prev, 5)["actionLog"]["say"]["message"], "hi");
     assert!(obj(&prev, 5)["actionLog"]["harvest"].is_null());
     let core = obj(&prev, 4);

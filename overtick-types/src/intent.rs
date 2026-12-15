@@ -272,3 +272,22 @@ pub struct RoomEvent {
     pub object_id: ObjId,
     pub kind: EventKind,
 }
+
+/// Official `actionLog` writes that no `EventKind` carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoggedAction {
+    pub object_id: ObjId,
+    /// `events.len()` when logged: later writes to one `actionLog` key win, events included.
+    pub after_events: usize,
+    pub kind: LoggedActionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoggedActionKind {
+    RunReaction { lab1: Pos, lab2: Pos },
+    ReverseReaction { lab1: Pos, lab2: Pos },
+    Produce { pos: Pos, resource: ResourceType },
+    Spawned,
+    Healed { by: Pos },
+    Attack { target: Pos },
+}

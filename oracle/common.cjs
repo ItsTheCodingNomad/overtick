@@ -182,4 +182,15 @@ function buildFullGrid() {
   return terminalNetwork.buildGrid(rooms, { x: -10, y: -10, width: 20, height: 20 });
 }
 
-module.exports = { invokeIntent, cleanObject, buildGridData, buildFullGrid };
+// Each object's non-null `actionLog` entries, by id.
+function actionLogs(objects) {
+  const out = {};
+  for (const o of Object.values(objects)) {
+    if (!o.actionLog) continue;
+    const log = Object.fromEntries(Object.entries(o.actionLog).filter(([, v]) => v !== null));
+    out[o._id] = { type: o.type, log };
+  }
+  return out;
+}
+
+module.exports = { invokeIntent, cleanObject, buildGridData, buildFullGrid, actionLogs };

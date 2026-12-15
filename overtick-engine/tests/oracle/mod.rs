@@ -3,6 +3,8 @@
 //! and compares codes, events and full object state.
 #![allow(dead_code, unused_imports)]
 
+pub(crate) mod action_log;
+
 pub(crate) use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -1309,6 +1311,17 @@ pub(crate) fn parity_diff(
         if rust_observed != oracle_observed {
             return Some(format!(
                 "tick {tick_idx} observed rooms diverged: rust={rust_observed:?} oracle={oracle_observed:?}"
+            ));
+        }
+        let (rust_logs, oracle_logs) = action_log::logged_actions(
+            &world.rooms[&name],
+            &oracle["ticks"][tick_idx]["actionLogs"],
+            |id| mask_new_id(Value::from(id), &known).as_str().unwrap_or_default().to_owned(),
+            canonical_json,
+        );
+        if rust_logs != oracle_logs {
+            return Some(format!(
+                "tick {tick_idx} actionLog diverged: rust={rust_logs:?} oracle={oracle_logs:?}"
             ));
         }
     }

@@ -37,7 +37,7 @@ pub use entities::{
 pub use ids::{ObjId, ObjIdParseError, UserId};
 pub use intent::{
     AttackType, ControllerAction, CreepAction, DestroyedObjectType, EventKind, HealType, Intent,
-    LabAction, RoomAction, RoomEvent, SpawnAction, TowerAction,
+    LabAction, LoggedAction, LoggedActionKind, RoomAction, RoomEvent, SpawnAction, TowerAction,
 };
 pub use market::{
     FlagAction, GlobalIntent, MarketAction, MarketHistoryEntry, MarketOrder, MarketTransaction,

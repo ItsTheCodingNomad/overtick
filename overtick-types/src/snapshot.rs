@@ -5,10 +5,10 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, Intent, MarketOrder,
-    MarketTransaction, Mineral, Nuke, ObjId, Pos, PowerCreep, PowerCreepAccount, ResourceType,
-    RoomEvent, RoomName, Ruin, Source, Structure, StructureData, StructureType, TerminalNetwork,
-    Terrain, Tombstone, UserId,
+    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, Intent, LoggedAction,
+    LoggedActionKind, MarketOrder, MarketTransaction, Mineral, Nuke, ObjId, Pos, PowerCreep,
+    PowerCreepAccount, ResourceType, RoomEvent, RoomName, Ruin, Source, Structure, StructureData,
+    StructureType, TerminalNetwork, Terrain, Tombstone, UserId,
     constants::{KEEPER_REUSE_PATH, controller_structures},
 };
 
@@ -34,6 +34,8 @@ pub struct RoomState {
     #[serde(default)]
     pub power_enabled: bool,
     pub events: Vec<RoomEvent>,
+    #[serde(default)]
+    pub actions: Vec<LoggedAction>,
     /// Official NPC creep `memory_move`, keyed by creep.
     #[serde(default)]
     pub npc_move: BTreeMap<ObjId, NpcMoveMemory>,
@@ -78,8 +80,14 @@ impl RoomState {
             effects: BTreeMap::new(),
             power_enabled: false,
             events: Vec::new(),
+            actions: Vec::new(),
             npc_move: BTreeMap::new(),
         }
+    }
+
+    pub fn log_action(&mut self, object_id: ObjId, kind: LoggedActionKind) {
+        let after_events = self.events.len();
+        self.actions.push(LoggedAction { object_id, after_events, kind });
     }
 
     #[must_use]
