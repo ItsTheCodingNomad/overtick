@@ -2,7 +2,7 @@
 //! Randomised differential testing against the official engine: seeded rooms, several
 //! terminal rooms with a market, a block of rooms whose creeps walk across their borders, or
 //! power creep accounts and flags, and multi-user intents; full-state comparison, and shrinking
-//! of any divergence.
+//! of any divergence. Path searches go to the official native PathFinder alone.
 //!
 //! `OVERTICK_FUZZ_CASES` (default 64) and `OVERTICK_FUZZ_SEED` (default 1) choose the
 //! cases; a failure reports its seed, so `OVERTICK_FUZZ_SEED=<seed> OVERTICK_FUZZ_CASES=1`
@@ -2968,4 +2968,341 @@ impl FuzzCase for AccountCase {
 #[test]
 fn fuzz_accounts_against_official_engine() {
     run_fuzz::<AccountCase>();
+}
+
+/// Random searches by `overtick-pathfinder` and the official native PathFinder.
+mod pathfinding {
+    use overtick_pathfinder::{
+        CostMatrix, Goal, RoomDecision, SearchAbort, SearchOpts, WorldPos, search_checked,
+    };
+    use overtick_types::{Terrain, TileTerrain};
+
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    enum Callback {
+        Blocked,
+        Matrix(Vec<(u8, u8, u8)>),
+    }
+
+    #[derive(Clone)]
+    pub(super) struct PathCase {
+        rooms: Vec<(RoomName, Terrain)>,
+        /// `None`: no `roomCallback`; rooms it leaves out get terrain costs.
+        callbacks: Option<Vec<(RoomName, Callback)>>,
+        origin: WorldPos,
+        goals: Vec<Goal>,
+        opts: SearchOpts,
+    }
+
+    /// The native module's world coordinate of a room: W127N127 is 0.
+    fn native_room(room: RoomName) -> (i32, i32) {
+        (128 + i32::from(room.wx), 128 + i32::from(room.wy))
+    }
+
+    fn native_pos(p: WorldPos) -> Value {
+        let (rx, ry) = native_room(p.room);
+        json!({ "xx": rx * 50 + i32::from(p.pos.x()), "yy": ry * 50 + i32::from(p.pos.y()) })
+    }
+
+    /// Like `Rng::pick`, for choices that themselves draw from `rng`.
+    fn one_of<T: Copy, const N: usize>(items: [T; N], rng: &mut Rng) -> T {
+        rng.pick(&items)
+    }
+
+    fn gen_terrain(rng: &mut Rng) -> Terrain {
+        let mut t = Terrain::plain();
+        let walls = rng.pick(&[0, 5, 15, 30, 42]);
+        let swamps = rng.pick(&[0, 10, 30]);
+        let set = |t: &mut Terrain, x: u32, y: u32, tile| {
+            t.set(Pos::new(x as u8, y as u8).unwrap(), tile);
+        };
+        for x in 0..50 {
+            for y in 0..50 {
+                if rng.chance(walls) {
+                    set(&mut t, x, y, TileTerrain::Wall);
+                } else if rng.chance(swamps) {
+                    set(&mut t, x, y, TileTerrain::Swamp);
+                }
+            }
+        }
+        for _ in 0..rng.range(0, 6) {
+            let tile = rng.pick(&[TileTerrain::Wall, TileTerrain::Swamp, TileTerrain::Plain]);
+            let (x0, y0) = (rng.range(0, 49), rng.range(0, 49));
+            for x in x0..=(x0 + rng.range(0, 15)).min(49) {
+                for y in y0..=(y0 + rng.range(0, 15)).min(49) {
+                    set(&mut t, x, y, tile);
+                }
+            }
+        }
+        // Real rooms are walled at the edge but for their exits.
+        if rng.chance(60) {
+            for i in 0..50 {
+                for (x, y) in [(i, 0), (i, 49), (0, i), (49, i)] {
+                    set(&mut t, x, y, TileTerrain::Wall);
+                }
+            }
+            for _ in 0..rng.range(1, 8) {
+                let (from, len) = (rng.range(1, 45), rng.range(1, 8));
+                let edge = rng.below(4);
+                for i in from..(from + len).min(49) {
+                    let (x, y) = [(i, 0), (i, 49), (0, i), (49, i)][edge as usize];
+                    set(&mut t, x, y, TileTerrain::Plain);
+                }
+            }
+        }
+        t
+    }
+
+    fn gen_matrix(rng: &mut Rng) -> Vec<(u8, u8, u8)> {
+        let mut cells = std::collections::BTreeMap::new();
+        for _ in 0..rng.pick(&[0, 5, 40, 300]) {
+            let cost = rng.pick(&[0, 1, 2, 255, 255]).max(if rng.chance(30) {
+                rng.range(1, 255) as u8
+            } else {
+                0
+            });
+            cells.insert((rng.range(0, 49) as u8, rng.range(0, 49) as u8), cost);
+        }
+        if rng.chance(30) {
+            let (x, cost) = (rng.range(0, 49) as u8, rng.pick(&[255, 20]));
+            (0..50).for_each(|y| _ = cells.insert((x, y), cost));
+        }
+        cells.into_iter().map(|((x, y), c)| (x, y, c)).collect()
+    }
+
+    fn gen_pos(rng: &mut Rng, rooms: &[RoomName]) -> WorldPos {
+        let room = rng.pick(rooms);
+        WorldPos::new(room, Pos::new(rng.range(0, 49) as u8, rng.range(0, 49) as u8).unwrap())
+    }
+
+    fn near(rng: &mut Rng, p: WorldPos) -> WorldPos {
+        let x = (i32::from(p.pos.x()) + rng.range(0, 10) as i32 - 5).clamp(0, 49);
+        let y = (i32::from(p.pos.y()) + rng.range(0, 10) as i32 - 5).clamp(0, 49);
+        WorldPos::new(p.room, Pos::new(x as u8, y as u8).unwrap())
+    }
+
+    fn gen_opts(rng: &mut Rng) -> SearchOpts {
+        SearchOpts {
+            plain_cost: one_of([1, 1, 2, rng.range(1, 254) as u8], rng),
+            swamp_cost: one_of([5, 5, 1, 10, rng.range(1, 254) as u8], rng),
+            flee: rng.chance(20),
+            max_ops: one_of([2000, 2000, rng.range(1, 300), rng.range(300, 20_000), 100_000], rng),
+            max_rooms: one_of([16, 1, 2, rng.range(1, 64)], rng) as usize,
+            max_cost: one_of([u32::MAX, u32::MAX, rng.range(1, 500), rng.range(1, 5000)], rng),
+            heuristic_weight: one_of(
+                [
+                    1.2,
+                    1.0,
+                    f64::from(rng.range(10, 90)) / 10.0,
+                    f64::from(rng.range(1000, 9000)) / 1000.0,
+                ],
+                rng,
+            ),
+        }
+    }
+
+    impl PathCase {
+        fn generate(seed: u64) -> Self {
+            let mut rng = Rng(seed ^ 0x5041_5448);
+            // Around E0/W0 and N0/S0, so names change sign within one search.
+            let (bx, by) = (rng.range(0, 4) as i16 - 3, rng.range(0, 4) as i16 - 3);
+            let (w, h) = rng.pick(&[(1, 1), (2, 1), (2, 2), (3, 3), (5, 1), (4, 4)]);
+            let mut grid = Vec::new();
+            for dx in 0..w {
+                for dy in 0..h {
+                    grid.push(RoomName::from_coords(bx + dx, by + dy));
+                }
+            }
+            // The world goes on past the rooms the search starts and ends in.
+            let mut rooms: Vec<(RoomName, Terrain)> = Vec::new();
+            for dx in -1..=w {
+                for dy in -1..=h {
+                    rooms.push((RoomName::from_coords(bx + dx, by + dy), gen_terrain(&mut rng)));
+                }
+            }
+            if rng.chance(10) {
+                rooms.remove(rng.below(rooms.len() as u64) as usize);
+            }
+            let opts = gen_opts(&mut rng);
+            let origin = gen_pos(&mut rng, &grid);
+            // A flee goal only matters near the origin, and a search toward one already in
+            // range ends before it starts.
+            let goals = (0..rng.pick(&[1, 1, 1, 2, 4]))
+                .map(|_| {
+                    if opts.flee {
+                        Goal { pos: near(&mut rng, origin), range: rng.range(2, 12) }
+                    } else {
+                        let pos = if rng.chance(10) {
+                            near(&mut rng, origin)
+                        } else {
+                            gen_pos(&mut rng, &grid)
+                        };
+                        Goal { pos, range: one_of([0, 0, 1, 1, 3, rng.range(0, 5)], &mut rng) }
+                    }
+                })
+                .collect();
+            let callbacks = rng.chance(70).then(|| {
+                rooms
+                    .iter()
+                    .map(|(r, _)| r)
+                    .filter_map(|&r| match rng.below(100) {
+                        0..65 => None,
+                        65..73 => Some((r, Callback::Blocked)),
+                        _ => Some((r, Callback::Matrix(gen_matrix(&mut rng)))),
+                    })
+                    .collect()
+            });
+            Self { rooms, callbacks, origin, goals, opts }
+        }
+
+        fn payload(&self) -> Value {
+            let o = &self.opts;
+            json!({
+                "rooms": self.rooms.iter()
+                    .map(|(r, t)| json!({ "room": r.to_string(), "terrain": t.to_screeps_str() }))
+                    .collect::<Vec<_>>(),
+                "callbacks": self.callbacks.as_ref().map(|cbs| {
+                    let mut m = Map::new();
+                    for (r, cb) in cbs {
+                        let (rx, ry) = native_room(*r);
+                        let v = match cb {
+                            Callback::Blocked => Value::from(false),
+                            Callback::Matrix(cells) => cells.iter()
+                                .map(|&(x, y, c)| json!([x, y, c]))
+                                .collect::<Vec<_>>()
+                                .into(),
+                        };
+                        m.insert(format!("{rx},{ry}"), v);
+                    }
+                    Value::from(m)
+                }),
+                "origin": native_pos(self.origin),
+                "goals": self.goals.iter()
+                    .map(|g| json!({ "range": g.range, "pos": native_pos(g.pos) }))
+                    .collect::<Vec<_>>(),
+                "opts": {
+                    "plainCost": o.plain_cost, "swampCost": o.swamp_cost, "flee": o.flee,
+                    "maxOps": o.max_ops, "maxRooms": o.max_rooms, "maxCost": o.max_cost,
+                    "heuristicWeight": o.heuristic_weight,
+                },
+            })
+        }
+
+        fn overtick(&self) -> Value {
+            let terrains: BTreeMap<RoomName, Terrain> = self.rooms.iter().cloned().collect();
+            let mut calls = Vec::new();
+            let res = search_checked(self.origin, &self.goals, &self.opts, &terrains, |room| {
+                let Some(cbs) = &self.callbacks else {
+                    return RoomDecision::Default;
+                };
+                calls.push(json!(native_room(room)));
+                match cbs.iter().find(|(r, _)| *r == room).map(|(_, cb)| cb) {
+                    None => RoomDecision::Default,
+                    Some(Callback::Blocked) => RoomDecision::Blocked,
+                    Some(Callback::Matrix(cells)) => {
+                        let mut m = CostMatrix::new();
+                        for &(x, y, c) in cells {
+                            m.set(Pos::new(x, y).unwrap(), c);
+                        }
+                        RoomDecision::Matrix(m)
+                    }
+                }
+            });
+            let mut out = match res {
+                Ok(r) => json!({
+                    "path": r.path.iter().map(|&p| {
+                        let n = native_pos(p);
+                        json!([n["xx"].clone(), n["yy"].clone()])
+                    }).collect::<Vec<_>>(),
+                    "ops": r.ops, "cost": r.cost, "incomplete": r.incomplete,
+                }),
+                Err(SearchAbort::MissingTerrain(_)) => {
+                    json!({ "error": "Could not load terrain data" })
+                }
+                Err(e) => json!({ "error": format!("{e:?}") }),
+            };
+            out.insert("calls", calls).unwrap();
+            out
+        }
+
+        fn official(&self) -> Value {
+            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/path_step.cjs");
+            let mut child = Command::new("node")
+                .arg(script)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn node");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(simd_json::to_string(&self.payload()).unwrap().as_bytes())
+                .unwrap();
+            let mut output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            simd_json::to_owned_value(&mut output.stdout).unwrap()
+        }
+    }
+
+    impl FuzzCase for PathCase {
+        fn generate(seed: u64) -> Self {
+            Self::generate(seed)
+        }
+
+        fn check(&self) -> Option<String> {
+            caught(|| {
+                let (ours, theirs) =
+                    (canonical_json(&self.overtick()), canonical_json(&self.official()));
+                (ours != theirs).then(|| format!("rust={ours}\noracle={theirs}"))
+            })
+        }
+
+        fn reductions(&self) -> Vec<Self> {
+            let mut out = Vec::new();
+            for i in (0..self.goals.len()).filter(|_| self.goals.len() > 1) {
+                let mut c = self.clone();
+                c.goals.remove(i);
+                out.push(c);
+            }
+            if let Some(cbs) = &self.callbacks {
+                for (i, (_, cb)) in cbs.iter().enumerate() {
+                    let mut c = self.clone();
+                    c.callbacks.as_mut().unwrap().remove(i);
+                    out.push(c);
+                    if let Callback::Matrix(cells) = cb
+                        && cells.len() > 1
+                    {
+                        for half in [&cells[..cells.len() / 2], &cells[cells.len() / 2..]] {
+                            let mut c = self.clone();
+                            c.callbacks.as_mut().unwrap()[i].1 = Callback::Matrix(half.to_vec());
+                            out.push(c);
+                        }
+                    }
+                }
+            }
+            for i in 0..self.rooms.len() {
+                let mut c = self.clone();
+                c.rooms.remove(i);
+                out.push(c);
+                if self.rooms[i].1 != Terrain::plain() {
+                    let mut c = self.clone();
+                    c.rooms[i].1 = Terrain::plain();
+                    out.push(c);
+                }
+            }
+            out
+        }
+
+        fn describe(&self) -> String {
+            format!("minimal search: {}", canonical_json(&self.payload()))
+        }
+    }
+
+    #[test]
+    fn fuzz_paths_against_official_pathfinder() {
+        run_fuzz::<PathCase>();
+    }
 }
