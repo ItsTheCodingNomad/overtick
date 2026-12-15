@@ -1259,7 +1259,7 @@ fn js_runtime_global_constants_memhack_segments_and_lodash_parity() {
         "spawnDirs": [1u64, 3u64],
         "openStatus": "normal",
         "closedStatus": "closed",
-        "worldSize": 1u64,
+        "worldSize": 2u64,
         "mapVisualOk": true,
         "roomVisualPosOk": true,
     });

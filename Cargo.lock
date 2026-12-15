@@ -1867,6 +1867,8 @@ dependencies = [
  "overtick-types",
  "serde",
  "simd-json",
+ "smallvec",
+ "smol_str",
  "thiserror",
  "v8",
 ]

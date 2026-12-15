@@ -216,6 +216,20 @@ impl RoomName {
         if dx > dy { dx } else { dy }
     }
 
+    /// Official `calcWorldSize`: the side of the square the rooms span, which never stops short
+    /// of `E0S0` (its legacy bound); `None` for no rooms.
+    #[must_use]
+    pub fn world_size(rooms: impl IntoIterator<Item = Self>) -> Option<u32> {
+        let (min_x, max_x, min_y, max_y) = rooms.into_iter().fold(None, |acc, r| {
+            let (x, y) = (i32::from(r.wx), i32::from(r.wy));
+            Some(acc.map_or((x, x, y, y), |(a, b, c, d): (i32, i32, i32, i32)| {
+                (a.min(x), b.max(x), c.min(y), d.max(y))
+            }))
+        })?;
+        let size = (max_x - min_x + 1).max(max_y - min_y + 1).max(1 - min_x).max(1 - min_y);
+        u32::try_from(size).ok()
+    }
+
     /// Maps a room-edge tile to its matching entry tile in the adjacent room.
     #[must_use]
     pub fn exit_transition(self, pos: Pos) -> Option<(Self, Pos)> {

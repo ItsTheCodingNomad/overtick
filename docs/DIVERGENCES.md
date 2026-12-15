@@ -69,7 +69,7 @@ ordering:
 | `needed_gcl` threshold | Unrounded float `pow(level - 1, 2.4) * 1_000_000` | Integer `u64` via `.ceil() as u64` | `overtick-types/src/constants.rs` |
 | `RoomName::from_str` | Accepts lowercase (`w0n0`) and `'sim'` in some internal helpers | Strict uppercase Screeps canonical format (`[WE]\d+[NS]\d+`); `'sim'` accepted only in V8 `RoomPosition` | `overtick-types/src/coords.rs`, `overtick-runtime-v8/src/shim.js` |
 | `RoomName::distance_to_continuous` | Unbounded `Math.min(worldSize - dx, dx)` (can go negative out-of-bounds) | Guards `dx <= world_size` to prevent `u32` underflow | `overtick-types/src/coords.rs` |
-| Negative `amount` / `totalAmount` on `createOrder`/`terminal.send`/`creep.drop` | JS API returns `OK` (charging `0.2 CPU`), processor silently drops | Typed `u32` rejects negative arguments synchronously with `ERR_INVALID_ARGS` | `overtick-types/src/intent.rs`, `overtick-runtime-v8/src/shim.js` |
+| Negative `amount` / `totalAmount` on `createOrder`/`terminal.send`/`creep.drop`, negative `bodyPartsCount` on `lab.boostCreep` | JS API returns `OK` (charging `0.2 CPU`), processor silently drops (a negative count boosts all but that many parts) | Typed `u32` rejects negative arguments synchronously with `ERR_INVALID_ARGS` | `overtick-types/src/intent.rs`, `overtick-runtime-v8/src/shim.js` |
 | `say` / `signController` truncation | `substring` on UTF-16 units, may split a surrogate pair | Stops before a pair that does not fit (Rust strings cannot hold lone surrogates) | `overtick-engine/src/processor/controller.rs` |
 | `spawnCreep` with foreign `energyStructures` | API counts them, processor then fails silently | Only owned `energyStructures` count at validation (`ERR_NOT_ENOUGH_ENERGY`) | `overtick-engine/src/validate.rs` |
 
@@ -83,6 +83,8 @@ ordering:
 | `attackController` JS falsy check (`!object.downgradeTime` resets timer if it lands on exact tick `0`) | `controllers/tick.js:33` | Explicit `Option<u32>` (`None` vs `Some(0)`) | `overtick-engine/src/processor/controller.rs` |
 | Timed (novice/respawn) walls lose hits only in memory (`_damage.js` never persists them), so an ownerless one is indestructible yet `dismantle` yields energy every tick | `processor/intents/_damage.js:30,43-45`, `creeps/dismantle.js` | Timed walls take no damage from any source; dismantling an ownerless one yields no energy | `overtick-engine/src/processor/combat.rs`, `overtick-engine/src/processor/work.rs` |
 | Nuke landing on a PowerBank throws (nuke has no `actionLog` for the hit-back) | `_damage.js` | Applies the damage without hit-back | `overtick-engine/src/processor/endgame.rs` |
+| `find(FIND_EXIT, opts)` caches the union of the filtered side finds, so a filtered call decides every later `FIND_EXIT` of that room and tick | `game/rooms.js:252-258` | A filter applies to its own call only | `overtick-runtime-v8/src/shim.js` |
+| A numeric-string `amount` stays a string, so `+` concatenates (`link.transferEnergy(t, '10')` checks `store.energy + '10'` against the capacity: `ERR_FULL`) | `game/structures.js:532`, and alike | Converts the string to a number | `overtick-runtime-v8/src/shim.js` |
 | `_diePowerCreep` container-drop scope omission (`global.js:47` omits `roomObjects`, skipping container transfer) | `processor/global.js:47`, `_diePowerCreep.js:39-57` | Transfers dead PowerCreep store into a container on the same tile before placing remainder in tombstone | `overtick-engine/src/processor/power_creeps.rs` |
 | `Tombstone.creep` PowerCreep `level` off-by-one (`level * 1000` / `level * 100` instead of `(level + 1) * ...`) | `game/tombstones.js:195,215` | Exposes accurate `(level + 1) * 1000` `hitsMax` and `(level + 1) * 100` `storeCapacity` | `overtick-runtime-v8/src/shim.js` |
 | Same-tick `createPowerCreep`/`renamePowerCreep` duplicate names & `spawn`+`upgrade` stale room object | `global-intents/power/{create,rename,spawn,upgrade}PowerCreep.js` | Rejects same-tick duplicate names and syncs `level`/`hitsMax`/`storeCapacity` onto newly spawned room object | `overtick-engine/src/processor/power_creeps.rs` |
@@ -108,7 +110,7 @@ ordering:
 
 | Area | Official | Overtick | Source |
 | :--- | :--- | :--- | :--- |
-| Shards | Private backend has no shards | Advertises single `shard0`; MMO single-shard response shapes; `shard` param accepted | `overtick-server/src/http.rs` |
+| Shards | Private backend has no shards (no `Game.shard`) | Advertises single `shard0`, also as the MMO's `Game.shard`; MMO single-shard response shapes; `shard` param accepted | `overtick-server/src/http.rs`, `overtick-runtime-v8/src/shim.js` |
 | Steam auth | Ticket verified with Steam | `POST /api/auth/steam-ticket` always errors (no Steam verification available); password login only | `overtick-server/src/http_extra.rs` |
 | Auth token | `X-Token` rotated on responses | Fixed per session | `overtick-server/src/auth.rs` |
 | Room/map subscriptions | Require auth; limit per user; over-limit rooms chosen by shuffle each tick | Work without auth; limit per connection; oldest subscriptions keep streaming, later ones get `err@` until resumed | `overtick-server/src/hub.rs` |
@@ -134,6 +136,7 @@ ordering:
 | Console | `console.log` only; command errors abort output | Also `console.warn`/`console.error`; command errors reported separately | `overtick-runtime-v8/src/shim.js` |
 | Console output | Unbounded per tick | Capped at 64 lines × 1024 bytes per tick | `overtick-runtime-v8/src/config.rs` |
 | Object constructors | `new Creep(id)` etc. load the object by id | Not supported; use `Game.getObjectById` | `overtick-runtime-v8/src/shim.js` |
+| `PowerCreep.usePower` at a non-object (a `RoomPosition`, an id string) | Accepted as a target: range-checked, then an intent naming no object | `ERR_INVALID_TARGET` (an intent names objects only) | `overtick-runtime-v8/src/shim.js` |
 | `Flag.setPosition` off-room coords | Returns `OK` and queues remove+create (the create then fails) | `ERR_INVALID_TARGET` | `overtick-runtime-v8/src/shim.js` |
 | Power creep deletion GPL loss | Wall-clock backend cron | Applied at the tick `delete_time` expires, accounts in id order | `overtick-engine/src/processor/power_creeps.rs` |
 | Room exits | Only `accessibleRooms` checked; novice/respawn split by border walls | Crossings between novice/respawn and other rooms (and into Closed rooms) also blocked | `overtick-engine/src/processor/mod.rs` |

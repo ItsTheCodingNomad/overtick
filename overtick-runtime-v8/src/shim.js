@@ -252,19 +252,16 @@ function definePrototypeMemory(proto, bucket, label, enforceOwner) {
 
 function hydrateEffects(rawEffects, id) {
   const list = rawEffects && rawEffects[id];
-  if (!Array.isArray(list) || list.length === 0) return undefined;
+  if (!Array.isArray(list)) return undefined;
   const now = globalThis.Game.time;
-  const active = list
+  return list
     .filter((e) => e.end_time > now)
-    .map((e) => {
-      const out = { effect: e.id, ticksRemaining: Math.max(0, e.end_time - now) };
-      if (e.id < 1000) {
-        out.power = e.id;
-        out.level = e.level;
-      }
-      return out;
-    });
-  return active.length > 0 ? active : undefined;
+    .map((e) => ({
+      power: e.id < 1000 ? e.id : undefined,
+      effect: e.id,
+      level: e.level,
+      ticksRemaining: e.end_time - now,
+    }));
 }
 
 function toJSONGameObject() {
@@ -398,6 +395,8 @@ class RoomPosition {
     return Math.abs(x - this.x) <= 1 && Math.abs(y - this.y) <= 1 && (!roomName || roomName === this.roomName);
   }
   isEqualTo(first, second) {
+    // Official reads `first.__packedPos` before anything else.
+    if (first === undefined || first === null) throw new TypeError(`Cannot read properties of ${first}`);
     if (first instanceof RoomPosition) {
       return first.x === this.x && first.y === this.y && first.roomName === this.roomName;
     }
@@ -520,67 +519,58 @@ Object.defineProperties(RoomPosition.prototype, {
 });
 globalThis.RoomPosition = RoomPosition;
 
+// engine game/store.js, over the `store`/`storeCapacity`/`storeCapacityResource` fields an
+// official object holds, rebuilt from overtick's capacity.
 function makeStore(raw, isLab) {
   const held = {};
-  let total = 0;
   if (raw && Array.isArray(raw.held)) {
     for (const [res, amt] of raw.held) {
-      if (amt > 0) {
-        held[res] = amt;
-        total += amt;
-      }
+      if (amt > 0) held[res] = amt;
     }
   }
-  const capMode = raw ? raw.capacity : { General: 0 };
-  const isGeneral = !!(capMode && typeof capMode.General === 'number');
-  const isHybrid = !!(capMode && capMode.Hybrid && typeof capMode.Hybrid.total === 'number');
-  const perRes = capMode && Array.isArray(capMode.PerResource)
-    ? capMode.PerResource
-    : isHybrid && Array.isArray(capMode.Hybrid.per_resource)
-      ? capMode.Hybrid.per_resource
-      : null;
-  const hybridTotal = isHybrid ? capMode.Hybrid.total : 0;
-  const hybridReserved = isHybrid && perRes ? perRes.reduce((acc, [, cap]) => acc + cap, 0) : 0;
-  const hybridRemaining = isHybrid ? Math.max(0, hybridTotal - hybridReserved) : 0;
-  const labMineralKey = isLab ? Object.keys(held).find((k) => k !== RESOURCE_ENERGY) : undefined;
+  const capMode = (raw && raw.capacity) || { General: 0 };
+  const object = { store: held };
+  if (typeof capMode.General === 'number') {
+    object.storeCapacity = capMode.General;
+  } else {
+    const perRes = capMode.PerResource || (capMode.Hybrid && capMode.Hybrid.per_resource) || [];
+    object.storeCapacityResource = Object.fromEntries(perRes);
+    if (capMode.Hybrid) object.storeCapacity = capMode.Hybrid.total;
+  }
+  // A lab holding a mineral caps that mineral instead of its total (processor/intents/labs).
+  const mineral = isLab ? Object.keys(held).find((k) => k !== RESOURCE_ENERGY) : undefined;
+  if (mineral) {
+    object.storeCapacityResource[mineral] = LAB_MINERAL_CAPACITY;
+    delete object.storeCapacity;
+  }
+  const sum = (o) => Object.values(o || {}).reduce((a, b) => a + b, 0);
+  const capacityFor = (res) => (object.storeCapacityResource && object.storeCapacityResource[res])
+    || Math.max(0, (object.storeCapacity || 0) - sum(object.storeCapacityResource));
   const target = Object.assign(Object.create(Store.prototype), held);
   Object.defineProperties(target, {
     getCapacity: {
       value(res) {
-        if (!res) return isGeneral && capMode.General > 0 ? capMode.General : null;
-        if (isGeneral) return capMode.General > 0 ? capMode.General : null;
-        if (perRes) {
-          const entry = perRes.find(([r]) => r === res);
-          if (entry) return entry[1] > 0 ? entry[1] : null;
-          if (isHybrid && RESOURCES_SET.has(res)) {
-            return hybridRemaining > 0 ? hybridRemaining : null;
-          }
-          if (isLab && res !== RESOURCE_ENERGY && !labMineralKey && RESOURCES_SET.has(res)) {
-            return LAB_MINERAL_CAPACITY || 3000;
-          }
-          return null;
-        }
-        return null;
+        if (!res) return object.storeCapacityResource ? null : object.storeCapacity || null;
+        return capacityFor(res) || null;
       },
     },
     getUsedCapacity: {
       value(res) {
         if (!res) {
-          if (isGeneral) return total;
-          if (isHybrid && hybridRemaining > 0) return total;
-          return null;
+          if (!!object.storeCapacityResource && capacityFor(res) === 0) return null;
+          return sum(object.store);
         }
-        if (held[res] !== undefined) return held[res];
-        if (isGeneral) return 0;
-        return target.getCapacity(res) === null ? null : 0;
+        return object.store[res] || (!!object.storeCapacityResource && capacityFor(res) === 0 ? null : 0);
       },
     },
     getFreeCapacity: {
       value(res) {
-        const cap = target.getCapacity(res);
-        if (cap === null) return null;
-        if (isGeneral) return cap - total;
-        return cap - (held[res] || 0);
+        if (capacityFor(res) === 0) return null;
+        if (!object.storeCapacity) return this.getCapacity(res) - this.getUsedCapacity(res);
+        const capacity = this.getCapacity(res);
+        if (!capacity) return null;
+        if (object.storeCapacityResource) return capacity - this.getUsedCapacity(res);
+        return capacity - sum(object.store);
       },
     },
   });
@@ -787,7 +777,6 @@ Object.assign(Creep.prototype, {
     return OK;
   },
   cancelOrder(methodName) {
-    if (!this.my) return ERR_NOT_OWNER;
     return this.room ? __overtick_cancel_order(this.room.name, this.id, String(methodName)) : ERR_NOT_FOUND;
   },
   toString() { return `[creep ${this.name}]`; },
@@ -832,6 +821,7 @@ Object.assign(Creep.prototype, {
   transfer(t, resource, amount) {
     const p = checkCreepActor(this);
     if (p !== OK) return p;
+    if (amount < 0 || !RESOURCES_SET.has(resource)) return ERR_INVALID_ARGS;
     if (t instanceof StructureController && resource === RESOURCE_ENERGY) {
       return this.upgradeController(t);
     }
@@ -1835,7 +1825,9 @@ Object.assign(Room.prototype, {
   },
   getTerrain() { return globalThis.Game.map.getRoomTerrain(this.name); },
   getPositionAt(x, y) {
-    return x >= 0 && x <= 49 && y >= 0 && y <= 49 ? new RoomPosition(x, y, this.name) : null;
+    // Negated as official, so a coordinate no comparison holds for (undefined) gets through.
+    if (x < 0 || x > 49 || y < 0 || y > 49) return null;
+    return new RoomPosition(x, y, this.name);
   },
   findExitTo(room) {
     return globalThis.Game.map.findExit(this.name, room);
@@ -2950,17 +2942,14 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
         return route.length ? route[0].exit : ERR_INVALID_ARGS;
       },
       getRoomLinearDistance: (r1, r2, continuous) => {
-        const a = parseRoomXY(r1);
-        const b = parseRoomXY(r2);
-        if (!a || !b) return Infinity;
-        let dx = Math.abs(a[0] - b[0]);
-        let dy = Math.abs(a[1] - b[1]);
+        const [x1, y1] = roomNameToXY(r1);
+        const [x2, y2] = roomNameToXY(r2);
+        let dx = Math.abs(x2 - x1);
+        let dy = Math.abs(y2 - y1);
         if (continuous) {
           const ws = __overtick_world_size();
-          if (ws > 0) {
-            if (dx <= ws) dx = Math.min(ws - dx, dx);
-            if (dy <= ws) dy = Math.min(ws - dy, dy);
-          }
+          dx = Math.min(ws - dx, dx);
+          dy = Math.min(ws - dy, dy);
         }
         return Math.max(dx, dy);
       },

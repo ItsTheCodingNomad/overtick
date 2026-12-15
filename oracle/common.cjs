@@ -2,6 +2,8 @@
 
 const driver = require('./real_driver.cjs');
 const C = driver.constants;
+const path = require('path');
+const utils = require(path.join(path.dirname(require.resolve('@screeps/engine/package.json')), 'src/utils'));
 
 // Shared by step.cjs and world_step.cjs.
 
@@ -149,4 +151,21 @@ function cleanObject(obj) {
   return out;
 }
 
-module.exports = { invokeIntent, cleanObject };
+// Port of driver runtime/mapgrid.js `_buildGridData`: plain edge tiles per side.
+function buildGridData(rooms) {
+  const sides = { t: [0, 0, 1, 0], r: [49, 0, 0, 1], b: [0, 49, 1, 0], l: [0, 0, 0, 1] };
+  const gridData = {};
+  for (const room of rooms) {
+    const data = {};
+    for (const [side, [sx, sy, dx, dy]] of Object.entries(sides)) {
+      let exits = 0;
+      for (let i = 0; i < 50; i++) if (room.terrain[(sy + dy * i) * 50 + sx + dx * i] === '0') exits++;
+      if (exits > 0) data[side] = exits;
+    }
+    const [x, y] = utils.roomNameToXY(room.name);
+    gridData[`${x},${y}`] = data;
+  }
+  return gridData;
+}
+
+module.exports = { invokeIntent, cleanObject, buildGridData };

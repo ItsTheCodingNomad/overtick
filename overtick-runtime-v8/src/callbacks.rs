@@ -1154,25 +1154,9 @@ fn cb_world_size(
     let size = scope
         .get_slot::<V8HostSlot>()
         .and_then(|s| s.active.as_ref())
-        .map_or(0u32, |a| world_grid_size(&a.terrains));
+        .and_then(|a| RoomName::world_size(a.terrains.keys().copied()))
+        .unwrap_or(0);
     rv.set_uint32(size);
-}
-
-fn world_grid_size(terrains: &BTreeMap<RoomName, Terrain>) -> u32 {
-    if terrains.is_empty() {
-        return 0;
-    }
-    let (mut min_x, mut max_x) = (i16::MAX, i16::MIN);
-    let (mut min_y, mut max_y) = (i16::MAX, i16::MIN);
-    for r in terrains.keys() {
-        min_x = min_x.min(r.wx);
-        max_x = max_x.max(r.wx);
-        min_y = min_y.min(r.wy);
-        max_y = max_y.max(r.wy);
-    }
-    let w = i32::from(max_x) - i32::from(min_x) + 1;
-    let h = i32::from(max_y) - i32::from(min_y) + 1;
-    u32::try_from(w.max(h)).unwrap_or(0)
 }
 
 fn cb_save_visuals(

@@ -77,6 +77,7 @@ const driver = {
   system: require('@screeps/common/lib/system'),
   config: Object.assign(new EventEmitter(), { historyChunkSize: 20 }),
   pathFinder: pathFinderFactory.create(nativePathFinder),
+  getWorldSize: () => common.calcWorldSize(Object.keys(world.terrain).map((_id) => ({ _id }))),
   bulkObjectsWrite: () => bulk('rooms.objects'),
   bulkFlagsWrite: () => bulk('rooms.flags'),
   bulkRoomsWrite: () => bulk('rooms'),

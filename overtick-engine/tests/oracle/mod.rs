@@ -201,6 +201,16 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             "hitsMax": st.hits_max,
             "off": st.off,
         });
+        if matches!(
+            st.data,
+            StructureData::KeeperLair { .. }
+                | StructureData::Portal { .. }
+                | StructureData::Controller { .. }
+        ) {
+            // These have no hits officially, not zero of them.
+            obj.remove("hits").unwrap();
+            obj.remove("hitsMax").unwrap();
+        }
         if let Some(owner) = st.owner {
             obj.insert("user", uid_str(owner)).unwrap();
         }
@@ -328,7 +338,10 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
                     st.store.capacity_for(ResourceType::Energy).unwrap_or(0),
                 )
                 .unwrap();
-                obj.insert("level", *level).unwrap();
+                // A factory gets a level only when first operated (`creeps/build.js`).
+                if *level > 0 {
+                    obj.insert("level", *level).unwrap();
+                }
                 obj.insert("cooldownTime", *cooldown_time).unwrap();
             }
             StructureData::KeeperLair { next_spawn_time: Some(t) } => {
@@ -912,7 +925,11 @@ pub(crate) fn intent_to_oracle(user: UserId, intent: &Intent) -> Value {
 }
 
 /// Official stronghold ramparts store `hitsTarget`, which overtick derives when it needs it.
-fn with_rampart_hits_targets(room: &RoomState, mut objs: Vec<Value>, time: u32) -> Vec<Value> {
+pub(crate) fn with_rampart_hits_targets(
+    room: &RoomState,
+    mut objs: Vec<Value>,
+    time: u32,
+) -> Vec<Value> {
     let Some((_, level, _)) = stronghold_core(room) else {
         return objs;
     };
@@ -926,7 +943,7 @@ fn with_rampart_hits_targets(room: &RoomState, mut objs: Vec<Value>, time: u32) 
 }
 
 /// The `users.power_creeps` document behind a spawned power creep.
-fn power_creep_account(pc: &PowerCreep) -> Value {
+pub(crate) fn power_creep_account(pc: &PowerCreep) -> Value {
     json!({
         "_id": pc.id.to_string(),
         "user": uid_str(pc.owner),
@@ -974,28 +991,32 @@ fn codes_agree(rust: &[i64], oracle: Option<&Value>) -> bool {
         })
 }
 
+/// The users of a `world_of` room, as the official db holds them.
+pub(crate) fn room_users() -> Value {
+    let mut users = Map::new();
+    for (user, name) in [(U1, "alice"), (U2, "bob")] {
+        let id = uid_str(user);
+        users.insert(
+            id.clone(),
+            json!({ "_id": id, "username": name, "gcl": PLAYER_GCL, "rooms": [] }),
+        );
+    }
+    for (npc, name) in [(UserId::INVADER, "Invader"), (UserId::SOURCE_KEEPER, "Source Keeper")] {
+        users.insert(uid_str(npc), json!({ "_id": uid_str(npc), "username": name }));
+    }
+    users.into()
+}
+
 pub(crate) fn run_oracle(
     room: &RoomState,
     start_time: u32,
     tick_intents: &[Vec<(UserId, Intent)>],
 ) -> Value {
-    let mut users = Map::new();
-    users.insert(
-        uid_str(U1),
-        json!({ "_id": uid_str(U1), "username": "alice", "gcl": PLAYER_GCL, "rooms": [] }),
-    );
-    users.insert(
-        uid_str(U2),
-        json!({ "_id": uid_str(U2), "username": "bob", "gcl": PLAYER_GCL, "rooms": [] }),
-    );
-    for (npc, name) in [(UserId::INVADER, "Invader"), (UserId::SOURCE_KEEPER, "Source Keeper")] {
-        users.insert(uid_str(npc), json!({ "_id": uid_str(npc), "username": name }));
-    }
     let payload = json!({
         "time": start_time,
         "roomName": room.name.to_string(),
         "terrain": room.terrain.to_screeps_str(),
-        "users": Value::from(users),
+        "users": room_users(),
         "objects": with_rampart_hits_targets(room, room_to_oracle_objects(room), start_time),
         "userPowerCreeps": room.power_creeps.iter().map(power_creep_account).collect::<Vec<_>>(),
         "tickIntents": tick_intents

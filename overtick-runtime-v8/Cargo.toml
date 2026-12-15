@@ -18,6 +18,8 @@ v8.workspace = true
 [dev-dependencies]
 overtick-runtime-wasm.workspace = true
 overtick-sdk = { workspace = true, features = ["native"] }
+smallvec.workspace = true
+smol_str.workspace = true
 
 [lints]
 workspace = true

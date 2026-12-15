@@ -187,20 +187,8 @@ async fn api_game_time(State(state): State<ServerState>) -> Json<Value> {
 
 /// Official `calcWorldSizeFromBounds`: a square of `max(width, height, 1 - minX, 1 - minY)`.
 async fn api_world_size(State(state): State<ServerState>) -> Json<Value> {
-    let size = state
-        .with_world(|world| {
-            let bounds = world.rooms.keys().fold(None, |acc: Option<(i32, i32, i32, i32)>, r| {
-                let (x, y) = (i32::from(r.wx), i32::from(r.wy));
-                Some(match acc {
-                    None => (x, x, y, y),
-                    Some((mnx, mxx, mny, mxy)) => (mnx.min(x), mxx.max(x), mny.min(y), mxy.max(y)),
-                })
-            });
-            bounds.map(|(mnx, mxx, mny, mxy)| {
-                (mxx - mnx + 1).max(mxy - mny + 1).max(1 - mnx).max(1 - mny)
-            })
-        })
-        .flatten();
+    let size =
+        state.with_world(|world| RoomName::world_size(world.rooms.keys().copied())).flatten();
     Json(json!({ "ok": 1, "width": size, "height": size }))
 }
 
