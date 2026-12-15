@@ -48,6 +48,46 @@ fn add_terminal_room(
 }
 
 #[test]
+fn diff_market_negative_total_order_is_free_takes_a_slot_and_creates_nothing() {
+    let mut world = World::new(100);
+    world.register_user(U1, "alice");
+    world.users.get_mut(&U1).unwrap().credits_milli = 10;
+    let (r1, _) = add_terminal_room(&mut world, "W0N0", 1, Some(U1), &[]);
+    for i in 0..overtick_types::constants::MARKET_MAX_ORDERS as u64 - 1 {
+        let id = ObjId::from_u64(1000 + i);
+        world.orders.insert(
+            id,
+            MarketOrder {
+                id,
+                user: Some(U1),
+                order_type: OrderType::Buy,
+                resource_type: ResourceType::Hydrogen,
+                room_name: Some(r1),
+                price_milli: 1_000,
+                total_amount: 10,
+                remaining_amount: 10,
+                amount: 10,
+                active: true,
+                created: 90,
+            },
+        );
+    }
+    let order = |total_amount| {
+        (
+            U1,
+            GlobalIntent::Market(MarketAction::CreateOrder {
+                order_type: OrderType::Sell,
+                resource_type: ResourceType::Hydrogen,
+                price_milli: 1_000,
+                total_amount,
+                room_name: Some(r1),
+            }),
+        )
+    };
+    assert_market_parity(&world, &[vec![order(0), order(0)]]);
+}
+
+#[test]
 fn diff_market_create_activate_extend_price_change_and_cancel() {
     let mut world = World::new(100);
     world.register_user(U1, "alice");

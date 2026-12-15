@@ -2570,7 +2570,8 @@ fn validate_create_order<'a>(
     room_name: Option<RoomName>,
     ctx: &GlobalValidationCtx,
 ) -> Result<(), ErrorCode> {
-    if price_milli == 0 || total_amount == 0 {
+    // A total of 0 stands for an official negative one: accepted, counted, then ignored.
+    if price_milli == 0 {
         return Err(ErrorCode::InvalidArgs);
     }
     if market_fee_milli(price_milli, total_amount) > credits_milli {

@@ -2773,7 +2773,7 @@ function hydrateMarket(snap) {
           : { type: params, resourceType, price, totalAmount, roomName };
       const priceMilli = Math.round(Number(p.price) * 1000);
       const total = Math.trunc(Number(p.totalAmount));
-      if (!Number.isFinite(priceMilli) || priceMilli <= 0 || !Number.isFinite(total) || total <= 0) {
+      if (!Number.isFinite(priceMilli) || priceMilli <= 0 || !Number.isFinite(total) || total === 0) {
         return ERR_INVALID_ARGS;
       }
       return submitGlobalIntent({
@@ -2782,7 +2782,8 @@ function hydrateMarket(snap) {
             order_type: p.type,
             resource_type: p.resourceType,
             price_milli: priceMilli,
-            total_amount: total,
+            // Officially a negative total passes the API, then the processor ignores it.
+            total_amount: Math.max(total, 0),
             room_name: p.roomName ? String(p.roomName) : null,
           },
         },

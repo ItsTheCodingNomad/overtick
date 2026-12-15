@@ -2529,6 +2529,9 @@ fn js_arguments_look_flags_exits_and_constants_match_official_engine_oracle() {
         return [c instanceof Creep, c.name, c.pos.x, c.store.getCapacity(), s.name, s.my];
       });
       t('newByMissingId', () => new Source('ffffffffffffffffffffffff'));
+      t('orderTotals', () => [-5, 0, -0.5, '-3'].map((totalAmount) => Game.market.createOrder({
+        type: ORDER_SELL, resourceType: RESOURCE_ENERGY, price: 1, totalAmount, roomName: 'W0N0',
+      })));
       t('sendIdle', () => [-5, 0, undefined, 'x'].map((a) => r.terminal.send(RESOURCE_ENERGY, a, 'W0N1')));
       t('sendIdleUnheld', () => r.terminal.send(RESOURCE_HYDROGEN, -5, 'W0N1'));
       t('newFlag', () => r.createFlag(5, 5, 'Fresh'));

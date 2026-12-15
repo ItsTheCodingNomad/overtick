@@ -54,6 +54,7 @@ async function runGameApi(req) {
     accessibleRooms: JSON.stringify(allRooms.map((r) => r.name)),
     roomStatusData: { novice: {}, respawn: {} },
     transactions: { incoming: [], outgoing: [] },
+    market: { orders: { all: {} }, myOrders: [], history: {} },
     userPowerCreeps: req.userPowerCreeps || {},
     userCodeTimestamp: 1,
     cpu: 100,

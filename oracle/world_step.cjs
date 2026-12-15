@@ -154,7 +154,8 @@ function invokeGlobalIntent(Game, globals, intent) {
     case 'setFlagColor':
       return flag ? flag.setColor(p.color, p.secondaryColor) : 'throw';
     case 'createOrder':
-      return Game.market.createOrder(p.type, p.resourceType, p.price, p.totalAmount, p.roomName);
+      // overtick's total of 0 stands for an official negative one.
+      return Game.market.createOrder(p.type, p.resourceType, p.price, p.totalAmount || -1, p.roomName);
     case 'cancelOrder':
       return Game.market.cancelOrder(p.orderId);
     case 'changeOrderPrice':
