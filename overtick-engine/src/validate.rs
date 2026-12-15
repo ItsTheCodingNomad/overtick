@@ -2018,7 +2018,7 @@ fn validate_spawn_creep(
     }
     let available = match energy_structures {
         None => room.energy_available(user),
-        Some(list) => energy_structures_available(room, user, list),
+        Some(list) => energy_structures_available(room, list),
     };
     if available < body_cost(body) {
         return Err(ErrorCode::NotEnough);
@@ -2026,7 +2026,9 @@ fn validate_spawn_creep(
     Ok(())
 }
 
-fn energy_structures_available(room: &RoomState, user: UserId, ids: &[ObjId]) -> u32 {
+/// Official `calcEnergyAvailable` counts whoever's spawns and extensions; only the processor
+/// then keeps the spawn owner's.
+fn energy_structures_available(room: &RoomState, ids: &[ObjId]) -> u32 {
     let mut seen = Vec::with_capacity(ids.len());
     let mut total = 0u32;
     for &id in ids {
@@ -2036,7 +2038,6 @@ fn energy_structures_available(room: &RoomState, user: UserId, ids: &[ObjId]) ->
         seen.push(id);
         if let Some(s) = room.structure(id)
             && !s.off
-            && s.owner == Some(user)
             && matches!(s.structure_type(), StructureType::Spawn | StructureType::Extension)
         {
             total += s.store.amount(ResourceType::Energy);

@@ -377,6 +377,27 @@ fn diff_spawn_lifecycle_directions_energy_and_validation() {
 }
 
 #[test]
+fn diff_spawn_counts_foreign_energy_structures_then_fails_on_them() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 2, None));
+    room.structures.push(make_spawn(2, Pos::new(25, 25).unwrap(), U1, "Spawn1", 0, false));
+    room.structures.push(make_extension(3, Pos::new(25, 27).unwrap(), U2, 50));
+    let tick = vec![(
+        U1,
+        Intent::Spawn {
+            actor: ObjId::from_u64(2),
+            action: SpawnAction::SpawnCreep {
+                name: "borrowed".into(),
+                body: vec![BodyPartType::Move],
+                directions: None,
+                energy_structures: Some(vec![ObjId::from_u64(3)]),
+            },
+        },
+    )];
+    assert_parity(&room, 100, &[tick, Vec::new()]);
+}
+
+#[test]
 fn diff_combat_melee_hitback_heal_ranged_mass_rampart_and_tombstone() {
     let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
     room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 3, None));

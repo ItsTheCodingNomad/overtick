@@ -70,7 +70,7 @@ ordering:
 | Fractional `amount` arguments (`drop`, `transfer`, `send`, ...) | Kept as given, so stores and piles can hold fractions | Floored to whole units | `overtick-runtime-v8/src/shim.js` |
 | Negative `totalAmount` on `createOrder`, negative `bodyPartsCount` on `lab.boostCreep`; a negative `creep.drop` after another `drop` of that creep in the tick | JS API returns `OK` (charging `0.2 CPU`), processor silently drops (a negative count boosts all but that many parts); the negative `drop` replaces the earlier one, so nothing is dropped | Typed `u32` rejects negative counts and order amounts synchronously with `ERR_INVALID_ARGS`; a negative `drop` queues nothing, so the earlier one stands | `overtick-types/src/intent.rs`, `overtick-runtime-v8/src/shim.js` |
 | `say` / `signController` truncation | `substring` on UTF-16 units, may split a surrogate pair | Stops before a pair that does not fit (Rust strings cannot hold lone surrogates) | `overtick-engine/src/processor/controller.rs` |
-| `spawnCreep` with foreign `energyStructures` | API counts them, processor then fails silently | Only owned `energyStructures` count at validation (`ERR_NOT_ENOUGH_ENERGY`) | `overtick-engine/src/validate.rs` |
+| `spawnCreep` with `energyStructures` in another room | API counts every visible room's, processor then fails silently | Only the spawn's room counts at validation (`ERR_NOT_ENOUGH_ENERGY`) | `overtick-engine/src/validate.rs` |
 
 ---
 
