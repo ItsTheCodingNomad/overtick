@@ -361,6 +361,16 @@ impl Terrain {
         Self(bytes)
     }
 
+    /// From one byte of terrain bits per tile, in `Pos::index` order (`Room.Terrain.getRawBuffer`).
+    #[must_use]
+    pub fn from_tiles(tiles: &[u8; TILE_COUNT]) -> Self {
+        let mut bytes = [0; TERRAIN_BYTES];
+        for (byte, four) in bytes.iter_mut().zip(tiles.as_chunks::<4>().0) {
+            *byte = four.iter().rev().fold(0, |b, t| (b << 2) | (t & 0b11));
+        }
+        Self(bytes)
+    }
+
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; TERRAIN_BYTES] {
         &self.0
@@ -476,7 +486,19 @@ impl<'de> Deserialize<'de> for Terrain {
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction, Pos, RoomName, Terrain, TileTerrain};
+    use super::{Direction, Pos, RoomName, TILE_COUNT, Terrain, TileTerrain};
+
+    #[test]
+    fn terrain_from_tiles_packs_each_tile() {
+        let mut tiles = [0u8; TILE_COUNT];
+        for (i, t) in tiles.iter_mut().enumerate() {
+            *t = (i * 7 % 4) as u8;
+        }
+        let terrain = Terrain::from_tiles(&tiles);
+        for (i, &t) in tiles.iter().enumerate() {
+            assert_eq!(terrain.raw_bits(Pos::from_index(i as u16).unwrap()), t);
+        }
+    }
 
     #[test]
     fn room_name_round_trip_and_neighbors() {
