@@ -6393,3 +6393,64 @@ fn diff_spawn_due_the_tick_it_starts_hatches_after_older_creeps_move() {
     );
     assert_parity(&room, 1004, &[vec![first], vec![step]]);
 }
+
+/// A creep back from a walk off the map, or arrived from the next room, keeps its creation slot:
+/// the older creep a newer one pulls onto the edge adds its fatigue before the edge clears it.
+#[test]
+fn diff_creeps_keep_creation_order_across_rooms() {
+    let home: RoomName = "W0N1".parse().unwrap();
+    let west: RoomName = "W1N1".parse().unwrap();
+    let at = |x, y| Pos::new(x, y).unwrap();
+    let creep = |id, name: &str, pos, parts: &[BodyPartType]| {
+        let mut c = Creep::new(ObjId::from_u64(id), name, U1, pos, parts);
+        c.age_time = Some(2000);
+        c
+    };
+    let heavy = [
+        BodyPartType::Tough,
+        BodyPartType::Tough,
+        BodyPartType::Tough,
+        BodyPartType::Work,
+        BodyPartType::Claim,
+        BodyPartType::Move,
+    ];
+    let puller = [BodyPartType::Move, BodyPartType::Move, BodyPartType::Carry];
+    let pull = |dir| {
+        vec![
+            (U1, Intent::Creep { actor: ObjId::from_u64(2), action: CreepAction::Move(dir) }),
+            (
+                U1,
+                Intent::Creep {
+                    actor: ObjId::from_u64(2),
+                    action: CreepAction::Pull(ObjId::from_u64(1)),
+                },
+            ),
+            (
+                U1,
+                Intent::Creep {
+                    actor: ObjId::from_u64(1),
+                    action: CreepAction::MoveToCreep(ObjId::from_u64(2)),
+                },
+            ),
+        ]
+    };
+    let tick = |room, batch| WorldTick { room: [(room, batch)].into(), global: Vec::new() };
+
+    // North of W0N1 is no room: the older creep stays on the edge.
+    let mut lone = RoomState::empty(home, Terrain::plain());
+    lone.creeps.push(creep(1, "old", at(20, 0), &heavy));
+    lone.creeps.push(creep(2, "new", at(20, 1), &puller));
+    let world = world_of(&lone, 100);
+    let ticks = [WorldTick::default(), tick(home, pull(Direction::Top))];
+    assert_eq!(world_parity_diff(&world, &ticks), None);
+
+    // The older creep crosses from W0N1 into W1N1, where the newer one waits.
+    let mut east = RoomState::empty(home, Terrain::plain());
+    east.creeps.push(creep(1, "old", at(0, 20), &heavy));
+    let mut room = RoomState::empty(west, Terrain::plain());
+    room.creeps.push(creep(2, "new", at(48, 20), &puller));
+    let mut world = world_of(&east, 100);
+    world.insert_room(room);
+    let ticks = [WorldTick::default(), tick(west, pull(Direction::Right))];
+    assert_eq!(world_parity_diff(&world, &ticks), None);
+}

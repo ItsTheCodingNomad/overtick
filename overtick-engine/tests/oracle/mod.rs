@@ -1419,7 +1419,10 @@ pub(crate) fn map_ids(
 
 /// `usePower` takes `Game.getObjectById(id)`, so a target that no longer exists reaches the
 /// official API as `undefined`; a shrunk case can leave such dangling ids behind.
-fn as_runtime_sees(room: &RoomState, batch: &[(UserId, Intent)]) -> Vec<(UserId, Intent)> {
+pub(crate) fn as_runtime_sees(
+    room: &RoomState,
+    batch: &[(UserId, Intent)],
+) -> Vec<(UserId, Intent)> {
     let live: Vec<Value> =
         room_to_oracle_objects(room).into_iter().map(|o| o["_id"].clone()).collect();
     batch
@@ -2001,6 +2004,18 @@ fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
     simd_json::to_owned_value(&mut output.stdout).unwrap()
 }
 
+/// What a walk onto the edge leaves that no API reads: `interRoom` towards a room the shard does
+/// not have (global.js skips it), and a power creep's `fatigue`.
+fn unseen_edge_fields(mut o: Value) -> Value {
+    if let Some(map) = o.as_object_mut() {
+        map.remove("interRoom");
+        if map.get("type").and_then(|t| t.as_str()) == Some("powerCreep") {
+            map.remove("fatigue");
+        }
+    }
+    o
+}
+
 /// `None` when overtick and the official engine agree on every room's and the global phase's
 /// codes, every room's full state, credits and orders.
 pub(crate) fn world_parity_diff(initial: &World, ticks: &[WorldTick]) -> Option<String> {
@@ -2048,6 +2063,7 @@ pub(crate) fn world_parity_diff(initial: &World, ticks: &[WorldTick]) -> Option<
             .iter()
             .filter(|o| o.get_str("room") == Some(name.to_string().as_str()))
             .cloned()
+            .map(unseen_edge_fields)
             .collect();
         diffs.extend(
             full_state_diffs(room, &here, time, &known).into_iter().map(|d| format!("{name} {d}")),

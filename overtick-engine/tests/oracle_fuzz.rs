@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Randomised differential testing against the official engine: seeded rooms, or several
-//! terminal rooms with a market, and multi-user intents; full-state comparison, and shrinking
-//! of any divergence.
+//! Randomised differential testing against the official engine: seeded rooms, several
+//! terminal rooms with a market, or a block of rooms whose creeps walk across their borders,
+//! and multi-user intents; full-state comparison, and shrinking of any divergence.
 //!
 //! `OVERTICK_FUZZ_CASES` (default 64) and `OVERTICK_FUZZ_SEED` (default 1) choose the
 //! cases; a failure reports its seed, so `OVERTICK_FUZZ_SEED=<seed> OVERTICK_FUZZ_CASES=1`
@@ -2246,4 +2246,319 @@ impl FuzzCase for MarketCase {
 #[test]
 fn fuzz_markets_against_official_engine() {
     run_fuzz::<MarketCase>();
+}
+
+/// Up to four rooms in a block, with creeps and power creeps by their shared or open borders,
+/// roads, swamps and portals there, walking out and fighting across the border.
+#[derive(Clone)]
+struct BorderCase {
+    world: World,
+    ticks: Vec<WorldTick>,
+}
+
+const BORDER_ROOMS: [&str; 4] = ["W1N1", "W0N1", "W1N0", "W0N0"];
+
+fn edge_distance(p: Pos) -> u8 {
+    p.x().min(p.y()).min(49 - p.x()).min(49 - p.y())
+}
+
+/// Exits along each edge in runs; a neighbour already generated dictates the shared edge.
+/// An edge's tile at `k`, the way to the neighbour, and the neighbour's facing tile.
+type Edge = (fn(u8) -> Pos, i16, i16, fn(u8) -> Pos);
+
+fn gen_border_terrain(
+    rng: &mut Rng,
+    name: RoomName,
+    done: &BTreeMap<RoomName, RoomState>,
+) -> Terrain {
+    let mut terrain = Terrain::plain();
+    for x in 0..50u8 {
+        for y in 0..50u8 {
+            let pos = Pos::new(x, y).unwrap();
+            if (1..=4).contains(&edge_distance(pos)) {
+                match rng.below(100) {
+                    0..=7 => terrain.set(pos, TileTerrain::Wall),
+                    8..=22 => terrain.set(pos, TileTerrain::Swamp),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let edges: [Edge; 4] = [
+        (|k| Pos::new(0, k).unwrap(), -1, 0, |k| Pos::new(49, k).unwrap()),
+        (|k| Pos::new(49, k).unwrap(), 1, 0, |k| Pos::new(0, k).unwrap()),
+        (|k| Pos::new(k, 0).unwrap(), 0, -1, |k| Pos::new(k, 49).unwrap()),
+        (|k| Pos::new(k, 49).unwrap(), 0, 1, |k| Pos::new(k, 0).unwrap()),
+    ];
+    for (here, dx, dy, there) in edges {
+        let neighbour = name.offset(dx, dy).and_then(|n| done.get(&n));
+        let mut wall = true;
+        for k in 0..50u8 {
+            let tile = if let Some(n) = neighbour {
+                n.terrain.get(there(k))
+            } else {
+                if rng.chance(15) {
+                    wall = !wall;
+                }
+                if wall || k == 0 || k == 49 { TileTerrain::Wall } else { TileTerrain::Plain }
+            };
+            terrain.set(here(k), tile);
+        }
+    }
+    terrain
+}
+
+fn gen_border_room(g: &mut Gen, name: RoomName, done: &BTreeMap<RoomName, RoomState>) -> RoomState {
+    let terrain = gen_border_terrain(&mut g.rng, name, done);
+    let mut room = RoomState::empty(name, terrain);
+    g.free = (0..50u8)
+        .flat_map(|x| (0..50u8).map(move |y| Pos::new(x, y).unwrap()))
+        .filter(|&p| edge_distance(p) <= 3 && room.terrain.get(p) != TileTerrain::Wall)
+        .collect();
+    let elsewhere: RoomName = "W5N5".parse().unwrap();
+    for _ in 0..if g.rng.chance(30) { g.rng.range(1, 2) } else { 0 } {
+        let pos = g.tile();
+        if pos.is_edge() {
+            continue;
+        }
+        let destination_room = if g.rng.chance(80) {
+            BORDER_ROOMS[g.rng.below(4) as usize].parse().unwrap()
+        } else {
+            elsewhere
+        };
+        let destination_pos = Pos::new(g.rng.range(2, 47) as u8, g.rng.range(2, 47) as u8).unwrap();
+        let decay_time = g.rng.chance(20).then(|| START + g.rng.range(0, 5));
+        let data = StructureData::Portal {
+            destination_room,
+            destination_pos,
+            decay_time,
+            unstable_time: None,
+        };
+        room.structures.push(plain_structure(g.id(), pos, None, 0, 0, data));
+    }
+    for _ in 0..g.rng.range(0, 4) {
+        let pos = g.tile();
+        let hits_max = ROAD_HITS * room.terrain.road_multiplier(pos);
+        let data = StructureData::Road { next_decay_time: START + g.rng.range(1, ROAD_DECAY_TIME) };
+        room.structures.push(plain_structure(g.id(), pos, None, hits_max, hits_max, data));
+    }
+    for i in 0..g.rng.range(1, 6) as usize {
+        let owner = if g.rng.chance(70) { U1 } else { U2 };
+        let mut c = gen_creep(g, i, owner);
+        c.name = format!("{name}c{i}").into();
+        if g.rng.chance(30) {
+            c.fatigue = g.rng.range(1, 10) * 2;
+        }
+        room.creeps.push(c);
+    }
+    let npcs = room.creeps.len();
+    let invaders = g.rng.chance(25);
+    gen_npcs(g, &mut room, invaders);
+    for c in &mut room.creeps[npcs..] {
+        c.name = format!("{name}{}", c.name).into();
+    }
+    for i in 0..usize::from(g.rng.chance(30)) {
+        let owner = if g.rng.chance(70) { U1 } else { U2 };
+        let mut pc = gen_power_creep(g, i, owner);
+        pc.name = format!("{name}pc{i}").into();
+        room.power_creeps.push(pc);
+    }
+    room
+}
+
+/// Mostly towards (and past) the nearest edge.
+fn outward(rng: &mut Rng, from: Pos) -> Direction {
+    if rng.chance(30) {
+        return rng.pick(&Direction::ALL);
+    }
+    let (x, y) = (from.x(), from.y());
+    let dx = i8::from(x >= 46) - i8::from(x <= 3);
+    let dy = i8::from(y >= 46) - i8::from(y <= 3);
+    let (dx, dy) = match (dx, dy) {
+        (0, 0) => return rng.pick(&Direction::ALL),
+        (dx, dy) if dx != 0 && dy != 0 => match rng.below(3) {
+            0 => (dx, 0),
+            1 => (0, dy),
+            _ => (dx, dy),
+        },
+        d => d,
+    };
+    Direction::ALL.into_iter().find(|d| d.dx_dy() == (dx, dy)).unwrap_or(Direction::Top)
+}
+
+fn border_tick(rng: &mut Rng, world: &World, known: &[ObjId]) -> WorldTick {
+    let mut tick = WorldTick::default();
+    for (&name, room) in &world.rooms {
+        let here: Vec<ObjId> = room_ids(room).into_iter().filter(|id| known.contains(id)).collect();
+        let mut batch = Vec::new();
+        for c in room.creeps.iter().filter(|c| matches!(c.owner, U1 | U2)) {
+            if rng.chance(70) {
+                let dir = outward(rng, c.pos);
+                batch
+                    .push((c.owner, Intent::Creep { actor: c.id, action: CreepAction::Move(dir) }));
+                let mate = room.creeps.iter().find(|m| {
+                    m.owner == c.owner && m.id != c.id && m.pos.is_near_to(c.pos) && !m.spawning
+                });
+                if let Some(m) = mate.filter(|_| rng.chance(30)) {
+                    batch.push((
+                        c.owner,
+                        Intent::Creep { actor: c.id, action: CreepAction::Pull(m.id) },
+                    ));
+                    let follow = CreepAction::MoveToCreep(c.id);
+                    batch.push((c.owner, Intent::Creep { actor: m.id, action: follow }));
+                }
+            }
+            if rng.chance(40) && !here.is_empty() {
+                // Targets in other rooms fail in the runtime's validation, which `World::step` skips.
+                let target = rng.pick(&here);
+                let action = creep_action(rng, target);
+                batch.push((c.owner, Intent::Creep { actor: c.id, action }));
+            }
+        }
+        for pc in &room.power_creeps {
+            if rng.chance(70) {
+                let dir = outward(rng, pc.pos);
+                batch.push((
+                    pc.owner,
+                    Intent::PowerCreep { actor: pc.id, action: PowerCreepAction::Move(dir) },
+                ));
+            }
+        }
+        if !batch.is_empty() {
+            tick.room.insert(name, batch);
+        }
+    }
+    tick
+}
+
+/// Each intent under the room its actor stands in at that tick, as the server stores them, and
+/// none aimed into another room (the runtime's validation rejects those): a shrunk case can keep
+/// home a creep that crossed when the case was drawn.
+fn rehome(world: &World, ticks: &[WorldTick]) -> Vec<WorldTick> {
+    let mut now = world.clone();
+    let mut out = Vec::new();
+    for tick in ticks {
+        let room_of =
+            |id: ObjId| now.rooms.iter().find_map(|(n, r)| room_ids(r).contains(&id).then_some(*n));
+        let mut moved = WorldTick { room: BTreeMap::new(), global: tick.global.clone() };
+        for (&listed, batch) in &tick.room {
+            for (user, intent) in batch {
+                let ids = std::cell::RefCell::new(Vec::new());
+                map_ids(&[(*user, intent.clone())], |id| {
+                    ids.borrow_mut().push(id);
+                    id
+                });
+                let rooms: Vec<RoomName> = ids.take().into_iter().filter_map(room_of).collect();
+                let home = rooms.first().copied().unwrap_or(listed);
+                if rooms.iter().all(|&r| r == home) {
+                    moved.room.entry(home).or_default().push((*user, intent.clone()));
+                }
+            }
+        }
+        let room_intents = moved
+            .room
+            .iter()
+            .map(|(name, batch)| (*name, as_runtime_sees(&now.rooms[name], batch)))
+            .collect();
+        now.step_with_global(&room_intents, &[]);
+        out.push(moved);
+    }
+    out
+}
+
+impl FuzzCase for BorderCase {
+    fn generate(seed: u64) -> Self {
+        let mut g = Gen { rng: Rng(seed), free: Vec::new(), next_id: 0 };
+        let mut rooms = BTreeMap::new();
+        for (i, name) in BORDER_ROOMS.iter().enumerate() {
+            if i >= 2 && g.rng.chance(50) {
+                continue;
+            }
+            let name: RoomName = name.parse().unwrap();
+            let room = gen_border_room(&mut g, name, &rooms);
+            rooms.insert(name, room);
+        }
+        let mut rooms = rooms.into_values();
+        let mut world = world_of(&rooms.next().unwrap(), START);
+        for room in rooms {
+            register_power_creeps(&mut world, &room);
+            world.insert_room(room);
+        }
+        let known: Vec<ObjId> = world.rooms.values().flat_map(room_ids).collect();
+        let mut rng = Rng(seed ^ 0x6b6b_6b6b);
+        let mut ticks = Vec::new();
+        let mut now = world.clone();
+        for _ in 0..rng.range(2, 8) {
+            let tick = border_tick(&mut rng, &now, &known);
+            let room_intents = tick
+                .room
+                .iter()
+                .map(|(name, batch)| (*name, as_runtime_sees(&now.rooms[name], batch)))
+                .collect();
+            now.step_with_global(&room_intents, &[]);
+            ticks.push(tick);
+        }
+        Self { world, ticks }
+    }
+
+    fn check(&self) -> Option<String> {
+        caught(|| world_parity_diff(&self.world, &rehome(&self.world, &self.ticks)))
+    }
+
+    fn reductions(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        if self.ticks.len() > 1 {
+            let mut c = self.clone();
+            c.ticks.pop();
+            out.push(c);
+        }
+        for t in 0..self.ticks.len() {
+            for (&name, batch) in &self.ticks[t].room {
+                for i in 0..batch.len() {
+                    let mut c = self.clone();
+                    let b = c.ticks[t].room.get_mut(&name).unwrap();
+                    b.remove(i);
+                    if b.is_empty() {
+                        c.ticks[t].room.remove(&name);
+                    }
+                    out.push(c);
+                }
+            }
+        }
+        for (&name, room) in &self.world.rooms {
+            for i in 0..room.creeps.len() {
+                let mut c = self.clone();
+                c.world.rooms.get_mut(&name).unwrap().creeps.remove(i);
+                out.push(c);
+            }
+            for i in 0..room.power_creeps.len() {
+                let mut c = self.clone();
+                let pc = c.world.rooms.get_mut(&name).unwrap().power_creeps.remove(i);
+                c.world.power_creeps.remove(&pc.id);
+                out.push(c);
+            }
+            for i in 0..room.structures.len() {
+                let mut c = self.clone();
+                c.world.rooms.get_mut(&name).unwrap().structures.remove(i);
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn describe(&self) -> String {
+        let rooms: Vec<Value> =
+            self.world.rooms.values().flat_map(room_to_oracle_objects).collect();
+        format!(
+            "rooms: {:?}\nminimal objects: {}\nminimal intents: {:#?}",
+            self.world.rooms.keys().map(ToString::to_string).collect::<Vec<_>>(),
+            canonical_json(&Value::from(rooms)),
+            self.ticks.iter().map(|t| &t.room).collect::<Vec<_>>()
+        )
+    }
+}
+
+#[test]
+fn fuzz_borders_against_official_engine() {
+    run_fuzz::<BorderCase>();
 }

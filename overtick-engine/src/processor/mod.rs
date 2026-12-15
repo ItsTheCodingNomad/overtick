@@ -713,6 +713,12 @@ fn terminal_send_cost_and_cooldown(
     (energy_cost, cooldown)
 }
 
+/// Official rooms tick their objects in creation order, which a walk between rooms keeps.
+fn creation_slot<T>(items: &[T], id: ObjId, id_of: impl Fn(&T) -> ObjId) -> usize {
+    let key = creation_order(id);
+    items.iter().position(|i| creation_order(id_of(i)) > key).unwrap_or(items.len())
+}
+
 fn deliver_exit(world: &mut World, from_room: RoomName, time: u32, exit: CreepExit) {
     let target = if can_enter_room(world, from_room, exit.dest_room, time)
         && world.rooms.contains_key(&exit.dest_room)
@@ -726,7 +732,8 @@ fn deliver_exit(world: &mut World, from_room: RoomName, time: u32, exit: CreepEx
         if target == exit.dest_room {
             creep.pos = exit.dest_pos;
         }
-        dest_room.creeps.push(creep);
+        let slot = creation_slot(&dest_room.creeps, creep.id, |c| c.id);
+        dest_room.creeps.insert(slot, creep);
         world.active_rooms.insert(target);
     }
 }
@@ -750,7 +757,8 @@ fn deliver_power_creep_exit(
         if target == exit.dest_room {
             pc.pos = exit.dest_pos;
         }
-        dest_room.power_creeps.push(pc);
+        let slot = creation_slot(&dest_room.power_creeps, id, |c| c.id);
+        dest_room.power_creeps.insert(slot, pc);
         world.active_rooms.insert(target);
         if let Some(acc) = world.power_creeps.get_mut(&id) {
             acc.room = Some(target);
