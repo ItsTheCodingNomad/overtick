@@ -192,12 +192,12 @@ impl<'a> GameCtx<'a> {
         self.backend.room(room).and_then(RoomState::controller)
     }
 
-    pub fn pathfind(
+    pub fn pathfind<'m>(
         &self,
         origin: WorldPos,
         goals: &[Goal],
         opts: &SearchOpts,
-        room_callback: impl FnMut(RoomName) -> RoomDecision,
+        room_callback: impl FnMut(RoomName) -> RoomDecision<'m>,
     ) -> SearchResult {
         let provider = BackendTerrain(self.backend);
         overtick_pathfinder::search(origin, goals, opts, &provider, room_callback)
@@ -742,7 +742,7 @@ impl<'a> GameCtx<'a> {
                         cm.set(s.pos, CostMatrix::IMPASSABLE);
                     }
                 }
-                RoomDecision::Matrix(cm)
+                RoomDecision::Matrix(Cow::Owned(cm))
             },
         );
         let Some(first) = res.path.first() else {

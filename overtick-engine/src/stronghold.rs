@@ -1709,7 +1709,11 @@ fn find_path(room: &RoomState, from: Pos, goal_pos: Pos, range: u32, cm: &CostMa
 fn search_path(room: &RoomState, from: Pos, goals: &[Goal], cm: &CostMatrix) -> Vec<Pos> {
     let opts = SearchOpts { plain_cost: 2, swamp_cost: 10, max_rooms: 1, ..SearchOpts::default() };
     let res = search(WorldPos::new(room.name, from), goals, &opts, &SingleTerrain(room), |r| {
-        if r == room.name { RoomDecision::Matrix(cm.clone()) } else { RoomDecision::Blocked }
+        if r == room.name {
+            RoomDecision::Matrix(std::borrow::Cow::Borrowed(cm))
+        } else {
+            RoomDecision::Blocked
+        }
     });
     res.path.into_iter().map(|wp| wp.pos).collect()
 }

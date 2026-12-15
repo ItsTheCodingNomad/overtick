@@ -2987,7 +2987,7 @@ pub(crate) use pathfinding::PathCase;
 
 mod pathfinding {
     use overtick_pathfinder::{
-        CostMatrix, Goal, RoomDecision, SearchAbort, SearchOpts, WorldPos, search_checked,
+        CostMatrix, Goal, PathFinder, RoomDecision, SearchAbort, SearchOpts, WorldPos,
     };
     use overtick_types::{Terrain, TileTerrain};
 
@@ -3206,22 +3206,26 @@ mod pathfinding {
         fn overtick(&self) -> Value {
             let terrains: BTreeMap<RoomName, Terrain> = self.rooms.iter().cloned().collect();
             let mut calls = Vec::new();
-            let res = search_checked(self.origin, &self.goals, &self.opts, &terrains, |room| {
-                let Some(cbs) = &self.callbacks else {
-                    return RoomDecision::Default;
-                };
-                calls.push(json!(native_room(room)));
-                match cbs.iter().find(|(r, _)| *r == room).map(|(_, cb)| cb) {
-                    None => RoomDecision::Default,
-                    Some(Callback::Blocked) => RoomDecision::Blocked,
-                    Some(Callback::Matrix(cells)) => {
-                        let mut m = CostMatrix::new();
-                        for &(x, y, c) in cells {
-                            m.set(Pos::new(x, y).unwrap(), c);
+            // One finder for every case, so its memory carried between searches is checked too.
+            thread_local!(static FINDER: std::cell::RefCell<PathFinder> = std::cell::RefCell::new(PathFinder::new()));
+            let res = FINDER.with_borrow_mut(|finder| {
+                finder.search_checked(self.origin, &self.goals, &self.opts, &terrains, |room| {
+                    let Some(cbs) = &self.callbacks else {
+                        return RoomDecision::Default;
+                    };
+                    calls.push(json!(native_room(room)));
+                    match cbs.iter().find(|(r, _)| *r == room).map(|(_, cb)| cb) {
+                        None => RoomDecision::Default,
+                        Some(Callback::Blocked) => RoomDecision::Blocked,
+                        Some(Callback::Matrix(cells)) => {
+                            let mut m = CostMatrix::new();
+                            for &(x, y, c) in cells {
+                                m.set(Pos::new(x, y).unwrap(), c);
+                            }
+                            RoomDecision::Matrix(std::borrow::Cow::Owned(m))
                         }
-                        RoomDecision::Matrix(m)
                     }
-                }
+                })
             });
             let mut out = match res {
                 Ok(r) => json!({

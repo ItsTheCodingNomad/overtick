@@ -385,7 +385,11 @@ fn step_toward_node(room: &RoomState, from: Pos, target: Pos) -> Option<Directio
     let goal = Goal { pos: WorldPos::new(room.name, target), range: 1 };
     let opts = SearchOpts { plain_cost: 2, swamp_cost: 10, max_rooms: 1, ..SearchOpts::default() };
     let res = search(WorldPos::new(room.name, from), &[goal], &opts, &RoomTerrainOnly(room), |r| {
-        if r == room.name { RoomDecision::Matrix(cm.clone()) } else { RoomDecision::Blocked }
+        if r == room.name {
+            RoomDecision::Matrix(Cow::Borrowed(&cm))
+        } else {
+            RoomDecision::Blocked
+        }
     });
     from.direction_to(res.path.first()?.pos)
 }

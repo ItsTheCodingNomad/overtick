@@ -8,5 +8,6 @@ mod search;
 
 pub use cost_matrix::{CostMatrix, RoomDecision};
 pub use search::{
-    Goal, SearchAbort, SearchOpts, SearchResult, TerrainProvider, WorldPos, search, search_checked,
+    Goal, PathFinder, SearchAbort, SearchOpts, SearchResult, TerrainProvider, WorldPos, search,
+    search_checked,
 };

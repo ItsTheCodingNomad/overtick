@@ -3,17 +3,19 @@ use crate::coords::TILE_COUNT;
 const OPEN: u8 = 1;
 const CLOSED: u8 = 2;
 
+#[derive(Default)]
 pub(crate) struct OpenClosed {
     state: Vec<u8>,
 }
 
 impl OpenClosed {
-    pub(crate) fn new() -> Self {
-        Self { state: Vec::new() }
-    }
-
-    pub(crate) fn grow_room(&mut self) {
-        self.state.resize(self.state.len() + TILE_COUNT, 0);
+    /// Readies room `room`'s tiles, reused from an earlier search, as neither open nor closed.
+    pub(crate) fn room(&mut self, room: usize) {
+        let end = (room + 1) * TILE_COUNT;
+        if self.state.len() < end {
+            self.state.resize(end, 0);
+        }
+        self.state[room * TILE_COUNT..end].fill(0);
     }
 
     #[inline]
@@ -44,15 +46,24 @@ pub(crate) struct Heap {
     slot: Vec<u32>,
 }
 
-impl Heap {
-    pub(crate) fn new() -> Self {
+impl Default for Heap {
+    fn default() -> Self {
         let mut entries = Vec::with_capacity(256);
         entries.push((0, 0));
         Self { entries, slot: Vec::new() }
     }
+}
 
-    pub(crate) fn grow_room(&mut self) {
-        self.slot.resize(self.slot.len() + TILE_COUNT, 0);
+impl Heap {
+    pub(crate) fn room(&mut self, room: usize) {
+        let end = (room + 1) * TILE_COUNT;
+        if self.slot.len() < end {
+            self.slot.resize(end, 0);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.truncate(1);
     }
 
     #[inline]

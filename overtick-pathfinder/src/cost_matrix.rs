@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use overtick_types::Pos;
 
 const TILE_COUNT: usize = 2500;
@@ -44,13 +46,13 @@ impl Default for CostMatrix {
 
 /// Result returned by a `PathFinder` room callback.
 #[derive(Debug, Clone)]
-pub enum RoomDecision {
+pub enum RoomDecision<'a> {
     /// Exclude this room from search (`return false` in Screeps JS).
     Blocked,
     /// Use terrain costs only.
     Default,
     /// Apply per-tile cost overrides on top of terrain.
-    Matrix(CostMatrix),
+    Matrix(Cow<'a, CostMatrix>),
     /// Immediately abort the search (e.g., JS `roomCallback` threw an exception).
     Abort,
 }

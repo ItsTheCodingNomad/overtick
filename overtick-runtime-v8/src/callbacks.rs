@@ -677,7 +677,7 @@ fn invoke_js_room_cb(
     cb: v8::Local<'_, v8::Function>,
     room_name: RoomName,
     aborted: &Cell<bool>,
-) -> RoomDecision {
+) -> RoomDecision<'static> {
     let Some(arg) = v8::String::new(scope, &room_name.to_string()) else {
         return RoomDecision::Default;
     };
@@ -718,7 +718,7 @@ fn invoke_js_room_cb(
             }
         }
     }
-    RoomDecision::Matrix(cm)
+    RoomDecision::Matrix(std::borrow::Cow::Owned(cm))
 }
 
 fn cb_cpu_used(

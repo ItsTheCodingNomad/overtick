@@ -181,7 +181,13 @@ fn npc_search_path(
         goals,
         &search_opts,
         &SingleRoomTerrain(room),
-        |r| if r == room.name { RoomDecision::Matrix(cm.clone()) } else { RoomDecision::Blocked },
+        |r| {
+            if r == room.name {
+                RoomDecision::Matrix(Cow::Borrowed(&cm))
+            } else {
+                RoomDecision::Blocked
+            }
+        },
     );
     res.path.into_iter().map(|wp| wp.pos).collect()
 }
@@ -328,7 +334,13 @@ pub(crate) fn flee_direction(
         &near,
         &search_opts,
         &SingleRoomTerrain(room),
-        |r| if r == room.name { RoomDecision::Matrix(cm.clone()) } else { RoomDecision::Blocked },
+        |r| {
+            if r == room.name {
+                RoomDecision::Matrix(Cow::Borrowed(&cm))
+            } else {
+                RoomDecision::Blocked
+            }
+        },
     );
     let first = res.path.first()?;
     from.direction_to(first.pos)

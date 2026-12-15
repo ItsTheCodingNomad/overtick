@@ -276,12 +276,12 @@ impl<'a> WorldSnapshot<'a> {
     }
 
     /// Runs `overtick-pathfinder` directly against the world's static terrain data.
-    pub fn pathfind(
+    pub fn pathfind<'m>(
         &self,
         origin: WorldPos,
         goals: &[Goal],
         opts: &SearchOpts,
-        room_callback: impl FnMut(RoomName) -> RoomDecision,
+        room_callback: impl FnMut(RoomName) -> RoomDecision<'m>,
     ) -> SearchResult {
         overtick_pathfinder::search(origin, goals, opts, self, room_callback)
     }

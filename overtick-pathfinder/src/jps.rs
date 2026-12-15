@@ -123,6 +123,7 @@ struct JumpEnv<'a> {
     cost: u8,
 }
 
+#[inline]
 pub(crate) fn jump_in_room(
     r: &JumpRoom<'_>,
     goals: &[JumpGoal],
@@ -189,14 +190,14 @@ fn jump_axis<const X_AXIS: bool>(env: &JumpEnv<'_>, pos: WPos, d: i32) -> WPos {
     let mut prev = (env.room.at(i, -side_stride), env.room.at(i, side_stride));
     let mut k = 0u32;
     loop {
-        let cur = pos.add((k as i32) * dx, (k as i32) * dy);
-        if k == steps || (env.flee && heuristic(env.goals, env.flee, cur) == 0) {
-            return cur;
+        let cur = || pos.add((k as i32) * dx, (k as i32) * dy);
+        if k == steps || (env.flee && heuristic(env.goals, env.flee, cur()) == 0) {
+            return cur();
         }
         let next =
             (env.room.at(i, step_stride - side_stride), env.room.at(i, step_stride + side_stride));
         if axis_has_forced(next, prev, env.cost) {
-            return cur;
+            return cur();
         }
         prev = next;
         i = i.wrapping_add_signed(step_stride);

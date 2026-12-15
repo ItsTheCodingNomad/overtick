@@ -103,6 +103,71 @@ impl TerrainProvider for BTreeMap<RoomName, Terrain> {
     }
 }
 
+/// A search's memory, kept between searches so a later one allocates nothing it has had before.
+#[derive(Default)]
+struct Buffers {
+    // Lookup-only map (never iterated) so room allocation order remains strictly deterministic.
+    room_map: FxHashMap<(u32, u32), u8>,
+    rooms: Vec<RoomBase>,
+    costs: Vec<[u8; TILE_COUNT]>,
+    parents: Vec<u32>,
+    open_closed: OpenClosed,
+    heap: Heap,
+    /// Each terrain byte's four tile costs under the `look_table` they were made for.
+    quads: ([u8; 4], Vec<[u8; 4]>),
+}
+
+/// `search` and `search_checked` with their memory kept: one per thread that searches often.
+#[derive(Default)]
+pub struct PathFinder(Buffers);
+
+impl std::fmt::Debug for PathFinder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PathFinder")
+    }
+}
+
+impl PathFinder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Like [`search`], reusing this finder's memory.
+    pub fn search<'m, T, F>(
+        &mut self,
+        origin: WorldPos,
+        goals: &[Goal],
+        opts: &SearchOpts,
+        terrains: &T,
+        room_callback: F,
+    ) -> SearchResult
+    where
+        T: TerrainProvider,
+        F: FnMut(RoomName) -> RoomDecision<'m>,
+    {
+        run_search(&mut self.0, origin, goals, opts, terrains, room_callback, false).unwrap_or_else(
+            |_| SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: true },
+        )
+    }
+
+    /// Like [`search_checked`], reusing this finder's memory.
+    pub fn search_checked<'m, T, F>(
+        &mut self,
+        origin: WorldPos,
+        goals: &[Goal],
+        opts: &SearchOpts,
+        terrains: &T,
+        room_callback: F,
+    ) -> Result<SearchResult, SearchAbort>
+    where
+        T: TerrainProvider,
+        F: FnMut(RoomName) -> RoomDecision<'m>,
+    {
+        run_search(&mut self.0, origin, goals, opts, terrains, room_callback, true)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RoomBase {
     base_x: u32,
@@ -117,25 +182,19 @@ struct StepCtx {
     cost: u32,
 }
 
-struct SearchState<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> {
+struct SearchState<'a, 'm, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> {
     goals: Vec<JumpGoal>,
     opts: SearchOpts,
     look_table: [u8; 4],
     terrains: &'a T,
     room_callback: F,
-    // Lookup-only map (never iterated) so room allocation order remains strictly deterministic.
-    room_map: FxHashMap<(u32, u32), u8>,
     hot: (u32, u32, usize),
-    rooms: Vec<RoomBase>,
-    costs: Vec<[u8; TILE_COUNT]>,
-    parents: Vec<u32>,
-    open_closed: OpenClosed,
-    heap: Heap,
+    buf: &'a mut Buffers,
     abort_on_missing_terrain: bool,
     abort: Option<SearchAbort>,
 }
 
-impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a, T, F> {
+impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> SearchState<'_, 'm, T, F> {
     fn prepare_origin(&mut self, origin: WPos) -> Result<Option<u32>, SearchAbort> {
         if self.room_index(origin) == 0 {
             if let Some(err) = self.abort {
@@ -170,9 +229,9 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
         }
 
         while ops_remaining > 0
-            && let Some((index, f_cost)) = self.heap.pop()
+            && let Some((index, f_cost)) = self.buf.heap.pop()
         {
-            self.open_closed.close(index as usize);
+            self.buf.open_closed.close(index as usize);
             let pos = self.pos_from_index(index);
             let h_cost = heuristic(&self.goals, self.opts.flee, pos);
             let g_cost = f_cost.wrapping_sub(self.weighted(h_cost));
@@ -222,7 +281,7 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
 
     fn room_index(&mut self, p: WPos) -> usize {
         let (rx, ry) = (p.x / 50, p.y / 50);
-        let room = match self.room_map.get(&(rx, ry)).copied() {
+        let room = match self.buf.room_map.get(&(rx, ry)).copied() {
             Some(BLOCKED_ROOM) => 0,
             Some(v) => usize::from(v),
             None => self.alloc_room(rx, ry),
@@ -235,76 +294,71 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
 
     #[cold]
     fn alloc_room(&mut self, rx: u32, ry: u32) -> usize {
-        if self.abort.is_some() || self.rooms.len() >= self.opts.max_rooms {
+        if self.abort.is_some() || self.buf.rooms.len() >= self.opts.max_rooms {
             return 0;
         }
         let Some(name) = room_name_from_plane(rx, ry) else {
-            self.room_map.insert((rx, ry), BLOCKED_ROOM);
+            self.buf.room_map.insert((rx, ry), BLOCKED_ROOM);
             return 0;
         };
         let Some(terrain) = self.terrains.terrain(name) else {
             if self.abort_on_missing_terrain {
                 self.abort = Some(SearchAbort::MissingTerrain(name));
             }
-            self.room_map.insert((rx, ry), BLOCKED_ROOM);
+            self.buf.room_map.insert((rx, ry), BLOCKED_ROOM);
             return 0;
         };
         let matrix = match (self.room_callback)(name) {
             RoomDecision::Blocked => {
-                self.room_map.insert((rx, ry), BLOCKED_ROOM);
+                self.buf.room_map.insert((rx, ry), BLOCKED_ROOM);
                 return 0;
             }
             RoomDecision::Abort => {
                 self.abort = Some(SearchAbort::CallbackAborted);
-                self.room_map.insert((rx, ry), BLOCKED_ROOM);
+                self.buf.room_map.insert((rx, ry), BLOCKED_ROOM);
                 return 0;
             }
             RoomDecision::Default => None,
             RoomDecision::Matrix(m) => Some(m),
         };
 
-        let idx = self.costs.len();
-        self.costs.push([0u8; TILE_COUNT]);
-        self.fill_room_costs(idx, &terrain, matrix.as_ref());
-        self.rooms.push(RoomBase { base_x: rx * 50, base_y: ry * 50 });
-        self.parents.resize(self.parents.len() + TILE_COUNT, 0);
-        self.open_closed.grow_room();
-        self.heap.grow_room();
+        let idx = self.buf.rooms.len();
+        if self.buf.costs.len() == idx {
+            self.buf.costs.push([0u8; TILE_COUNT]);
+        }
+        self.fill_room_costs(idx, &terrain, matrix.as_deref());
+        self.buf.rooms.push(RoomBase { base_x: rx * 50, base_y: ry * 50 });
+        if self.buf.parents.len() < (idx + 1) * TILE_COUNT {
+            self.buf.parents.resize((idx + 1) * TILE_COUNT, 0);
+        }
+        self.buf.open_closed.room(idx);
+        self.buf.heap.room(idx);
 
-        let room_id = self.rooms.len();
-        self.room_map.insert((rx, ry), room_id as u8);
+        let room_id = self.buf.rooms.len();
+        self.buf.room_map.insert((rx, ry), room_id as u8);
         room_id
     }
 
     fn fill_room_costs(&mut self, idx: usize, terrain: &Terrain, matrix: Option<&CostMatrix>) {
-        let bytes = terrain.as_bytes();
-        let costs = &mut self.costs[idx];
-        match matrix {
-            None => {
-                for y in 0..50usize {
-                    let row = y * 50;
-                    for x in 0..50usize {
-                        let yx = row + x;
-                        let bits = (bytes[yx >> 2] >> ((yx & 3) * 2)) & 0b11;
-                        costs[x * 50 + y] = self.look_table[usize::from(bits)];
-                    }
-                }
+        if self.buf.quads.0 != self.look_table {
+            let table = self.look_table;
+            self.buf.quads.0 = table;
+            self.buf.quads.1 =
+                (0..256).map(|b| std::array::from_fn(|k| table[(b >> (k * 2)) & 0b11])).collect();
+        }
+        let mut rows = [0u8; TILE_COUNT];
+        for (four, &byte) in rows.as_chunks_mut::<4>().0.iter_mut().zip(terrain.as_bytes()) {
+            *four = self.buf.quads.1[usize::from(byte)];
+        }
+        if let Some(m) = matrix {
+            for (r, &c) in rows.iter_mut().zip(m.raw()) {
+                *r = if c != 0 { c } else { *r };
             }
-            Some(cm) => {
-                let raw = cm.raw();
-                for y in 0..50usize {
-                    let row = y * 50;
-                    for x in 0..50usize {
-                        let yx = row + x;
-                        let m = raw[yx];
-                        costs[x * 50 + y] = if m != 0 {
-                            m
-                        } else {
-                            let bits = (bytes[yx >> 2] >> ((yx & 3) * 2)) & 0b11;
-                            self.look_table[usize::from(bits)]
-                        };
-                    }
-                }
+        }
+        // `costs` is column-major: x outermost writes it in order.
+        for (x, column) in self.buf.costs[idx].as_chunks_mut::<50>().0.iter_mut().enumerate() {
+            for (y, c) in column.iter_mut().enumerate() {
+                *c = rows[y * 50 + x];
             }
         }
     }
@@ -320,7 +374,7 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
 
     #[inline]
     fn pos_from_index(&self, index: u32) -> WPos {
-        let room = self.rooms[(index as usize) / TILE_COUNT];
+        let room = self.buf.rooms[(index as usize) / TILE_COUNT];
         let coord = index % (TILE_COUNT as u32);
         WPos { x: coord / 50 + room.base_x, y: coord % 50 + room.base_y }
     }
@@ -331,7 +385,7 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
         if room == 0 {
             return OBSTACLE;
         }
-        tile_cost(self.costs[room - 1][i])
+        tile_cost(self.buf.costs[room - 1][i])
     }
 
     fn push_node(&mut self, parent_index: u32, node: WPos, g_cost: u32) {
@@ -342,21 +396,21 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
 
     #[inline]
     fn push_index(&mut self, parent_index: u32, index: u32, node: WPos, g_cost: u32) {
-        if self.open_closed.is_closed(index as usize) {
+        if self.buf.open_closed.is_closed(index as usize) {
             return;
         }
         let h_cost = self.weighted(heuristic(&self.goals, self.opts.flee, node));
         let f_cost = h_cost.wrapping_add(g_cost);
 
-        if self.open_closed.is_open(index as usize) {
-            if self.heap.priority(index) > f_cost {
-                self.heap.update(index, f_cost);
-                self.parents[index as usize] = parent_index;
+        if self.buf.open_closed.is_open(index as usize) {
+            if self.buf.heap.priority(index) > f_cost {
+                self.buf.heap.update(index, f_cost);
+                self.buf.parents[index as usize] = parent_index;
             }
         } else {
-            self.heap.insert(index, f_cost);
-            self.open_closed.open(index as usize);
-            self.parents[index as usize] = parent_index;
+            self.buf.heap.insert(index, f_cost);
+            self.buf.open_closed.open(index as usize);
+            self.buf.parents[index as usize] = parent_index;
         }
     }
 
@@ -381,7 +435,7 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
         if !(1..49).contains(&(i / 50)) || !(1..49).contains(&(i % 50)) {
             return None;
         }
-        let room = &self.costs[(index as usize) / TILE_COUNT];
+        let room = &self.buf.costs[(index as usize) / TILE_COUNT];
         let mut out = [[0; 3]; 3];
         for (x, col) in out.iter_mut().enumerate() {
             for (y, c) in col.iter_mut().enumerate() {
@@ -392,7 +446,7 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
     }
 
     fn jps(&mut self, index: u32, pos: WPos, g_cost: u32) {
-        let parent = self.pos_from_index(self.parents[index as usize]);
+        let parent = self.pos_from_index(self.buf.parents[index as usize]);
         let dx = sign_diff(pos.x, parent.x);
         let dy = sign_diff(pos.y, parent.y);
 
@@ -512,8 +566,8 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
         let r = if room == 0 {
             JumpRoom { costs: &ALL_OBSTACLE, base_x: (pos.x / 50) * 50, base_y: (pos.y / 50) * 50 }
         } else {
-            let base = self.rooms[room - 1];
-            JumpRoom { costs: &self.costs[room - 1], base_x: base.base_x, base_y: base.base_y }
+            let base = self.buf.rooms[room - 1];
+            JumpRoom { costs: &self.buf.costs[room - 1], base_x: base.base_x, base_y: base.base_y }
         };
         let end = jump_in_room(&r, &self.goals, self.opts.flee, cost_byte, pos, dx, dy);
         if end.is_null() || room == 0 {
@@ -531,7 +585,7 @@ impl<'a, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision> SearchState<'a,
             if let Some(wp) = pos.to_world() {
                 path.push(wp);
             }
-            index = self.parents[index as usize];
+            index = self.buf.parents[index as usize];
             let next = self.pos_from_index(index);
             if next.range_to(pos) > 1 {
                 push_interpolated(&mut path, pos, next);
@@ -575,7 +629,8 @@ fn border_delta(v: u32) -> i32 {
     }
 }
 
-fn run_search<T, F>(
+fn run_search<'m, T, F>(
+    buf: &mut Buffers,
     origin: WorldPos,
     goals: &[Goal],
     opts: &SearchOpts,
@@ -585,7 +640,7 @@ fn run_search<T, F>(
 ) -> Result<SearchResult, SearchAbort>
 where
     T: TerrainProvider,
-    F: FnMut(RoomName) -> RoomDecision,
+    F: FnMut(RoomName) -> RoomDecision<'m>,
 {
     let room_limit = opts.max_rooms.clamp(1, MAX_ROOMS_HARD_CAP);
     let plain_cost = opts.plain_cost.clamp(1, 254);
@@ -603,19 +658,17 @@ where
     };
     let jump_goals =
         goals.iter().map(|g| JumpGoal { pos: WPos::from_world(g.pos), range: g.range }).collect();
+    buf.room_map.clear();
+    buf.rooms.clear();
+    buf.heap.clear();
     let state = SearchState {
         goals: jump_goals,
         opts: clamped_opts,
         look_table: [plain_cost, WALL, swamp_cost, WALL],
         terrains,
         room_callback,
-        room_map: FxHashMap::default(),
         hot: (0, 0, 0),
-        rooms: Vec::with_capacity(room_limit.min(4)),
-        costs: Vec::with_capacity(room_limit.min(4)),
-        parents: Vec::new(),
-        open_closed: OpenClosed::new(),
-        heap: Heap::new(),
+        buf,
         abort_on_missing_terrain,
         abort: None,
     };
@@ -623,7 +676,7 @@ where
 }
 
 /// Runs official Screeps JPS (`PathFinder.search`) across one or more rooms.
-pub fn search<T, F>(
+pub fn search<'m, T, F>(
     origin: WorldPos,
     goals: &[Goal],
     opts: &SearchOpts,
@@ -632,14 +685,13 @@ pub fn search<T, F>(
 ) -> SearchResult
 where
     T: TerrainProvider,
-    F: FnMut(RoomName) -> RoomDecision,
+    F: FnMut(RoomName) -> RoomDecision<'m>,
 {
-    run_search(origin, goals, opts, terrains, room_callback, false)
-        .unwrap_or_else(|_| SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: true })
+    PathFinder::new().search(origin, goals, opts, terrains, room_callback)
 }
 
 /// Strict variant matching `@screeps/driver` `pf.cc`: aborts on callback errors or missing terrain.
-pub fn search_checked<T, F>(
+pub fn search_checked<'m, T, F>(
     origin: WorldPos,
     goals: &[Goal],
     opts: &SearchOpts,
@@ -648,9 +700,9 @@ pub fn search_checked<T, F>(
 ) -> Result<SearchResult, SearchAbort>
 where
     T: TerrainProvider,
-    F: FnMut(RoomName) -> RoomDecision,
+    F: FnMut(RoomName) -> RoomDecision<'m>,
 {
-    run_search(origin, goals, opts, terrains, room_callback, true)
+    PathFinder::new().search_checked(origin, goals, opts, terrains, room_callback)
 }
 
 #[cfg(test)]
@@ -709,7 +761,7 @@ mod tests {
             &[Goal { pos: WorldPos::new(r, pos(14, 10)), range: 0 }],
             &SearchOpts::default(),
             &terrains,
-            |_| RoomDecision::Matrix(cm.clone()),
+            |_| RoomDecision::Matrix(std::borrow::Cow::Borrowed(&cm)),
         );
         assert!(!res.incomplete);
         assert_eq!(res.path.last().copied(), Some(WorldPos::new(r, pos(14, 10))));
@@ -875,7 +927,7 @@ mod tests {
             &terrains,
             |rn| {
                 if rn == e0s0 {
-                    RoomDecision::Matrix(wall_cm.clone())
+                    RoomDecision::Matrix(std::borrow::Cow::Borrowed(&wall_cm))
                 } else {
                     RoomDecision::Default
                 }
@@ -1027,7 +1079,7 @@ mod tests {
             &[Goal { pos: WorldPos::new(r, pos(30, 22)), range: 0 }],
             &SearchOpts { plain_cost: 10, swamp_cost: 10, ..SearchOpts::default() },
             &terrains,
-            |_| RoomDecision::Matrix(cm.clone()),
+            |_| RoomDecision::Matrix(std::borrow::Cow::Borrowed(&cm)),
         );
         assert!(!res.incomplete);
         assert!(res.cost < 150, "must route through the cheap road, got cost={}", res.cost);
