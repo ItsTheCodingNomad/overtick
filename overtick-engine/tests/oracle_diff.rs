@@ -1523,6 +1523,21 @@ fn diff_power_creep_dying_on_a_container_leaves_its_store_in_the_tombstone() {
 }
 
 #[test]
+fn diff_renew_of_an_empty_body_is_full() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 3, None));
+    room.structures.push(make_spawn(2, Pos::new(20, 20).unwrap(), U1, "Spawn1", 300, false));
+    let mut husk = Creep::new(ObjId::from_u64(10), "husk", U1, Pos::new(21, 20).unwrap(), &[]);
+    husk.age_time = Some(200);
+    room.creeps.push(husk);
+    let renew = Intent::Spawn {
+        actor: ObjId::from_u64(2),
+        action: SpawnAction::RenewCreep(ObjId::from_u64(10)),
+    };
+    assert_parity(&room, 100, &[vec![(U1, renew)]]);
+}
+
+#[test]
 fn diff_renew_keeps_capacity_of_unboosted_creep_with_broken_carry() {
     let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
     room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 3, None));

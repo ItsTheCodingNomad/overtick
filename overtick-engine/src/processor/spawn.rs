@@ -204,7 +204,8 @@ pub(crate) fn exec_spawn_renew(
     // A creep born this tick has no `ageTime` until its next tick: official's NaN check lets the
     // renew through and `bulk.inc` counts from 0, so the creep dies of age in its own tick.
     let age = room.creeps[c_idx].age_time.unwrap_or(0);
-    if room.creeps[c_idx].age_time.is_some() && age + effect > time + CREEP_LIFE_TIME {
+    if room.creeps[c_idx].age_time.is_some() && age.saturating_add(effect) > time + CREEP_LIFE_TIME
+    {
         return;
     }
     let cost = renew_creep_cost(&body_types);

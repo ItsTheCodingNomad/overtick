@@ -620,8 +620,10 @@ pub(crate) fn tick_ruins(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32
 }
 
 pub(crate) fn tick_tombstones(room: &mut RoomState, id_gen: &mut RoomIdGen, time: u32) {
-    let dropped =
-        collect_expired(&mut room.tombstones, time, |t| t.decay_time, |t| (t.pos, t.store));
+    // Official inserts a tombstone past its tick loop: one of this tick outlives even a 0 decay.
+    let decay =
+        |t: &overtick_types::Tombstone| if t.death_time == time { u32::MAX } else { t.decay_time };
+    let dropped = collect_expired(&mut room.tombstones, time, decay, |t| (t.pos, t.store));
     drop_collected_stores(room, id_gen, dropped);
 }
 

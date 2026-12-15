@@ -1953,7 +1953,7 @@ fn validate_spawn_renew(
         return Err(ErrorCode::NotEnough);
     }
     let ttl = target.age_time.map_or(0, |a| a.saturating_sub(time));
-    if ttl + renew_creep_effect(body_types.len()) > CREEP_LIFE_TIME {
+    if ttl.saturating_add(renew_creep_effect(body_types.len())) > CREEP_LIFE_TIME {
         return Err(ErrorCode::Full);
     }
     Ok(())

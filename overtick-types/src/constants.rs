@@ -878,8 +878,9 @@ pub fn tower_effectiveness(base_power: u32, range: u8) -> u32 {
 
 #[must_use]
 pub fn renew_creep_effect(body_len: usize) -> u32 {
+    // Official divides by the body's length: an empty body renews by `Infinity`, always too much.
     if body_len == 0 {
-        return 0;
+        return u32::MAX;
     }
     (SPAWN_RENEW_RATIO * f64::from(CREEP_LIFE_TIME)
         / f64::from(CREEP_SPAWN_TIME)
