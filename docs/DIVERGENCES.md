@@ -54,7 +54,7 @@ ordering:
 | Inter-shard `directDeals` order | `_.shuffle(directDeals)` | Deterministic user/intent submission order | `overtick-engine/src/processor/market.rs` |
 | `TerminalNode` placement & `Mineral` density roll | `Math.random()` sampling | Deterministic seeded selection (`deterministic_index`, `next_mineral_density`) | `overtick-engine/src/processor/terminal_nodes.rs`, `overtick-engine/src/processor/harvest.rs` |
 | Room tick phase ordering | Single pass over `roomObjects` in DB insertion order | Fixed type-grouped SoA phases (controller -> sources -> deposits -> minerals -> structure decay -> keeper lairs -> spawns -> nukes -> ruins -> creeps -> power creeps -> links -> tombstones), with each dropped pile decaying in its creation slot among creeps and power creeps; matches the dominant worldgen-before-creeps ordering while preserving typed SoA throughput, differing by 1 tick only when a newly created structure/nuke interacts with an older entity, or a structure, ruin or tombstone feeds a pile ticking on the other side of it | `overtick-engine/src/processor/mod.rs` |
-| Corpse store into a container | Store key insertion order | `RESOURCES_ALL` order; only decides what overflows into the tombstone | `overtick-engine/src/processor/combat.rs` |
+| Store resource order (corpse store into a container, a store spilling into piles) | Store key insertion order | `RESOURCES_ALL` order; decides what overflows into a tombstone, and which of several piles spilled on one tile at once is newer (their ids, and `find`/`lookFor` order) | `overtick-types/src/store.rs`, `overtick-engine/src/processor/combat.rs` |
 
 ---
 

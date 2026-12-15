@@ -241,6 +241,9 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             StructureData::Road { next_decay_time } => {
                 obj.insert("nextDecayTime", *next_decay_time).unwrap();
             }
+            StructureData::TerminalNode { active } => {
+                obj.insert("active", *active).unwrap();
+            }
             StructureData::Container { next_decay_time } => {
                 obj.insert("store", store_to_json(&st.store)).unwrap();
                 let cap = match st.store.capacity_mode() {
@@ -2112,6 +2115,15 @@ fn flag_states(docs: &[Value]) -> Vec<String> {
     out
 }
 
+fn nodes_in_play(world: &World) -> bool {
+    let node = StructureType::TerminalNode;
+    world.terminal_nodes_enabled
+        || world.rooms.values().any(|r| {
+            r.structures.iter().any(|s| s.structure_type() == node)
+                || r.ruins.iter().any(|ruin| ruin.structure_type == node)
+        })
+}
+
 fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
     let mut users = Map::new();
     for (&uid, u) in &world.users {
@@ -2134,7 +2146,8 @@ fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
         "userPowerCreeps": power_creeps,
         "flags": flags_to_oracle(world),
         "time": world.time,
-        "fullGrid": true,
+        // Without terminal nodes overtick connects every room, as the full grid does.
+        "fullGrid": !nodes_in_play(world),
         "rooms": world
             .rooms
             .iter()

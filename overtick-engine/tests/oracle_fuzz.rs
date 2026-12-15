@@ -6,7 +6,7 @@
 //!
 //! `OVERTICK_FUZZ_CASES` (default 64) and `OVERTICK_FUZZ_SEED` (default 1) choose the
 //! cases; a failure reports its seed, so `OVERTICK_FUZZ_SEED=<seed> OVERTICK_FUZZ_CASES=1`
-//! replays it.
+//! replays it, and `OVERTICK_FUZZ_SHRINK=0` reports it unshrunk.
 
 mod oracle;
 
@@ -25,7 +25,8 @@ use overtick_types::{
         RAMPART_DECAY_AMOUNT, RAMPART_DECAY_TIME, RAMPART_HITS_MAX, ROAD_DECAY_AMOUNT,
         ROAD_DECAY_TIME, ROAD_HITS, SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_KEEPER_CAPACITY,
         SPAWN_ENERGY_CAPACITY, STRONGHOLD_RAMPART_HITS, TERMINAL_CAPACITY, TERMINAL_HITS,
-        TOWER_ENERGY_COST, WALL_HITS_MAX, controller_structures,
+        TERMINAL_NODE_HITS, TERMINAL_NODE_REPAIR_PER_TICK, TOWER_ENERGY_COST, WALL_HITS_MAX,
+        controller_structures,
     },
 };
 use smol_str::SmolStr;
@@ -349,7 +350,7 @@ fn gen_stronghold(g: &mut Gen, room: &mut RoomState, levels: std::ops::RangeIncl
         tower.store = Store::with_resource_capacity(ResourceType::Energy, TOWER_CAPACITY);
         // Below level 4 official refills towers on a `Math.random()` roll (docs/DIVERGENCES.md);
         // keep them full enough that no roll matters within a case.
-        let low = if (1..=3).contains(&level) { 2 * TOWER_ENERGY_COST + 100 } else { 0 };
+        let low = if (1..=3).contains(&level) { (2 + LONGEST_RUN) * TOWER_ENERGY_COST } else { 0 };
         tower.store.add_unchecked(ResourceType::Energy, g.rng.range(low, TOWER_CAPACITY));
         room.structures.push(tower);
         room.effects.insert(id, SmallVec::from_elem(collapse_timer, 1));
@@ -1556,6 +1557,14 @@ fn step(rng: &mut Rng, room: &RoomState, from: Pos) -> Direction {
     }
 }
 
+/// Mostly a few ticks; now and then long enough for timers (decay, regeneration, cooldowns)
+/// to come round inside one case.
+fn run_length(rng: &mut Rng, lo: u32, hi: u32) -> usize {
+    (if rng.chance(15) { rng.range(20, LONGEST_RUN) } else { rng.range(lo, hi) }) as usize
+}
+
+const LONGEST_RUN: u32 = 40;
+
 fn gen_case(seed: u64) -> Case {
     let room = gen_room(Rng(seed));
     let mut rng = Rng(seed ^ 0x5151_5151);
@@ -1564,14 +1573,31 @@ fn gen_case(seed: u64) -> Case {
     let known = room_ids(&room);
     let mut world = world_of(&room, START);
     let mut ticks = Vec::new();
-    for tick in 0..rng.range(1, 8) as usize {
+    for tick in 0..run_length(&mut rng, 1, 8) {
         let now = world.rooms[&room.name].clone();
-        let batch = gen_tick(&mut rng, &now, tick);
+        let mut batch = gen_tick(&mut rng, &now, tick);
+        batch.retain(|i| !names_a_twin_pile(&now, i, &known));
         step_room(&mut world, room.name, &batch);
         let named = |id| if known.contains(&id) { id } else { late_ref(&now, id).unwrap_or(id) };
         ticks.push(map_ids(&batch, named));
     }
     Case { room, ticks }
+}
+
+/// Piles spilled together on one tile come in store order, which differs officially
+/// (docs/DIVERGENCES.md), so the newest of them is not the same pile on both sides.
+fn names_a_twin_pile(room: &RoomState, intent: &(UserId, Intent), known: &[ObjId]) -> bool {
+    let fresh = |p: &&DroppedResource| !known.contains(&p.id);
+    let named = std::cell::RefCell::new(Vec::new());
+    map_ids(std::slice::from_ref(intent), |id| {
+        named.borrow_mut().push(id);
+        id
+    });
+    named.take().into_iter().any(|id| {
+        room.resources.iter().filter(fresh).find(|p| p.id == id).is_some_and(|pile| {
+            room.resources.iter().filter(fresh).filter(|p| p.pos == pile.pos).count() > 1
+        })
+    })
 }
 
 /// What a creep next to `pos` most likely does with what lies there: picks up a pile, empties
@@ -1833,6 +1859,9 @@ fn run_fuzz<C: FuzzCase>() {
         }
     });
     let found = failure.into_inner().unwrap().map(|(seed, case, diff)| {
+        if env_u64("OVERTICK_FUZZ_SHRINK", 1) == 0 {
+            return (seed, (case, diff));
+        }
         let shrunk = catch_unwind(AssertUnwindSafe(|| shrink(case.clone(), diff.clone())));
         let at = PANIC_AT.with(std::cell::Cell::take).unwrap_or_default();
         (seed, shrunk.unwrap_or_else(|_| (case, format!("{diff}\n(shrinking panicked at {at})"))))
@@ -1952,6 +1981,34 @@ fn gen_terminal_room(g: &mut Gen, name: RoomName, owner: Option<UserId>) -> Room
         room.creeps.push(c);
     }
     room
+}
+
+/// A terminal node active, repairing towards activation, or just destroyed: the network a
+/// terminal reaches through, each room keeping one or its ruin so none respawns elsewhere.
+fn gen_terminal_node(g: &mut Gen, rng: &mut Rng, room: &mut RoomState) {
+    let pos = Pos::new(40, 40).unwrap();
+    let (id, structure_id) = (g.id(), g.id());
+    let (hits, active) = match rng.below(5) {
+        0 | 1 => (TERMINAL_NODE_HITS, true),
+        2 => (rng.range(1, TERMINAL_NODE_HITS), true),
+        3 => (TERMINAL_NODE_HITS - TERMINAL_NODE_REPAIR_PER_TICK * rng.range(0, 3), false),
+        _ => {
+            room.ruins.push(Ruin {
+                id,
+                pos,
+                structure_id,
+                structure_type: StructureType::TerminalNode,
+                structure_owner: None,
+                structure_hits_max: TERMINAL_NODE_HITS,
+                destroy_time: START - 1,
+                decay_time: START + 500,
+                store: Store::default(),
+            });
+            return;
+        }
+    };
+    let data = StructureData::TerminalNode { active };
+    room.structures.push(plain_structure(id, pos, None, hits, TERMINAL_NODE_HITS, data));
 }
 
 /// An operator with the powers that act on terminals, at levels its own level allows.
@@ -2155,6 +2212,13 @@ impl FuzzCase for MarketCase {
         for _ in 0..g.rng.range(0, 6) {
             let order = gen_order(&mut g, &rooms);
             world.orders.insert(order.id, order);
+        }
+        let mut n = Rng(seed ^ 0x4e4e_4e4e);
+        if n.chance(40) {
+            for room in world.rooms.values_mut() {
+                gen_terminal_node(&mut g, &mut n, room);
+            }
+            world.enable_terminal_nodes();
         }
 
         let all_rooms: Vec<RoomName> = MARKET_ROOMS.iter().map(|n| n.parse().unwrap()).collect();
@@ -2491,6 +2555,13 @@ impl FuzzCase for BorderCase {
             let room = gen_border_room(&mut g, name, &rooms);
             rooms.insert(name, room);
         }
+        // Every room's structures predate every creep: one newer than a creep that wears it
+        // ticks after it officially (docs/DIVERGENCES.md, room tick phase ordering).
+        let later = |id: ObjId| ObjId::from_u64(id.raw() as u64 | 1 << 40);
+        for room in rooms.values_mut() {
+            room.creeps.iter_mut().for_each(|c| c.id = later(c.id));
+            room.power_creeps.iter_mut().for_each(|c| c.id = later(c.id));
+        }
         let mut rooms = rooms.into_values();
         let mut world = world_of(&rooms.next().unwrap(), START);
         for room in rooms {
@@ -2501,7 +2572,7 @@ impl FuzzCase for BorderCase {
         let mut rng = Rng(seed ^ 0x6b6b_6b6b);
         let mut ticks = Vec::new();
         let mut now = world.clone();
-        for _ in 0..rng.range(2, 8) {
+        for _ in 0..run_length(&mut rng, 2, 8) {
             let tick = border_tick(&mut rng, &now, &known);
             let room_intents = tick
                 .room
