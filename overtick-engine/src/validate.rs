@@ -857,7 +857,7 @@ fn validate_lab_boost(
     user: UserId,
     lab: &Structure,
     target_id: ObjId,
-    body_parts_count: Option<u8>,
+    body_parts_count: Option<i8>,
 ) -> Result<(), ErrorCode> {
     if lab.owner != Some(user) {
         return Err(ErrorCode::NotOwner);
@@ -881,7 +881,9 @@ fn validate_lab_boost(
     }
     let count =
         target.body.iter().filter(|p| p.boost.is_none() && can_boost_part(p.kind, mineral)).count();
-    if count == 0 || body_parts_count.is_some_and(|req| req > 0 && usize::from(req) > count) {
+    if count == 0
+        || body_parts_count.is_some_and(|req| req > 0 && usize::from(req.unsigned_abs()) > count)
+    {
         return Err(ErrorCode::NotFound);
     }
     Ok(())

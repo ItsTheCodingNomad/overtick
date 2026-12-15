@@ -1458,7 +1458,7 @@ fn structure_intent(
             actor,
             action: LabAction::BoostCreep {
                 target,
-                body_parts_count: rng.chance(50).then(|| rng.range(1, 3) as u8),
+                body_parts_count: rng.chance(50).then(|| rng.range(0, 6) as i8 - 3),
             },
         },
         _ => return None,

@@ -99,8 +99,6 @@ enum Arg {
     Object,
     Resource,
     Amount,
-    /// An amount the official API itself rejects when negative.
-    Signed,
     Direction,
     Coord,
     At,
@@ -144,10 +142,10 @@ const CREEP: &[(&str, &[Arg])] = &[
     ("attackController", &[Target]),
     ("generateSafeMode", &[Target]),
     ("signController", &[Target, Text]),
-    ("drop", &[Resource, Signed]),
+    ("drop", &[Resource, Amount]),
     ("pickup", &[Target]),
-    ("transfer", &[Target, Resource, Signed]),
-    ("withdraw", &[Target, Resource, Signed]),
+    ("transfer", &[Target, Resource, Amount]),
+    ("withdraw", &[Target, Resource, Amount]),
     ("say", &[Text, Bool]),
     ("suicide", &[]),
     ("pull", &[Target]),
@@ -165,10 +163,10 @@ const POWER_CREEP: &[(&str, &[Arg])] = &[
     ("usePower", &[Power, Object]),
     ("renew", &[Target]),
     ("enableRoom", &[Target]),
-    ("transfer", &[Target, Resource, Signed]),
-    ("withdraw", &[Target, Resource, Signed]),
+    ("transfer", &[Target, Resource, Amount]),
+    ("withdraw", &[Target, Resource, Amount]),
     ("pickup", &[Target]),
-    ("drop", &[Resource, Signed]),
+    ("drop", &[Resource, Amount]),
     ("say", &[Text, Bool]),
     ("cancelOrder", &[Intent]),
 ];
@@ -187,8 +185,8 @@ fn structure_methods(kind: &str) -> &'static [(&'static str, &'static [Arg])] {
             ("boostCreep", &[Target, Amount]),
             ("unboostCreep", &[Target]),
         ],
-        "link" => &[("transferEnergy", &[Target, Signed])],
-        "terminal" => &[("send", &[Resource, Signed, Room, Text])],
+        "link" => &[("transferEnergy", &[Target, Amount])],
+        "terminal" => &[("send", &[Resource, Amount, Room, Text])],
         "observer" => &[("observeRoom", &[Room])],
         "powerSpawn" => &[("processPower", &[])],
         "nuker" => &[("launchNuke", &[At])],
@@ -308,7 +306,7 @@ impl Draw<'_> {
             Resource if !self.held.is_empty() && (self.plausible || self.rng.chance(50)) => {
                 Value::from(self.rng.pick_ref(&self.held).as_str())
             }
-            Amount | Signed if self.plausible => match self.rng.below(3) {
+            Amount if self.plausible => match self.rng.below(3) {
                 0 => Self::undefined(),
                 _ => self.pick(&[1, 10, 50]).into(),
             },
@@ -319,10 +317,10 @@ impl Draw<'_> {
                 _ => json!({ "$id": self.rng.pick_ref(self.ids).as_str() }),
             },
             Resource => self.pick(&RESOURCES).into(),
-            // Negative counts and order amounts fail early in overtick (docs/DIVERGENCES.md §3).
-            Signed if self.rng.chance(20) => Value::from(-5),
+            // Some official methods accept a negative amount and then do less or nothing.
+            Amount if self.rng.chance(20) => Value::from(-5),
             // Fractions (§3) and numeric strings (§4) are divergences apart (docs/DIVERGENCES.md).
-            Amount | Signed => match self.rng.below(10) {
+            Amount => match self.rng.below(10) {
                 0..=3 => Value::from(1_000_000_000),
                 4 => Value::from(0),
                 _ => self.pick(&[1, 10, 50, 100, 300, 1000, 5000]).into(),

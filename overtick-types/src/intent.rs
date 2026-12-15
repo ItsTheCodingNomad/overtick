@@ -62,9 +62,19 @@ pub enum TowerAction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LabAction {
-    RunReaction { lab1: ObjId, lab2: ObjId },
-    ReverseReaction { lab1: ObjId, lab2: ObjId },
-    BoostCreep { target: ObjId, body_parts_count: Option<u8> },
+    RunReaction {
+        lab1: ObjId,
+        lab2: ObjId,
+    },
+    ReverseReaction {
+        lab1: ObjId,
+        lab2: ObjId,
+    },
+    /// A negative count leaves that many of the boostable parts unboosted, as official `slice`.
+    BoostCreep {
+        target: ObjId,
+        body_parts_count: Option<i8>,
+    },
     UnboostCreep(ObjId),
 }
 

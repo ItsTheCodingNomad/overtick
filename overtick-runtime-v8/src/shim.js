@@ -1123,8 +1123,10 @@ Object.assign(StructureLab.prototype, {
   },
   boostCreep(creep, bodyPartsCount) {
     if (!this.my) return ERR_NOT_OWNER;
-    let cnt = toUintOpt(bodyPartsCount);
-    if (cnt !== null && cnt > 255) cnt = 255;
+    // Past ±MAX_CREEP_SIZE every count acts alike, so the clamp to `i8` keeps official results.
+    const n = Number(bodyPartsCount);
+    const cnt = bodyPartsCount === undefined || bodyPartsCount === null || Number.isNaN(n)
+      ? null : Math.trunc(Math.max(-128, Math.min(127, n)));
     return submitIntent(this.room.name, { Lab: { actor: this.id, action: { BoostCreep: { target: targetId(creep), body_parts_count: cnt } } } });
   },
   unboostCreep(creep) {

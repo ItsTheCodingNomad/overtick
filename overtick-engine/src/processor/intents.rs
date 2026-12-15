@@ -234,7 +234,7 @@ pub(crate) enum DispatchEntry {
 
 #[derive(Debug, Default)]
 pub(crate) struct LabIntentSet {
-    pub boost: Option<(ObjId, Option<u8>)>,
+    pub boost: Option<(ObjId, Option<i8>)>,
     pub unboost: Option<ObjId>,
     pub run_reaction: Option<(ObjId, ObjId)>,
     pub reverse_reaction: Option<(ObjId, ObjId)>,

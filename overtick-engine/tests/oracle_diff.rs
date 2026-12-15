@@ -1963,6 +1963,35 @@ fn diff_spawn_renew_recycle_and_creep_pull_chain() {
 }
 
 #[test]
+fn diff_boost_with_a_negative_count_spares_the_last_parts() {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 6, None));
+    let acid = Some((ResourceType::CatalyzedUtriumAcid, 300));
+    room.structures.push(make_lab(2, Pos::new(10, 10).unwrap(), U1, 2000, acid));
+    room.structures.push(make_lab(3, Pos::new(20, 10).unwrap(), U1, 2000, acid));
+    let body =
+        [BodyPartType::Attack, BodyPartType::Attack, BodyPartType::Attack, BodyPartType::Move];
+    for (id, x, name) in [(10, 11, "a"), (11, 21, "b")] {
+        let mut c = Creep::new(ObjId::from_u64(id), name, U1, Pos::new(x, 10).unwrap(), &body);
+        c.age_time = Some(1000);
+        room.creeps.push(c);
+    }
+    let boost = |lab, target, count| {
+        (
+            U1,
+            Intent::Lab {
+                actor: ObjId::from_u64(lab),
+                action: LabAction::BoostCreep {
+                    target: ObjId::from_u64(target),
+                    body_parts_count: Some(count),
+                },
+            },
+        )
+    };
+    assert_parity(&room, 100, &[vec![boost(2, 10, -1), boost(3, 11, -5)]]);
+}
+
+#[test]
 fn diff_lab_reactions_boost_unboost_and_boosted_combat() {
     let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
     room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 6, None));

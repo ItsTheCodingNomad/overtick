@@ -194,7 +194,7 @@ pub(crate) fn exec_lab_boost_creep(
     room: &mut RoomState,
     lab_id: ObjId,
     target_id: ObjId,
-    body_parts_count: Option<u8>,
+    body_parts_count: Option<i8>,
 ) {
     let Some((mineral, lab_pos, avail_mineral, avail_energy)) = lab_boost_resources(room, lab_id)
     else {
@@ -207,16 +207,20 @@ pub(crate) fn exec_lab_boost_creep(
         return;
     }
 
-    let matching = select_boostable_parts(&room.creeps[c_idx], mineral, body_parts_count);
+    let mut matching = select_boostable_parts(&room.creeps[c_idx], mineral);
     if matching.is_empty() {
         return;
+    }
+    match body_parts_count {
+        Some(n) if n > 0 => matching.truncate(usize::from(n.unsigned_abs())),
+        Some(n) if n < 0 => {
+            matching.truncate(matching.len().saturating_sub(usize::from(n.unsigned_abs())));
+        }
+        _ => {}
     }
 
     let max_by_stock = (avail_mineral / LAB_BOOST_MINERAL).min(avail_energy / LAB_BOOST_ENERGY);
     let boosted = matching.len().min(max_by_stock as usize) as u32;
-    if boosted == 0 {
-        return;
-    }
     for part_idx in matching.into_iter().take(boosted as usize) {
         room.creeps[c_idx].body[part_idx].boost = Some(mineral);
     }
@@ -232,11 +236,7 @@ pub(crate) fn exec_lab_boost_creep(
     room.log_action(target_id, LoggedActionKind::Healed { by: lab_pos });
 }
 
-fn select_boostable_parts(
-    creep: &overtick_types::Creep,
-    mineral: ResourceType,
-    body_parts_count: Option<u8>,
-) -> Vec<usize> {
+fn select_boostable_parts(creep: &overtick_types::Creep, mineral: ResourceType) -> Vec<usize> {
     let mut matching: Vec<usize> = creep
         .body
         .iter()
@@ -248,11 +248,6 @@ fn select_boostable_parts(
         && creep.body[first].kind != BodyPartType::Tough
     {
         matching.reverse();
-    }
-    if let Some(limit) = body_parts_count
-        && limit > 0
-    {
-        matching.truncate(usize::from(limit));
     }
     matching
 }
