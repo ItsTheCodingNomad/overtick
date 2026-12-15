@@ -17,11 +17,11 @@ pub(crate) use overtick_engine::{
 pub(crate) use overtick_types::{
     BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, Deposit,
     DestroyedObjectType, Direction, DroppedResource, Effect, EffectId, ErrorCode, EventKind,
-    GlobalIntent, Intent, KEEPER_REUSE_PATH, LabAction, MarketAction, MarketOrder, Mineral,
-    NPC_REUSE_PATH, NpcMoveMemory, Nuke, ObjId, OrderType, Pos, PowerClass, PowerCreep,
-    PowerCreepAccount, PowerCreepAction, PowerId, PowerState, Reservation, ResourceType,
-    RoomAction, RoomEvent, RoomName, Ruin, Source, SpawnAction, Store, Structure, StructureData,
-    StructureType, Terrain, TileTerrain, Tombstone, TowerAction, UserId,
+    FlagAction, GlobalIntent, Intent, KEEPER_REUSE_PATH, LabAction, MarketAction, MarketOrder,
+    Mineral, NPC_REUSE_PATH, NpcMoveMemory, Nuke, ObjId, OrderType, Pos, PowerClass, PowerCreep,
+    PowerCreepAccount, PowerCreepAction, PowerCreepGlobalAction, PowerId, PowerState, Reservation,
+    ResourceType, RoomAction, RoomEvent, RoomName, Ruin, Source, SpawnAction, Store, Structure,
+    StructureData, StructureType, Terrain, TileTerrain, Tombstone, TowerAction, UserId,
     constants::{
         CONTAINER_CAPACITY, CONTAINER_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
         LAB_ENERGY_CAPACITY, LAB_HITS, LAB_MINERAL_CAPACITY, LINK_CAPACITY, LINK_HITS,
@@ -1894,9 +1894,74 @@ fn order_state(o: &Value) -> String {
     canonical_json(&Value::from(kept))
 }
 
+fn power_creep_global_to_oracle(action: &PowerCreepGlobalAction) -> (&'static str, Value) {
+    match action {
+        PowerCreepGlobalAction::Create { name, class } => (
+            "createPowerCreep",
+            json!({ "name": name.as_str(), "className": class.screeps_name() }),
+        ),
+        PowerCreepGlobalAction::Upgrade { id, power } => {
+            ("upgradePowerCreep", json!({ "id": id.to_string(), "power": power.as_u16() }))
+        }
+        PowerCreepGlobalAction::Spawn { name, power_spawn_id, .. } => (
+            "spawnPowerCreep",
+            json!({ "name": name.as_str(), "powerSpawnId": power_spawn_id.to_string() }),
+        ),
+        PowerCreepGlobalAction::Suicide(id) => {
+            ("suicidePowerCreep", json!({ "id": id.to_string() }))
+        }
+        PowerCreepGlobalAction::Delete { id } => {
+            ("deletePowerCreep", json!({ "id": id.to_string() }))
+        }
+        PowerCreepGlobalAction::CancelDelete { id } => {
+            ("deletePowerCreep", json!({ "id": id.to_string(), "cancel": true }))
+        }
+        PowerCreepGlobalAction::Rename { id, name } => {
+            ("renamePowerCreep", json!({ "id": id.to_string(), "newName": name.as_str() }))
+        }
+    }
+}
+
+fn flag_to_oracle(action: &FlagAction) -> (&'static str, Value) {
+    match action {
+        FlagAction::Create { room, pos, name, color, secondary_color } => (
+            "createFlag",
+            json!({
+                "roomName": room.to_string(),
+                "x": pos.x(),
+                "y": pos.y(),
+                "flagName": name.as_ref().map(ToString::to_string),
+                "color": color.as_u8(),
+                "secondaryColor": secondary_color.as_u8(),
+            }),
+        ),
+        FlagAction::Remove { name } => ("removeFlag", json!({ "name": name.as_str() })),
+        FlagAction::SetPosition { name, room, pos } => (
+            "setFlagPosition",
+            json!({ "name": name.as_str(), "roomName": room.to_string(), "x": pos.x(), "y": pos.y() }),
+        ),
+        FlagAction::SetColor { name, color, secondary_color } => (
+            "setFlagColor",
+            json!({
+                "name": name.as_str(),
+                "color": color.as_u8(),
+                "secondaryColor": secondary_color.as_u8(),
+            }),
+        ),
+    }
+}
+
 pub(crate) fn global_intent_to_oracle(user: UserId, intent: &GlobalIntent) -> Value {
-    let GlobalIntent::Market(action) = intent else {
-        panic!("expected a market intent");
+    let action = match intent {
+        GlobalIntent::Market(action) => action,
+        GlobalIntent::PowerCreep(action) => {
+            let (method, payload) = power_creep_global_to_oracle(action);
+            return json!({ "user": uid_str(user), "method": method, "payload": payload });
+        }
+        GlobalIntent::Flag(action) => {
+            let (method, payload) = flag_to_oracle(action);
+            return json!({ "user": uid_str(user), "method": method, "payload": payload });
+        }
     };
     let (method, payload) = match action {
         MarketAction::CreateOrder {
@@ -1945,6 +2010,108 @@ pub(crate) struct WorldTick {
     pub global: Vec<(UserId, GlobalIntent)>,
 }
 
+/// Official cooldowns are wall-clock (docs/DIVERGENCES.md §1): a tick cooldown still running
+/// becomes one far in the future, and an expired one zero.
+const FAR_FUTURE_MS: u64 = 9_999_999_999_999;
+
+fn account_to_oracle(a: &PowerCreepAccount, time: u32) -> Value {
+    let pending = |t: Option<u32>| match t {
+        None => Value::null(),
+        Some(t) if t <= time => json!(0),
+        Some(_) => json!(FAR_FUTURE_MS),
+    };
+    let mut doc = json!({
+        "_id": a.id.to_string(),
+        "user": uid_str(a.owner),
+        "name": a.name.as_str(),
+        "className": a.class.screeps_name(),
+        "level": a.level,
+        "hitsMax": a.hits_max,
+        "store": {},
+        "storeCapacity": a.store_capacity,
+        "powers": powers_to_json(&a.powers),
+        "spawnCooldownTime": pending(a.spawn_cooldown_time),
+        "shard": a.room.map_or(Value::null(), |_| json!("shard0")),
+    });
+    if a.delete_time.is_some() {
+        doc.insert("deleteTime", FAR_FUTURE_MS).unwrap();
+    }
+    doc
+}
+
+/// An account as both sides can state it: cooldowns only as spawned, ready or waiting.
+fn account_state(doc: &Value, now_ms: Option<u64>) -> String {
+    let cooldown = match doc.get("spawnCooldownTime") {
+        None => "spawned",
+        Some(v) if v.is_null() => "spawned",
+        Some(v) => match (v.cast_f64(), now_ms) {
+            (Some(t), Some(now)) if t > now as f64 => "waiting",
+            (Some(t), None) if t > 0.0 => "waiting",
+            _ => "ready",
+        },
+    };
+    let levels: Map = doc.get("powers").and_then(Value::as_object).map_or_else(Map::new, |p| {
+        p.iter()
+            .filter_map(|(k, v)| {
+                v.get("level")
+                    .and_then(Value::as_u64)
+                    .filter(|l| *l > 0)
+                    .map(|l| (k.clone(), json!(l)))
+            })
+            .collect()
+    });
+    let deleting = doc.get("deleteTime").is_some_and(|d| !d.is_null() && d.cast_f64() != Some(0.0));
+    canonical_json(&json!({
+        "user": doc["user"].clone(),
+        "name": doc["name"].clone(),
+        "className": doc["className"].clone(),
+        "level": doc["level"].clone(),
+        "hitsMax": doc["hitsMax"].clone(),
+        "storeCapacity": doc["storeCapacity"].clone(),
+        "powers": Value::from(levels),
+        "cooldown": cooldown,
+        "deleting": deleting,
+    }))
+}
+
+/// Official flags live in one `rooms.flags` document per room and user.
+fn flags_to_oracle(world: &World) -> Vec<Value> {
+    let mut docs: BTreeMap<(RoomName, UserId), Vec<String>> = BTreeMap::new();
+    for f in world.flags.values() {
+        docs.entry((f.room, f.owner)).or_default().push(format!(
+            "{}~{}~{}~{}~{}",
+            f.name,
+            f.color.as_u8(),
+            f.secondary_color.as_u8(),
+            f.pos.x(),
+            f.pos.y()
+        ));
+    }
+    docs.into_iter()
+        .map(|((room, user), data)| {
+            json!({ "room": room.to_string(), "user": uid_str(user), "data": data.join("|") })
+        })
+        .collect()
+}
+
+fn flag_states(docs: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = docs
+        .iter()
+        .flat_map(|d| {
+            let head =
+                format!("{}@{}", d.get_str("user").unwrap_or(""), d.get_str("room").unwrap_or(""));
+            d.get_str("data")
+                .unwrap_or("")
+                .split('|')
+                .filter(|f| !f.is_empty())
+                .map(move |f| format!("{head}:{f}"))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
     let mut users = Map::new();
     for (&uid, u) in &world.users {
@@ -1955,15 +2122,17 @@ fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
                 "username": u.username.as_str(),
                 "gcl": u.gcl,
                 "money": u.credits_milli,
+                "power": u.power,
                 "rooms": [],
             }),
         );
     }
     let objects: Vec<Value> = world.rooms.values().flat_map(room_to_oracle_objects).collect();
     let power_creeps: Vec<Value> =
-        world.rooms.values().flat_map(|r| &r.power_creeps).map(power_creep_account).collect();
+        world.power_creeps.values().map(|a| account_to_oracle(a, world.time)).collect();
     let payload = json!({
         "userPowerCreeps": power_creeps,
+        "flags": flags_to_oracle(world),
         "time": world.time,
         "fullGrid": true,
         "rooms": world
@@ -2004,13 +2173,19 @@ fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
     simd_json::to_owned_value(&mut output.stdout).unwrap()
 }
 
-/// What a walk onto the edge leaves that no API reads: `interRoom` towards a room the shard does
-/// not have (global.js skips it), and a power creep's `fatigue`.
-fn unseen_edge_fields(mut o: Value) -> Value {
+/// What no API reads apart: `interRoom` towards a room the shard does not have (global.js skips
+/// it), a power creep's `fatigue` from a walk onto the edge, and a power's absent `cooldownTime`
+/// (`upgradePowerCreep` adds powers without one), which reads as 0.
+fn unseen_fields(mut o: Value) -> Value {
     if let Some(map) = o.as_object_mut() {
         map.remove("interRoom");
         if map.get("type").and_then(|t| t.as_str()) == Some("powerCreep") {
             map.remove("fatigue");
+            if let Some(powers) = map.get_mut("powers").and_then(Value::as_object_mut) {
+                for p in powers.values_mut().filter_map(Value::as_object_mut) {
+                    p.entry("cooldownTime".into()).or_insert(Value::from(0));
+                }
+            }
         }
     }
     o
@@ -2063,7 +2238,7 @@ pub(crate) fn world_parity_diff(initial: &World, ticks: &[WorldTick]) -> Option<
             .iter()
             .filter(|o| o.get_str("room") == Some(name.to_string().as_str()))
             .cloned()
-            .map(unseen_edge_fields)
+            .map(unseen_fields)
             .collect();
         diffs.extend(
             full_state_diffs(room, &here, time, &known).into_iter().map(|d| format!("{name} {d}")),
@@ -2077,6 +2252,34 @@ pub(crate) fn world_parity_diff(initial: &World, ticks: &[WorldTick]) -> Option<
                 uid_str(uid),
                 u.credits_milli
             ));
+        }
+    }
+    let mut rust_accounts: Vec<String> = world
+        .power_creeps
+        .values()
+        .map(|a| account_state(&account_to_oracle(a, world.time), None))
+        .collect();
+    let now_ms = oracle["nowMs"].as_u64();
+    let mut oracle_accounts: Vec<String> = oracle["userPowerCreeps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| account_state(d, now_ms))
+        .collect();
+    rust_accounts.sort();
+    oracle_accounts.sort();
+    if rust_accounts != oracle_accounts {
+        diffs.push(format!("power creeps: rust={rust_accounts:?}\n oracle={oracle_accounts:?}"));
+    }
+    let rust_flags = flag_states(&flags_to_oracle(&world));
+    let oracle_flags = flag_states(oracle["flags"].as_array().unwrap());
+    if rust_flags != oracle_flags {
+        diffs.push(format!("flags: rust={rust_flags:?}\n oracle={oracle_flags:?}"));
+    }
+    for (&uid, u) in &world.users {
+        let official = oracle["users"][uid_str(uid).as_str()]["power"].cast_f64();
+        if official.unwrap_or(0.0) != u.power as f64 {
+            diffs.push(format!("{} power: rust={} oracle={official:?}", uid_str(uid), u.power));
         }
     }
     let mut rust_orders: Vec<String> = orders_to_oracle(&world).iter().map(order_state).collect();

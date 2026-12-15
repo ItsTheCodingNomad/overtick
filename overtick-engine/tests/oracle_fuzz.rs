@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Randomised differential testing against the official engine: seeded rooms, several
-//! terminal rooms with a market, or a block of rooms whose creeps walk across their borders,
-//! and multi-user intents; full-state comparison, and shrinking of any divergence.
+//! terminal rooms with a market, a block of rooms whose creeps walk across their borders, or
+//! power creep accounts and flags, and multi-user intents; full-state comparison, and shrinking
+//! of any divergence.
 //!
 //! `OVERTICK_FUZZ_CASES` (default 64) and `OVERTICK_FUZZ_SEED` (default 1) choose the
 //! cases; a failure reports its seed, so `OVERTICK_FUZZ_SEED=<seed> OVERTICK_FUZZ_CASES=1`
@@ -14,7 +15,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use oracle::*;
 use overtick_engine::{stronghold_population, stronghold_template_for_level};
 use overtick_types::{
-    COMMODITIES, CommodityRecipe, SpawningCreep,
+    COMMODITIES, Color, CommodityRecipe, Flag, SpawningCreep,
     boosts::REACTIONS,
     constants::{
         CARRY_CAPACITY, CONTAINER_DECAY, CREEP_SPAWN_TIME, DEPOSIT_DECAY_TIME, EXTENSION_HITS,
@@ -27,6 +28,7 @@ use overtick_types::{
         TOWER_ENERGY_COST, WALL_HITS_MAX, controller_structures,
     },
 };
+use smol_str::SmolStr;
 
 const START: u32 = 1000;
 const ARENA: std::ops::RangeInclusive<u8> = 18..=31;
@@ -1506,11 +1508,22 @@ fn room_action(rng: &mut Rng, room: &RoomState) -> RoomAction {
     }
 }
 
-fn power_creep_action(rng: &mut Rng, pc: &PowerCreep, targets: &[ObjId]) -> PowerCreepAction {
+fn power_creep_action(
+    rng: &mut Rng,
+    room: &RoomState,
+    pc: &PowerCreep,
+    targets: &[ObjId],
+) -> PowerCreepAction {
     let target = rng.pick(targets);
     let resource = if rng.chance(70) { ResourceType::Ops } else { ResourceType::Energy };
     let amount = rng.chance(50).then(|| rng.range(1, 50));
-    match rng.below(9) {
+    match rng.below(12) {
+        9 => {
+            let pile = room.resources.iter().find(|r| r.pos.is_near_to(pc.pos) && rng.chance(80));
+            PowerCreepAction::Pickup(pile.map_or(target, |p| p.id))
+        }
+        10 => PowerCreepAction::Say { message: "op".into(), is_public: rng.chance(50) },
+        11 => PowerCreepAction::MoveToCreep(target),
         0..=3 => {
             let owned: Vec<PowerId> = pc.powers.keys().copied().collect();
             let power = if owned.is_empty() || rng.chance(10) {
@@ -1625,7 +1638,7 @@ fn gen_tick(rng: &mut Rng, room: &RoomState, tick: usize) -> Vec<(UserId, Intent
                 Intent::PowerCreep { actor: pc.id, action: PowerCreepAction::Move(dir) },
             ));
         }
-        let action = power_creep_action(rng, pc, &targets);
+        let action = power_creep_action(rng, room, pc, &targets);
         batch.push((pc.owner, Intent::PowerCreep { actor: pc.id, action }));
     }
     for s in room.structures.iter().filter(|s| matches!(s.owner, None | Some(U1 | U2))) {
@@ -2561,4 +2574,327 @@ impl FuzzCase for BorderCase {
 #[test]
 fn fuzz_borders_against_official_engine() {
     run_fuzz::<BorderCase>();
+}
+
+/// Two players' power creep accounts (spawned, cooling down, being deleted) and flags, driven by
+/// every `PowerCreep` account method and every flag method.
+#[derive(Clone)]
+struct AccountCase {
+    world: World,
+    ticks: Vec<WorldTick>,
+}
+
+const ACCOUNT_ROOMS: [&str; 3] = ["W1N1", "W2N1", "W1N3"];
+const PC_NAMES: [&str; 4] = ["ann", "bo", "cy", "dee"];
+const FLAG_NAMES: [&str; 4] = ["Flag1", "Flag2", "home", "x"];
+
+fn gen_power_spawn(g: &mut Gen, room: &mut RoomState, owner: UserId) {
+    let mut s = plain_structure(
+        g.id(),
+        Pos::new(30, 30).unwrap(),
+        Some(owner),
+        POWER_SPAWN_HITS,
+        POWER_SPAWN_HITS,
+        StructureData::PowerSpawn,
+    );
+    s.store = Store::with_resource_capacity(ResourceType::Energy, POWER_SPAWN_ENERGY_CAPACITY);
+    s.store.set_resource_capacity(ResourceType::Power, POWER_SPAWN_POWER_CAPACITY);
+    room.structures.push(s);
+}
+
+/// An account at rest: cooled down or still cooling, maybe queued for deletion. Cooldowns sit
+/// far from the run, since the official ones are wall-clock.
+fn gen_resting_account(g: &mut Gen, owner: UserId, name: &str) -> PowerCreepAccount {
+    let points = g.rng.range(0, 6) as u8;
+    let (level, powers) = gen_powers(&mut g.rng, points);
+    let per_level = u32::from(level) + 1;
+    PowerCreepAccount {
+        id: g.id(),
+        name: name.into(),
+        owner,
+        class: PowerClass::Operator,
+        level,
+        hits_max: POWER_CREEP_HITS * per_level,
+        store_capacity: POWER_CREEP_CARRY * per_level,
+        powers,
+        spawn_cooldown_time: Some(if g.rng.chance(70) { 0 } else { START + 9600 }),
+        delete_time: g.rng.chance(20).then_some(START + 28_800),
+        room: None,
+    }
+}
+
+fn gen_flag(g: &mut Gen, owner: UserId, name: &str, rooms: &[RoomName]) -> Flag {
+    Flag {
+        name: name.into(),
+        owner,
+        room: g.rng.pick(rooms),
+        pos: Pos::new(g.rng.range(0, 49) as u8, g.rng.range(0, 49) as u8).unwrap(),
+        color: Color::from_u8(g.rng.range(1, 10) as u8).unwrap(),
+        secondary_color: Color::from_u8(g.rng.range(1, 10) as u8).unwrap(),
+    }
+}
+
+fn pc_global(
+    rng: &mut Rng,
+    world: &World,
+    user: UserId,
+    known: &[ObjId],
+) -> PowerCreepGlobalAction {
+    let mine: Vec<&PowerCreepAccount> =
+        world.power_creeps.values().filter(|a| a.owner == user).collect();
+    // New accounts get different ids on each side, so ids name only the generated ones.
+    let own: Vec<ObjId> =
+        known.iter().copied().filter(|id| mine.iter().any(|a| a.id == *id)).collect();
+    let id = match rng.below(10) {
+        0 => ObjId::from_u64(999),
+        1..=7 if !own.is_empty() => rng.pick(&own),
+        _ if !known.is_empty() => rng.pick(known),
+        _ => ObjId::from_u64(999),
+    };
+    let name = |rng: &mut Rng| match mine.is_empty() || rng.chance(40) {
+        true => SmolStr::from(rng.pick(&PC_NAMES)),
+        false => rng.pick_ref(&mine).name.clone(),
+    };
+    match rng.below(8) {
+        0 => PowerCreepGlobalAction::Create { name: name(rng), class: PowerClass::Operator },
+        1 => {
+            let have: Vec<PowerId> = world
+                .power_creeps
+                .get(&id)
+                .map_or_else(Vec::new, |a| a.powers.keys().copied().collect());
+            let power = if have.is_empty() || rng.chance(50) {
+                PowerId::from_u16(rng.range(1, 19) as u16).unwrap()
+            } else {
+                rng.pick(&have)
+            };
+            PowerCreepGlobalAction::Upgrade { id, power }
+        }
+        2 | 3 => {
+            let spawns: Vec<(ObjId, RoomName, bool)> = world
+                .rooms
+                .values()
+                .flat_map(|r| {
+                    r.structures
+                        .iter()
+                        .filter(|s| s.structure_type() == StructureType::PowerSpawn)
+                        .map(|s| (s.id, r.name, s.owner == Some(user)))
+                })
+                .collect();
+            let mine: Vec<(ObjId, RoomName, bool)> =
+                spawns.iter().copied().filter(|s| s.2).collect();
+            let pool = if mine.is_empty() || rng.chance(20) { &spawns } else { &mine };
+            let (power_spawn_id, room) = if pool.is_empty() {
+                (ObjId::from_u64(999), world.rooms.keys().next().copied().unwrap())
+            } else {
+                let (id, room, _) = rng.pick(pool);
+                (id, room)
+            };
+            PowerCreepGlobalAction::Spawn { name: name(rng), power_spawn_id, room }
+        }
+        4 => PowerCreepGlobalAction::Suicide(id),
+        5 => PowerCreepGlobalAction::Delete { id },
+        6 => PowerCreepGlobalAction::CancelDelete { id },
+        _ => PowerCreepGlobalAction::Rename { id, name: name(rng) },
+    }
+}
+
+/// At most one change to each flag a tick: official turns two into a remove and two creates
+/// (docs/DIVERGENCES.md).
+fn flag_global(
+    rng: &mut Rng,
+    world: &World,
+    user: UserId,
+    touched: &mut Vec<SmolStr>,
+) -> Option<FlagAction> {
+    let rooms: Vec<RoomName> = world.rooms.keys().copied().collect();
+    let pos = |rng: &mut Rng| Pos::new(rng.range(0, 49) as u8, rng.range(0, 49) as u8).unwrap();
+    let color = |rng: &mut Rng| Color::from_u8(rng.range(1, 10) as u8).unwrap();
+    let mine: Vec<SmolStr> = world
+        .flags
+        .values()
+        .filter(|f| f.owner == user && !touched.contains(&f.name))
+        .map(|f| f.name.clone())
+        .collect();
+    if mine.is_empty() || rng.chance(40) {
+        let name = rng.chance(70).then(|| SmolStr::from(rng.pick(&FLAG_NAMES)));
+        let (color, secondary_color) = (color(rng), color(rng));
+        return Some(FlagAction::Create {
+            room: rng.pick(&rooms),
+            pos: pos(rng),
+            name,
+            color,
+            secondary_color,
+        });
+    }
+    let name = rng.pick_ref(&mine).clone();
+    touched.push(name.clone());
+    Some(match rng.below(3) {
+        0 => FlagAction::Remove { name },
+        1 => FlagAction::SetPosition { name, room: rng.pick(&rooms), pos: pos(rng) },
+        _ => FlagAction::SetColor { name, color: color(rng), secondary_color: color(rng) },
+    })
+}
+
+impl FuzzCase for AccountCase {
+    fn generate(seed: u64) -> Self {
+        let mut g = Gen { rng: Rng(seed), free: Vec::new(), next_id: 0 };
+        let mut world = World::new(START);
+        for (user, name) in [(U1, "alice"), (U2, "bob")] {
+            world.register_user(user, name);
+            let u = world.users.get_mut(&user).unwrap();
+            u.power = u64::from(g.rng.range(0, 150)) * 1000;
+        }
+        let mut names: Vec<RoomName> = ACCOUNT_ROOMS.iter().map(|n| n.parse().unwrap()).collect();
+        for _ in 0..g.rng.range(1, 3) {
+            let name = names.swap_remove(g.rng.below(names.len() as u64) as usize);
+            let owner = g.rng.pick(&[Some(U1), Some(U2), None]);
+            let mut room = gen_terminal_room(&mut g, name, owner);
+            if let Some(owner) = owner.filter(|_| g.rng.chance(85)) {
+                gen_power_spawn(&mut g, &mut room, owner);
+            }
+            register_power_creeps(&mut world, &room);
+            world.insert_room(room);
+        }
+        let rooms: Vec<RoomName> = world.rooms.keys().copied().collect();
+        for user in [U1, U2] {
+            for name in PC_NAMES {
+                let taken = world.power_creeps.values().any(|a| a.owner == user && a.name == name);
+                if !taken && g.rng.chance(30) {
+                    let account = gen_resting_account(&mut g, user, name);
+                    world.power_creeps.insert(account.id, account);
+                }
+            }
+            for name in FLAG_NAMES {
+                if g.rng.chance(30) {
+                    let flag = gen_flag(&mut g, user, name, &rooms);
+                    world.flags.insert((user, flag.name.clone()), flag);
+                }
+            }
+        }
+
+        let known: Vec<ObjId> = world.power_creeps.keys().copied().collect();
+        let mut rng = Rng(seed ^ 0x3c3c_3c3c);
+        let mut now = world.clone();
+        let mut ticks = Vec::new();
+        for _ in 0..rng.range(1, 5) {
+            let mut tick = WorldTick::default();
+            for (&name, room) in &now.rooms {
+                let mut batch = Vec::new();
+                for pc in &room.power_creeps {
+                    if !known.contains(&pc.id) || !rng.chance(40) {
+                        continue;
+                    }
+                    let action = PowerCreepAction::Move(rng.pick(&Direction::ALL));
+                    batch.push((pc.owner, Intent::PowerCreep { actor: pc.id, action }));
+                }
+                if !batch.is_empty() {
+                    tick.room.insert(name, batch);
+                }
+            }
+            // Official bugs, not replicated (docs/DIVERGENCES.md §4), stay out: one
+            // user's flags undone by another's, a spawn's room object missing a same-tick
+            // upgrade, and two accounts given one name.
+            let flagger = rng.pick(&[U1, U2]);
+            for user in [U1, U2] {
+                let (mut touched, mut named) = (Vec::new(), Vec::new());
+                let mut stages = Vec::new();
+                for _ in 0..rng.range(0, 4) {
+                    let intent = if user != flagger || rng.chance(55) {
+                        let action = pc_global(&mut rng, &now, user, &known);
+                        let stage = matches!(action, PowerCreepGlobalAction::Spawn { .. });
+                        if matches!(
+                            action,
+                            PowerCreepGlobalAction::Spawn { .. }
+                                | PowerCreepGlobalAction::Upgrade { .. }
+                        ) {
+                            if stages.iter().any(|&s| s != stage) {
+                                continue;
+                            }
+                            stages.push(stage);
+                        }
+                        if let PowerCreepGlobalAction::Create { name, .. }
+                        | PowerCreepGlobalAction::Rename { name, .. } = &action
+                        {
+                            if named.contains(name) {
+                                continue;
+                            }
+                            named.push(name.clone());
+                        }
+                        GlobalIntent::PowerCreep(action)
+                    } else {
+                        match flag_global(&mut rng, &now, user, &mut touched) {
+                            Some(action) => GlobalIntent::Flag(action),
+                            None => continue,
+                        }
+                    };
+                    tick.global.push((user, intent));
+                }
+            }
+            let room_intents = tick
+                .room
+                .iter()
+                .map(|(name, batch)| (*name, as_runtime_sees(&now.rooms[name], batch)))
+                .collect();
+            now.step_with_global(&room_intents, &tick.global);
+            ticks.push(tick);
+        }
+        Self { world, ticks }
+    }
+
+    fn check(&self) -> Option<String> {
+        caught(|| world_parity_diff(&self.world, &self.ticks))
+    }
+
+    fn reductions(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        if self.ticks.len() > 1 {
+            let mut c = self.clone();
+            c.ticks.pop();
+            out.push(c);
+        }
+        for t in 0..self.ticks.len() {
+            for i in 0..self.ticks[t].global.len() {
+                let mut c = self.clone();
+                c.ticks[t].global.remove(i);
+                out.push(c);
+            }
+            for &name in self.ticks[t].room.keys() {
+                let mut c = self.clone();
+                c.ticks[t].room.remove(&name);
+                out.push(c);
+            }
+        }
+        for key in self.world.flags.keys() {
+            let mut c = self.clone();
+            c.world.flags.remove(key);
+            out.push(c);
+        }
+        for (&id, a) in &self.world.power_creeps {
+            let mut c = self.clone();
+            c.world.power_creeps.remove(&id);
+            if let Some(room) = a.room.and_then(|r| c.world.rooms.get_mut(&r)) {
+                room.power_creeps.retain(|pc| pc.id != id);
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    fn describe(&self) -> String {
+        let rooms: Vec<Value> =
+            self.world.rooms.values().flat_map(room_to_oracle_objects).collect();
+        format!(
+            "minimal objects: {}\naccounts: {:#?}\nflags: {:?}\npower: {:?}\nminimal intents: {:#?}",
+            canonical_json(&Value::from(rooms)),
+            self.world.power_creeps.values().collect::<Vec<_>>(),
+            self.world.flags.values().collect::<Vec<_>>(),
+            self.world.users.iter().map(|(u, s)| (u, s.power)).collect::<Vec<_>>(),
+            self.ticks.iter().map(|t| (&t.room, &t.global)).collect::<Vec<_>>()
+        )
+    }
+}
+
+#[test]
+fn fuzz_accounts_against_official_engine() {
+    run_fuzz::<AccountCase>();
 }

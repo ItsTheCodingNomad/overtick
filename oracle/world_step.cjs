@@ -14,6 +14,9 @@ const terminalNetwork = require(path.join(engineSrc, 'terminal-network'));
 const utils = require(path.join(engineSrc, 'utils'));
 const { invokeIntent, cleanObject } = require('./common.cjs');
 
+// stdout carries the result; official `deletePowerCreep` logs to the console.
+console.log = (...args) => console.error(...args);
+
 // Several rooms ticking through processRoom and then global.js. With `fullGrid`, the shard has
 // no terminal nodes and every room is connected, as overtick's default network.
 
@@ -56,7 +59,7 @@ function buildTerminalGrid(roomNames, objects) {
 
 // Mirrors driver runtime/data.js `market` and runtime.js `intents`.
 function buildRuntimeForUser(userId, ctx) {
-  const { time, rooms, users, objects, orders, grid, powerCreeps } = ctx;
+  const { time, rooms, users, objects, orders, grid, powerCreeps, flags } = ctx;
   const all = {};
   for (const order of orders.filter((o) => o.active)) {
     const o = Object.assign({ id: order._id }, order);
@@ -71,7 +74,7 @@ function buildRuntimeForUser(userId, ctx) {
     roomObjects: _.cloneDeep(_.indexBy(objects, '_id')),
     roomTerrain: rooms,
     staticTerrainData: _.mapValues(rooms, terrainStringToUint8),
-    flags: [],
+    flags: flags.filter((f) => f.user === userId),
     accessibleRooms: JSON.stringify(Object.keys(rooms)),
     roomStatusData: { novice: {}, respawn: {} },
     transactions: { incoming: [], outgoing: [] },
@@ -131,9 +134,37 @@ function buildRuntimeForUser(userId, ctx) {
   return { Game: cache.globals.Game, globals: cache.globals, intents, runtimeData };
 }
 
-function invokeGlobalIntent(Game, intent) {
+// A power creep or flag the user does not have is `undefined` to the API, which no script can
+// call a method on; overtick must still reject it, as it does an API that throws.
+function invokeGlobalIntent(Game, globals, intent) {
   const p = intent.payload || {};
+  const pc = Object.values(Game.powerCreeps).find((c) => c.id === p.id);
+  const flag = Game.flags[p.name];
   switch (intent.method) {
+    case 'createPowerCreep':
+      return globals.PowerCreep.create(p.name, p.className);
+    case 'upgradePowerCreep':
+      return pc ? pc.upgrade(p.power) : 'throw';
+    case 'spawnPowerCreep': {
+      const named = Game.powerCreeps[p.name];
+      return named ? named.spawn(Game.getObjectById(p.powerSpawnId)) : 'throw';
+    }
+    case 'suicidePowerCreep':
+      return pc ? pc.suicide() : 'throw';
+    case 'deletePowerCreep':
+      return pc ? pc.delete(!!p.cancel) : 'throw';
+    case 'renamePowerCreep':
+      return pc ? pc.rename(p.newName) : 'throw';
+    case 'createFlag': {
+      const made = Game.rooms[p.roomName].createFlag(p.x, p.y, p.flagName, p.color, p.secondaryColor);
+      return typeof made === 'string' ? C.OK : made;
+    }
+    case 'removeFlag':
+      return flag ? flag.remove() : 'throw';
+    case 'setFlagPosition':
+      return flag ? flag.setPosition(new globals.RoomPosition(p.x, p.y, p.roomName)) : 'throw';
+    case 'setFlagColor':
+      return flag ? flag.setColor(p.color, p.secondaryColor) : 'throw';
     case 'createOrder':
       return Game.market.createOrder(p.type, p.resourceType, p.price, p.totalAmount, p.roomName);
     case 'cancelOrder':
@@ -177,6 +208,7 @@ async function stepTick(time, rooms, spec, fullGrid) {
     objects,
     orders: await find('market.orders', {}),
     powerCreeps: await find('users.power_creeps', {}),
+    flags: await find('rooms.flags', {}),
     grid: fullGrid ? buildFullGrid() : buildTerminalGrid(Object.keys(rooms), objects),
   };
   setTerminalConnectivity(ctx.grid);
@@ -197,7 +229,7 @@ async function stepTick(time, rooms, spec, fullGrid) {
     runtimes.set(user, rt);
     for (const { intent, room, i } of calls.filter((c) => c.intent.user === user)) {
       if (!room) {
-        result.globalCodes[i] = invokeGlobalIntent(rt.Game, intent);
+        result.globalCodes[i] = invokeGlobalIntent(rt.Game, rt.globals, intent);
         continue;
       }
       try {
@@ -251,7 +283,11 @@ async function run(input) {
     rooms: Object.entries(rooms).map(([room, terrain]) => ({ room, terrain })),
     objects: input.objects || [],
     users: Object.values(input.users || {}),
-    collections: { 'market.orders': input.orders || [], 'users.power_creeps': input.userPowerCreeps || [] },
+    collections: {
+      'market.orders': input.orders || [],
+      'users.power_creeps': input.userPowerCreeps || [],
+      'rooms.flags': input.flags || [],
+    },
     idStart: 600000,
   });
   let time = input.time;
@@ -272,6 +308,9 @@ async function run(input) {
     objects: objects.sort(byId),
     orders: (await find('market.orders', {})).sort(byId),
     transactions: await find('transactions', {}),
+    userPowerCreeps: await find('users.power_creeps', {}),
+    flags: await find('rooms.flags', {}),
+    nowMs: Date.now(),
     ticks,
     posChecks,
   };

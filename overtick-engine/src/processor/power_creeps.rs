@@ -48,9 +48,13 @@ pub(crate) fn process_global_power_creeps(
     // Official `global-intents/power.js` executes power lifecycle stages in fixed order.
     ordered.sort_by_key(|&(stage, ..)| stage);
 
+    // Official cancels write the db by id, so a later delete still sees the stored `deleteTime`.
+    let deleting: BTreeSet<ObjId> =
+        world.power_creeps.values().filter(|pc| pc.delete_time.is_some()).map(|pc| pc.id).collect();
     let mut just_spawned: BTreeSet<ObjId> = BTreeSet::new();
     for (_, user, action) in ordered {
-        dispatch_global_power_action(world, time, user, action, nuked_pcs, &mut just_spawned);
+        let seen = Seen { nuked: nuked_pcs, deleting: &deleting };
+        dispatch_global_power_action(world, time, user, action, seen, &mut just_spawned);
     }
     sweep_dying_power_creeps(world, time, nuked_pcs);
 }
@@ -66,14 +70,22 @@ const fn global_power_stage(action: &PowerCreepGlobalAction) -> u8 {
     }
 }
 
+/// Power creeps as the global phase found them.
+#[derive(Clone, Copy)]
+struct Seen<'a> {
+    nuked: &'a BTreeSet<ObjId>,
+    deleting: &'a BTreeSet<ObjId>,
+}
+
 fn dispatch_global_power_action(
     world: &mut World,
     time: u32,
     user: UserId,
     action: &PowerCreepGlobalAction,
-    nuked_pcs: &BTreeSet<ObjId>,
+    seen: Seen<'_>,
     just_spawned: &mut BTreeSet<ObjId>,
 ) {
+    let nuked_pcs = seen.nuked;
     match action {
         PowerCreepGlobalAction::Create { name, class } => {
             exec_create_power_creep(world, time, user, name, *class);
@@ -93,7 +105,7 @@ fn dispatch_global_power_action(
             if let Some(pc) = world.power_creeps.get_mut(id)
                 && pc.owner == user
                 && pc.room.is_none()
-                && pc.delete_time.is_none()
+                && !seen.deleting.contains(id)
             {
                 pc.delete_time = Some(time + POWER_CREEP_DELETE_COOLDOWN_TICKS);
             }

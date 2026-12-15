@@ -6454,3 +6454,76 @@ fn diff_creeps_keep_creation_order_across_rooms() {
     let ticks = [WorldTick::default(), tick(west, pull(Direction::Right))];
     assert_eq!(world_parity_diff(&world, &ticks), None);
 }
+
+/// `createFlag` without a name takes it when called, against the tick's start: `Flag1` stays
+/// taken though the same tick removes it.
+#[test]
+fn diff_unnamed_flag_is_named_against_the_ticks_start() {
+    use overtick_types::{Color, Flag, FlagAction};
+    let home: RoomName = "W1N1".parse().unwrap();
+    let mut world = world_of(&RoomState::empty(home, Terrain::plain()), 100);
+    let flag = Flag {
+        name: "Flag1".into(),
+        owner: U1,
+        room: home,
+        pos: Pos::new(5, 5).unwrap(),
+        color: Color::Red,
+        secondary_color: Color::Red,
+    };
+    world.flags.insert((U1, flag.name.clone()), flag);
+    let create = FlagAction::Create {
+        room: home,
+        pos: Pos::new(9, 9).unwrap(),
+        name: None,
+        color: Color::Blue,
+        secondary_color: Color::Blue,
+    };
+    let tick = WorldTick {
+        room: BTreeMap::new(),
+        global: vec![
+            (U1, GlobalIntent::Flag(FlagAction::Remove { name: "Flag1".into() })),
+            (U1, GlobalIntent::Flag(create.clone())),
+            (U1, GlobalIntent::Flag(create)),
+        ],
+    };
+    assert_eq!(world_parity_diff(&world, &[tick]), None);
+}
+
+/// A cancelled deletion and a new one in the same tick: official cancels by id, so the delete
+/// still sees the stored `deleteTime` and does nothing.
+#[test]
+fn diff_power_creep_delete_after_cancel_in_one_tick_stays_cancelled() {
+    use overtick_types::{PowerClass, PowerCreepAccount, PowerCreepGlobalAction};
+    let home: RoomName = "W1N1".parse().unwrap();
+    let mut world = world_of(&RoomState::empty(home, Terrain::plain()), 100);
+    let id = ObjId::from_u64(7);
+    let account = |delete_time| PowerCreepAccount {
+        id,
+        name: "op".into(),
+        owner: U1,
+        class: PowerClass::Operator,
+        level: 0,
+        hits_max: POWER_CREEP_HITS,
+        store_capacity: POWER_CREEP_CARRY,
+        powers: BTreeMap::new(),
+        spawn_cooldown_time: Some(0),
+        delete_time,
+        room: None,
+    };
+    let pc = |a| GlobalIntent::PowerCreep(a);
+    for (deleting, order) in [
+        (
+            Some(30_000),
+            [PowerCreepGlobalAction::CancelDelete { id }, PowerCreepGlobalAction::Delete { id }],
+        ),
+        (
+            None,
+            [PowerCreepGlobalAction::Delete { id }, PowerCreepGlobalAction::CancelDelete { id }],
+        ),
+    ] {
+        world.power_creeps.insert(id, account(deleting));
+        let global = order.into_iter().map(|a| (U1, pc(a))).collect();
+        let tick = WorldTick { room: BTreeMap::new(), global };
+        assert_eq!(world_parity_diff(&world, &[tick]), None);
+    }
+}

@@ -214,15 +214,25 @@ pub(crate) fn step_world(
     report
 }
 
-fn next_unique_flag_name(world: &World, user: UserId) -> smol_str::SmolStr {
-    let mut idx = 1u32;
-    loop {
-        let candidate = smol_str::SmolStr::from(format!("Flag{idx}"));
-        if !world.flags.contains_key(&(user, candidate.clone())) {
-            return candidate;
-        }
-        idx += 1;
+/// Official `Room.createFlag` names an unnamed flag when called, against the flags at tick start
+/// and those created earlier in the tick.
+fn name_unnamed_flag(
+    world: &World,
+    user: UserId,
+    intent: &GlobalIntent,
+    ctx: &GlobalValidationCtx,
+) -> GlobalIntent {
+    let mut intent = intent.clone();
+    if let GlobalIntent::Flag(overtick_types::FlagAction::Create { name: name @ None, .. }) =
+        &mut intent
+    {
+        let taken = |n: &smol_str::SmolStr| {
+            world.flags.contains_key(&(user, n.clone())) || ctx.created_flag(user, n)
+        };
+        *name =
+            (1u32..).map(|idx| smol_str::SmolStr::from(format!("Flag{idx}"))).find(|n| !taken(n));
     }
+    intent
 }
 
 fn apply_global_flag_action(world: &mut World, user: UserId, action: &overtick_types::FlagAction) {
@@ -233,7 +243,9 @@ fn apply_global_flag_action(world: &mut World, user: UserId, action: &overtick_t
             if count >= FLAGS_LIMIT {
                 return;
             }
-            let flag_name = name.clone().unwrap_or_else(|| next_unique_flag_name(world, user));
+            let Some(flag_name) = name.clone() else {
+                return;
+            };
             if world.flags.contains_key(&(user, flag_name.clone())) {
                 return;
             }
@@ -288,11 +300,12 @@ fn collect_global_intents(
     let mut codes = Vec::with_capacity(global_intents.len());
     let mut accepted = Vec::new();
     for (user, intent) in global_intents {
-        match validate_global_intent(world, *user, intent, &ctx) {
+        let intent = name_unnamed_flag(world, *user, intent, &ctx);
+        match validate_global_intent(world, *user, &intent, &ctx) {
             Ok(()) => {
-                ctx.record(*user, intent);
+                ctx.record(*user, &intent);
                 codes.push(ErrorCode::Ok);
-                accepted.push((*user, intent.clone()));
+                accepted.push((*user, intent));
             }
             Err(code) => codes.push(code),
         }

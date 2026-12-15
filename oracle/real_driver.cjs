@@ -121,7 +121,7 @@ const driver = {
       creeps,
       accessibleRooms,
       objects,
-      { orders, users, userPowerCreeps, userIntents, shardName: '' },
+      { orders, users, userPowerCreeps, userIntents, shardName: 'shard0' },
       world.terminalConnectivity,
     ];
   },
@@ -209,7 +209,7 @@ async function runRoom(roomName, gameTime, intents, objects = null) {
     roomTerrain: { [roomName]: { terrain: world.terrain[roomName] } },
     gameTime,
     roomInfo: { _id: roomName, status: 'normal' },
-    flags: [],
+    flags: await find('rooms.flags', { room: roomName }),
   });
   return saved.eventLog;
 }

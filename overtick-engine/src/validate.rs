@@ -2055,6 +2055,11 @@ pub struct GlobalValidationCtx {
 }
 
 impl GlobalValidationCtx {
+    #[must_use]
+    pub fn created_flag(&self, user: UserId, name: &str) -> bool {
+        self.flags_created.contains(&(user, name.to_owned()))
+    }
+
     pub fn record(&mut self, user: UserId, intent: &GlobalIntent) {
         match intent {
             GlobalIntent::Market(MarketAction::CreateOrder { .. }) => {
