@@ -267,6 +267,10 @@ struct Draw<'a> {
     room: String,
     ids: &'a [String],
     names: &'a [String],
+    /// Objects within 3 tiles of the call's actor, and what they and the actor hold: most
+    /// calls aim there, or few would get past the range and resource checks.
+    near: Vec<String>,
+    held: Vec<String>,
 }
 
 impl Draw<'_> {
@@ -296,6 +300,12 @@ impl Draw<'_> {
             return Self::undefined();
         }
         match arg {
+            Target | Object if !self.near.is_empty() && self.rng.chance(60) => {
+                json!({ "$id": self.rng.pick_ref(&self.near).as_str() })
+            }
+            Resource if !self.held.is_empty() && self.rng.chance(50) => {
+                Value::from(self.rng.pick_ref(&self.held).as_str())
+            }
             Target | Object => match self.rng.below(20) {
                 0 => json!({ "$id": "ffffffffffffffffffffffff" }),
                 1 if matches!(arg, Target) => self.at(),
@@ -305,10 +315,9 @@ impl Draw<'_> {
             Resource => self.pick(&RESOURCES).into(),
             // Other negative amounts fail early in overtick (docs/DIVERGENCES.md §3).
             Signed if self.rng.chance(10) => Value::from(-5),
+            // Fractions (§3) and numeric strings (§4) are divergences apart (docs/DIVERGENCES.md).
             Amount | Signed => match self.rng.below(10) {
-                // A numeric string is an official bug apart (docs/DIVERGENCES.md §4).
-                0..=2 => Value::from(1.5),
-                3 => Value::from(1_000_000_000),
+                0..=3 => Value::from(1_000_000_000),
                 4 => Value::from(0),
                 _ => self.pick(&[1, 10, 50, 100, 300, 1000, 5000]).into(),
             },
@@ -372,7 +381,16 @@ impl Draw<'_> {
         match self.rng.below(10) {
             0 | 1 => json!(["props", self.rng.pick_ref(self.ids).as_str()]),
             2..=5 => {
-                let o = &objects[self.rng.below(objects.len() as u64) as usize];
+                // Mostly the player's own: the rest stop at the owner check.
+                let mine: Vec<&Value> = objects
+                    .iter()
+                    .filter(|o| o.get_str("user") == Some(uid_str(U1).as_str()))
+                    .collect();
+                let o = if !mine.is_empty() && self.rng.chance(70) {
+                    *self.rng.pick_ref(&mine)
+                } else {
+                    &objects[self.rng.below(objects.len() as u64) as usize]
+                };
                 let kind = o["type"].as_str().unwrap_or_default();
                 let mut methods: Vec<(&str, &[Arg])> = match kind {
                     "creep" => CREEP.to_vec(),
@@ -386,7 +404,37 @@ impl Draw<'_> {
                     return json!(["props", o["_id"].clone()]);
                 }
                 let (method, kinds) = self.pick(&methods);
-                json!(["call", o["_id"].clone(), method, self.args(kinds)])
+                let at = |o: &Value| (o["x"].as_i64().unwrap_or(-9), o["y"].as_i64().unwrap_or(-9));
+                let (x, y) = at(o);
+                let near: Vec<&Value> = objects
+                    .iter()
+                    .filter(|n| {
+                        let (nx, ny) = at(n);
+                        (nx - x).abs().max((ny - y).abs()) <= 3
+                    })
+                    .collect();
+                let suited: Vec<&Value> =
+                    near.iter().copied().filter(|n| suits(method, n)).collect();
+                let near = if suited.is_empty() { near } else { suited };
+                self.near =
+                    near.iter().filter_map(|n| n.get_str("_id")).map(str::to_owned).collect();
+                self.held = near
+                    .iter()
+                    .filter_map(|n| n.get("store").and_then(Value::as_object))
+                    .flat_map(|store| store.keys().cloned())
+                    .collect();
+                let mut args = self.args(kinds);
+                (self.near, self.held) = (Vec::new(), Vec::new());
+                // An official bug apart (docs/DIVERGENCES.md §4).
+                let controller = |a: &Value| {
+                    objects.iter().any(|o| {
+                        o["type"] == "controller" && a.get("$id").is_some_and(|id| id == &o["_id"])
+                    })
+                };
+                if kind == "powerCreep" && method == "transfer" && controller(&args[0]) {
+                    args[1] = Value::from("ops");
+                }
+                json!(["call", o["_id"].clone(), method, args])
             }
             6 | 7 => {
                 let (method, kinds) = self.pick(ROOM);
@@ -406,6 +454,136 @@ impl Draw<'_> {
                 }
             }
         }
+    }
+}
+
+/// One recorded intent: the object (or `room`), the official intent name, and its data.
+type Entry = (String, String, Value);
+
+/// What the official runtime recorded; `notifyWhenAttacked` only validates in overtick
+/// (docs/DIVERGENCES.md §6).
+fn official_intents(out: &Value) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for (actor, by_name) in out["intents"].as_object().unwrap() {
+        for (name, data) in by_name.as_object().unwrap() {
+            if name == "notifyWhenAttacked" {
+                continue;
+            }
+            let mut data = data.clone();
+            // `say` keeps an omitted `isPublic` undefined, which reads as false.
+            if name == "say" && data.get("isPublic").is_none() {
+                data.insert("isPublic", false).unwrap();
+            }
+            // The target's tile rides along for the action log; the target names it already.
+            if actor != "room" && data.get("id").is_some() {
+                let fields = data.as_object_mut().unwrap();
+                fields.remove("x");
+                fields.remove("y");
+            }
+            match data.as_array().cloned() {
+                Some(list) => {
+                    entries.extend(list.into_iter().map(|d| (actor.clone(), name.clone(), d)));
+                }
+                None => entries.push((actor.clone(), name.clone(), data)),
+            }
+        }
+    }
+    entries
+}
+
+/// (intent, overtick's field, the official one).
+const RENAMED_FIELDS: &[(&str, &str, &str)] =
+    &[("signController", "text", "sign"), ("createFlag", "flagName", "name")];
+
+/// overtick's intents under the names and fields the official runtime records them with; of an
+/// object's repeated ones the last counts, as the processor takes it and `intents.set` keeps it.
+fn overtick_intents(out: &Value) -> Vec<Entry> {
+    let all: Vec<Entry> = out["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(out["global"].as_array().unwrap())
+        .map(|i| {
+            let mut data = i["payload"].clone();
+            let name = match i["method"].as_str().unwrap() {
+                "moveToCreep" => "move",
+                "towerAttack" => "attack",
+                "towerHeal" => "heal",
+                "towerRepair" => "repair",
+                "spawnCreep" => "createCreep",
+                "linkTransfer" => {
+                    data.insert("resourceType", "energy").unwrap();
+                    "transfer"
+                }
+                "terminalSend" => "send",
+                m => m,
+            };
+            if let Some(fields) = data.as_object_mut() {
+                // The processor reads an amount of 0 as all there is.
+                if fields.get("amount") == Some(&Value::from(0)) {
+                    fields.remove("amount");
+                }
+                for (intent, ours, theirs) in RENAMED_FIELDS {
+                    if *intent == name
+                        && let Some(v) = fields.remove(*ours)
+                    {
+                        fields.insert((*theirs).into(), v);
+                    }
+                }
+            }
+            (i.get_str("actor").unwrap_or("room").to_owned(), name.to_owned(), data)
+        })
+        .collect();
+    all.iter()
+        .enumerate()
+        .filter(|&(n, (actor, name, _))| {
+            actor == "room" || !all[n + 1..].iter().any(|(a, m, _)| a == actor && m == name)
+        })
+        .map(|(_, e)| e.clone())
+        .collect()
+}
+
+/// `None` when both runtimes recorded the same intents. An amount overtick leaves to the
+/// processor is one the official API works out at the call.
+fn intents_diff(ours: Vec<Entry>, mut theirs: Vec<Entry>) -> Option<String> {
+    for (actor, name, data) in &mut theirs {
+        let open = ours
+            .iter()
+            .any(|(a, m, d)| a == actor && m == name && d.get("amount").is_none_or(Value::is_null));
+        if open && let Some(fields) = data.as_object_mut() {
+            fields.remove("amount");
+        }
+    }
+    let show = |entries: Vec<Entry>| {
+        let mut out: Vec<String> = entries
+            .into_iter()
+            .map(|(actor, name, mut data)| {
+                if let Some(fields) = data.as_object_mut() {
+                    fields.retain(|k, v| !v.is_null() && k != "roomName");
+                }
+                format!("{actor} {name} {}", canonical_json(&data))
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let (ours, theirs) = (show(ours), show(theirs));
+    (ours != theirs).then(|| format!("intents\nrust={ours:#?}\noracle={theirs:#?}"))
+}
+
+/// Whether `o` is the kind of object `method` acts on, as far as its type tells.
+fn suits(method: &str, o: &Value) -> bool {
+    let kind = o.get_str("type").unwrap_or_default();
+    match method {
+        "pickup" => kind == "energy",
+        "withdraw" | "transfer" => o.get("store").is_some() || kind == "controller",
+        "harvest" => matches!(kind, "source" | "mineral" | "deposit"),
+        "build" => kind == "constructionSite",
+        "repair" | "dismantle" => o.get("hitsMax").is_some() && kind != "creep",
+        m if m.ends_with("Controller") => kind == "controller",
+        "heal" | "rangedHeal" | "pull" | "renewCreep" | "recycleCreep" | "boostCreep"
+        | "unboostCreep" => kind == "creep",
+        _ => true,
     }
 }
 
@@ -434,7 +612,12 @@ impl ApiCase {
             return Err(format!("{:?}: {:?}", res.outcome, res.logs));
         }
         let mut bytes = res.logs[0].clone().into_bytes();
-        simd_json::to_owned_value(&mut bytes).map_err(|e| e.to_string())
+        let results = simd_json::to_owned_value(&mut bytes).map_err(|e| e.to_string())?;
+        let intents: Vec<Value> =
+            res.intents.values().flatten().map(|(u, i)| intent_to_oracle(*u, i)).collect();
+        let global: Vec<Value> =
+            res.global_intents.iter().map(|(u, i)| global_intent_to_oracle(*u, i)).collect();
+        Ok(json!({ "results": results, "intents": intents, "global": global }))
     }
 
     fn official(&self) -> Value {
@@ -480,6 +663,8 @@ impl FuzzCase for ApiCase {
             room: room.name.to_string(),
             ids: &ids,
             names: &names,
+            near: Vec::new(),
+            held: Vec::new(),
         };
         let steps = (0..draw.rng.range(5, 40)).map(|_| draw.step(&objects)).collect();
         Self { room, steps }
@@ -492,9 +677,10 @@ impl FuzzCase for ApiCase {
                 Err(e) => return Some(format!("overtick failed: {e}")),
             };
             let theirs = self.official();
-            let ours = ours.as_array().unwrap();
+            let (our_intents, their_intents) = (overtick_intents(&ours), official_intents(&theirs));
+            let ours = ours["results"].as_array().unwrap();
             let theirs = theirs["results"].as_array().unwrap();
-            ours.iter().zip(theirs).zip(&self.steps).find(|((a, b), _)| a != b).map(
+            let results = ours.iter().zip(theirs).zip(&self.steps).find(|((a, b), _)| a != b).map(
                 |((a, b), step)| {
                     format!(
                         "results: {}\nstep {}\nrust={}\noracle={}",
@@ -504,7 +690,8 @@ impl FuzzCase for ApiCase {
                         canonical_json(b)
                     )
                 },
-            )
+            );
+            results.or_else(|| intents_diff(our_intents, their_intents))
         })
     }
 
