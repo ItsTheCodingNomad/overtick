@@ -2523,6 +2523,12 @@ fn js_arguments_look_flags_exits_and_constants_match_official_engine_oracle() {
       t('lookAtAreaArray', () => r.lookAtArea(9, 9, 11, 11, true).map(e => e.type).join());
       t('lookOutOfBounds', () => r.lookAt(50, 1));
       t('flagOffRoom', () => Game.flags.Home.setPosition(60, 5));
+      t('newById', () => {
+        const c = new Creep('000000000000000000000105');
+        const s = new StructureSpawn('000000000000000000000101');
+        return [c instanceof Creep, c.name, c.pos.x, c.store.getCapacity(), s.name, s.my];
+      });
+      t('newByMissingId', () => new Source('ffffffffffffffffffffffff'));
       t('sendIdle', () => [-5, 0, undefined, 'x'].map((a) => r.terminal.send(RESOURCE_ENERGY, a, 'W0N1')));
       t('sendIdleUnheld', () => r.terminal.send(RESOURCE_HYDROGEN, -5, 'W0N1'));
       t('newFlag', () => r.createFlag(5, 5, 'Fresh'));

@@ -12,6 +12,12 @@ const RESOURCES_SET = new Set(globalThis.RESOURCES_ALL);
 class Room {}
 class RoomObject {
   constructor(x, y, roomName, effects) {
+    // Official game object classes load the object by id; `Flag` takes a name instead.
+    if (arguments.length === 1 && x !== undefined && new.target !== RoomObject && new.target !== Flag) {
+      const found = globalThis.Game && globalThis.Game.getObjectById(x);
+      if (!found) throw new Error('Could not find an object with ID ' + x);
+      return found;
+    }
     if (x !== undefined) {
       this.room = globalThis.Game && globalThis.Game.rooms ? globalThis.Game.rooms[roomName] : undefined;
       this.pos = new RoomPosition(x, y, roomName);
