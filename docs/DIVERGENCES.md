@@ -131,7 +131,6 @@ ordering:
 | Message index | Grouped by `message.user` (always the viewer: one entry) | One entry per respondent, newest conversation first | `overtick-server/src/http_extra.rs` |
 | `create-flag` empty name | Stores a flag named `""` | Generates `FlagN` | `overtick-server/src/runtime.rs` |
 | Lab / factory / power creep `actionLog` | `runReaction`/`reverseReaction`, `produce`, `spawned` set by the processor | Keys always `null` (the engine has no per-object action channel for them; no reaction/produce animation) | `overtick-server/src/diff.rs` |
-| Deploying core effect | Invulnerability effect carries `duration` (deploy delay) | `duration` omitted (deploy delay not stored) | `overtick-server/src/diff.rs` |
 | Console | `console.log` only; command errors abort output | Also `console.warn`/`console.error`; command errors reported separately | `overtick-runtime-v8/src/shim.js` |
 | Console output | Unbounded per tick | Capped at 64 lines × 1024 bytes per tick | `overtick-runtime-v8/src/config.rs` |
 | Object constructors | `new Creep(id)` etc. load the object by id | Not supported; use `Game.getObjectById` | `overtick-runtime-v8/src/shim.js` |

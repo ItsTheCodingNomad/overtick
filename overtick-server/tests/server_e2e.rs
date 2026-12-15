@@ -2661,7 +2661,12 @@ fn room_objects_carry_null_action_logs_decay_time_and_effect_durations() {
     room.creeps.push(creep);
     room.effects.insert(
         ObjId::from_u64(4),
-        [Effect { id: EffectId::COLLAPSE_TIMER, level: 0, end_time: 75_100 }].into_iter().collect(),
+        [
+            Effect { id: EffectId::COLLAPSE_TIMER, level: 0, end_time: 75_100 },
+            Effect { id: EffectId::INVULNERABILITY, level: 0, end_time: 5_100 },
+        ]
+        .into_iter()
+        .collect(),
     );
     room.effects.insert(
         ObjId::from_u64(1),
@@ -2679,8 +2684,13 @@ fn room_objects_carry_null_action_logs_decay_time_and_effect_durations() {
     assert!(obj(&prev, 5)["actionLog"]["harvest"].is_null());
     let core = obj(&prev, 4);
     assert_eq!(core["decayTime"], 75_100);
-    assert_eq!(core["effects"][0]["duration"], 75_000);
-    assert_eq!(core["effects"][0]["power"], 1002);
+    let core_effect = |id: u16| {
+        core["effects"].as_array().unwrap().iter().find(|e| e["effect"] == id).unwrap().clone()
+    };
+    assert_eq!(core_effect(1002)["duration"], 75_000);
+    assert_eq!(core_effect(1002)["power"], 1002);
+    assert_eq!(core_effect(1001)["duration"], 5_000);
+    assert_eq!(core_effect(1001)["power"], 1001);
     assert_eq!(core["actionLog"].as_object().unwrap().len(), 4);
     let ctrl = obj(&prev, 1);
     assert_eq!(ctrl["effects"][0]["duration"], 5_000);

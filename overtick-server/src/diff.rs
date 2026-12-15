@@ -4,7 +4,9 @@ use overtick_engine::World;
 use overtick_types::{
     Creep, Effect, EffectId, PowerCreep, ResourceType, RoomName, RoomState, Store, StoreCapacity,
     Structure, StructureData, UserId,
-    constants::{INVADER_CORE_CONTROLLER_DOWNGRADE, STRONGHOLD_DECAY_TICKS},
+    constants::{
+        INVADER_CORE_CONTROLLER_DOWNGRADE, STRONGHOLD_DECAY_TICKS, STRONGHOLD_DEPLOY_TICKS,
+    },
 };
 use simd_json::{OwnedValue as Value, StaticNode, json, owned::Object as Map, prelude::*};
 
@@ -297,7 +299,8 @@ fn attach_effects(room: &RoomState, out: &mut ObjectMap) {
 }
 
 /// Official effect documents: `usePower.js` (power, level), `stronghold.js` collapse timer,
-/// `invader-core/upgradeController.js` controller invulnerability (no `power`).
+/// `invader-core/upgradeController.js` controller invulnerability (no `power`), the backend's
+/// deploying core.
 fn effect_json(e: &Effect, on_controller: bool) -> Value {
     let mut entry = json!({ "effect": e.id.0, "endTime": e.end_time });
     if e.id.0 < 1000 {
@@ -310,7 +313,9 @@ fn effect_json(e: &Effect, on_controller: bool) -> Value {
         if on_controller {
             let _ = entry.insert("duration", INVADER_CORE_CONTROLLER_DOWNGRADE);
         } else {
+            // Only a deploying core is invulnerable, for the director's countdown.
             let _ = entry.insert("power", e.id.0);
+            let _ = entry.insert("duration", STRONGHOLD_DEPLOY_TICKS);
         }
     }
     entry

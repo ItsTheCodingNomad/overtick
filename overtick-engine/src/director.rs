@@ -7,7 +7,7 @@ use overtick_types::{
     constants::{
         BODYPART_HITS, CREEP_LIFE_TIME, DEPOSIT_DECAY_TIME, INVADERS_ENERGY_GOAL,
         POWER_BANK_CAPACITY_CRIT, POWER_BANK_CAPACITY_MAX, POWER_BANK_CAPACITY_MIN,
-        POWER_BANK_DECAY, POWER_BANK_HITS,
+        POWER_BANK_DECAY, POWER_BANK_HITS, STRONGHOLD_DEPLOY_TICKS,
     },
 };
 
@@ -613,8 +613,7 @@ fn spawn_sk_stronghold(world: &mut World, seed: u64, time: u32) {
     }) else {
         return;
     };
-    // Official `genStrongholds` spawns strongholds with a 5000-tick deploy countdown.
-    let _ = spawn_random_stronghold(world, rname, 5_000, seed ^ 0x3334);
+    let _ = spawn_random_stronghold(world, rname, STRONGHOLD_DEPLOY_TICKS, seed ^ 0x3334);
 }
 
 #[cfg(test)]

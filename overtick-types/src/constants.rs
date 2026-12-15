@@ -188,6 +188,8 @@ pub const INVADER_CORE_CONTROLLER_DOWNGRADE: u32 = 5_000;
 pub const INVADER_CORE_EXPAND_TIME: [u32; 6] = [0, 4_000, 3_500, 3_000, 2_500, 2_000];
 pub const INVADER_CORE_CREEP_SPAWN_TIME: [u32; 6] = [0, 0, 6, 3, 2, 1];
 pub const STRONGHOLD_DECAY_TICKS: u32 = 75_000;
+/// Official backend `genStrongholds` deploy countdown (a literal there).
+pub const STRONGHOLD_DEPLOY_TICKS: u32 = 5_000;
 pub const STRONGHOLD_RAMPART_HITS: [u32; 6] = [0, 100_000, 200_000, 500_000, 1_000_000, 2_000_000];
 pub const PORTAL_DECAY: u32 = 30_000;
 pub const PORTAL_UNSTABLE: u64 = 864_000_000;
