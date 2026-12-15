@@ -271,6 +271,8 @@ struct Draw<'a> {
     /// calls aim there, or few would get past the range and resource checks.
     near: Vec<String>,
     held: Vec<String>,
+    /// This call's arguments are all well-formed, so it gets past validation more often.
+    plausible: bool,
 }
 
 impl Draw<'_> {
@@ -296,16 +298,20 @@ impl Draw<'_> {
     }
 
     fn arg(&mut self, arg: Arg) -> Value {
-        if self.rng.chance(3) {
+        if !self.plausible && self.rng.chance(3) {
             return Self::undefined();
         }
         match arg {
-            Target | Object if !self.near.is_empty() && self.rng.chance(60) => {
+            Target | Object if !self.near.is_empty() && (self.plausible || self.rng.chance(60)) => {
                 json!({ "$id": self.rng.pick_ref(&self.near).as_str() })
             }
-            Resource if !self.held.is_empty() && self.rng.chance(50) => {
+            Resource if !self.held.is_empty() && (self.plausible || self.rng.chance(50)) => {
                 Value::from(self.rng.pick_ref(&self.held).as_str())
             }
+            Amount | Signed if self.plausible => match self.rng.below(3) {
+                0 => Self::undefined(),
+                _ => self.pick(&[1, 10, 50]).into(),
+            },
             Target | Object => match self.rng.below(20) {
                 0 => json!({ "$id": "ffffffffffffffffffffffff" }),
                 1 if matches!(arg, Target) => self.at(),
@@ -377,65 +383,79 @@ impl Draw<'_> {
         args.into()
     }
 
+    /// Picks an actor and one of its methods: mostly the player's own (the rest stop at the
+    /// owner check). A plausible call retries until a fitting target stands next to the actor.
+    fn pick_call<'o>(
+        &mut self,
+        objects: &'o [Value],
+    ) -> (&'o Value, Option<(&'static str, &'static [Arg])>) {
+        let mine: Vec<&Value> =
+            objects.iter().filter(|o| o.get_str("user") == Some(uid_str(U1).as_str())).collect();
+        self.plausible = self.rng.chance(40);
+        let reach = if self.plausible { 1 } else { 3 };
+        let mut picked = None;
+        for _ in 0..if self.plausible { 8 } else { 1 } {
+            let o = if !mine.is_empty() && self.rng.chance(70) {
+                *self.rng.pick_ref(&mine)
+            } else {
+                self.rng.pick_ref(objects)
+            };
+            let kind = o.get_str("type").unwrap_or_default();
+            let mut methods: Vec<(&str, &[Arg])> = match kind {
+                "creep" => CREEP.to_vec(),
+                "powerCreep" => POWER_CREEP.to_vec(),
+                _ => structure_methods(kind).to_vec(),
+            };
+            if o.get("hitsMax").is_some() && !matches!(kind, "creep" | "powerCreep") {
+                methods.extend_from_slice(ANY_STRUCTURE);
+            }
+            if methods.is_empty() {
+                picked = picked.or(Some((o, None)));
+                continue;
+            }
+            let (method, kinds) = self.pick(&methods);
+            let near: Vec<&Value> =
+                objects.iter().filter(|n| range(o, n) <= reach && suits(method, o, n)).collect();
+            let holders = if method == "transfer" { std::slice::from_ref(&o) } else { &near };
+            self.held = holders
+                .iter()
+                .filter_map(|n| n.get("store").and_then(Value::as_object))
+                .flat_map(|store| {
+                    store.iter().filter(|(_, v)| v.as_u64() > Some(0)).map(|(k, _)| k.clone())
+                })
+                .collect();
+            self.near = near.iter().filter_map(|n| n.get_str("_id")).map(str::to_owned).collect();
+            picked = Some((o, Some((method, kinds))));
+            if !self.near.is_empty() {
+                break;
+            }
+        }
+        picked.unwrap()
+    }
+
+    fn call(&mut self, objects: &[Value]) -> Value {
+        let (o, call) = self.pick_call(objects);
+        let Some((method, kinds)) = call else {
+            return json!(["props", o["_id"].clone()]);
+        };
+        let mut args = self.args(kinds);
+        (self.near, self.held, self.plausible) = (Vec::new(), Vec::new(), false);
+        // An official bug apart (docs/DIVERGENCES.md §4).
+        let controller = |a: &Value| {
+            objects.iter().any(|c| {
+                c["type"] == "controller" && a.get("$id").is_some_and(|id| id == &c["_id"])
+            })
+        };
+        if o["type"] == "powerCreep" && method == "transfer" && controller(&args[0]) {
+            args[1] = Value::from("ops");
+        }
+        json!(["call", o["_id"].clone(), method, args])
+    }
+
     fn step(&mut self, objects: &[Value]) -> Value {
         match self.rng.below(10) {
             0 | 1 => json!(["props", self.rng.pick_ref(self.ids).as_str()]),
-            2..=5 => {
-                // Mostly the player's own: the rest stop at the owner check.
-                let mine: Vec<&Value> = objects
-                    .iter()
-                    .filter(|o| o.get_str("user") == Some(uid_str(U1).as_str()))
-                    .collect();
-                let o = if !mine.is_empty() && self.rng.chance(70) {
-                    *self.rng.pick_ref(&mine)
-                } else {
-                    &objects[self.rng.below(objects.len() as u64) as usize]
-                };
-                let kind = o["type"].as_str().unwrap_or_default();
-                let mut methods: Vec<(&str, &[Arg])> = match kind {
-                    "creep" => CREEP.to_vec(),
-                    "powerCreep" => POWER_CREEP.to_vec(),
-                    _ => structure_methods(kind).to_vec(),
-                };
-                if o.get("hitsMax").is_some() && !matches!(kind, "creep" | "powerCreep") {
-                    methods.extend_from_slice(ANY_STRUCTURE);
-                }
-                if methods.is_empty() {
-                    return json!(["props", o["_id"].clone()]);
-                }
-                let (method, kinds) = self.pick(&methods);
-                let at = |o: &Value| (o["x"].as_i64().unwrap_or(-9), o["y"].as_i64().unwrap_or(-9));
-                let (x, y) = at(o);
-                let near: Vec<&Value> = objects
-                    .iter()
-                    .filter(|n| {
-                        let (nx, ny) = at(n);
-                        (nx - x).abs().max((ny - y).abs()) <= 3
-                    })
-                    .collect();
-                let suited: Vec<&Value> =
-                    near.iter().copied().filter(|n| suits(method, n)).collect();
-                let near = if suited.is_empty() { near } else { suited };
-                self.near =
-                    near.iter().filter_map(|n| n.get_str("_id")).map(str::to_owned).collect();
-                self.held = near
-                    .iter()
-                    .filter_map(|n| n.get("store").and_then(Value::as_object))
-                    .flat_map(|store| store.keys().cloned())
-                    .collect();
-                let mut args = self.args(kinds);
-                (self.near, self.held) = (Vec::new(), Vec::new());
-                // An official bug apart (docs/DIVERGENCES.md §4).
-                let controller = |a: &Value| {
-                    objects.iter().any(|o| {
-                        o["type"] == "controller" && a.get("$id").is_some_and(|id| id == &o["_id"])
-                    })
-                };
-                if kind == "powerCreep" && method == "transfer" && controller(&args[0]) {
-                    args[1] = Value::from("ops");
-                }
-                json!(["call", o["_id"].clone(), method, args])
-            }
+            2..=5 => self.call(objects),
             6 | 7 => {
                 let (method, kinds) = self.pick(ROOM);
                 json!(["room", method, self.args(kinds)])
@@ -559,7 +579,10 @@ fn intents_diff(ours: Vec<Entry>, mut theirs: Vec<Entry>) -> Option<String> {
             .into_iter()
             .map(|(actor, name, mut data)| {
                 if let Some(fields) = data.as_object_mut() {
-                    fields.retain(|k, v| !v.is_null() && k != "roomName");
+                    // A count of 0 boosts every part, as an omitted one does.
+                    let all_parts =
+                        |k: &str, v: &Value| k == "bodyPartsCount" && v == &Value::from(0);
+                    fields.retain(|k, v| !v.is_null() && k != "roomName" && !all_parts(k, v));
                 }
                 format!("{actor} {name} {}", canonical_json(&data))
             })
@@ -571,12 +594,27 @@ fn intents_diff(ours: Vec<Entry>, mut theirs: Vec<Entry>) -> Option<String> {
     (ours != theirs).then(|| format!("intents\nrust={ours:#?}\noracle={theirs:#?}"))
 }
 
-/// Whether `o` is the kind of object `method` acts on, as far as its type tells.
-fn suits(method: &str, o: &Value) -> bool {
+/// Chebyshev distance between two objects' tiles.
+fn range(a: &Value, b: &Value) -> i64 {
+    let at = |o: &Value| (o.get_i64("x").unwrap(), o.get_i64("y").unwrap());
+    let ((ax, ay), (bx, by)) = (at(a), at(b));
+    (ax - bx).abs().max((ay - by).abs())
+}
+
+/// Whether `o` is the kind of object `actor`'s `method` acts on, as far as its type tells.
+fn suits(method: &str, actor: &Value, o: &Value) -> bool {
     let kind = o.get_str("type").unwrap_or_default();
+    let creep = matches!(kind, "creep" | "powerCreep");
     match method {
         "pickup" => kind == "energy",
-        "withdraw" | "transfer" => o.get("store").is_some() || kind == "controller",
+        "withdraw" => o.get("store").is_some() && !creep,
+        "transfer" => {
+            let room = !creep || o.get("storeCapacity").and_then(Value::as_u64).unwrap_or(0) > 0;
+            (o.get("store").is_some() || kind == "controller")
+                && room
+                && !matches!(kind, "tombstone" | "ruin")
+                && o.get("_id") != actor.get("_id")
+        }
         "harvest" => matches!(kind, "source" | "mineral" | "deposit"),
         "build" => kind == "constructionSite",
         "repair" | "dismantle" => o.get("hitsMax").is_some() && kind != "creep",
@@ -665,6 +703,7 @@ impl FuzzCase for ApiCase {
             names: &names,
             near: Vec::new(),
             held: Vec::new(),
+            plausible: false,
         };
         let steps = (0..draw.rng.range(5, 40)).map(|_| draw.step(&objects)).collect();
         Self { room, steps }

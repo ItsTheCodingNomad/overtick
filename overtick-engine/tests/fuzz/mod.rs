@@ -587,6 +587,16 @@ fn make_builder(g: &mut Gen, c: &mut Creep) {
     c.store.add_unchecked(ResourceType::Energy, g.rng.range(0, free));
 }
 
+/// A hauler carries some energy, and often room for more.
+fn make_hauler(g: &mut Gen, c: &mut Creep) {
+    fit_part(c, BodyPartType::Carry);
+    let free =
+        c.store.capacity_for(ResourceType::Energy).unwrap_or(0).saturating_sub(c.store.used());
+    if free > 0 && g.rng.chance(60) {
+        c.store.add_unchecked(ResourceType::Energy, g.rng.range(1, free));
+    }
+}
+
 /// Some spawns are mid-spawn: the creep sits on its spawn until born.
 fn gen_spawning(g: &mut Gen, room: &mut RoomState) {
     let spawns: Vec<(ObjId, Pos)> = room
@@ -1149,6 +1159,15 @@ pub(crate) fn gen_room(rng: Rng) -> RoomState {
             _ => None,
         })
         .collect();
+    // What a creep can hand energy to or take it from.
+    let depots: Vec<Pos> = room
+        .structures
+        .iter()
+        .filter(|s| s.store.capacity_for(ResourceType::Energy).is_some_and(|c| c > 0))
+        .map(|s| s.pos)
+        .chain(room.tombstones.iter().map(|t| t.pos))
+        .chain(room.ruins.iter().map(|r| r.pos))
+        .collect();
     for i in 0..g.rng.range(2, 7) as usize {
         let owner = if g.rng.chance(60) { U1 } else { U2 };
         let mut c = gen_creep(&mut g, i, owner);
@@ -1165,6 +1184,10 @@ pub(crate) fn gen_room(rng: Rng) -> RoomState {
             && g.rng.chance(30)
         {
             c.pos = g.tile_near(foreign, 1);
+        } else if !depots.is_empty() && g.rng.chance(30) {
+            let depot = g.rng.pick(&depots);
+            c.pos = g.tile_near(depot, 1);
+            make_hauler(&mut g, &mut c);
         } else if !labs.is_empty() && g.rng.chance(40) {
             let lab = g.rng.pick(&labs);
             c.pos = g.tile_near(lab, 1);
