@@ -617,9 +617,26 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   }
 
   // The engine's Store sets its resources before its methods, so its own names end the resources
-  // at STORE_END; Object.keys walks its Proxy's slow path, twice as slow.
-  const storeKeys = (st) => Object.getOwnPropertyNames(st);
+  // at STORE_END; Object.keys walks its Proxy's slow path, twice as slow. The first Store with a
+  // resource checks that order once and falls back to Object.keys, loudly, if an engine breaks it.
   const STORE_END = "getCapacity";
+  let storeOrderChecked = false;
+  let stopAtMethods = true;
+  function storeKeys(st) {
+    if (!storeOrderChecked) {
+      const keys = Object.keys(st);
+      if (keys.length > 0) {
+        storeOrderChecked = true;
+        const names = Object.getOwnPropertyNames(st);
+        const end = names.indexOf(STORE_END);
+        if (end >= 0 && keys.some((k) => names.indexOf(k) > end)) {
+          stopAtMethods = false;
+          console.log("bridge: a Store defines its methods before its resources; walking Object.keys");
+        }
+      }
+    }
+    return stopAtMethods ? Object.getOwnPropertyNames(st) : Object.keys(st);
+  }
 
   function writeStore(w, st, energyFastObj, stId, f) {
     if (energyFastObj !== undefined) {
