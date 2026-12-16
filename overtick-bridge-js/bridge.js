@@ -59,7 +59,20 @@ const STORED_ST = new Set([
   "terminal", "lab", "factory", "powerSpawn", "nuker", "invaderCore", "powerBank",
 ]);
 
+const HAS_TEXT_DECODER = typeof TextDecoder === "function";
+const HAS_TEXT_ENCODER = typeof TextEncoder === "function";
+const HAS_BUFFER = typeof Buffer === "function";
+const TEXT_DECODER = HAS_TEXT_DECODER ? new TextDecoder("utf-8") : null;
+const TEXT_ENCODER = HAS_TEXT_ENCODER ? new TextEncoder() : null;
+const EFFECTLESS_ST = new Uint8Array(24);
+for (const k of [1, 2, 5, 6, 8, 17, 21]) EFFECTLESS_ST[k] = 1;
+
 function utf8Decode(bytes, start, len) {
+  if (len === 0) return "";
+  if (len >= 32) {
+    if (TEXT_DECODER !== null) return TEXT_DECODER.decode(bytes.subarray(start, start + len));
+    if (HAS_BUFFER) return Buffer.from(bytes.buffer, bytes.byteOffset + start, len).toString("utf8");
+  }
   let out = "";
   const end = start + len;
   for (let i = start; i < end; ) {
@@ -85,9 +98,19 @@ function utf8Decode(bytes, start, len) {
 }
 
 function utf8EncodeInto(str, dst, pos) {
-  for (let i = 0; i < str.length; i++) {
+  const len = str.length;
+  if (len >= 32 && TEXT_ENCODER !== null) {
+    return pos + TEXT_ENCODER.encodeInto(str, dst.subarray(pos)).written;
+  }
+  let i = 0;
+  for (; i < len; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 0x80) break;
+    dst[pos++] = c;
+  }
+  for (; i < len; i++) {
     let c = str.charCodeAt(i);
-    if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
       const lo = str.charCodeAt(i + 1);
       if (lo >= 0xdc00 && lo <= 0xdfff) {
         c = ((c - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
@@ -110,6 +133,14 @@ function utf8EncodeInto(str, dst, pos) {
     }
   }
   return pos;
+}
+
+function utf8Bytes(str) {
+  if (!str) return new Uint8Array(0);
+  if (TEXT_ENCODER !== null) return TEXT_ENCODER.encode(str);
+  const tmp = new Uint8Array(str.length * 3);
+  const n = utf8EncodeInto(str, tmp, 0);
+  return tmp.subarray(0, n);
 }
 
 class WireWriter {
@@ -175,11 +206,19 @@ class WireWriter {
     this.at = a + 4;
   }
   u64(v) {
-    this.ensure(8);
-    const n = typeof v === "number" ? Math.max(0, Math.floor(v)) : 0;
-    this.dv.setUint32(this.at, n >>> 0, true);
-    this.dv.setUint32(this.at + 4, Math.floor(n / 4294967296) >>> 0, true);
-    this.at += 8;
+    if (this.at + 8 > this.buf.length) this.ensure(8);
+    const b = this.buf;
+    const a = this.at;
+    if (v >= 0 && v < 4294967296) {
+      const lo = v >>> 0;
+      b[a] = lo & 0xff; b[a + 1] = (lo >>> 8) & 0xff; b[a + 2] = (lo >>> 16) & 0xff; b[a + 3] = (lo >>> 24) & 0xff;
+      b[a + 4] = 0; b[a + 5] = 0; b[a + 6] = 0; b[a + 7] = 0;
+    } else {
+      const n = typeof v === "number" ? Math.max(0, Math.floor(v)) : 0;
+      this.dv.setUint32(a, n >>> 0, true);
+      this.dv.setUint32(a + 4, Math.floor(n / 4294967296) >>> 0, true);
+    }
+    this.at = a + 8;
   }
   i64(v) {
     this.ensure(8);
@@ -199,6 +238,15 @@ class WireWriter {
     this.ensure(bytes.length);
     this.buf.set(bytes, this.at);
     this.at += bytes.length;
+  }
+  strBytes(bytes) {
+    const n = bytes.length;
+    if (this.at + 4 + n > this.buf.length) this.ensure(4 + n);
+    const b = this.buf;
+    const a = this.at;
+    b[a] = n & 0xff; b[a + 1] = (n >>> 8) & 0xff; b[a + 2] = (n >>> 16) & 0xff; b[a + 3] = (n >>> 24) & 0xff;
+    if (n > 0) b.set(bytes, a + 4);
+    this.at = a + 4 + n;
   }
   str(s) {
     if (!s) {
@@ -439,6 +487,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     eventRe = ids.length ? new RegExp(`"event"\\s*:\\s*(?:${ids.join("|")})\\b`) : null;
   }
   const marketFilter = opts.marketFilter;
+  const skipPowerCreeps = opts.skipPowerCreeps === true;
+  const skipNukes = opts.skipNukes === true;
+  const segUtf8Cache = new Map();
   let roomStatusRev = 1;
   let rulesRev = 1;
   let lastCtrlStructs;
@@ -639,12 +690,12 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         types[i] = t;
         if (t === 2) carry++;
       }
-      f = { w0: words[0], w1: words[1], w2: words[2], name: c.name, owner: ownerId(c), hitsMax: c.hitsMax | 0, types, carryCap: carry * 50, pass };
+      f = { w0: words[0], w1: words[1], w2: words[2], nameBytes: utf8Bytes(c.name || ""), owner: ownerId(c), hitsMax: c.hitsMax | 0, types, carryCap: carry * 50, pass };
       if (id) fixedCreep.set(id, f);
     } else f.pass = pass;
     if (id) regTickObj(f.w0, f.w1, f.w2, c);
     w.objIdWords(f.w0, f.w1, f.w2);
-    w.str(f.name);
+    w.strBytes(f.nameBytes);
     w.u64(f.owner);
     w.pos(c.pos.x, c.pos.y);
     const hits = c.hits | 0;
@@ -656,19 +707,26 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     w.bool(c.spawning === true);
     const body = c.body;
     const len = f.types.length;
-    w.u32(len);
+    w.ensure(4 + len * 4);
+    const b = w.buf;
+    let a = w.at;
+    b[a] = len & 0xff; b[a + 1] = (len >>> 8) & 0xff; b[a + 2] = (len >>> 16) & 0xff; b[a + 3] = (len >>> 24) & 0xff;
+    a += 4;
+    const types = f.types;
+    const full = hits === f.hitsMax;
     let boostedCarry = false;
     for (let i = 0; i < len; i++) {
       const p = body[i];
-      const t = f.types[i];
-      w.u8(t);
-      w.u8(p ? p.hits | 0 : 0);
+      const t = types[i];
+      b[a++] = t;
+      b[a++] = full ? 100 : (p ? p.hits | 0 : 0);
       if (p && p.boost) {
         if (t === 2) boostedCarry = true;
-        w.u8(1);
-        w.resource(p.boost);
-      } else w.u8(0);
+        b[a++] = 1;
+        b[a++] = RESOURCE_ID[p.boost] ?? 0;
+      } else b[a++] = 0;
     }
+    w.at = a;
     if (f.carryCap === 0) {
       w.u32(0);
       w.u8(0);
@@ -725,20 +783,34 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         owner: unowned ? 0 : stId === 7 ? -1 : ownerId(s),
         energyFast: ENERGY_ONLY_ST.has(stName),
         hasStore: STORED_ST.has(stName),
+        nameBytes: stId === 0 ? utf8Bytes(s.name || "") : null,
         pass,
       };
       fixedStruct.set(id, f);
     } else f.pass = pass;
-    regTickObj(f.w0, f.w1, f.w2, s);
-    w.objIdWords(f.w0, f.w1, f.w2);
-    w.pos(f.x, f.y);
+    if (f.stId !== 2 && f.stId !== 3 && f.stId !== 4) regTickObj(f.w0, f.w1, f.w2, s);
+    w.ensure(48);
+    const b = w.buf;
+    let a = w.at;
+    const w0 = f.w0, w1 = f.w1, w2 = f.w2;
+    b[a] = w0 & 0xff; b[a + 1] = (w0 >>> 8) & 0xff; b[a + 2] = (w0 >>> 16) & 0xff; b[a + 3] = (w0 >>> 24) & 0xff;
+    b[a + 4] = w1 & 0xff; b[a + 5] = (w1 >>> 8) & 0xff; b[a + 6] = (w1 >>> 16) & 0xff; b[a + 7] = (w1 >>> 24) & 0xff;
+    b[a + 8] = w2 & 0xff; b[a + 9] = (w2 >>> 8) & 0xff; b[a + 10] = (w2 >>> 16) & 0xff; b[a + 11] = (w2 >>> 24) & 0xff;
+    const posIdx = f.y * 50 + f.x;
+    b[a + 12] = posIdx & 0xff; b[a + 13] = (posIdx >>> 8) & 0xff;
+    a += 14;
     const oid = f.owner < 0 ? ownerId(s) : f.owner;
     if (oid > 0) {
-      w.u8(1);
-      w.u64(oid);
-    } else w.u8(0);
-    w.u32(s.hits | 0);
-    w.u32(f.hitsMax < 0 ? s.hitsMax | 0 : f.hitsMax);
+      b[a++] = 1;
+      b[a] = oid & 0xff; b[a + 1] = (oid >>> 8) & 0xff; b[a + 2] = (oid >>> 16) & 0xff; b[a + 3] = (oid >>> 24) & 0xff;
+      b[a + 4] = 0; b[a + 5] = 0; b[a + 6] = 0; b[a + 7] = 0;
+      a += 8;
+    } else b[a++] = 0;
+    const hits = s.hits | 0;
+    const hMax = f.hitsMax < 0 ? s.hitsMax | 0 : f.hitsMax;
+    b[a] = hits & 0xff; b[a + 1] = (hits >>> 8) & 0xff; b[a + 2] = (hits >>> 16) & 0xff; b[a + 3] = (hits >>> 24) & 0xff;
+    b[a + 4] = hMax & 0xff; b[a + 5] = (hMax >>> 8) & 0xff; b[a + 6] = (hMax >>> 16) & 0xff; b[a + 7] = (hMax >>> 24) & 0xff;
+    a += 8;
     let isOff = false;
     if (!f.unowned && f.stId !== 7 && f.stId !== 20 && f.stId !== 21 && hasCtrl) {
       if (oid !== ctrlOid) {
@@ -752,26 +824,30 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         isOff = typeof s.isActive === "function" && !s.isActive();
       }
     }
-    w.bool(isOff);
-    if (f.stId === 12) {
-      const pwr = s.power | 0;
-      if (pwr > 0) {
-        w.u32(1);
-        w.u8(1); // ResourceType::Power
+    b[a++] = isOff ? 1 : 0;
+    if (!f.hasStore && f.stId !== 12) {
+      b[a] = 0; b[a + 1] = 0; b[a + 2] = 0; b[a + 3] = 0;
+      b[a + 4] = 0;
+      b[a + 5] = 0; b[a + 6] = 0; b[a + 7] = 0; b[a + 8] = 0;
+      b[a + 9] = f.stId;
+      w.at = a + 10;
+    } else {
+      w.at = a;
+      if (f.stId === 12) {
+        const pwr = s.power | 0;
+        if (pwr > 0) {
+          w.u32(1);
+          w.u8(1); // ResourceType::Power
+          w.u32(pwr);
+        } else w.u32(0);
+        w.u8(0);
         w.u32(pwr);
-      } else w.u32(0);
-      w.u8(0);
-      w.u32(pwr);
-    } else if (f.energyFast) writeStore(w, undefined, s, f.stId);
-    else if (f.hasStore) writeStore(w, s.store, undefined, f.stId);
-    else {
-      w.u32(0);
-      w.u8(0);
-      w.u32(0);
+      } else if (f.energyFast) writeStore(w, undefined, s, f.stId);
+      else writeStore(w, s.store, undefined, f.stId);
+      w.u8(f.stId);
     }
-    w.u8(f.stId);
-    packStructureData(w, f.stId, s, now);
-    return true;
+    packStructureData(w, f.stId, s, now, f);
+    return f.stId;
   }
 
   function packSpawning(w, sp, now) {
@@ -783,10 +859,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     for (let i = 0; i < dirs.length; i++) w.u8(dirs[i]);
   }
 
-  function packStructureData(w, stId, s, now) {
+  function packStructureData(w, stId, s, now, f) {
     switch (stId) {
       case 0: // Spawn
-        w.str(s.name || "");
+        w.strBytes(f.nameBytes);
         if (s.spawning) {
           w.u8(1);
           packSpawning(w, s.spawning, now);
@@ -916,7 +992,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     for (let i = 0; i < hostile.length; i++) { packCreep(w, hostile[i], now); pushEffects(hostile[i]); }
 
     // PowerCreeps
-    const pcs = r.find(FIND_POWER_CREEPS) || [];
+    const pcs = skipPowerCreeps ? [] : (r.find(FIND_POWER_CREEPS) || []);
     w.u32(pcs.length);
     for (let i = 0; i < pcs.length; i++) {
       const pc = pcs[i];
@@ -950,7 +1026,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const hasCtrl = Boolean(ctrl);
     const ctrlOid = hasCtrl ? ownerId(ctrl) : 0;
     const ctrlLevel = hasCtrl ? (ctrl.level | 0) : 0;
-    const ctrlTable = hasCtrl && globalThis.CONTROLLER_STRUCTURES ? globalThis.CONTROLLER_STRUCTURES : null;
+    const ctrlTable = hasCtrl && ctrlOid > 0 && globalThis.CONTROLLER_STRUCTURES ? globalThis.CONTROLLER_STRUCTURES : null;
     if (ctrlTable) {
       stCounts.fill(0);
       for (let i = 0; i < structs.length; i++) {
@@ -965,17 +1041,18 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const unknownObstacles = [];
     for (let i = 0; i < structs.length; i++) {
       const st = structs[i];
-      if (st.structureType === "controller") sawController = true;
-      if (packStructure(w, st, now, hasCtrl, ctrlOid, ctrlLevel, ctrlTable)) {
+      const stId = packStructure(w, st, now, hasCtrl, ctrlOid, ctrlLevel, ctrlTable);
+      if (stId !== false) {
+        if (stId === 7) sawController = true;
         stWritten++;
-        pushEffects(st);
+        if (!EFFECTLESS_ST[stId]) pushEffects(st);
       } else if (st.pos) {
         unknownObstacles.push(st.pos);
       }
     }
     if (ctrl && !sawController) {
       if (!ctrl.structureType) ctrl.structureType = "controller";
-      if (packStructure(w, ctrl, now, hasCtrl, ctrlOid, ctrlLevel, ctrlTable)) {
+      if (packStructure(w, ctrl, now, hasCtrl, ctrlOid, ctrlLevel, ctrlTable) !== false) {
         stWritten++;
         pushEffects(ctrl);
       }
@@ -1113,7 +1190,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
 
     // Nukes
-    const nukes = r.find(FIND_NUKES) || [];
+    const nukes = skipNukes ? [] : (r.find(FIND_NUKES) || []);
     w.u32(nukes.length);
     for (let i = 0; i < nukes.length; i++) {
       const n = nukes[i];
@@ -1953,14 +2030,21 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     writer.u64(1);        // 10 TerminalNetwork
     writer.u64(rulesRev); // 11 Rules
 
-    // Active segments
+    // Active segments (cache UTF-8 bytes by strict string reference equality)
     const segObj = RawMemory.segments || {};
     const segKeys = Object.keys(segObj);
     writer.u32(segKeys.length);
     for (let i = 0; i < segKeys.length; i++) {
       const k = segKeys[i];
-      writer.u8(Number(k));
-      writer.str(String(segObj[k]));
+      const id = Number(k);
+      const text = String(segObj[k]);
+      writer.u8(id);
+      let cached = segUtf8Cache.get(id);
+      if (cached === undefined || cached.text !== text) {
+        cached = { text, bytes: utf8Bytes(text) };
+        segUtf8Cache.set(id, cached);
+      }
+      writer.strBytes(cached.bytes);
     }
 
     // Foreign segment
