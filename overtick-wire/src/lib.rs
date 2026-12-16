@@ -12,7 +12,7 @@ pub mod frame;
 pub mod intent;
 pub mod room;
 
-pub const WIRE_MAGIC: u32 = 0x4F54_5703;
+pub const WIRE_MAGIC: u32 = 0x4F54_5704;
 
 pub const ABI_MODULE: &str = "overtick";
 pub const EXPORT_MEMORY: &str = "memory";
@@ -44,7 +44,7 @@ pub const fn refusals_capacity(intents: usize) -> usize {
 /// Built-in `host_ext` tag: query `RoomStatusInfo` for a `(wx: i16, wy: i16)` room coordinate.
 pub const HOST_EXT_ROOM_STATUS: i32 = 0x4F54_0001;
 
-pub const CHANNEL_COUNT: usize = 11;
+pub const CHANNEL_COUNT: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -60,6 +60,7 @@ pub enum ChannelId {
     MySites = 9,
     TerminalNetwork = 10,
     Rules = 11,
+    Segments = 12,
 }
 
 impl ChannelId {
@@ -75,6 +76,7 @@ impl ChannelId {
         Self::MySites,
         Self::TerminalNetwork,
         Self::Rules,
+        Self::Segments,
     ];
 
     #[must_use]
@@ -123,7 +125,7 @@ pub struct TickHeader {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TickFrame {
     pub header: TickHeader,
-    pub segments: BTreeMap<u8, String>,
+    pub loaded_segment_ids: Vec<u8>,
     pub foreign_segment: Option<ForeignSegment>,
     pub rooms: BTreeMap<RoomName, RoomState>,
 }

@@ -14,9 +14,9 @@ use overtick_wire::{
     codec::{Reader, Writer},
     frame::{
         decode_flags, decode_market_orders, decode_my_sites, decode_room_status, decode_rules,
-        decode_terminal_network, decode_tick_frame, decode_usernames, encode_flags,
-        encode_market_orders, encode_my_sites, encode_room_status, encode_rules,
-        encode_terminal_network, encode_tick_frame, encode_usernames,
+        decode_segments, decode_terminal_network, decode_tick_frame, decode_usernames,
+        encode_flags, encode_market_orders, encode_my_sites, encode_room_status, encode_rules,
+        encode_segments, encode_terminal_network, encode_tick_frame, encode_usernames,
     },
     intent::{
         decode_global_intent, decode_intent, decode_refusals, decode_tick_batch,
@@ -123,14 +123,14 @@ fn tick_frame_and_room_round_trip() {
         user_site_count: 3,
         channel_revs: [1; CHANNEL_COUNT],
     };
-    let segments = BTreeMap::from([(2u8, "intel".to_owned()), (6u8, "plans".to_owned())]);
+    let loaded_ids = [2u8, 6u8];
     let foreign = ForeignSegment { username: "ally".into(), id: 7, data: "secret".to_owned() };
 
     let mut buf = Vec::new();
     encode_tick_frame(
         &mut Writer::new(&mut buf),
         &header,
-        &segments,
+        &loaded_ids,
         Some(&foreign),
         [(&room, true)],
         1,
@@ -139,9 +139,14 @@ fn tick_frame_and_room_round_trip() {
     let (decoded, missing) = decode_tick_frame(&buf, &mut pool).unwrap();
     assert!(missing.is_empty());
     assert_eq!(decoded.header, header);
-    assert_eq!(decoded.segments, segments);
+    assert_eq!(decoded.loaded_segment_ids, loaded_ids);
     assert_eq!(decoded.foreign_segment, Some(foreign));
     assert_eq!(decoded.rooms.get(&rname), Some(&room));
+
+    let segments = BTreeMap::from([(2u8, "intel".to_owned()), (6u8, "plans".to_owned())]);
+    buf.clear();
+    encode_segments(&mut Writer::new(&mut buf), &segments);
+    assert_eq!(decode_segments(&buf).unwrap(), segments);
 }
 
 #[test]

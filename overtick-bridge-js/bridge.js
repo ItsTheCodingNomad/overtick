@@ -1,8 +1,8 @@
 // overtick-bridge-js: zero-wasm-bindgen Official Screeps JS runtime for unified overtick-wire .wasm bots.
 "use strict";
 
-const WIRE_MAGIC = 0x4f545703;
-const CHANNEL_COUNT = 11;
+const WIRE_MAGIC = 0x4f545704;
+const CHANNEL_COUNT = 12;
 const HOST_EXT_ROOM_STATUS = 0x4f540001;
 const FLUSH_ERR_REFUSAL_CAP = -2;
 
@@ -494,7 +494,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const marketFilter = opts.marketFilter;
   const skipPowerCreeps = opts.skipPowerCreeps === true;
   const skipNukes = opts.skipNukes === true;
-  const segUtf8Cache = new Map();
+  const prevSegs = new Map();
+  let segmentsRev = 1;
   let roomStatusRev = 1;
   let rulesRev = 1;
   let lastCtrlStructs;
@@ -1344,7 +1345,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         try {
           orders = Game.market.getAllOrders(marketFilter) || [];
         } catch {
-          orders = Game.market.getAllOrders({ type: "buy" }) || [];
+          orders =
+            typeof marketFilter === "function"
+              ? (Game.market.getAllOrders() || []).filter(marketFilter)
+              : Game.market.getAllOrders({ type: "buy" }) || [];
         }
       }
       if (ownIds.length > 0) {
@@ -1565,6 +1569,12 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       for (let i = 0; i < entries.length; i++) {
         chanWriter.u8(entries[i][0]);
         for (let l = 0; l < 9; l++) chanWriter.u16(entries[i][1][l]);
+      }
+    } else if (chId === 12) {
+      chanWriter.u32(prevSegs.size);
+      for (const [id, val] of prevSegs) {
+        chanWriter.u8(id);
+        chanWriter.str(String(val));
       }
     } else {
       chanWriter.u32(0);
@@ -1954,7 +1964,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const inst = new WebAssembly.Instance(wasmModule, imports);
     wasm = inst.exports;
     seenRoomTerrains.clear();
-    segUtf8Cache.clear();
+    prevSegs.clear();
+    segmentsRev++;
   }
   instantiate();
 
@@ -1966,7 +1977,6 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (++pass % 100 === 0) {
       for (const [k, v] of fixedStruct) if (v.pass !== pass - 1) fixedStruct.delete(k);
       for (const [k, v] of fixedCreep) if (v.pass !== pass - 1) fixedCreep.delete(k);
-      for (const [k, v] of segUtf8Cache) if (v.pass !== pass - 1) segUtf8Cache.delete(k);
     }
 
     const now = Game.time | 0;
@@ -2048,25 +2058,34 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       lastCtrlStructs = globalThis.CONTROLLER_STRUCTURES;
       rulesRev++;
     }
-    writer.u64(1);        // 10 TerminalNetwork
-    writer.u64(rulesRev); // 11 Rules
-
-    // Active segments
     const segObj = RawMemory.segments || {};
     const segKeys = Object.keys(segObj);
-    writer.u32(segKeys.length);
-    for (let i = 0; i < segKeys.length; i++) {
-      const k = segKeys[i];
-      const id = Number(k);
-      const text = String(segObj[k]);
-      writer.u8(id);
-      let cached = segUtf8Cache.get(id);
-      if (cached === undefined || cached.text !== text) {
-        cached = { text, bytes: utf8Bytes(text), pass };
-        segUtf8Cache.set(id, cached);
-      } else cached.pass = pass;
-      writer.strBytes(cached.bytes);
+    let segsChanged = segKeys.length !== prevSegs.size;
+    if (!segsChanged) {
+      for (let i = 0; i < segKeys.length; i++) {
+        const k = segKeys[i];
+        const id = Number(k);
+        if (!prevSegs.has(id) || prevSegs.get(id) !== segObj[k]) {
+          segsChanged = true;
+          break;
+        }
+      }
     }
+    if (segsChanged) {
+      prevSegs.clear();
+      for (let i = 0; i < segKeys.length; i++) {
+        const k = segKeys[i];
+        prevSegs.set(Number(k), segObj[k]);
+      }
+      segmentsRev++;
+    }
+    writer.u64(1);           // 10 TerminalNetwork
+    writer.u64(rulesRev);    // 11 Rules
+    writer.u64(segmentsRev); // 12 Segments
+
+    // Loaded segment IDs (payloads fetched lazily via channel 12)
+    writer.u32(segKeys.length);
+    for (let i = 0; i < segKeys.length; i++) writer.u8(Number(segKeys[i]));
 
     // Foreign segment
     const fs = RawMemory.foreignSegment;

@@ -33,8 +33,8 @@ mod guest {
         codec::Writer,
         frame::{
             decode_flags, decode_market_history, decode_market_orders, decode_my_sites,
-            decode_power_creeps, decode_room_status, decode_rules, decode_terminal_network,
-            decode_tick_frame, decode_transactions, decode_usernames,
+            decode_power_creeps, decode_room_status, decode_rules, decode_segments,
+            decode_terminal_network, decode_tick_frame, decode_transactions, decode_usernames,
         },
         intent::{decode_refusals, encode_tick_batch},
         refusals_capacity,
@@ -73,6 +73,7 @@ mod guest {
         my_sites: Option<Vec<(RoomName, ConstructionSite)>>,
         terminal_network: Option<Option<TerminalNetwork>>,
         rules: Option<ServerRules>,
+        segments: Option<BTreeMap<u8, String>>,
     }
 
     #[derive(Default)]
@@ -187,6 +188,7 @@ mod guest {
         my_sites: OnceCell<Vec<(RoomName, ConstructionSite)>>,
         terminal_network: OnceCell<Option<TerminalNetwork>>,
         rules: OnceCell<ServerRules>,
+        segments: OnceCell<BTreeMap<u8, String>>,
     }
 
     impl WasmReadBackend {
@@ -219,6 +221,8 @@ mod guest {
             let terminal_network = seed_cell(&mut cache.terminal_network, pr, cr);
             let (pr, cr) = r(ChannelId::Rules);
             let rules = seed_cell(&mut cache.rules, pr, cr);
+            let (pr, cr) = r(ChannelId::Segments);
+            let segments = seed_cell(&mut cache.segments, pr, cr);
             Self {
                 frame,
                 terrains: RefCell::new(terrains),
@@ -234,6 +238,7 @@ mod guest {
                 my_sites,
                 terminal_network,
                 rules,
+                segments,
             }
         }
 
@@ -251,6 +256,7 @@ mod guest {
             st.channels.my_sites = self.my_sites.into_inner();
             st.channels.terminal_network = self.terminal_network.into_inner();
             st.channels.rules = self.rules.into_inner();
+            st.channels.segments = self.segments.into_inner();
             st.terrains = self.terrains.into_inner();
             for (_, room) in self.frame.rooms {
                 st.room_pool.push(room);
@@ -403,7 +409,19 @@ mod guest {
         }
 
         fn segments(&self) -> &BTreeMap<u8, String> {
-            &self.frame.segments
+            self.segments.get_or_init(|| {
+                if self.frame.loaded_segment_ids.is_empty() {
+                    return BTreeMap::new();
+                }
+                decode_segments(&fetch_channel_bytes(ChannelId::Segments)).unwrap_or_default()
+            })
+        }
+
+        fn segment(&self, id: u8) -> Option<&str> {
+            if !self.frame.loaded_segment_ids.contains(&id) {
+                return None;
+            }
+            self.segments().get(&id).map(String::as_str)
         }
 
         fn foreign_segment(&self) -> Option<&ForeignSegment> {
@@ -608,7 +626,7 @@ mod guest {
         }
 
         fn write_segment(&mut self, id: u8, data: &str) -> Result<(), ErrorCode> {
-            let loaded = self.read.frame.segments.keys().copied();
+            let loaded = self.read.frame.loaded_segment_ids.iter().copied();
             let queued = self.batch.updated_segments.iter().map(|(i, _)| *i);
             validate_segment_write(id, data, loaded.chain(queued))?;
             if let Some(slot) = self.batch.updated_segments.iter_mut().find(|(i, _)| *i == id) {

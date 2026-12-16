@@ -104,6 +104,9 @@ pub trait ReadBackend {
     fn username(&self, user: UserId) -> Option<&str>;
     fn raw_memory(&self) -> &[u8];
     fn segments(&self) -> &BTreeMap<u8, String>;
+    fn segment(&self, id: u8) -> Option<&str> {
+        self.segments().get(&id).map(String::as_str)
+    }
     fn foreign_segment(&self) -> Option<&ForeignSegment>;
     fn host_ext_query(&self, _tag: i32, _input: &[u8]) -> Option<Vec<u8>> {
         None
@@ -280,7 +283,7 @@ impl<'a> WorldView<'a> {
 
     #[must_use]
     pub fn segment(&self, id: u8) -> Option<&str> {
-        self.backend.segments().get(&id).map(String::as_str)
+        self.backend.segment(id)
     }
 
     #[must_use]

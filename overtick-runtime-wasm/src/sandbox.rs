@@ -20,8 +20,8 @@ use overtick_wire::{
     codec::Writer,
     frame::{
         encode_flags, encode_market_history, encode_market_orders, encode_my_sites,
-        encode_power_creeps, encode_room_status, encode_rules, encode_terminal_network,
-        encode_tick_frame, encode_transactions, encode_usernames,
+        encode_power_creeps, encode_room_status, encode_rules, encode_segments,
+        encode_terminal_network, encode_tick_frame, encode_transactions, encode_usernames,
     },
     intent::{decode_tick_batch, encode_refusals},
     refusals_capacity,
@@ -233,6 +233,10 @@ impl WasmBotInstance {
         );
         let mut rules_buf = Vec::new();
         encode_rules(&mut Writer::new(&mut rules_buf), &tick_snapshot.rules);
+        let mut seg_hash = FNV_OFFSET;
+        for (&id, data) in &tick_snapshot.segments {
+            seg_hash = fnv_mix(fnv_mix(seg_hash, u64::from(id)), hash_bytes(data.as_bytes()));
+        }
         let hashes = [
             hash_bytes(snapshot.raw_memory()),
             tick_snapshot.orders.len() as u64,
@@ -245,6 +249,7 @@ impl WasmBotInstance {
             tick_snapshot.my_construction_sites.len() as u64,
             hash_bytes(&net_buf),
             hash_bytes(&rules_buf),
+            seg_hash,
         ];
         // These channels are fingerprinted by length only, so a non-empty one is always resent.
         let length_only = ChannelId::MarketOrders.index()..=ChannelId::MySites.index();
@@ -281,6 +286,7 @@ impl WasmBotInstance {
 
         self.encode_buf.clear();
         {
+            let loaded_ids: Vec<u8> = tick_snapshot.segments.keys().copied().collect();
             let sent = &mut self.store.data_mut().sent_terrains;
             let room_iter = tick_snapshot.rooms.values().map(|r| {
                 let first_time = sent.insert(r.name);
@@ -289,7 +295,7 @@ impl WasmBotInstance {
             encode_tick_frame(
                 &mut Writer::new(&mut self.encode_buf),
                 &header,
-                &tick_snapshot.segments,
+                &loaded_ids,
                 tick_snapshot.foreign_segment.as_ref(),
                 room_iter,
                 tick_snapshot.rooms.len(),
@@ -496,6 +502,7 @@ fn encode_channel_into(active: &mut ActiveTick, ch: ChannelId) {
         ChannelId::MySites => encode_my_sites(&mut w, &s.my_construction_sites),
         ChannelId::TerminalNetwork => encode_terminal_network(&mut w, s.terminal_network.as_ref()),
         ChannelId::Rules => encode_rules(&mut w, &s.rules),
+        ChannelId::Segments => encode_segments(&mut w, &s.segments),
         ChannelId::RawMemory => {}
     }
 }
@@ -776,13 +783,15 @@ fn host_log(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) {
     }
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+const fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(FNV_PRIME)
+}
+
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    bytes.iter().fold(FNV_OFFSET, |h, &b| fnv_mix(h, u64::from(b)))
 }
 
 fn host_ext_dispatch(

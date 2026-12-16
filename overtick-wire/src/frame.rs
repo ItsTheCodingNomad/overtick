@@ -16,7 +16,7 @@ use crate::{
 pub fn encode_tick_frame<'a>(
     w: &mut Writer<'_>,
     header: &TickHeader,
-    segments: &BTreeMap<u8, String>,
+    loaded_segment_ids: &[u8],
     foreign_segment: Option<&ForeignSegment>,
     rooms: impl IntoIterator<Item = (&'a RoomState, bool)>,
     room_count: usize,
@@ -33,10 +33,9 @@ pub fn encode_tick_frame<'a>(
     for rev in header.channel_revs {
         w.u64(rev);
     }
-    w.u32(segments.len() as u32);
-    for (&id, data) in segments {
+    w.u32(loaded_segment_ids.len() as u32);
+    for &id in loaded_segment_ids {
         w.u8(id);
-        w.str(data);
     }
     w.opt(foreign_segment, |w, f| {
         w.str(&f.username);
@@ -73,10 +72,10 @@ pub fn decode_tick_frame(
         *rev = r.u64()?;
     }
     let seg_n = r.u32()? as usize;
-    let mut segments = BTreeMap::new();
+    let mut loaded_segment_ids =
+        Vec::with_capacity(seg_n.min(overtick_types::constants::MEMORY_SEGMENT_COUNT));
     for _ in 0..seg_n {
-        let id = r.u8()?;
-        segments.insert(id, r.string()?);
+        loaded_segment_ids.push(r.u8()?);
     }
     let foreign_segment =
         r.opt(|r| Ok(ForeignSegment { username: r.smol_str()?, id: r.u8()?, data: r.string()? }))?;
@@ -92,7 +91,7 @@ pub fn decode_tick_frame(
     }
     let header =
         TickHeader { time, user, user_state, cpu, season12_score, user_site_count, channel_revs };
-    Ok((TickFrame { header, segments, foreign_segment, rooms }, missing_terrain))
+    Ok((TickFrame { header, loaded_segment_ids, foreign_segment, rooms }, missing_terrain))
 }
 
 fn encode_user_state(w: &mut Writer<'_>, u: &UserState) {
@@ -418,4 +417,23 @@ pub fn decode_rules(bytes: &[u8]) -> Result<ServerRules, WireError> {
         controller_structures.insert(st, caps);
     }
     Ok(ServerRules { world_size, is_season12, controller_structures })
+}
+
+pub fn encode_segments(w: &mut Writer<'_>, segments: &BTreeMap<u8, String>) {
+    w.u32(segments.len() as u32);
+    for (&id, data) in segments {
+        w.u8(id);
+        w.str(data);
+    }
+}
+
+pub fn decode_segments(bytes: &[u8]) -> Result<BTreeMap<u8, String>, WireError> {
+    let mut r = Reader::new(bytes);
+    let n = r.u32()? as usize;
+    let mut out = BTreeMap::new();
+    for _ in 0..n {
+        let id = r.u8()?;
+        out.insert(id, r.string()?);
+    }
+    Ok(out)
 }
