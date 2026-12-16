@@ -616,6 +616,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     return undefined;
   }
 
+  // The engine's Store sets its resources before its methods, so its own names end the resources
+  // at STORE_END; Object.keys walks its Proxy's slow path, twice as slow.
+  const storeKeys = (st) => Object.getOwnPropertyNames(st);
+  const STORE_END = "getCapacity";
+
   function writeStore(w, st, energyFastObj, stId, f) {
     if (energyFastObj !== undefined) {
       const cap = f !== undefined && f.fixedEnergyCap >= 0 ? f.fixedEnergyCap : energyFastObj.energyCapacity;
@@ -642,7 +647,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.u32(0);
       return;
     }
-    const keys = Object.keys(st);
+    const keys = storeKeys(st);
     const countPos = w.at;
     w.u32(0);
     let heldCount = 0;
@@ -650,7 +655,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const extraKey = stId === ST_POWER_SPAWN ? "power" : stId === ST_NUKER ? "G" : null;
     let hasOtherKey = false;
     for (let i = 0; i < keys.length; i++) {
-      const k = keys[i], v = st[k];
+      const k = keys[i];
+      if (k === STORE_END) break;
+      const v = st[k];
       if (v > 0) {
         w.resource(k);
         w.u32(v);
@@ -663,6 +670,24 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
     w.dv.setUint32(countPos, heldCount, true);
     if (f !== undefined) {
+      if (f.labCaps) {
+        w.u8(1); // PerResource
+        const pPos = w.at;
+        w.u32(0);
+        w.u8(0);
+        w.u32(globalThis.LAB_ENERGY_CAPACITY);
+        let pCount = 1;
+        for (let i = 0; hasNonEnergy && i < keys.length; i++) {
+          const k = keys[i];
+          if (k === STORE_END) break;
+          if (k === "energy" || !(st[k] > 0)) continue;
+          w.resource(k);
+          w.u32(globalThis.LAB_MINERAL_CAPACITY);
+          pCount++;
+        }
+        w.dv.setUint32(pPos, pCount, true);
+        return;
+      }
       if (f.fixedGenCap > 0) {
         w.u8(0); // General (immutable capacity)
         w.u32(f.fixedGenCap);
@@ -726,6 +751,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
+        if (k === STORE_END) break;
         if (k === "energy" || k === extraKey || !(st[k] > 0)) continue;
         const c = st.getCapacity(k);
         if (typeof c === "number" && c > 0) {
@@ -803,12 +829,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.u8(0);
         w.u32(f.carryCap);
       } else {
-        const keys = Object.keys(st);
+        const keys = storeKeys(st);
         const cPos = w.at;
         w.u32(0);
         let n = 0;
         for (let i = 0; i < keys.length; i++) {
-          const k = keys[i], v = st[k];
+          const k = keys[i];
+          if (k === STORE_END) break;
+          const v = st[k];
           if (v > 0) {
             w.resource(k);
             w.u32(v);
@@ -853,6 +881,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     let fixedEnergyCap = -1;
     let fixedGenCap = -1;
     let fixedExtraCap = -1;
+    let labCaps = false;
     if (stId === ST_SPAWN || stId === ST_TOWER || stId === ST_LINK) {
       const cap = s.energyCapacity;
       if (typeof cap === "number" && cap > 0) fixedEnergyCap = cap;
@@ -860,6 +889,12 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const st = s.store;
       const gen = st && st.getCapacity ? st.getCapacity() : null;
       if (typeof gen === "number" && gen > 0) fixedGenCap = gen;
+    } else if (stId === ST_LAB) {
+      // Every engine path keeps a lab at LAB_ENERGY_CAPACITY energy and LAB_MINERAL_CAPACITY of
+      // the mineral it holds, with no general capacity.
+      const st = s.store;
+      labCaps = Boolean(st && st.getCapacity) && st.getCapacity() === null &&
+        st.getCapacity("energy") === globalThis.LAB_ENERGY_CAPACITY && globalThis.LAB_MINERAL_CAPACITY > 0;
     } else if (stId === ST_POWER_SPAWN || stId === ST_NUKER) {
       const st = s.store;
       if (st && st.getCapacity) {
@@ -884,6 +919,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       fixedEnergyCap,
       fixedGenCap,
       fixedExtraCap,
+      labCaps,
       nameBytes: stId === ST_SPAWN ? utf8Bytes(s.name || "") : null,
       pass,
     };
@@ -929,14 +965,16 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const posIdx = f.y * 50 + f.x;
     b[a + 12] = posIdx & 0xff; b[a + 13] = (posIdx >>> 8) & 0xff;
     a += 14;
-    const oid = f.owner < 0 ? ownerId(s) : f.owner;
+    const isCtrl = stId === ST_CONTROLLER;
+    const oid = f.owner >= 0 ? f.owner : isCtrl ? ctx.oid : ownerId(s);
     if (oid > 0) {
       b[a++] = 1;
       b[a] = oid & 0xff; b[a + 1] = (oid >>> 8) & 0xff; b[a + 2] = (oid >>> 16) & 0xff; b[a + 3] = (oid >>> 24) & 0xff;
       b[a + 4] = 0; b[a + 5] = 0; b[a + 6] = 0; b[a + 7] = 0;
       a += 8;
     } else b[a++] = 0;
-    const hitsRaw = s.hits;
+    // The engine's controller has no hits; reading it re-runs an unmemoized getter every tick.
+    const hitsRaw = isCtrl ? undefined : s.hits;
     const hits = hitsRaw | 0;
     const hMax = f.hitsMax < 0 ? s.hitsMax | 0 : f.hitsMax;
     b[a] = hits & 0xff; b[a + 1] = (hits >>> 8) & 0xff; b[a + 2] = (hits >>> 16) & 0xff; b[a + 3] = (hits >>> 24) & 0xff;
