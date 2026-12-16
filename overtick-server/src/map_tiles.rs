@@ -23,34 +23,24 @@ const WALL: [u8; 3] = [0, 0, 0];
 const SWAMP: [u8; 3] = [0x23, 0x25, 0x13];
 
 pub(crate) fn mount_map_tile_routes(router: Router<ServerState>) -> Router<ServerState> {
-    router
-        .route("/assets/map/{shard}/{file}", get(room_tile))
-        .route("/assets/map/{shard}/{zoom}/{file}", get(zoomed_tile))
+    router.route("/assets/map/{*path}", get(map_tile))
 }
 
-async fn room_tile(
-    State(state): State<ServerState>,
-    Path((_shard, file)): Path<(String, String)>,
-) -> Response {
-    let Some(corner) = corner(&file, 1) else { return StatusCode::NOT_FOUND.into_response() };
-    if state.room_terrain_encoded(corner).is_none() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    tile(&state, corner, 1, 150)
-}
-
-async fn zoomed_tile(
-    State(state): State<ServerState>,
-    Path((_shard, zoom, file)): Path<(String, String, String)>,
-) -> Response {
-    let rooms = match zoom.as_str() {
-        "zoom2" => 4,
-        "zoom1" => 10,
-        _ => return StatusCode::NOT_FOUND.into_response(),
+// A shardless client (lazycreep's unsharded server) asks `/assets/map//W1N1.png`, and a proxy may
+// fold that to `/assets/map/W1N1.png`: the shard segment is optional and never read.
+async fn map_tile(State(state): State<ServerState>, Path(path): Path<String>) -> Response {
+    let mut parts = path.split('/').filter(|p| !p.is_empty()).rev();
+    let file = parts.next().unwrap_or_default();
+    let (rooms, size) = match parts.next() {
+        Some("zoom2") => (4, 200),
+        Some("zoom1") => (10, 200),
+        _ => (1, 150),
     };
-    match corner(&file, rooms) {
-        Some(corner) => tile(&state, corner, rooms as usize, 200),
-        None => StatusCode::NOT_FOUND.into_response(),
+    match corner(file, rooms) {
+        Some(c) if rooms > 1 || state.room_terrain_encoded(c).is_some() => {
+            tile(&state, c, rooms as usize, size)
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
