@@ -29,7 +29,7 @@ pub use crate::{
     runtime::{MemoryEdit, SeatedBot, ServerConfig, ServerError, ServerState},
 };
 
-/// Runs the HTTP/SockJS server and background simulation tick thread until Ctrl-C,
+/// Runs the HTTP/SockJS server and background simulation tick thread until Ctrl-C or SIGTERM,
 /// keeping the single-threaded `compio` I/O loop unblocked during bot runs and snapshots.
 pub async fn serve(
     state: ServerState,
@@ -60,11 +60,7 @@ pub async fn serve(
         }
     });
 
-    let shutdown = async {
-        let _ = compio::signal::ctrl_c().await;
-    };
-
-    cyper_axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
+    cyper_axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
 
     stop.store(true, Ordering::Relaxed);
     let _ = tick_thread.join();
@@ -73,16 +69,25 @@ pub async fn serve(
 }
 
 /// Runs the HTTP/SockJS server without an internal tick loop (driven externally via
-/// `ServerState::sync_world_snapshot`), flushing a final snapshot on Ctrl-C.
+/// `ServerState::sync_world_snapshot`), flushing a final snapshot on Ctrl-C or SIGTERM.
 pub async fn serve_passive(state: ServerState, bind_addr: SocketAddr) -> Result<(), ServerError> {
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|source| ServerError::Bind { addr: bind_addr, source })?;
     let app = build_router(state.clone());
-    let shutdown = async {
-        let _ = compio::signal::ctrl_c().await;
-    };
-    cyper_axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
+    cyper_axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
     state.flush_snapshot()?;
     Ok(())
+}
+
+/// Ctrl-C, or SIGTERM as `systemctl stop`, `docker stop` and `kill` send it.
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        let ctrl_c = std::pin::pin!(compio::signal::ctrl_c());
+        let term = std::pin::pin!(compio::signal::unix::signal(libc::SIGTERM));
+        let _ = futures_util::future::select(ctrl_c, term).await;
+    }
+    #[cfg(not(unix))]
+    let _ = compio::signal::ctrl_c().await;
 }

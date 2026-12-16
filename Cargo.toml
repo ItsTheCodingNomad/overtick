@@ -37,6 +37,7 @@ futures-channel = "0.3"
 futures-util = "0.3"
 getrandom = "0.4"
 hex = "0.4"
+libc = "0.2"
 mimalloc = "0.1"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 rayon = "1"
