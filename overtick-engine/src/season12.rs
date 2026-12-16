@@ -5,13 +5,13 @@ use overtick_pathfinder::{
 };
 use overtick_types::{
     BodyPartType, Creep, CreepAction, Direction, Intent, MarketOrder, OrderType, Pos, ResourceType,
-    RoomName, StructureType, Terrain, UserId,
+    RoomName, StructureType, Terrain, TileTerrain, UserId,
 };
 
 use crate::{
     meter::RuleMod,
     state::{RoomState, TerminalTransfer, World},
-    worldgen::{is_highway_corridor, is_highway_crossroads, mix64},
+    worldgen::{is_highway_corridor, is_highway_crossroads, mix64, npc_terminal},
 };
 
 /// Official Season 12 live trader catalog: `(resource, price_milli, amount, commodity_tier)`.
@@ -217,18 +217,24 @@ fn rotate_season12_traders(world: &mut World, cfg: Season12Config) {
         o.remaining_amount > 0 && time < o.created.saturating_add(trader_order_lifetime(id, cfg))
     });
 
-    let crossroads: Vec<RoomName> = world
-        .rooms
-        .iter()
-        .filter(|(rname, room)| {
-            is_highway_crossroads(**rname)
-                && room
-                    .structures
-                    .iter()
-                    .any(|s| s.structure_type() == StructureType::Terminal && s.owner.is_none())
-        })
-        .map(|(&rname, _)| rname)
-        .collect();
+    let crossroads: Vec<RoomName> =
+        world.rooms.keys().copied().filter(|&r| is_highway_crossroads(r)).collect();
+    // Live Season 12 has an NPC terminal in every crossroads room; captured worlds omit it.
+    for &rname in &crossroads {
+        let Some(room) = world.rooms.get(&rname) else { continue };
+        if room
+            .structures
+            .iter()
+            .any(|s| s.structure_type() == StructureType::Terminal && s.owner.is_none())
+        {
+            continue;
+        }
+        let Some(pos) = free_center_tile(room) else { continue };
+        let id = world.alloc_global_id(time);
+        if let Some(room) = world.rooms.get_mut(&rname) {
+            room.structures.push(npc_terminal(id, pos));
+        }
+    }
 
     for rname in crossroads {
         let has_buy = world.orders.values().any(|o| {
@@ -263,6 +269,21 @@ fn rotate_season12_traders(world: &mut World, cfg: Season12Config) {
             },
         );
     }
+}
+
+fn free_center_tile(room: &RoomState) -> Option<Pos> {
+    let taken: Vec<Pos> = crate::director::room_object_positions(room)
+        .chain(room.unknown_obstacles.iter().copied())
+        .collect();
+    (0i16..23).find_map(|r| {
+        (-r..=r).flat_map(|dy| (-r..=r).map(move |dx| (dx, dy))).find_map(|(dx, dy)| {
+            if dx.abs().max(dy.abs()) != r {
+                return None;
+            }
+            let pos = Pos::new(u8::try_from(25 + dx).ok()?, u8::try_from(25 + dy).ok()?)?;
+            (room.terrain.get(pos) != TileTerrain::Wall && !taken.contains(&pos)).then_some(pos)
+        })
+    })
 }
 
 /// Deterministic 27-mix Season 12 Highway Keeper boost tiers derived from `id`.
@@ -565,6 +586,27 @@ mod tests {
                 .amount(ResourceType::Energy),
             50_000
         );
+    }
+
+    #[test]
+    fn season12_traders_place_missing_crossroads_terminal() {
+        let mut world =
+            crate::worldgen::generate_sector_world(crate::worldgen::SectorConfig::default());
+        let npc_terminal =
+            |s: &Structure| s.structure_type() == StructureType::Terminal && s.owner.is_none();
+        for room in world.rooms.values_mut() {
+            room.structures.retain(|s| !npc_terminal(s));
+        }
+        world.step_with_global_and_mod(&BTreeMap::new(), &[], &Season12Mod::default());
+        let crossroads: Vec<_> =
+            world.rooms.keys().copied().filter(|&r| is_highway_crossroads(r)).collect();
+        assert!(!crossroads.is_empty());
+        for r in crossroads {
+            let term = world.rooms[&r].structures.iter().find(|s| npc_terminal(s));
+            let term = term.expect("NPC terminal placed");
+            assert_ne!(world.rooms[&r].terrain.get(term.pos), TileTerrain::Wall);
+            assert!(world.orders.values().any(|o| o.user.is_none() && o.room_name == Some(r)));
+        }
     }
 
     #[test]

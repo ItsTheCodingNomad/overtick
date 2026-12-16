@@ -1,6 +1,6 @@
 use overtick_types::{
-    Mineral, Pos, ROOM_SIZE, ResourceType, RoomName, Source, Store, Structure, StructureData,
-    Terrain, TileTerrain,
+    Mineral, ObjId, Pos, ROOM_SIZE, ResourceType, RoomName, Source, Store, Structure,
+    StructureData, Terrain, TileTerrain,
     constants::{
         MINERAL_DENSITY, MINERAL_DENSITY_PROBABILITY, SOURCE_ENERGY_KEEPER_CAPACITY,
         SOURCE_ENERGY_NEUTRAL_CAPACITY, TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
@@ -396,16 +396,20 @@ fn paint_disc(terrain: &mut Terrain, cx: u8, cy: u8, rx: u8, ry: u8, tile: TileT
 fn populate_npc_terminal(room: &mut RoomState, terrain: &mut Terrain, id_gen: &mut RoomIdGen) {
     if let Some(pos) = Pos::new(25, 25) {
         terrain.set(pos, TileTerrain::Plain);
-        room.structures.push(Structure {
-            id: id_gen.alloc(),
-            pos,
-            owner: None,
-            hits: TERMINAL_HITS,
-            hits_max: TERMINAL_HITS,
-            store: Store::with_general_capacity(TERMINAL_CAPACITY),
-            off: false,
-            data: StructureData::Terminal { cooldown_time: 0 },
-        });
+        room.structures.push(npc_terminal(id_gen.alloc(), pos));
+    }
+}
+
+pub(crate) fn npc_terminal(id: ObjId, pos: Pos) -> Structure {
+    Structure {
+        id,
+        pos,
+        owner: None,
+        hits: TERMINAL_HITS,
+        hits_max: TERMINAL_HITS,
+        store: Store::with_general_capacity(TERMINAL_CAPACITY),
+        off: false,
+        data: StructureData::Terminal { cooldown_time: 0 },
     }
 }
 

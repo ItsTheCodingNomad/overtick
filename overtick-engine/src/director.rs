@@ -554,7 +554,7 @@ fn spawn_highway_deposit(world: &mut World, seed: u64, time: u32) {
     }
 }
 
-fn room_object_positions(room: &RoomState) -> impl Iterator<Item = Pos> + '_ {
+pub(crate) fn room_object_positions(room: &RoomState) -> impl Iterator<Item = Pos> + '_ {
     room.structures
         .iter()
         .map(|s| s.pos)
