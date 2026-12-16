@@ -5,17 +5,17 @@ use overtick_engine::{
     validate_global_intent_snapshot, validate_visible_intent,
 };
 use overtick_types::{
-    ErrorCode, GlobalIntent, Intent, IntentRefusal, RoomName, TERRAIN_BYTES, Terrain, TickSnapshot,
-    UserId,
+    ErrorCode, GlobalIntent, Intent, IntentRefusal, RoomName, RoomStatusKind, TERRAIN_BYTES,
+    Terrain, TickSnapshot, UserId,
     constants::{
-        MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK,
-        RAW_MEMORY_MAX_BYTES,
+        validate_active_segments, validate_raw_memory, validate_segment_id, validate_segment_ids,
+        validate_segment_write,
     },
 };
 use overtick_wire::{
     ABI_MODULE, CHANNEL_COUNT, ChannelId, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED,
     FN_FETCH_CHANNEL, FN_FLUSH_BATCH, FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG,
-    TICK_OK, TickBatch, TickHeader,
+    HOST_EXT_ROOM_STATUS, TICK_OK, TickBatch, TickHeader,
     codec::Writer,
     frame::{
         encode_flags, encode_market_history, encode_market_orders, encode_my_sites,
@@ -232,6 +232,13 @@ impl WasmBotInstance {
         snapshot: &WorldSnapshot<'_>,
         tick_snapshot: &TickSnapshot,
     ) -> [u64; CHANNEL_COUNT] {
+        let mut net_buf = Vec::new();
+        encode_terminal_network(
+            &mut Writer::new(&mut net_buf),
+            tick_snapshot.terminal_network.as_ref(),
+        );
+        let mut rules_buf = Vec::new();
+        encode_rules(&mut Writer::new(&mut rules_buf), &tick_snapshot.rules);
         let hashes = [
             hash_bytes(snapshot.raw_memory()),
             tick_snapshot.orders.len() as u64,
@@ -242,10 +249,8 @@ impl WasmBotInstance {
             tick_snapshot.room_status.len() as u64,
             tick_snapshot.usernames.len() as u64,
             tick_snapshot.my_construction_sites.len() as u64,
-            u64::from(tick_snapshot.terminal_network.is_some()),
-            tick_snapshot.rules.controller_structures.len() as u64
-                | (u64::from(tick_snapshot.rules.world_size) << 16)
-                | (u64::from(tick_snapshot.rules.is_season12) << 48),
+            hash_bytes(&net_buf),
+            hash_bytes(&rules_buf),
         ];
         for i in 0..CHANNEL_COUNT {
             let always_fresh = matches!(i, 1..=8) && hashes[i] != 0;
@@ -462,7 +467,7 @@ fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), WasmError
     linker
         .func_wrap(ABI_MODULE, FN_HAS_TERMINAL_CONN, host_has_terminal_connection)
         .map_err(map_err)?;
-    linker.func_wrap(ABI_MODULE, FN_HOST_EXT, host_ext_noop).map_err(map_err)?;
+    linker.func_wrap(ABI_MODULE, FN_HOST_EXT, host_ext_dispatch).map_err(map_err)?;
     Ok(())
 }
 
@@ -630,16 +635,13 @@ fn apply_batch_segments(
     updated_segments: Vec<(u8, String)>,
 ) {
     if let Some(mem) = updated_raw_memory
-        && mem.len() <= RAW_MEMORY_MAX_BYTES
+        && validate_raw_memory(&mem).is_ok()
     {
         active.updated_raw_memory = Some(mem);
     }
     for (id, data) in updated_segments {
-        let valid_id = usize::from(id) < MEMORY_SEGMENT_COUNT;
-        let valid_len = data.encode_utf16().count() <= MEMORY_SEGMENT_MAX_LENGTH;
-        let under_cap = active.updated_segments.contains_key(&id)
-            || active.updated_segments.len() < MEMORY_SEGMENTS_PER_TICK;
-        if valid_id && valid_len && under_cap {
+        let exists = active.updated_segments.contains_key(&id);
+        if validate_segment_write(id, &data, exists, active.updated_segments.len()).is_ok() {
             active.updated_segments.insert(id, data);
         }
     }
@@ -653,17 +655,23 @@ fn apply_batch_segment_config(
     active_foreign_segment: Option<(String, Option<u8>)>,
 ) {
     if let Some(ids) = active_segments
-        && ids.len() <= MEMORY_SEGMENTS_PER_TICK
+        && validate_active_segments(&ids).is_ok()
     {
         active.active_segments = Some(ids);
     }
-    if let Some(ids) = public_segments {
+    if let Some(ids) = public_segments
+        && validate_segment_ids(&ids).is_ok()
+    {
         active.public_segments = Some(ids);
     }
-    if let Some(id) = default_public_segment {
+    if let Some(id) = default_public_segment
+        && validate_segment_id(id).is_ok()
+    {
         active.default_public_segment = Some(id);
     }
-    if let Some(req) = active_foreign_segment {
+    if let Some(req) = active_foreign_segment
+        && validate_segment_id(req.1).is_ok()
+    {
         active.active_foreign_segment = Some(req);
     }
 }
@@ -840,13 +848,41 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     h
 }
 
-fn host_ext_noop(
-    _caller: Caller<'_, HostState>,
-    _tag: i32,
-    _p: i32,
-    _l: i32,
-    _op: i32,
-    _oc: i32,
+fn host_ext_dispatch(
+    mut caller: Caller<'_, HostState>,
+    tag: i32,
+    ptr: i32,
+    len: i32,
+    out_ptr: i32,
+    out_cap: i32,
 ) -> i32 {
-    -1
+    if tag != HOST_EXT_ROOM_STATUS || len < 4 || out_cap < 6 {
+        return -1;
+    }
+    let Some(inp) = read_guest_bytes(&mut caller, ptr, 4, 4) else {
+        return -1;
+    };
+    let wx = i16::from_le_bytes([inp[0], inp[1]]);
+    let wy = i16::from_le_bytes([inp[2], inp[3]]);
+    let room = RoomName::from_coords(wx, wy);
+    let info =
+        caller.data().active.as_ref().and_then(|a| a.snapshot.room_status.get(&room).copied());
+    let Some(info) = info else {
+        return -1;
+    };
+    let status_byte = match info.status {
+        RoomStatusKind::Normal => 0u8,
+        RoomStatusKind::Closed => 1u8,
+        RoomStatusKind::Novice => 2u8,
+        RoomStatusKind::Respawn => 3u8,
+    };
+    let mut out = [status_byte, 0, 0, 0, 0, 0];
+    let n = if let Some(end) = info.end_time {
+        out[1] = 1;
+        out[2..6].copy_from_slice(&end.to_le_bytes());
+        6
+    } else {
+        2
+    };
+    write_guest_bytes(&mut caller, out_ptr, &out[..n])
 }

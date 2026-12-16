@@ -1,7 +1,7 @@
 pub use overtick_wire::{
     ABI_MODULE, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED, FN_FETCH_CHANNEL,
-    FN_FLUSH_BATCH, FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG, TICK_ERR_DECODE,
-    TICK_ERR_INVALID_PTR, TICK_OK,
+    FN_FLUSH_BATCH, FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG,
+    HOST_EXT_ROOM_STATUS, TICK_ERR_DECODE, TICK_ERR_INVALID_PTR, TICK_OK,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -18,20 +18,18 @@ mod guest {
         GlobalValidationCtx, IntentValidationCtx, validate_global_intent_view,
         validate_visible_intent,
     };
-    #[cfg(feature = "local-validate")]
-    use overtick_types::constants::gcl_level;
     use overtick_types::{
         ConstructionSite, CpuInfo, ErrorCode, Flag, ForeignSegment, GlobalIntent, Intent,
         IntentRefusal, MarketHistoryEntry, MarketOrder, MarketTransaction, PowerCreepAccount,
         RoomName, RoomState, RoomStatusInfo, RoomStatusKind, ServerRules, TERRAIN_BYTES,
         TerminalNetwork, Terrain, UserId, UserState,
         constants::{
-            MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK,
-            RAW_MEMORY_MAX_BYTES,
+            validate_active_segments, validate_raw_memory, validate_segment_id,
+            validate_segment_ids, validate_segment_write,
         },
     };
     use overtick_wire::{
-        CHANNEL_COUNT, ChannelId, TickBatch, TickFrame,
+        CHANNEL_COUNT, ChannelId, HOST_EXT_ROOM_STATUS, TickBatch, TickFrame,
         codec::Writer,
         frame::{
             decode_flags, decode_market_history, decode_market_orders, decode_my_sites,
@@ -140,8 +138,6 @@ mod guest {
         }
         cell
     }
-
-    const HOST_EXT_ROOM_STATUS: i32 = 0x4F54_0001;
 
     fn query_room_status_ext(room: RoomName) -> Option<RoomStatusInfo> {
         let mut inp = [0u8; 4];
@@ -451,6 +447,9 @@ mod guest {
         #[cfg(not(feature = "local-validate"))]
         _read: &'a WasmReadBackend,
         batch: TickBatch,
+        room_slots: Vec<u32>,
+        global_slots: Vec<u32>,
+        pushed_count: u32,
         #[cfg(feature = "local-validate")]
         val_ctx: Option<IntentValidationCtx>,
         #[cfg(feature = "local-validate")]
@@ -467,6 +466,9 @@ mod guest {
                 #[cfg(not(feature = "local-validate"))]
                 _read: read,
                 batch: TickBatch::default(),
+                room_slots: Vec::new(),
+                global_slots: Vec::new(),
+                pushed_count: 0,
                 #[cfg(feature = "local-validate")]
                 val_ctx: None,
                 #[cfg(feature = "local-validate")]
@@ -479,53 +481,32 @@ mod guest {
         #[cfg(feature = "local-validate")]
         fn init_validation_ctx(&mut self) -> &mut IntentValidationCtx {
             self.val_ctx.get_or_insert_with(|| {
-                let mut ctx = IntentValidationCtx::default()
-                    .with_room_status(self.read.room_statuses().clone());
-                let user = self.read.user_id();
-                let time = self.read.time();
-                let mut visible_sites = 0usize;
-                for room in self.read.frame.rooms.values() {
-                    if let Some(owner) = room.safe_mode_owner(time) {
-                        ctx.mark_safe_mode_active(owner);
-                    }
-                    ctx.seed_room_entities(room);
-                    visible_sites += room.sites.iter().filter(|s| s.owner == user).count();
-                }
-                for (_, site) in self.read.my_construction_sites() {
-                    if site.structure_type == overtick_types::StructureType::Spawn
-                        && let Some(ref name) = site.name
-                    {
-                        ctx.record_spawn_site_name(site.owner, name);
-                    }
-                }
-                let gcl = self.read.user().map_or(0, |u| u.gcl);
-                let claimed = self
-                    .read
-                    .frame
-                    .rooms
-                    .values()
-                    .filter(|r| r.controller().and_then(|c| c.owner) == Some(user))
-                    .count() as u32;
-                let mut slots = BTreeMap::new();
-                slots.insert(user, gcl_level(gcl).saturating_sub(claimed));
-                let mut sites = BTreeMap::new();
-                sites.insert(user, self.read.user_site_count().max(visible_sites));
-                ctx = ctx.with_gcl_slots(slots);
-                // Seed user site count via sites map is internal; record extra via public API.
-                let _ = sites;
-                ctx
+                IntentValidationCtx::from_parts(
+                    self.read.time(),
+                    self.read.user_id(),
+                    self.read.user().map_or(0, |u| u.gcl),
+                    self.read.user_site_count(),
+                    &self.read.frame.rooms,
+                    self.read.my_construction_sites(),
+                    self.read.room_statuses().clone(),
+                )
             })
         }
 
         fn flush_now(&mut self) -> Vec<IntentRefusal> {
             if self.batch.is_empty() {
+                self.room_slots.clear();
+                self.global_slots.clear();
+                self.pushed_count = 0;
                 return Vec::new();
+            }
+            let total_intents = self.batch.intents.len() + self.batch.global_intents.len();
+            let max_refusal_bytes = (4 + total_intents * 5).max(4096);
+            if self.refusal_buf.len() < max_refusal_bytes {
+                self.refusal_buf.resize(max_refusal_bytes, 0);
             }
             self.out_buf.clear();
             encode_tick_batch(&mut Writer::new(&mut self.out_buf), &self.batch);
-            if self.refusal_buf.len() < 4096 {
-                self.refusal_buf.resize(4096, 0);
-            }
             let n = unsafe {
                 flush_batch(
                     self.out_buf.as_ptr() as usize as i32,
@@ -534,20 +515,43 @@ mod guest {
                     self.refusal_buf.len() as i32,
                 )
             };
+            let room_count = self.room_slots.len();
+            let room_slots = std::mem::take(&mut self.room_slots);
+            let global_slots = std::mem::take(&mut self.global_slots);
+            self.pushed_count = 0;
             self.batch.clear();
             if n <= 0 {
                 return Vec::new();
             }
-            decode_refusals(&self.refusal_buf[..n as usize]).unwrap_or_default()
+            let mut refusals = decode_refusals(&self.refusal_buf[..n as usize]).unwrap_or_default();
+            for r in &mut refusals {
+                let wire_idx = r.index as usize;
+                let mapped = if wire_idx < room_count {
+                    room_slots.get(wire_idx).copied()
+                } else {
+                    global_slots.get(wire_idx - room_count).copied()
+                };
+                if let Some(orig) = mapped {
+                    r.index = orig;
+                }
+            }
+            refusals.sort_by_key(|r| r.index);
+            refusals
         }
     }
 
     impl WriteBackend for WasmWriteBackend<'_> {
         fn push_intent(&mut self, room: RoomName, intent: Intent) {
+            let slot = self.pushed_count;
+            self.pushed_count += 1;
+            self.room_slots.push(slot);
             self.batch.intents.push((room, intent));
         }
 
         fn push_global(&mut self, intent: GlobalIntent) {
+            let slot = self.pushed_count;
+            self.pushed_count += 1;
+            self.global_slots.push(slot);
             self.batch.global_intents.push(intent);
         }
 
@@ -570,7 +574,7 @@ mod guest {
                     return Err(ErrorCode::NotFound);
                 }
             }
-            self.batch.intents.push((room_name, intent));
+            self.push_intent(room_name, intent);
             Ok(())
         }
 
@@ -600,7 +604,7 @@ mod guest {
                 )?;
                 self.global_ctx.record(self.read.user_id(), &intent);
             }
-            self.batch.global_intents.push(intent);
+            self.push_global(intent);
             Ok(())
         }
 
@@ -609,53 +613,36 @@ mod guest {
         }
 
         fn set_raw_memory(&mut self, bytes: &[u8]) -> Result<(), ErrorCode> {
-            let len = std::str::from_utf8(bytes).map_or(bytes.len(), |s| s.encode_utf16().count());
-            if len > RAW_MEMORY_MAX_BYTES {
-                return Err(ErrorCode::InvalidArgs);
-            }
+            validate_raw_memory(bytes)?;
             self.batch.updated_raw_memory = Some(bytes.to_vec());
             Ok(())
         }
 
         fn write_segment(&mut self, id: u8, data: &str) -> Result<(), ErrorCode> {
-            if usize::from(id) >= MEMORY_SEGMENT_COUNT
-                || data.encode_utf16().count() > MEMORY_SEGMENT_MAX_LENGTH
-            {
-                return Err(ErrorCode::InvalidArgs);
-            }
+            let exists = self.batch.updated_segments.iter().any(|(i, _)| *i == id);
+            validate_segment_write(id, data, exists, self.batch.updated_segments.len())?;
             if let Some(slot) = self.batch.updated_segments.iter_mut().find(|(i, _)| *i == id) {
                 slot.1 = data.to_owned();
             } else {
-                if self.batch.updated_segments.len() >= MEMORY_SEGMENTS_PER_TICK {
-                    return Err(ErrorCode::Full);
-                }
                 self.batch.updated_segments.push((id, data.to_owned()));
             }
             Ok(())
         }
 
         fn set_active_segments(&mut self, ids: &[u8]) -> Result<(), ErrorCode> {
-            if ids.len() > MEMORY_SEGMENTS_PER_TICK
-                || ids.iter().any(|&i| usize::from(i) >= MEMORY_SEGMENT_COUNT)
-            {
-                return Err(ErrorCode::InvalidArgs);
-            }
+            validate_active_segments(ids)?;
             self.batch.active_segments = Some(ids.to_vec());
             Ok(())
         }
 
         fn set_public_segments(&mut self, ids: &[u8]) -> Result<(), ErrorCode> {
-            if ids.iter().any(|&i| usize::from(i) >= MEMORY_SEGMENT_COUNT) {
-                return Err(ErrorCode::InvalidArgs);
-            }
+            validate_segment_ids(ids)?;
             self.batch.public_segments = Some(ids.to_vec());
             Ok(())
         }
 
         fn set_default_public_segment(&mut self, id: Option<u8>) -> Result<(), ErrorCode> {
-            if id.is_some_and(|i| usize::from(i) >= MEMORY_SEGMENT_COUNT) {
-                return Err(ErrorCode::InvalidArgs);
-            }
+            validate_segment_id(id)?;
             self.batch.default_public_segment = Some(id);
             Ok(())
         }
@@ -665,9 +652,7 @@ mod guest {
             username: Option<&str>,
             id: Option<u8>,
         ) -> Result<(), ErrorCode> {
-            if id.is_some_and(|i| usize::from(i) >= MEMORY_SEGMENT_COUNT) {
-                return Err(ErrorCode::InvalidArgs);
-            }
+            validate_segment_id(id)?;
             self.batch.active_foreign_segment = Some(match username {
                 Some(u) => (u.to_owned(), id),
                 None => (String::new(), None),
@@ -679,8 +664,7 @@ mod guest {
             if data.is_empty() {
                 return;
             }
-            let key = if room.is_sim() { "sim".to_owned() } else { room.to_string() };
-            self.batch.visuals.push((key, data.to_owned()));
+            self.batch.visuals.push((room.to_string(), data.to_owned()));
         }
 
         fn add_map_visual(&mut self, data: &str) {
@@ -715,21 +699,21 @@ mod guest {
         if addr == 0 && byte_len > 0 {
             return TICK_ERR_INVALID_PTR;
         }
-        let (mut frame, missing_terrain, mut terrains, mut channels, out_buf, refusal_buf) = GUEST
-            .with(|cell| {
+        let Some((mut frame, missing_terrain, mut terrains, mut channels, out_buf, refusal_buf)) =
+            GUEST.with(|cell| {
                 let mut st = cell.borrow_mut();
                 let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, byte_len) };
-                let decoded = decode_tick_frame(slice, &mut st.room_pool);
-                let terrains = std::mem::take(&mut st.terrains);
-                let channels = std::mem::take(&mut st.channels);
-                let out_buf = std::mem::take(&mut st.out_buf);
-                let refusal_buf = std::mem::take(&mut st.refusal_buf);
-                match decoded {
-                    Ok((f, m)) => (Some(f), m, terrains, channels, out_buf, refusal_buf),
-                    Err(_) => (None, Vec::new(), terrains, channels, out_buf, refusal_buf),
-                }
-            });
-        let Some(mut frame) = frame.take() else {
+                let (frame, missing) = decode_tick_frame(slice, &mut st.room_pool).ok()?;
+                Some((
+                    frame,
+                    missing,
+                    std::mem::take(&mut st.terrains),
+                    std::mem::take(&mut st.channels),
+                    std::mem::take(&mut st.out_buf),
+                    std::mem::take(&mut st.refusal_buf),
+                ))
+            })
+        else {
             return TICK_ERR_DECODE;
         };
         for rn in missing_terrain {

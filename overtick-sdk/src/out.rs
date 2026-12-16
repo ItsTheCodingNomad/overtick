@@ -210,6 +210,15 @@ impl<'a> TickOut<'a> {
         )
     }
 
+    pub fn lab_unboost_creep(
+        &mut self,
+        room: RoomName,
+        actor: ObjId,
+        target: ObjId,
+    ) -> Result<(), ErrorCode> {
+        self.try_submit(room, Intent::Lab { actor, action: LabAction::UnboostCreep(target) })
+    }
+
     pub fn observe_room(
         &mut self,
         room: RoomName,
@@ -434,6 +443,14 @@ impl CreepCmd<'_, '_> {
 
     pub fn ranged_heal(&mut self, target: ObjId) -> Result<(), ErrorCode> {
         self.act(CreepAction::RangedHeal(target))
+    }
+
+    pub fn move_to_creep(&mut self, target: ObjId) -> Result<(), ErrorCode> {
+        self.act(CreepAction::MoveToCreep(target))
+    }
+
+    pub fn generate_safe_mode(&mut self, controller: ObjId) -> Result<(), ErrorCode> {
+        self.act(CreepAction::GenerateSafeMode(controller))
     }
 
     pub fn say(&mut self, message: impl Into<SmolStr>, is_public: bool) -> Result<(), ErrorCode> {

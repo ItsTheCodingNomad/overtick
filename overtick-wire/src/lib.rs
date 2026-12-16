@@ -31,6 +31,9 @@ pub const TICK_OK: i32 = 0;
 pub const TICK_ERR_DECODE: i32 = -1;
 pub const TICK_ERR_INVALID_PTR: i32 = -2;
 
+/// Built-in `host_ext` tag: query `RoomStatusInfo` for a `(wx: i16, wy: i16)` room coordinate.
+pub const HOST_EXT_ROOM_STATUS: i32 = 0x4F54_0001;
+
 pub const CHANNEL_COUNT: usize = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

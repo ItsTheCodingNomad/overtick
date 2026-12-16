@@ -88,9 +88,8 @@ pub fn decode_refusals(bytes: &[u8]) -> Result<Vec<IntentRefusal>, WireError> {
     r.vec(|r| {
         let index = r.u32()?;
         let raw = r.i8()?;
-        let code = match ErrorCode::from_ffi_code(i32::from(raw)) {
-            Ok(()) => ErrorCode::InvalidArgs,
-            Err(c) => c,
+        let Some(code) = ErrorCode::from_i8(raw).filter(|&c| c != ErrorCode::Ok) else {
+            return Err(WireError::InvalidTag("refusal_error_code", u32::from(raw as u8)));
         };
         Ok(IntentRefusal { index, code })
     })
@@ -177,7 +176,12 @@ fn encode_intent_extra(w: &mut Writer<'_>, intent: &Intent) {
             w.u8(13);
             encode_room_action(w, action);
         }
-        _ => {}
+        Intent::Creep { .. }
+        | Intent::Spawn { .. }
+        | Intent::Tower { .. }
+        | Intent::Lab { .. }
+        | Intent::Controller { .. }
+        | Intent::LinkTransfer { .. } => {}
     }
 }
 
@@ -293,7 +297,25 @@ fn encode_creep_action_tail(w: &mut Writer<'_>, act: &CreepAction) {
             w.bool(*is_public);
         }
         CreepAction::Suicide => w.u8(23),
-        _ => {}
+        CreepAction::Move(_)
+        | CreepAction::MoveToCreep(_)
+        | CreepAction::Harvest(_)
+        | CreepAction::Build(_)
+        | CreepAction::Repair(_)
+        | CreepAction::Dismantle(_)
+        | CreepAction::Attack(_)
+        | CreepAction::RangedAttack(_)
+        | CreepAction::RangedMassAttack
+        | CreepAction::Heal(_)
+        | CreepAction::RangedHeal(_)
+        | CreepAction::UpgradeController(_)
+        | CreepAction::ClaimController(_)
+        | CreepAction::ReserveController(_)
+        | CreepAction::AttackController(_)
+        | CreepAction::SignController { .. }
+        | CreepAction::GenerateSafeMode(_)
+        | CreepAction::Pull(_)
+        | CreepAction::Drop { .. } => {}
     }
 }
 

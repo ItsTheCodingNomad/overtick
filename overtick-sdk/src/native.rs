@@ -129,10 +129,10 @@ impl ReadBackend for NativeReadBackend<'_> {
 
     fn username(&self, user: UserId) -> Option<&str> {
         if user == UserId::INVADER {
-            return Some("Invader");
+            return Some(overtick_types::constants::INVADER_USERNAME);
         }
         if user == UserId::SOURCE_KEEPER {
-            return Some("Source Keeper");
+            return Some(overtick_types::constants::SOURCE_KEEPER_USERNAME);
         }
         self.snapshot.world().users.get(&user).map(|u| u.username.as_str())
     }

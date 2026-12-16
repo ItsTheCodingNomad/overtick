@@ -114,16 +114,37 @@ impl IntentValidationCtx {
 
     #[must_use]
     pub fn from_snapshot(snapshot: &overtick_types::TickSnapshot) -> Self {
-        let mut ctx = Self { room_status: snapshot.room_status.clone(), ..Self::default() };
+        Self::from_parts(
+            snapshot.time,
+            snapshot.user,
+            snapshot.user_state.as_ref().map_or(0, |u| u.gcl),
+            snapshot.user_site_count,
+            &snapshot.rooms,
+            &snapshot.my_construction_sites,
+            snapshot.room_status.clone(),
+        )
+    }
+
+    #[must_use]
+    pub fn from_parts(
+        time: u32,
+        user: UserId,
+        gcl: u64,
+        user_site_count: usize,
+        rooms: &BTreeMap<RoomName, RoomState>,
+        my_construction_sites: &[(RoomName, overtick_types::ConstructionSite)],
+        room_status: BTreeMap<RoomName, RoomStatusInfo>,
+    ) -> Self {
+        let mut ctx = Self { room_status, ..Self::default() };
         let mut visible_sites = 0usize;
-        for room in snapshot.rooms.values() {
-            if let Some(owner) = room.safe_mode_owner(snapshot.time) {
+        for room in rooms.values() {
+            if let Some(owner) = room.safe_mode_owner(time) {
                 ctx.safe_mode_active_users.insert(owner);
             }
             ctx.seed_room_entities(room);
-            visible_sites += room.sites.iter().filter(|s| s.owner == snapshot.user).count();
+            visible_sites += room.sites.iter().filter(|s| s.owner == user).count();
         }
-        for (_, site) in &snapshot.my_construction_sites {
+        for (_, site) in my_construction_sites {
             if site.structure_type == StructureType::Spawn
                 && let Some(ref name) = site.name
             {
@@ -132,14 +153,13 @@ impl IntentValidationCtx {
         }
         // Official rooms.js rejects names of any visible spawn or spawn site, hostile ones included.
         let visible: Vec<_> =
-            ctx.created_spawn_names.iter().map(|(_, n)| (snapshot.user, n.clone())).collect();
+            ctx.created_spawn_names.iter().map(|(_, n)| (user, n.clone())).collect();
         ctx.created_spawn_names.extend(visible);
-        let claimed = ctx.claimed_room_counts.get(&snapshot.user).copied().unwrap_or(0);
-        let gcl = snapshot.user_state.as_ref().map_or(0, |u| u.gcl);
+        let claimed = ctx.claimed_room_counts.get(&user).copied().unwrap_or(0);
         let max_rooms = overtick_types::constants::gcl_level(gcl);
         let mut slots = BTreeMap::new();
-        slots.insert(snapshot.user, max_rooms.saturating_sub(claimed));
-        ctx.site_counts.insert(snapshot.user, snapshot.user_site_count.max(visible_sites));
+        slots.insert(user, max_rooms.saturating_sub(claimed));
+        ctx.site_counts.insert(user, user_site_count.max(visible_sites));
         ctx.with_gcl_slots(slots)
     }
 

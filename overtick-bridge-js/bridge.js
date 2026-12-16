@@ -468,7 +468,22 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
   }
 
-  function writeStore(w, st, energyFastObj) {
+  function resolvePowerCreep(words) {
+    const live = resolveObj(words);
+    if (live) return live;
+    const pcs = Game.powerCreeps;
+    if (!pcs) return undefined;
+    const [w0, w1, w2] = words;
+    for (const k of Object.keys(pcs)) {
+      const pc = pcs[k];
+      if (!pc || !pc.id) continue;
+      const ow = parseHexId(pc.id);
+      if (ow[0] === w0 && ow[1] === w1 && ow[2] === w2) return pc;
+    }
+    return undefined;
+  }
+
+  function writeStore(w, st, energyFastObj, stId) {
     if (energyFastObj !== undefined) {
       const cap = energyFastObj.energyCapacity;
       if (typeof cap === "number") {
@@ -526,7 +541,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (st.getCapacity) {
       const eCap = st.getCapacity("energy");
       const hasE = typeof eCap === "number" && eCap > 0;
-      if (!hasNonEnergy) {
+      const extraKey = stId === 13 ? "power" : stId === 18 ? "G" : null;
+      const extraCap = extraKey ? st.getCapacity(extraKey) : null;
+      const hasExtra = typeof extraCap === "number" && extraCap > 0;
+      if (!hasNonEnergy && !hasExtra) {
         if (hasE) {
           w.u8(1);
           w.u32(1);
@@ -547,9 +565,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.u32(eCap);
         pCount++;
       }
+      if (hasExtra) {
+        w.resource(extraKey);
+        w.u32(extraCap);
+        pCount++;
+      }
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
-        if (k === "energy" || !(st[k] > 0)) continue;
+        if (k === "energy" || k === extraKey || !(st[k] > 0)) continue;
         const c = st.getCapacity(k);
         if (typeof c === "number" && c > 0) {
           w.resource(k);
@@ -677,7 +700,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     } else w.u8(0);
     w.u32(s.hits | 0);
     w.u32(f.hitsMax < 0 ? s.hitsMax | 0 : f.hitsMax);
-    w.bool(!f.unowned && oid === 1 && typeof s.isActive === "function" && !s.isActive());
+    w.bool(!f.unowned && typeof s.isActive === "function" && !s.isActive());
     if (f.stId === 12) {
       const pwr = s.power | 0;
       if (pwr > 0) {
@@ -687,8 +710,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       } else w.u32(0);
       w.u8(0);
       w.u32(pwr);
-    } else if (f.energyFast) writeStore(w, s.store, s);
-    else if (f.hasStore) writeStore(w, s.store, undefined);
+    } else if (f.energyFast) writeStore(w, s.store, s, f.stId);
+    else if (f.hasStore) writeStore(w, s.store, undefined, f.stId);
     else {
       w.u32(0);
       w.u8(0);
@@ -722,15 +745,15 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.u32(now + (s.ticksToDecay | 0));
         break;
       case 3: // ConstructedWall
-        w.optU32(s.ticksToDecay !== undefined ? now + s.ticksToDecay : undefined);
-        w.bool(s.hits === undefined);
+        w.optU32(s.ticksToDecay != null ? now + s.ticksToDecay : undefined);
+        w.bool(s.hits == null);
         break;
       case 4: // Rampart
         w.bool(s.isPublic === true);
         w.u32(now + (s.ticksToDecay | 0));
         break;
       case 5: // KeeperLair
-        w.optU32(s.ticksToSpawn !== undefined ? now + s.ticksToSpawn : undefined);
+        w.optU32(s.ticksToSpawn != null ? now + s.ticksToSpawn : undefined);
         break;
       case 6: // Portal
         if (s.destination && s.destination.roomName) {
@@ -741,13 +764,13 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           w.roomCoords(0, 0);
           w.pos(25, 25);
         }
-        w.optU32(s.ticksToDecay !== undefined ? now + s.ticksToDecay : undefined);
+        w.optU32(s.ticksToDecay != null ? now + s.ticksToDecay : undefined);
         w.u8(0);
         break;
       case 7: // Controller
         w.u8(s.level | 0);
         w.u32(s.progress | 0);
-        w.optU32(s.ticksToDowngrade !== undefined ? now + s.ticksToDowngrade : undefined);
+        w.optU32(s.ticksToDowngrade != null ? now + s.ticksToDowngrade : undefined);
         w.optU32(s.safeMode ? now + s.safeMode : undefined);
         w.u16(s.safeModeAvailable | 0);
         w.optU32(s.safeModeCooldown ? now + s.safeModeCooldown : undefined);
@@ -780,15 +803,22 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         break;
       case 20: // InvaderCore
         w.u8(s.level | 0);
-        w.optU32(s.ticksToDeploy !== undefined ? now + s.ticksToDeploy : undefined);
-        w.u8(0); // template_name
-        w.u8(0); // deposit_type
+        w.optU32(s.ticksToDeploy != null ? now + s.ticksToDeploy : undefined);
+        w.optStr(s.templateName);
+        if (s.depositType) {
+          w.u8(1);
+          w.resource(s.depositType);
+        } else w.u8(0);
         if (s.spawning) {
           w.u8(1);
           packSpawning(w, s.spawning, now);
         } else w.u8(0);
-        w.u8(0); // stronghold_id
-        w.u8(0); // next_expand_time
+        if (s.strongholdId) {
+          w.u8(1);
+          const [sw0, sw1, sw2] = parseHexId(s.strongholdId);
+          w.objIdWords(sw0, sw1, sw2);
+        } else w.u8(0);
+        w.optU32(s.nextExpandTime != null ? s.nextExpandTime : undefined);
         break;
       case 12: // PowerBank
         w.u32(now + (s.ticksToDecay | 0));
@@ -821,12 +851,17 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
     w.bool(Boolean(r.controller && r.controller.isPowerEnabled));
 
+    const effects = [];
+    const pushEffects = (obj) => {
+      if (obj && obj.id && Array.isArray(obj.effects) && obj.effects.length > 0) effects.push([obj.id, obj.effects]);
+    };
+
     // Creeps: group Game.creeps by room + FIND_HOSTILE_CREEPS (avoids scanning own creeps twice).
     const own = myCreepsByRoom.get(r.name) || [];
     const hostile = r.find(FIND_HOSTILE_CREEPS) || [];
     w.u32(own.length + hostile.length);
-    for (let i = 0; i < own.length; i++) packCreep(w, own[i], now);
-    for (let i = 0; i < hostile.length; i++) packCreep(w, hostile[i], now);
+    for (let i = 0; i < own.length; i++) { packCreep(w, own[i], now); pushEffects(own[i]); }
+    for (let i = 0; i < hostile.length; i++) { packCreep(w, hostile[i], now); pushEffects(hostile[i]); }
 
     // PowerCreeps
     const pcs = r.find(FIND_POWER_CREEPS) || [];
@@ -835,6 +870,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const pc = pcs[i];
       const [w0, w1, w2] = parseHexId(pc.id);
       regTickObj(w0, w1, w2, pc);
+      pushEffects(pc);
       w.objIdWords(w0, w1, w2);
       w.str(pc.name);
       w.u64(ownerId(pc));
@@ -853,7 +889,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.u8(ps.level | 0);
         w.u32(ps.cooldown ? now + ps.cooldown : 0);
       }
-      w.u8(0);
+      w.optStr(pc.saying);
     }
 
     // Structures (include r.controller if omitted from FIND_STRUCTURES)
@@ -862,13 +898,12 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     w.u32(0);
     let stWritten = 0;
     let sawController = false;
-    const effects = [];
     for (let i = 0; i < structs.length; i++) {
       const st = structs[i];
       if (st.structureType === "controller") sawController = true;
       if (packStructure(w, st, now)) {
         stWritten++;
-        if (Array.isArray(st.effects) && st.effects.length > 0) effects.push([st.id, st.effects]);
+        pushEffects(st);
       }
     }
     if (r.controller && !sawController) {
@@ -876,7 +911,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       if (!ctrl.structureType) ctrl.structureType = "controller";
       if (packStructure(w, ctrl, now)) {
         stWritten++;
-        if (Array.isArray(ctrl.effects) && ctrl.effects.length > 0) effects.push([ctrl.id, ctrl.effects]);
+        pushEffects(ctrl);
       }
     }
     w.dv.setUint32(stCountPos, stWritten, true);
@@ -888,11 +923,12 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const s = sources[i];
       const [w0, w1, w2] = parseHexId(s.id);
       regTickObj(w0, w1, w2, s);
+      pushEffects(s);
       w.objIdWords(w0, w1, w2);
       w.pos(s.pos.x, s.pos.y);
       w.u32(s.energy | 0);
       w.u32(s.energyCapacity | 0);
-      w.optU32(s.ticksToRegeneration !== undefined ? now + s.ticksToRegeneration : undefined);
+      w.optU32(s.ticksToRegeneration != null ? now + s.ticksToRegeneration : undefined);
       w.u32(0);
     }
 
@@ -903,12 +939,13 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const m = minerals[i];
       const [w0, w1, w2] = parseHexId(m.id);
       regTickObj(w0, w1, w2, m);
+      pushEffects(m);
       w.objIdWords(w0, w1, w2);
       w.pos(m.pos.x, m.pos.y);
       w.resource(m.mineralType);
       w.u32(m.mineralAmount | 0);
       w.u8(m.density | 0);
-      w.optU32(m.ticksToRegeneration !== undefined ? now + m.ticksToRegeneration : undefined);
+      w.optU32(m.ticksToRegeneration != null ? now + m.ticksToRegeneration : undefined);
     }
 
     // Deposits
@@ -918,6 +955,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const d = deposits[i];
       const [w0, w1, w2] = parseHexId(d.id);
       regTickObj(w0, w1, w2, d);
+      pushEffects(d);
       w.objIdWords(w0, w1, w2);
       w.pos(d.pos.x, d.pos.y);
       w.resource(d.depositType);
@@ -957,8 +995,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.u32(body.length);
       for (let j = 0; j < body.length; j++) w.u8(BODY_PART_ID[body[j].type] ?? 5);
       w.optI32(c.ticksToLive);
-      w.u8(0);
-      w.u8(0);
+      w.optStr(c.saying);
+      if (c.className) {
+        w.u8(1);
+        w.u8(0);
+      } else w.u8(0);
       w.u32(t.deathTime | 0);
       w.u32(now + (t.ticksToDecay | 0));
       writeStore(w, t.store, undefined);
@@ -971,6 +1012,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const rn = ruins[i];
       const [w0, w1, w2] = parseHexId(rn.id);
       regTickObj(w0, w1, w2, rn);
+      pushEffects(rn);
       w.objIdWords(w0, w1, w2);
       w.pos(rn.pos.x, rn.pos.y);
       const st = rn.structure || {};
@@ -1125,20 +1167,34 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       chanWriter.ensure(raw.length * 3);
       chanWriter.at = utf8EncodeInto(raw, chanWriter.buf, 0);
     } else if (chId === 2) {
-      let orders = [];
+      const ownOrders = (Game.market && Game.market.orders) || {};
+      let all = [];
       if (Game.market && Game.market.getAllOrders) {
         try {
-          orders = Game.market.getAllOrders() || [];
+          all = Game.market.getAllOrders() || [];
         } catch {
-          orders = Game.market.getAllOrders({ type: "buy" }) || [];
+          all = Game.market.getAllOrders({ type: "buy" }) || [];
         }
+      }
+      const seen = new Set();
+      const orders = [];
+      for (let i = 0; i < all.length; i++) {
+        const o = all[i];
+        seen.add(o.id);
+        orders.push(o);
+      }
+      for (const id of Object.keys(ownOrders)) {
+        if (!seen.has(id)) orders.push(ownOrders[id]);
       }
       chanWriter.u32(orders.length);
       for (let i = 0; i < orders.length; i++) {
         const o = orders[i];
         const [w0, w1, w2] = parseHexId(o.id);
         chanWriter.objIdWords(w0, w1, w2);
-        chanWriter.u8(0); // user
+        if (ownOrders[o.id]) {
+          chanWriter.u8(1);
+          chanWriter.u64(1);
+        } else chanWriter.u8(0);
         chanWriter.u8(o.type === "sell" ? 1 : 0);
         chanWriter.resource(o.resourceType);
         if (o.roomName) {
@@ -1153,6 +1209,81 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         chanWriter.bool(o.active !== false);
         chanWriter.u32(o.created | 0);
       }
+    } else if (chId === 3) {
+      let hist = [];
+      if (Game.market && typeof Game.market.getHistory === "function") {
+        try {
+          hist = Game.market.getHistory() || [];
+        } catch {}
+      }
+      chanWriter.u32(hist.length);
+      for (let i = 0; i < hist.length; i++) {
+        const h = hist[i];
+        chanWriter.resource(h.resourceType);
+        chanWriter.str(h.date || "");
+        chanWriter.u32(h.transactions | 0);
+        chanWriter.u64(h.volume || 0);
+        chanWriter.u64(Math.round((h.avgPrice || 0) * 1000));
+        chanWriter.u64(Math.round((h.stddevPrice || 0) * 1000));
+        chanWriter.u128Zero();
+        chanWriter.u128Zero();
+      }
+    } else if (chId === 4) {
+      const inc = (Game.market && Array.isArray(Game.market.incomingTransactions) ? Game.market.incomingTransactions : []);
+      const out = (Game.market && Array.isArray(Game.market.outgoingTransactions) ? Game.market.outgoingTransactions : []);
+      const seen = new Set();
+      const txs = [];
+      for (const list of [inc, out]) {
+        for (let i = 0; i < list.length; i++) {
+          const t = list[i];
+          const tid = t.transactionId || `${t.time}_${i}`;
+          if (!seen.has(tid)) {
+            seen.add(tid);
+            txs.push(t);
+          }
+        }
+      }
+      chanWriter.u32(txs.length);
+      for (let i = 0; i < txs.length; i++) {
+        const t = txs[i];
+        chanWriter.u32(t.time | 0);
+        if (t.sender && t.sender.username) {
+          chanWriter.u8(1);
+          chanWriter.u64(internUser(t.sender.username));
+        } else chanWriter.u8(0);
+        if (t.recipient && t.recipient.username) {
+          chanWriter.u8(1);
+          chanWriter.u64(internUser(t.recipient.username));
+        } else chanWriter.u8(0);
+        chanWriter.resource(t.resourceType);
+        chanWriter.u32(t.amount | 0);
+        if (t.from) {
+          chanWriter.u8(1);
+          const [wx, wy] = parseRoomName(t.from);
+          chanWriter.roomCoords(wx, wy);
+        } else chanWriter.u8(0);
+        if (t.to) {
+          chanWriter.u8(1);
+          const [wx, wy] = parseRoomName(t.to);
+          chanWriter.roomCoords(wx, wy);
+        } else chanWriter.u8(0);
+        if (t.order && t.order.id) {
+          chanWriter.u8(1);
+          const [ow0, ow1, ow2] = parseHexId(t.order.id);
+          chanWriter.objIdWords(ow0, ow1, ow2);
+          chanWriter.u8(1);
+          chanWriter.u8(t.order.type === "sell" ? 1 : 0);
+          chanWriter.u8(1);
+          chanWriter.u64(Math.round((t.order.price || 0) * 1000));
+        } else {
+          chanWriter.u8(0);
+          chanWriter.u8(0);
+          chanWriter.u8(0);
+        }
+        chanWriter.optStr(t.description);
+        const [tw0, tw1, tw2] = parseHexId(t.transactionId || "");
+        chanWriter.objIdWords(tw0, tw1, tw2);
+      }
     } else if (chId === 5) {
       const flags = Object.values(Game.flags || {});
       chanWriter.u32(flags.length);
@@ -1166,9 +1297,44 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         chanWriter.u8(fl.color || 1);
         chanWriter.u8(fl.secondaryColor || 1);
       }
+    } else if (chId === 6) {
+      const pcs = Object.values(Game.powerCreeps || {});
+      const now = Game.time | 0;
+      chanWriter.u32(pcs.length);
+      for (let i = 0; i < pcs.length; i++) {
+        const pc = pcs[i];
+        const [w0, w1, w2] = parseHexId(pc.id || "");
+        chanWriter.objIdWords(w0, w1, w2);
+        chanWriter.str(pc.name || "");
+        chanWriter.u64(1);
+        chanWriter.u8(0);
+        chanWriter.u8(pc.level | 0);
+        chanWriter.u32(pc.hitsMax | 0);
+        chanWriter.u32(pc.store && pc.store.getCapacity ? pc.store.getCapacity() | 0 : (pc.level + 1) * 100);
+        const pkeys = pc.powers ? Object.keys(pc.powers) : [];
+        chanWriter.u32(pkeys.length);
+        for (let j = 0; j < pkeys.length; j++) {
+          const pid = Number(pkeys[j]), ps = pc.powers[pid];
+          chanWriter.u16(pid);
+          chanWriter.u8(ps.level | 0);
+          chanWriter.u32(ps.cooldown ? now + ps.cooldown : 0);
+        }
+        chanWriter.optU32(pc.spawnCooldownTime != null ? Math.floor(pc.spawnCooldownTime / 1000) : undefined);
+        chanWriter.optU32(pc.deleteTime != null ? Math.floor(pc.deleteTime / 1000) : undefined);
+        if (pc.room && pc.room.name) {
+          chanWriter.u8(1);
+          const [wx, wy] = parseRoomName(pc.room.name);
+          chanWriter.roomCoords(wx, wy);
+        } else chanWriter.u8(0);
+      }
     } else if (chId === 7) {
-      chanWriter.u32(roomStatusCache.size);
+      const valid = [];
       for (const [rname, info] of roomStatusCache.entries()) {
+        if (info && info.status) valid.push([rname, info]);
+      }
+      chanWriter.u32(valid.length);
+      for (let i = 0; i < valid.length; i++) {
+        const [rname, info] = valid[i];
         const [wx, wy] = parseRoomName(rname);
         chanWriter.roomCoords(wx, wy);
         const st = info.status === "closed" ? 1 : info.status === "novice" ? 2 : info.status === "respawn" ? 3 : 0;
@@ -1400,7 +1566,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
     if (tag === 12) {
       const actor = resolveObj(rd.objId()), act = rd.u8();
-      if (act === 0) return actor ? actor.move(rd.u8()) | 0 : -5;
+      if (act === 0) { const dir = rd.u8(); return actor ? actor.move(dir) | 0 : -5; }
       if (act === 1) { const t = resolveObj(rd.objId()); return actor && t ? actor.move(t) | 0 : -5; }
       if (act === 2) { const p = rd.u16(), t = rd.opt(() => resolveObj(rd.objId())); return actor ? (t ? actor.usePower(p, t) : actor.usePower(p)) | 0 : -5; }
       if (act === 3) { const t = resolveObj(rd.objId()); return actor && t ? actor.enableRoom(t) | 0 : -5; }
@@ -1444,10 +1610,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (tag === 1) {
       const act = rd.u8();
       if (act === 0) { const name = rd.str(); rd.u8(); return PowerCreep.create(name, POWER_CLASS.OPERATOR) | 0; }
-      if (act === 1) { const pc = resolveObj(rd.objId()), p = rd.u16(); return pc ? pc.upgrade(p) | 0 : -5; }
-      if (act === 2) { const name = rd.str(), ps = resolveObj(rd.objId()); rd.roomName(); const pc = Game.powerCreeps[name]; return pc && ps ? pc.spawn(ps) | 0 : -5; }
-      if (act === 6) { const pc = resolveObj(rd.objId()), name = rd.str(); return pc ? pc.rename(name) | 0 : -5; }
-      const pc = resolveObj(rd.objId());
+      if (act === 1) { const pc = resolvePowerCreep(rd.objId()), p = rd.u16(); return pc ? pc.upgrade(p) | 0 : -5; }
+      if (act === 2) { const name = rd.str(), ps = resolveObj(rd.objId()); rd.roomName(); const pc = Game.powerCreeps && Game.powerCreeps[name]; return pc && ps ? pc.spawn(ps) | 0 : -5; }
+      if (act === 6) { const pc = resolvePowerCreep(rd.objId()), name = rd.str(); return pc ? pc.rename(name) | 0 : -5; }
+      const pc = resolvePowerCreep(rd.objId());
       if (!pc) return -5;
       return (act === 3 ? pc.suicide() : act === 4 ? pc.delete() : pc.delete(true)) | 0;
     }
@@ -1456,7 +1622,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       if (act === 0) {
         const rn = rd.roomName(), [x, y] = rd.pos(), name = rd.opt(() => rd.str()), c1 = rd.u8(), c2 = rd.u8();
         const r = Game.rooms[rn];
-        return r ? (typeof r.createFlag(x, y, name, c1, c2) === "string" ? 0 : -10) : -5;
+        if (!r) return -5;
+        const res = r.createFlag(x, y, name, c1, c2);
+        return typeof res === "string" ? 0 : res | 0;
       }
       const name = rd.str(), fl = Game.flags[name];
       if (act === 1) return fl ? fl.remove() | 0 : -5;
@@ -1495,7 +1663,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
         const nIntents = rd.u32();
         for (let i = 0; i < nIntents; i++) {
-          let code = -100;
+          let code = -10;
           try {
             code = execRoomIntent(rd);
           } catch {}
@@ -1504,7 +1672,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         }
         const nGlobals = rd.u32();
         for (let i = 0; i < nGlobals; i++) {
-          let code = -100;
+          let code = -10;
           try {
             code = execGlobalIntent(rd);
           } catch {}
@@ -1523,9 +1691,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         if (activeSegs !== undefined) RawMemory.setActiveSegments(activeSegs);
         const pubSegs = rd.opt(() => Array.from(rd.bytes()));
         if (pubSegs !== undefined && RawMemory.setPublicSegments) RawMemory.setPublicSegments(pubSegs);
-        const defPub = rd.opt(() => rd.opt(() => rd.u8()));
-        if (defPub !== undefined && RawMemory.setDefaultPublicSegment)
-          RawMemory.setDefaultPublicSegment(defPub === undefined ? null : defPub);
+        if (rd.u8()) {
+          const defPub = rd.u8() ? rd.u8() : null;
+          if (RawMemory.setDefaultPublicSegment) RawMemory.setDefaultPublicSegment(defPub);
+        }
         const foreignReq = rd.opt(() => [rd.str(), rd.opt(() => rd.u8())]);
         if (foreignReq !== undefined && RawMemory.setActiveForeignSegment)
           RawMemory.setActiveForeignSegment(foreignReq[0] || null, foreignReq[1]);
@@ -1580,6 +1749,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
               info = null;
             }
             roomStatusCache.set(rname, info);
+            if (info && info.status) roomStatusRev++;
           }
           if (!info || !info.status) return -1;
           const out = new Uint8Array(wasm.memory.buffer, outPtr, 6);
@@ -1652,10 +1822,18 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const gclLevel = (Game.gcl && Game.gcl.level) || 1;
     const gclBase = gclLevel > 1 ? Math.ceil(Math.pow(gclLevel - 1, 2.4) * 1000000) : 0;
     writer.u64(gclBase + ((Game.gcl && Game.gcl.progress) || 0));
-    writer.u64(Game.gpl ? Game.gpl.progress || 0 : 0);
+    const gplLevel = (Game.gpl && Game.gpl.level) || 0;
+    const gplBase = gplLevel > 0 ? gplLevel * gplLevel * 1000 : 0;
+    writer.u64(gplBase + ((Game.gpl && Game.gpl.progress) || 0));
     writer.u64(Game.market ? Math.round((Game.market.credits || 0) * 1000) : 0);
     writer.i64(Math.round((Game.cpu.bucket || 0) * 1000));
-    writer.u32(0); // intershard resources
+    const acctRes = Game.resources || {};
+    const acctKeys = Object.keys(acctRes).filter((k) => acctRes[k] > 0 && RESOURCE_ID[k] !== undefined);
+    writer.u32(acctKeys.length);
+    for (let i = 0; i < acctKeys.length; i++) {
+      writer.resource(acctKeys[i]);
+      writer.u64(acctRes[acctKeys[i]]);
+    }
 
     // CpuInfo
     writer.u32(Math.round((Game.cpu.limit || 20) * 1000));
@@ -1665,15 +1843,16 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     writer.u64(0); // season12_score
     writer.u32(Object.keys(Game.constructionSites || {}).length);
 
-    // Channel revisions: RawMemory/Orders/Sites bump each tick; Rules static (1); Usernames/Status track cache.
+    // Channel revisions: usernamesRev is patched after packRoom() interns any newly seen usernames.
     writer.u64(now + 1); // 1 RawMemory
     writer.u64(now + 1); // 2 MarketOrders
-    writer.u64(1);       // 3 MarketHistory
+    writer.u64(now + 1); // 3 MarketHistory
     writer.u64(now + 1); // 4 Transactions
     writer.u64(now + 1); // 5 Flags
     writer.u64(now + 1); // 6 PowerCreeps
     writer.u64(roomStatusRev); // 7 RoomStatus
-    writer.u64(usernamesRev);  // 8 Usernames
+    const usernamesRevPos = writer.at;
+    writer.u64(usernamesRev);  // 8 Usernames (patched below)
     writer.u64(now + 1); // 9 MySites
     writer.u64(1);       // 10 TerminalNetwork
     writer.u64(1);       // 11 Rules
@@ -1700,6 +1879,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     // Visible rooms
     writer.u32(roomNames.length);
     for (let i = 0; i < roomNames.length; i++) packRoom(writer, Game.rooms[roomNames[i]], now, myCreepsByRoom);
+    writer.dv.setUint32(usernamesRevPos, usernamesRev >>> 0, true);
+    writer.dv.setUint32(usernamesRevPos + 4, Math.floor(usernamesRev / 4294967296) >>> 0, true);
 
     const len = writer.at;
     const ptr = wasm.overtick_alloc(len);

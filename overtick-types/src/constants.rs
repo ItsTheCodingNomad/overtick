@@ -228,8 +228,8 @@ pub const WORLD_HEIGHT: u32 = 202;
 pub const TERRAIN_MASK_WALL: u8 = 1;
 pub const TERRAIN_MASK_SWAMP: u8 = 2;
 pub const TERRAIN_MASK_LAVA: u8 = 4;
-pub const ROOM_SIZE: u32 = 50;
-pub const ROOM_AREA: usize = 2500;
+pub const ROOM_SIZE: u32 = crate::coords::ROOM_SIZE as u32;
+pub const ROOM_AREA: usize = crate::coords::TILE_COUNT;
 pub const MOVE_COST_ROAD: u32 = 1;
 pub const MOVE_COST_PLAIN: u32 = 2;
 pub const MOVE_COST_SWAMP: u32 = 10;
@@ -1084,6 +1084,51 @@ pub fn needed_gcl(level: u32) -> u64 {
     (f64::from(GCL_MULTIPLY) * f64::from(level - 1).powf(GCL_POW)).ceil() as u64
 }
 
+pub fn validate_raw_memory(bytes: &[u8]) -> Result<(), ErrorCode> {
+    let len = std::str::from_utf8(bytes).map_or(bytes.len(), |s| s.encode_utf16().count());
+    if len > RAW_MEMORY_MAX_BYTES { Err(ErrorCode::InvalidArgs) } else { Ok(()) }
+}
+
+pub fn validate_segment_write(
+    id: u8,
+    data: &str,
+    already_queued: bool,
+    queued_count: usize,
+) -> Result<(), ErrorCode> {
+    if usize::from(id) >= MEMORY_SEGMENT_COUNT
+        || data.encode_utf16().count() > MEMORY_SEGMENT_MAX_LENGTH
+    {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    if !already_queued && queued_count >= MEMORY_SEGMENTS_PER_TICK {
+        return Err(ErrorCode::Full);
+    }
+    Ok(())
+}
+
+pub fn validate_active_segments(ids: &[u8]) -> Result<(), ErrorCode> {
+    if ids.len() > MEMORY_SEGMENTS_PER_TICK {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    validate_segment_ids(ids)
+}
+
+pub fn validate_segment_ids(ids: &[u8]) -> Result<(), ErrorCode> {
+    if ids.iter().any(|&id| usize::from(id) >= MEMORY_SEGMENT_COUNT) {
+        Err(ErrorCode::InvalidArgs)
+    } else {
+        Ok(())
+    }
+}
+
+pub const fn validate_segment_id(id: Option<u8>) -> Result<(), ErrorCode> {
+    match id {
+        Some(i) if (i as usize) >= MEMORY_SEGMENT_COUNT => Err(ErrorCode::InvalidArgs),
+        _ => Ok(()),
+    }
+}
+
+/// Official `utils.calcRoomsDistance` / `Game.cpu.tickLimit` helpers live above.
 #[must_use]
 pub fn market_fee_milli(price_milli: u64, amount: u32) -> u64 {
     ((price_milli.saturating_mul(u64::from(amount)) as f64) * MARKET_FEE).ceil() as u64

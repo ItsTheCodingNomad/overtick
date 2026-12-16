@@ -1,33 +1,44 @@
 # Architecture
 
 `overtick` is a deterministic, strongly-typed Rust Screeps engine and server.
-It serves two targets from one engine core: a microsecond-level headless
-simulator for Native Rust bots and a multi-user private server (Wasmtime for
-native Rust bots, V8 for legacy JS / `wasm-bindgen` bots).
+It serves three targets from one `ScreepsBot` trait and one `.wasm` artifact:
+a microsecond-level headless simulator for Native Rust bots, a multi-user
+private server (Wasmtime for Rust bots, V8 for JS bots), and the official live
+Screeps server via `overtick-bridge-js` (zero `wasm-bindgen`).
 
 ## 1. Crate Layout (flat workspace root)
 
 - `overtick-types` — Shared strongly-typed primitives, constants, views,
-  intents, `ErrorCode`, and pure rule arithmetic. `wasm32`-compatible.
+  intents, `ErrorCode`, memory/segment validation, and pure rule arithmetic.
+  `wasm32`-compatible.
 - `overtick-pathfinder` — Pure Rust `PathFinder` matching official semantics.
-- `overtick-engine` — Pure in-memory deterministic kernel: single-source
-  `validate_intent`, parallel Room Phase, sorted-`Outbox` Global Phase,
-  pluggable `RuleMod` and `CpuMeter`.
-- `overtick-sdk` — Next-generation Rust Bot SDK compiling the same bot code to
-  both Native (zero-copy `&WorldSnapshot` + `IntentSink`) and `wasm32`.
+  `wasm32`-compatible.
+- `overtick-rules` — Shared `wasm32`-clean synchronous intent validation rules
+  used by both `overtick-engine` and `overtick-sdk` (`local-validate` feature).
+- `overtick-wire` — Compact linear-memory binary ABI (`TickFrame`, lazy
+  revision-cached channels, batched `TickBatch` / `IntentRefusal`, `host_ext`).
+  `wasm32`-compatible.
+- `overtick-engine` — Pure in-memory deterministic kernel: parallel Room Phase,
+  sorted-`Outbox` Global Phase, pluggable `RuleMod` and `CpuMeter`.
+- `overtick-sdk` — Split-borrow Rust Bot SDK (`WorldView` / `TickOut`)
+  compiling the same bot code to Native (zero-copy `&WorldSnapshot` +
+  `IntentSink`) and `wasm32` (`overtick-wire` guest ABI).
 - `overtick-runtime-wasm` — Wasmtime sandbox (calibrated fuel + epoch timeout,
-  vision-isolated linear-memory snapshots).
+  vision-isolated `overtick-wire` snapshots and channels).
 - `overtick-runtime-v8` — `rusty_v8` bridge wrapping MIT `@screeps/engine` JS
-  game objects for legacy JS and `wasm-bindgen` bots.
+  game objects for JS bots and official-bridge verification.
+- `overtick-bridge-js/` — Zero-`wasm-bindgen` Official Screeps JS runtime
+  hosting unified `overtick-wire` `.wasm` bots directly on V8.
 - `overtick-server` — Official HTTP/SockJS client protocol, on-demand JSON room
   diffs for observed rooms only, SQLite/redb snapshot + WAL persistence.
 - `overtick` — Top-level CLI (`serve` / `sim` / `diff`).
 - `oracle/` — Node `@screeps/engine` differential testing harness.
 
 Dependency direction flows strictly downward: `overtick-types` sits at the root
-with zero engine or runtime dependencies; `overtick-engine` depends only on
-`overtick-types` (and `overtick-pathfinder` when needed); runtimes and server
-depend on `overtick-engine`, never the reverse.
+with zero engine or runtime dependencies; `overtick-rules`, `overtick-wire`,
+and `overtick-pathfinder` depend only on `overtick-types`; `overtick-engine`
+depends only on those core crates; `overtick-sdk`, runtimes, and server depend
+downward, never the reverse.
 
 ## 2. Core Data Model
 

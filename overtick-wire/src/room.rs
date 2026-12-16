@@ -300,7 +300,22 @@ fn encode_structure_data_extra(w: &mut Writer<'_>, data: &StructureData) {
             w.opt_u32(*unstable_time);
         }
         StructureData::TerminalNode { active } => w.bool(*active),
-        _ => {}
+        StructureData::Spawn { .. }
+        | StructureData::Extension
+        | StructureData::Road { .. }
+        | StructureData::ConstructedWall { .. }
+        | StructureData::Rampart { .. }
+        | StructureData::Controller { .. }
+        | StructureData::Tower
+        | StructureData::Link { .. }
+        | StructureData::Storage
+        | StructureData::Container { .. }
+        | StructureData::Lab { .. }
+        | StructureData::Terminal { .. }
+        | StructureData::Observer
+        | StructureData::Extractor { .. }
+        | StructureData::PowerSpawn
+        | StructureData::Nuker { .. } => {}
     }
 }
 
@@ -390,7 +405,8 @@ fn decode_structure_data_extra(
             decay_time: r.opt_u32()?,
             unstable_time: r.opt_u32()?,
         },
-        _ => StructureData::TerminalNode { active: r.bool()? },
+        S::TerminalNode => StructureData::TerminalNode { active: r.bool()? },
+        other => return Err(WireError::InvalidTag("structure_type", u32::from(other.as_u8()))),
     })
 }
 

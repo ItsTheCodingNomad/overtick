@@ -5,11 +5,7 @@ use overtick_pathfinder::{
 };
 use overtick_types::{
     CpuInfo, Creep, ErrorCode, ForeignSegment, GlobalIntent, Intent, MarketOrder, RoomName,
-    ServerRules, Structure, StructureType, Terrain, TickSnapshot, UserId,
-    constants::{
-        MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK,
-        RAW_MEMORY_MAX_BYTES, gcl_level,
-    },
+    ServerRules, Structure, StructureType, Terrain, TickSnapshot, UserId, constants::gcl_level,
 };
 
 use crate::{
@@ -428,15 +424,6 @@ impl std::fmt::Debug for IntentSink<'_> {
     }
 }
 
-fn validate_segment_ids(ids: &[u8]) -> Result<(), ErrorCode> {
-    if ids.len() > MEMORY_SEGMENTS_PER_TICK
-        || ids.iter().any(|&id| usize::from(id) >= MEMORY_SEGMENT_COUNT)
-    {
-        return Err(ErrorCode::InvalidArgs);
-    }
-    Ok(())
-}
-
 impl<'a> IntentSink<'a> {
     pub fn new(snapshot: &'a WorldSnapshot<'a>, meter: &'a mut dyn CpuMeter) -> Self {
         Self {
@@ -449,10 +436,7 @@ impl<'a> IntentSink<'a> {
     }
 
     pub fn set_raw_memory(&mut self, bytes: Vec<u8>) -> Result<(), ErrorCode> {
-        let len = std::str::from_utf8(&bytes).map_or(bytes.len(), |s| s.encode_utf16().count());
-        if len > RAW_MEMORY_MAX_BYTES {
-            return Err(ErrorCode::InvalidArgs);
-        }
+        overtick_types::constants::validate_raw_memory(&bytes)?;
         self.output.updated_raw_memory = Some(bytes);
         Ok(())
     }
@@ -462,38 +446,30 @@ impl<'a> IntentSink<'a> {
     }
 
     pub fn write_segment(&mut self, id: u8, data: String) -> Result<(), ErrorCode> {
-        if usize::from(id) >= MEMORY_SEGMENT_COUNT
-            || data.encode_utf16().count() > MEMORY_SEGMENT_MAX_LENGTH
-        {
-            return Err(ErrorCode::InvalidArgs);
-        }
-        if !self.output.updated_segments.contains_key(&id)
-            && self.output.updated_segments.len() >= MEMORY_SEGMENTS_PER_TICK
-        {
-            return Err(ErrorCode::Full);
-        }
+        overtick_types::constants::validate_segment_write(
+            id,
+            &data,
+            self.output.updated_segments.contains_key(&id),
+            self.output.updated_segments.len(),
+        )?;
         self.output.updated_segments.insert(id, data);
         Ok(())
     }
 
     pub fn set_active_segments(&mut self, ids: Vec<u8>) -> Result<(), ErrorCode> {
-        validate_segment_ids(&ids)?;
+        overtick_types::constants::validate_active_segments(&ids)?;
         self.output.active_segments = Some(ids);
         Ok(())
     }
 
     pub fn set_public_segments(&mut self, ids: Vec<u8>) -> Result<(), ErrorCode> {
-        if ids.iter().any(|&id| usize::from(id) >= MEMORY_SEGMENT_COUNT) {
-            return Err(ErrorCode::InvalidArgs);
-        }
+        overtick_types::constants::validate_segment_ids(&ids)?;
         self.output.public_segments = Some(ids);
         Ok(())
     }
 
     pub fn set_default_public_segment(&mut self, id: Option<u8>) -> Result<(), ErrorCode> {
-        if id.is_some_and(|i| usize::from(i) >= MEMORY_SEGMENT_COUNT) {
-            return Err(ErrorCode::InvalidArgs);
-        }
+        overtick_types::constants::validate_segment_id(id)?;
         self.output.default_public_segment = Some(id);
         Ok(())
     }
@@ -503,9 +479,7 @@ impl<'a> IntentSink<'a> {
         username: Option<String>,
         id: Option<u8>,
     ) -> Result<(), ErrorCode> {
-        if id.is_some_and(|i| usize::from(i) >= MEMORY_SEGMENT_COUNT) {
-            return Err(ErrorCode::InvalidArgs);
-        }
+        overtick_types::constants::validate_segment_id(id)?;
         self.output.active_foreign_segment = Some(match username {
             Some(u) => (u, id),
             None => (String::new(), None),
@@ -517,8 +491,7 @@ impl<'a> IntentSink<'a> {
         if data.is_empty() {
             return;
         }
-        let key = if room.is_sim() { "sim".to_owned() } else { room.to_string() };
-        let entry = self.output.visuals.entry(key).or_default();
+        let entry = self.output.visuals.entry(room.to_string()).or_default();
         if !entry.is_empty() && !entry.ends_with('\n') {
             entry.push('\n');
         }

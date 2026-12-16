@@ -334,3 +334,54 @@ fn tick_batch_refusals_and_channels_round_trip() {
     encode_rules(&mut Writer::new(&mut buf), &rules);
     assert_eq!(decode_rules(&buf).unwrap(), rules);
 }
+
+#[test]
+fn decode_refusals_rejects_ok_and_unknown_codes_and_bridge_js_tables_match_types() {
+    use overtick_types::{
+        BodyPartType,
+        constants::{
+            ACCOUNT_RESOURCES, RESOURCES_ALL, validate_raw_memory, validate_segment_write,
+        },
+    };
+    use overtick_wire::WireError;
+
+    // 0 (ErrorCode::Ok) and -100 (unknown) must be rejected as InvalidTag, not silently coerced.
+    for bad in [0i8, -100i8, 42i8] {
+        let mut buf = Vec::new();
+        let mut w = Writer::new(&mut buf);
+        w.u32(1);
+        w.u32(0);
+        w.i8(bad);
+        assert!(matches!(
+            decode_refusals(&buf),
+            Err(WireError::InvalidTag("refusal_error_code", _))
+        ));
+    }
+
+    // UTF-16 code unit memory validation rejects >2MB ASCII and validates segment IDs < 100.
+    assert!(validate_raw_memory(&vec![b'a'; 2 * 1024 * 1024]).is_ok());
+    assert!(validate_raw_memory(&vec![b'a'; 2 * 1024 * 1024 + 1]).is_err());
+    assert!(validate_segment_write(99, "ok", false, 0).is_ok());
+    assert!(validate_segment_write(100, "bad", false, 0).is_err());
+
+    // Parity check: bridge.js enum tables match overtick-types wire indices exactly.
+    let js = include_str!("../../overtick-bridge-js/bridge.js");
+    let extract = |decl: &str| -> Vec<String> {
+        let start = js.find(decl).expect("table decl in bridge.js") + decl.len();
+        let body = &js[start..];
+        let end = body.find("];").expect("closing ];");
+        body[..end].split('"').skip(1).step_by(2).map(ToOwned::to_owned).collect()
+    };
+    let js_parts = extract("const BODY_PARTS = [");
+    let rs_parts: Vec<String> = BodyPartType::ALL.iter().map(ToString::to_string).collect();
+    assert_eq!(js_parts, rs_parts);
+
+    let js_structs = extract("const STRUCTURES = [");
+    let rs_structs: Vec<String> = StructureType::ALL.iter().map(ToString::to_string).collect();
+    assert_eq!(js_structs, rs_structs);
+
+    let js_res = extract("const RESOURCES = [");
+    let rs_res: Vec<String> =
+        RESOURCES_ALL.iter().chain(&ACCOUNT_RESOURCES).map(ToString::to_string).collect();
+    assert_eq!(js_res, rs_res);
+}

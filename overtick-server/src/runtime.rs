@@ -2261,12 +2261,18 @@ impl ServerState {
         let Ok(world) = self.inner.world.read() else {
             return v8_inputs;
         };
+        let rules = overtick_types::ServerRules {
+            controller_structures: BTreeMap::new(),
+            world_size: RoomName::world_size(world.rooms.keys().copied()).unwrap_or(0),
+            is_season12: self.inner.config.enable_season12,
+        };
         for (&user, seated) in bots.iter_mut() {
             let mem = self.raw_memory(user);
             let cmds = self.take_console_queue(user);
             let foreign = self.resolve_foreign_segment(&world, user);
             if matches!(seated, SeatedBot::V8(_)) {
-                let snapshot = WorldSnapshot::for_user_with_memory(&world, user, &mem);
+                let snapshot =
+                    WorldSnapshot::for_user_with_memory(&world, user, &mem).with_rules(&rules);
                 v8_inputs.push(V8TickInput {
                     user,
                     tick_snap: snapshot.to_tick_snapshot(),
@@ -2294,6 +2300,7 @@ impl ServerState {
                     &segments,
                     foreign.as_ref(),
                     cpu_info,
+                    &rules,
                     seated,
                 );
                 if !cmds.is_empty() {
@@ -3440,6 +3447,7 @@ fn record_bot_outcome(batch: &mut BotTickBatch, user: UserId, mut outcome: BotRu
     batch.global_intents.extend(outcome.globals);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_non_v8_bot(
     world: &World,
     user: UserId,
@@ -3447,12 +3455,14 @@ fn run_non_v8_bot(
     segments: &BTreeMap<u8, String>,
     foreign: Option<&ForeignSegment>,
     cpu_info: overtick_types::CpuInfo,
+    rules: &overtick_types::ServerRules,
     seated: &mut SeatedBot,
 ) -> BotRunOutcome {
     let snapshot = WorldSnapshot::for_user_with_memory(world, user, raw_memory)
         .with_segments(segments)
         .with_foreign_segment(foreign)
-        .with_cpu(cpu_info);
+        .with_cpu(cpu_info)
+        .with_rules(rules);
     match seated {
         SeatedBot::Wasm(inst) => match inst.run_snapshot(&snapshot) {
             Ok(res) => wasm_result_to_outcome(res),
