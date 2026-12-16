@@ -13,18 +13,21 @@ mod guest {
         collections::BTreeMap,
     };
 
+    #[cfg(feature = "local-validate")]
     use overtick_rules::{
         GlobalValidationCtx, IntentValidationCtx, validate_global_intent_view,
         validate_visible_intent,
     };
+    #[cfg(feature = "local-validate")]
+    use overtick_types::constants::gcl_level;
     use overtick_types::{
         ConstructionSite, CpuInfo, ErrorCode, Flag, ForeignSegment, GlobalIntent, Intent,
         IntentRefusal, MarketHistoryEntry, MarketOrder, MarketTransaction, PowerCreepAccount,
-        RoomName, RoomState, RoomStatusInfo, ServerRules, TERRAIN_BYTES, TerminalNetwork, Terrain,
-        UserId, UserState,
+        RoomName, RoomState, RoomStatusInfo, RoomStatusKind, ServerRules, TERRAIN_BYTES,
+        TerminalNetwork, Terrain, UserId, UserState,
         constants::{
             MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK,
-            RAW_MEMORY_MAX_BYTES, gcl_level,
+            RAW_MEMORY_MAX_BYTES,
         },
     };
     use overtick_wire::{
@@ -138,9 +141,44 @@ mod guest {
         cell
     }
 
+    const HOST_EXT_ROOM_STATUS: i32 = 0x4F54_0001;
+
+    fn query_room_status_ext(room: RoomName) -> Option<RoomStatusInfo> {
+        let mut inp = [0u8; 4];
+        inp[0..2].copy_from_slice(&room.wx.to_le_bytes());
+        inp[2..4].copy_from_slice(&room.wy.to_le_bytes());
+        let mut out = [0u8; 6];
+        let n = unsafe {
+            host_ext(
+                HOST_EXT_ROOM_STATUS,
+                inp.as_ptr() as usize as i32,
+                4,
+                out.as_mut_ptr() as usize as i32,
+                6,
+            )
+        };
+        if n < 1 {
+            return None;
+        }
+        let status = match out[0] {
+            0 => RoomStatusKind::Normal,
+            1 => RoomStatusKind::Closed,
+            2 => RoomStatusKind::Novice,
+            3 => RoomStatusKind::Respawn,
+            _ => return None,
+        };
+        let end_time = if n >= 6 && out[1] != 0 {
+            Some(u32::from_le_bytes([out[2], out[3], out[4], out[5]]))
+        } else {
+            None
+        };
+        Some(RoomStatusInfo { status, end_time })
+    }
+
     struct WasmReadBackend {
         frame: TickFrame,
         terrains: RefCell<BTreeMap<RoomName, Option<Terrain>>>,
+        queried_status: RefCell<BTreeMap<RoomName, Option<RoomStatusInfo>>>,
         raw_memory: OnceCell<Vec<u8>>,
         orders: OnceCell<Vec<MarketOrder>>,
         market_history: OnceCell<Vec<MarketHistoryEntry>>,
@@ -187,6 +225,7 @@ mod guest {
             Self {
                 frame,
                 terrains: RefCell::new(terrains),
+                queried_status: RefCell::new(BTreeMap::new()),
                 raw_memory,
                 orders,
                 market_history,
@@ -335,7 +374,16 @@ mod guest {
         }
 
         fn room_status(&self, room: RoomName) -> Option<RoomStatusInfo> {
-            self.room_statuses().get(&room).copied()
+            if let Some(&info) = self.room_statuses().get(&room) {
+                return Some(info);
+            }
+            let mut cache = self.queried_status.borrow_mut();
+            if let Some(&cached) = cache.get(&room) {
+                return cached;
+            }
+            let queried = query_room_status_ext(room);
+            cache.insert(room, queried);
+            queried
         }
 
         fn room_statuses(&self) -> &BTreeMap<RoomName, RoomStatusInfo> {
@@ -367,7 +415,7 @@ mod guest {
 
         fn host_ext_query(&self, tag: i32, input: &[u8]) -> Option<Vec<u8>> {
             let mut out = vec![0u8; 4096];
-            let n = unsafe {
+            let mut n = unsafe {
                 host_ext(
                     tag,
                     input.as_ptr() as usize as i32,
@@ -376,6 +424,19 @@ mod guest {
                     out.len() as i32,
                 )
             };
+            if n < -1 {
+                let need = (-n) as usize;
+                out.resize(need, 0);
+                n = unsafe {
+                    host_ext(
+                        tag,
+                        input.as_ptr() as usize as i32,
+                        input.len() as i32,
+                        out.as_mut_ptr() as usize as i32,
+                        out.len() as i32,
+                    )
+                };
+            }
             if n < 0 {
                 return None;
             }
@@ -385,9 +446,14 @@ mod guest {
     }
 
     struct WasmWriteBackend<'a> {
+        #[cfg(feature = "local-validate")]
         read: &'a WasmReadBackend,
+        #[cfg(not(feature = "local-validate"))]
+        _read: &'a WasmReadBackend,
         batch: TickBatch,
+        #[cfg(feature = "local-validate")]
         val_ctx: Option<IntentValidationCtx>,
+        #[cfg(feature = "local-validate")]
         global_ctx: GlobalValidationCtx,
         out_buf: Vec<u8>,
         refusal_buf: Vec<u8>,
@@ -396,15 +462,21 @@ mod guest {
     impl<'a> WasmWriteBackend<'a> {
         fn new(read: &'a WasmReadBackend, out_buf: Vec<u8>, refusal_buf: Vec<u8>) -> Self {
             Self {
+                #[cfg(feature = "local-validate")]
                 read,
+                #[cfg(not(feature = "local-validate"))]
+                _read: read,
                 batch: TickBatch::default(),
+                #[cfg(feature = "local-validate")]
                 val_ctx: None,
+                #[cfg(feature = "local-validate")]
                 global_ctx: GlobalValidationCtx::default(),
                 out_buf,
                 refusal_buf,
             }
         }
 
+        #[cfg(feature = "local-validate")]
         fn init_validation_ctx(&mut self) -> &mut IntentValidationCtx {
             self.val_ctx.get_or_insert_with(|| {
                 let mut ctx = IntentValidationCtx::default()
@@ -480,48 +552,54 @@ mod guest {
         }
 
         fn try_submit(&mut self, room_name: RoomName, intent: Intent) -> Result<(), ErrorCode> {
-            let user = self.read.user_id();
-            let time = self.read.time();
-            let rooms = &self.read.frame.rooms;
-            if let Some(room) = rooms.get(&room_name) {
-                let net = self.read.terminal_network();
-                let ctx = self.init_validation_ctx();
-                validate_visible_intent(room, rooms, time, user, &intent, ctx, net)?;
-                ctx.record_accepted_intent(room, user, &intent);
-            } else if !matches!(
-                intent,
-                Intent::Room(overtick_types::RoomAction::RemoveConstructionSite(site_id))
-                    if self.read.my_construction_sites().iter().any(|(r, s)| *r == room_name && s.id == site_id && s.owner == user)
-            ) {
-                return Err(ErrorCode::NotFound);
+            #[cfg(feature = "local-validate")]
+            {
+                let user = self.read.user_id();
+                let time = self.read.time();
+                let rooms = &self.read.frame.rooms;
+                if let Some(room) = rooms.get(&room_name) {
+                    let net = self.read.terminal_network();
+                    let ctx = self.init_validation_ctx();
+                    validate_visible_intent(room, rooms, time, user, &intent, ctx, net)?;
+                    ctx.record_accepted_intent(room, user, &intent);
+                } else if !matches!(
+                    intent,
+                    Intent::Room(overtick_types::RoomAction::RemoveConstructionSite(site_id))
+                        if self.read.my_construction_sites().iter().any(|(r, s)| *r == room_name && s.id == site_id && s.owner == user)
+                ) {
+                    return Err(ErrorCode::NotFound);
+                }
             }
             self.batch.intents.push((room_name, intent));
             Ok(())
         }
 
         fn try_submit_global(&mut self, intent: GlobalIntent) -> Result<(), ErrorCode> {
-            let orders: Vec<&MarketOrder> = self.read.orders().iter().collect();
-            let pcs: Vec<&PowerCreepAccount> = self.read.power_creeps().iter().collect();
-            let flags: Vec<&Flag> = self.read.flags().iter().collect();
-            let (credits, power, user_resources) = self
-                .read
-                .user()
-                .map_or((0, 0, None), |u| (u.credits_milli, u.power, Some(&u.resources)));
-            validate_global_intent_view(
-                self.read.time(),
-                self.read.user_id(),
-                credits,
-                power,
-                user_resources,
-                |rn| self.read.frame.rooms.get(&rn),
-                &orders,
-                &pcs,
-                &flags,
-                self.read.terminal_network(),
-                &intent,
-                &self.global_ctx,
-            )?;
-            self.global_ctx.record(self.read.user_id(), &intent);
+            #[cfg(feature = "local-validate")]
+            {
+                let orders: Vec<&MarketOrder> = self.read.orders().iter().collect();
+                let pcs: Vec<&PowerCreepAccount> = self.read.power_creeps().iter().collect();
+                let flags: Vec<&Flag> = self.read.flags().iter().collect();
+                let (credits, power, user_resources) = self
+                    .read
+                    .user()
+                    .map_or((0, 0, None), |u| (u.credits_milli, u.power, Some(&u.resources)));
+                validate_global_intent_view(
+                    self.read.time(),
+                    self.read.user_id(),
+                    credits,
+                    power,
+                    user_resources,
+                    |rn| self.read.frame.rooms.get(&rn),
+                    &orders,
+                    &pcs,
+                    &flags,
+                    self.read.terminal_network(),
+                    &intent,
+                    &self.global_ctx,
+                )?;
+                self.global_ctx.record(self.read.user_id(), &intent);
+            }
             self.batch.global_intents.push(intent);
             Ok(())
         }

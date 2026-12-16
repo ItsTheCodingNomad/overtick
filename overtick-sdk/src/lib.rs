@@ -13,6 +13,7 @@ pub use overtick_pathfinder::{
     self as pathfinder, CostMatrix, Goal, PathFinder, RoomDecision, SearchOpts, SearchResult,
     TerrainProvider, WorldPos,
 };
+#[cfg(feature = "local-validate")]
 pub use overtick_rules as rules;
 pub use overtick_types::{self as types, *};
 pub use overtick_wire as wire;

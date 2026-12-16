@@ -47,6 +47,7 @@ impl<'a> VisibleRoomsRef<'a> {
     }
 }
 
+#[cfg(feature = "local-validate")]
 impl overtick_rules::VisibleRooms for VisibleRoomsRef<'_> {
     fn room_with_object(&self, id: overtick_types::ObjId) -> Option<&RoomState> {
         match self {
