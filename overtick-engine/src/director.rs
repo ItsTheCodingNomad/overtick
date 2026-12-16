@@ -597,6 +597,8 @@ fn room_sector_key(room: RoomName) -> (i16, i16) {
     (room.wx.div_euclid(10), room.wy.div_euclid(10))
 }
 
+/// Official `genStrongholds`: one stronghold for each sector whose centre room is in borders and
+/// holds no core, in a keeper room of it nobody owns, reserves or brings a CLAIM part into.
 fn spawn_sk_stronghold(world: &mut World, seed: u64, time: u32) {
     let busy_sectors: BTreeSet<(i16, i16)> = world
         .rooms
@@ -607,13 +609,39 @@ fn spawn_sk_stronghold(world: &mut World, seed: u64, time: u32) {
         })
         .map(|(&name, _)| room_sector_key(name))
         .collect();
-    let Some(rname) = pick_candidate_room(world, seed ^ 0x3333, time, |name, _| {
-        classify_room(name) == RoomKind::SourceKeeper
-            && !busy_sectors.contains(&room_sector_key(name))
-    }) else {
-        return;
-    };
-    let _ = spawn_random_stronghold(world, rname, STRONGHOLD_DEPLOY_TICKS, seed ^ 0x3334);
+    let centres: Vec<RoomName> = world
+        .rooms
+        .keys()
+        .copied()
+        .filter(|&name| {
+            classify_room(name) == RoomKind::Center
+                && world.room_status_of(name).status != RoomStatusKind::Closed
+                && !busy_sectors.contains(&room_sector_key(name))
+        })
+        .collect();
+    for centre in centres {
+        let sector = room_sector_key(centre);
+        let Some(rname) =
+            pick_candidate_room(world, seed ^ 0x3333 ^ room_key(centre), time, |name, room| {
+                classify_room(name) == RoomKind::SourceKeeper
+                    && room_sector_key(name) == sector
+                    && room.controller().is_none_or(|c| {
+                        c.owner.is_none()
+                            && !matches!(
+                                c.data,
+                                StructureData::Controller { reservation: Some(_), .. }
+                            )
+                    })
+                    && !room
+                        .creeps
+                        .iter()
+                        .any(|c| c.body.iter().any(|p| p.kind == BodyPartType::Claim))
+            })
+        else {
+            continue;
+        };
+        let _ = spawn_random_stronghold(world, rname, STRONGHOLD_DEPLOY_TICKS, seed ^ 0x3334);
+    }
 }
 
 #[cfg(test)]
@@ -637,6 +665,54 @@ mod tests {
 
     fn first_room(world: &World, kind: RoomKind) -> RoomName {
         *world.rooms.keys().find(|&&r| classify_room(r) == kind).expect("room of kind")
+    }
+
+    #[test]
+    fn strongholds_go_one_to_each_sector_with_a_centre() {
+        let cores = |remove_centre: bool, claim_west: bool| {
+            let mut world =
+                generate_sector_world(SectorConfig { width: 20, ..SectorConfig::default() });
+            let east_centre: RoomName = "E15N5".parse().expect("a room");
+            if remove_centre {
+                world.rooms.remove(&east_centre);
+            }
+            let west: Vec<RoomName> = world
+                .rooms
+                .keys()
+                .copied()
+                .filter(|&r| classify_room(r) == RoomKind::SourceKeeper && r.wx < 10)
+                .collect();
+            for (i, r) in west.into_iter().enumerate().filter(|_| claim_west) {
+                let pos = Pos::new(25, 25).expect("a tile");
+                let claimer = Creep::new(
+                    ObjId::from_u64(900_000 + i as u64),
+                    format!("c{i}"),
+                    UserId(7),
+                    pos,
+                    &[BodyPartType::Claim],
+                );
+                world.rooms.get_mut(&r).expect("a room").creeps.push(claimer);
+            }
+            let director = WorldDirectorMod::new(DirectorConfig {
+                seed: 12345,
+                stronghold_interval: 2,
+                ..OFF
+            });
+            world.step_with_global_and_mod(&BTreeMap::new(), &[], &director);
+            let mut sectors: Vec<bool> = world
+                .rooms
+                .iter()
+                .filter(|(_, r)| {
+                    r.structures.iter().any(|s| s.structure_type() == StructureType::InvaderCore)
+                })
+                .map(|(name, _)| name.wx >= 10)
+                .collect();
+            sectors.sort_unstable();
+            sectors
+        };
+        assert_eq!(cores(false, false), [false, true]);
+        assert_eq!(cores(true, false), [false]);
+        assert_eq!(cores(true, true), [] as [bool; 0]);
     }
 
     #[test]
