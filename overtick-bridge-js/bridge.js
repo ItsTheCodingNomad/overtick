@@ -1206,17 +1206,20 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         ? globalThis.CONTROLLER_STRUCTURES
         : null;
     const needCounts = ctrlCtx.table !== null;
-    if (needCounts) stCounts.fill(0);
+    const needPrepass = needCounts || (Boolean(ctrl) && (effectStructureMask & (1 << ST_ROAD)) !== 0);
     let roomHasCore = false;
     const nStructs = structs.length;
-    if (roomFixed.length < nStructs) roomFixed.length = nStructs;
-    for (let i = 0; i < nStructs; i++) {
-      const f = resolveFixedStruct(structs[i]);
-      roomFixed[i] = f;
-      if (f !== null) {
-        const sid = f.stId;
-        if (needCounts) stCounts[sid]++;
-        if (sid === ST_INVADER_CORE) roomHasCore = true;
+    if (needPrepass) {
+      if (needCounts) stCounts.fill(0);
+      if (roomFixed.length < nStructs) roomFixed.length = nStructs;
+      for (let i = 0; i < nStructs; i++) {
+        const f = resolveFixedStruct(structs[i]);
+        roomFixed[i] = f;
+        if (f !== null) {
+          const sid = f.stId;
+          if (needCounts) stCounts[sid]++;
+          if (sid === ST_INVADER_CORE) roomHasCore = true;
+        }
       }
     }
     const stCountPos = w.at;
@@ -1226,7 +1229,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const unknownObstacles = [];
     for (let i = 0; i < nStructs; i++) {
       const st = structs[i];
-      const f = roomFixed[i];
+      const f = needPrepass ? roomFixed[i] : resolveFixedStruct(st);
       if (f !== null) {
         packStructure(w, st, f, now, ctrlCtx);
         const sid = f.stId;
@@ -1244,7 +1247,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         if (p) unknownObstacles.push(p);
       }
     }
-    roomFixed.length = 0;
+    if (needPrepass) roomFixed.length = 0;
     if (ctrl && !sawController) {
       if (!ctrl.structureType) ctrl.structureType = "controller";
       const cf = resolveFixedStruct(ctrl);
@@ -1480,7 +1483,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
     // Events (skip JSON.parse when raw log has no events matching eventMask)
     let events = [];
-    if (eventMask !== 0 && r.getEventLog && (!eventRoomFilter || eventRoomFilter(r, own, ctrl))) {
+    if (eventMask !== 0 && r.getEventLog && (!eventRoomFilter || eventRoomFilter(r, own, ctrl, myUsername))) {
       const rawLog = r.getEventLog(true);
       if (typeof rawLog === "string") {
         if (
