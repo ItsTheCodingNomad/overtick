@@ -95,4 +95,11 @@ pub struct WasmTickResult {
     pub global_intents: Vec<(UserId, GlobalIntent)>,
     pub logs: Vec<String>,
     pub updated_raw_memory: Option<Vec<u8>>,
+    pub updated_segments: BTreeMap<u8, String>,
+    pub active_segments: Option<Vec<u8>>,
+    pub public_segments: Option<Vec<u8>>,
+    pub default_public_segment: Option<Option<u8>>,
+    pub active_foreign_segment: Option<(String, Option<u8>)>,
+    pub visuals: BTreeMap<String, String>,
+    pub map_visual: Option<String>,
 }

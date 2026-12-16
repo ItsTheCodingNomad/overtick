@@ -505,6 +505,15 @@ impl ServerState {
     /// Replaces the server's live world state from an external simulator driver
     /// (e.g. a native `--watch` soak loop) and pushes incremental diffs to subscribed clients.
     pub fn sync_world_snapshot(&self, snapshot: World) {
+        self.sync_world_with_visuals(snapshot, BTreeMap::new());
+    }
+
+    /// Replaces the live world state and room visuals, pushing diffs to subscribed clients.
+    pub fn sync_world_with_visuals(
+        &self,
+        snapshot: World,
+        visuals: BTreeMap<UserId, BTreeMap<String, String>>,
+    ) {
         let time = snapshot.time;
         if let Ok(mut world) = self.inner.world.write() {
             let mut touched: BTreeSet<RoomName> = world.rooms.keys().copied().collect();
@@ -513,6 +522,11 @@ impl ServerState {
             if let Ok(mut dirty) = self.inner.dirty_rooms.lock() {
                 dirty.extend(touched);
             }
+        }
+        if !visuals.is_empty()
+            && let Ok(mut rv) = self.inner.room_visuals.write()
+        {
+            *rv = visuals;
         }
         self.publish_observed_room_diffs(time);
     }
@@ -2164,6 +2178,23 @@ impl ServerState {
         }
     }
 
+    fn active_segments_map(&self, user: UserId) -> BTreeMap<u8, String> {
+        let active = self
+            .inner
+            .user_active_segments
+            .read()
+            .ok()
+            .and_then(|m| m.get(&user).cloned())
+            .unwrap_or_default();
+        let Ok(all) = self.inner.user_segments.read() else {
+            return BTreeMap::new();
+        };
+        let Some(segs) = all.get(&user) else {
+            return BTreeMap::new();
+        };
+        active.into_iter().filter_map(|id| segs.get(&id).map(|v| (id, v.clone()))).collect()
+    }
+
     fn resolve_foreign_segment(&self, world: &World, requester: UserId) -> Option<ForeignSegment> {
         let (username, id_opt) =
             self.inner.user_foreign_requests.read().ok()?.get(&requester)?.clone();
@@ -2245,7 +2276,26 @@ impl ServerState {
                     foreign,
                 });
             } else {
-                let mut outcome = run_non_v8_bot(&world, user, &mem, seated);
+                let segments = self.active_segments_map(user);
+                let bucket = world
+                    .users
+                    .get(&user)
+                    .map_or(CPU_BUCKET_SIZE, |u| u.cpu_bucket_milli as f64 / 1000.0);
+                let limit = self.inner.config.sandbox.cpu_limit;
+                let cpu_info = overtick_types::CpuInfo {
+                    limit,
+                    tick_limit: overtick_types::constants::cpu_tick_limit(bucket, limit),
+                    bucket,
+                };
+                let mut outcome = run_non_v8_bot(
+                    &world,
+                    user,
+                    &mem,
+                    &segments,
+                    foreign.as_ref(),
+                    cpu_info,
+                    seated,
+                );
                 if !cmds.is_empty() {
                     outcome
                         .console_results
@@ -3394,50 +3444,79 @@ fn run_non_v8_bot(
     world: &World,
     user: UserId,
     raw_memory: &[u8],
+    segments: &BTreeMap<u8, String>,
+    foreign: Option<&ForeignSegment>,
+    cpu_info: overtick_types::CpuInfo,
     seated: &mut SeatedBot,
 ) -> BotRunOutcome {
-    let snapshot = WorldSnapshot::for_user_with_memory(world, user, raw_memory);
+    let snapshot = WorldSnapshot::for_user_with_memory(world, user, raw_memory)
+        .with_segments(segments)
+        .with_foreign_segment(foreign)
+        .with_cpu(cpu_info);
     match seated {
         SeatedBot::Wasm(inst) => match inst.run_snapshot(&snapshot) {
-            Ok(res) => {
-                let mut errors = Vec::new();
-                match res.outcome {
-                    overtick_runtime_wasm::TickOutcome::Ok => {}
-                    overtick_runtime_wasm::TickOutcome::OutOfFuel => {
-                        errors.push("CPU/fuel limit exceeded".to_owned());
-                    }
-                    overtick_runtime_wasm::TickOutcome::EpochTimeout => {
-                        errors.push("Script execution timed out".to_owned());
-                    }
-                    overtick_runtime_wasm::TickOutcome::Trapped(msg) => errors.push(msg),
-                    overtick_runtime_wasm::TickOutcome::AllocFailed => {
-                        errors.push("WASM allocation failed".to_owned());
-                    }
-                    overtick_runtime_wasm::TickOutcome::GuestError(code) => {
-                        errors.push(format!("guest error {code}"));
-                    }
-                }
-                BotRunOutcome {
-                    intents: res.intents,
-                    globals: res.global_intents,
-                    logs: res.logs,
-                    errors,
-                    cpu_used: res.cpu_used,
-                    updated_memory: res.updated_raw_memory,
-                    ..BotRunOutcome::default()
-                }
-            }
+            Ok(res) => wasm_result_to_outcome(res),
             Err(e) => BotRunOutcome { errors: vec![e.to_string()], ..BotRunOutcome::default() },
         },
         SeatedBot::Native(bot) => {
             let mut meter = UnlimitedMeter::default();
             let mut sink = IntentSink::new(&snapshot, &mut meter);
             bot.tick(&snapshot, &mut sink);
-            let updated_memory = sink.take_raw_memory();
-            let (intents, globals) = sink.into_parts();
-            BotRunOutcome { intents, globals, updated_memory, ..BotRunOutcome::default() }
+            let cpu_used = sink.cpu_used();
+            let out = sink.into_output();
+            BotRunOutcome {
+                intents: out.intents,
+                globals: out.globals,
+                logs: out.logs,
+                cpu_used,
+                visuals: out.visuals,
+                map_visual: out.map_visual,
+                updated_memory: out.updated_raw_memory,
+                updated_segments: out.updated_segments,
+                active_segments: out.active_segments,
+                public_segments: out.public_segments,
+                default_public_segment: out.default_public_segment,
+                foreign_request: out.active_foreign_segment,
+                ..BotRunOutcome::default()
+            }
         }
         SeatedBot::V8(_) => BotRunOutcome::default(),
+    }
+}
+
+fn wasm_result_to_outcome(res: overtick_runtime_wasm::WasmTickResult) -> BotRunOutcome {
+    let mut errors = Vec::new();
+    match res.outcome {
+        overtick_runtime_wasm::TickOutcome::Ok => {}
+        overtick_runtime_wasm::TickOutcome::OutOfFuel => {
+            errors.push("CPU/fuel limit exceeded".to_owned());
+        }
+        overtick_runtime_wasm::TickOutcome::EpochTimeout => {
+            errors.push("Script execution timed out".to_owned());
+        }
+        overtick_runtime_wasm::TickOutcome::Trapped(msg) => errors.push(msg),
+        overtick_runtime_wasm::TickOutcome::AllocFailed => {
+            errors.push("WASM allocation failed".to_owned());
+        }
+        overtick_runtime_wasm::TickOutcome::GuestError(code) => {
+            errors.push(format!("guest error {code}"));
+        }
+    }
+    BotRunOutcome {
+        intents: res.intents,
+        globals: res.global_intents,
+        logs: res.logs,
+        errors,
+        cpu_used: res.cpu_used,
+        visuals: res.visuals,
+        map_visual: res.map_visual,
+        updated_memory: res.updated_raw_memory,
+        updated_segments: res.updated_segments,
+        active_segments: res.active_segments,
+        public_segments: res.public_segments,
+        default_public_segment: res.default_public_segment,
+        foreign_request: res.active_foreign_segment,
+        ..BotRunOutcome::default()
     }
 }
 

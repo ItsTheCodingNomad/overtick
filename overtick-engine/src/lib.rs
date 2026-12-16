@@ -17,7 +17,7 @@ pub use director::{
 };
 pub use meter::{ChainedMod, CpuMeter, IntentBudgetMeter, NoopMod, RuleMod, UnlimitedMeter};
 pub use processor::structures::destroy_structure_in_room;
-pub use runtime::{Bot, IntentSink, SimRunner, SimTickStats, WorldSnapshot};
+pub use runtime::{Bot, IntentSink, SimRunner, SimTickStats, SinkOutput, WorldSnapshot};
 pub use screeps_json::{
     LoadedScreepsWorld, WorldLoadError, action_log_entry, load_screeps_world_json,
     load_screeps_world_str,

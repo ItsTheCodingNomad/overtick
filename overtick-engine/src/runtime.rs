@@ -4,9 +4,12 @@ use overtick_pathfinder::{
     Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
 };
 use overtick_types::{
-    Creep, ErrorCode, GlobalIntent, Intent, MarketOrder, RoomName, Structure, StructureType,
-    Terrain, TickSnapshot, UserId,
-    constants::{RAW_MEMORY_MAX_BYTES, gcl_level},
+    CpuInfo, Creep, ErrorCode, ForeignSegment, GlobalIntent, Intent, MarketOrder, RoomName,
+    ServerRules, Structure, StructureType, Terrain, TickSnapshot, UserId,
+    constants::{
+        MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK,
+        RAW_MEMORY_MAX_BYTES, gcl_level,
+    },
 };
 
 use crate::{
@@ -36,6 +39,10 @@ fn sanitize_room_for_user(room: &RoomState, user: UserId) -> RoomState {
     r
 }
 
+static EMPTY_SEGMENTS: BTreeMap<u8, String> = BTreeMap::new();
+static DEFAULT_RULES: ServerRules =
+    ServerRules { controller_structures: BTreeMap::new(), world_size: 0, is_season12: false };
+
 /// Zero-copy read-only world snapshot scoped strictly to one user's visible rooms.
 #[derive(Debug)]
 pub struct WorldSnapshot<'a> {
@@ -43,6 +50,10 @@ pub struct WorldSnapshot<'a> {
     user: UserId,
     visible_rooms: BTreeMap<RoomName, &'a RoomState>,
     raw_memory: &'a [u8],
+    segments: &'a BTreeMap<u8, String>,
+    foreign_segment: Option<&'a ForeignSegment>,
+    cpu_info: CpuInfo,
+    rules: &'a ServerRules,
 }
 
 impl<'a> WorldSnapshot<'a> {
@@ -59,12 +70,94 @@ impl<'a> WorldSnapshot<'a> {
                 visible_rooms.insert(name, room);
             }
         }
-        Self { world, user, visible_rooms, raw_memory }
+        let bucket =
+            world.users.get(&user).map_or(overtick_types::constants::CPU_BUCKET_SIZE, |u| {
+                u.cpu_bucket_milli as f64 / 1000.0
+            });
+        let cpu_info = CpuInfo {
+            limit: 20.0,
+            tick_limit: overtick_types::constants::cpu_tick_limit(bucket, 20.0),
+            bucket,
+        };
+        Self {
+            world,
+            user,
+            visible_rooms,
+            raw_memory,
+            segments: &EMPTY_SEGMENTS,
+            foreign_segment: None,
+            cpu_info,
+            rules: &DEFAULT_RULES,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_segments(mut self, segments: &'a BTreeMap<u8, String>) -> Self {
+        self.segments = segments;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_foreign_segment(mut self, foreign: Option<&'a ForeignSegment>) -> Self {
+        self.foreign_segment = foreign;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_cpu(mut self, cpu_info: CpuInfo) -> Self {
+        self.cpu_info = cpu_info;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_rules(mut self, rules: &'a ServerRules) -> Self {
+        self.rules = rules;
+        self
     }
 
     #[must_use]
     pub const fn raw_memory(&self) -> &'a [u8] {
         self.raw_memory
+    }
+
+    #[must_use]
+    pub const fn segments(&self) -> &'a BTreeMap<u8, String> {
+        self.segments
+    }
+
+    #[must_use]
+    pub fn segment(&self, id: u8) -> Option<&'a str> {
+        self.segments.get(&id).map(String::as_str)
+    }
+
+    #[must_use]
+    pub const fn foreign_segment(&self) -> Option<&'a ForeignSegment> {
+        self.foreign_segment
+    }
+
+    #[must_use]
+    pub const fn cpu_info(&self) -> CpuInfo {
+        self.cpu_info
+    }
+
+    #[must_use]
+    pub const fn rules(&self) -> &'a ServerRules {
+        self.rules
+    }
+
+    #[must_use]
+    pub fn terrain_ref(&self, room: RoomName) -> Option<&'a Terrain> {
+        self.world.rooms.get(&room).map(|r| &r.terrain)
+    }
+
+    #[must_use]
+    pub fn terminal_network(&self) -> Option<&'a overtick_types::TerminalNetwork> {
+        self.world.terminal_network.as_ref()
+    }
+
+    #[must_use]
+    pub fn world(&self) -> &'a World {
+        self.world
     }
 
     #[must_use]
@@ -220,11 +313,11 @@ impl<'a> WorldSnapshot<'a> {
             user_site_count,
             my_construction_sites,
             market_history: self.world.market_history.clone(),
-            segments: BTreeMap::new(),
-            foreign_segment: None,
-            rules: overtick_types::ServerRules::default(),
-            cpu_limit_milli: 20_000,
-            cpu_tick_limit_milli: 500_000,
+            segments: self.segments.clone(),
+            foreign_segment: self.foreign_segment.cloned(),
+            rules: self.rules.clone(),
+            cpu_limit_milli: (self.cpu_info.limit.max(0.0) * 1000.0).round() as u32,
+            cpu_tick_limit_milli: (self.cpu_info.tick_limit.max(0.0) * 1000.0).round() as u32,
         }
     }
 
@@ -299,6 +392,22 @@ impl TerrainProvider for WorldSnapshot<'_> {
     }
 }
 
+/// Full per-tick output collected by [`IntentSink`].
+#[derive(Debug, Default, Clone)]
+pub struct SinkOutput {
+    pub intents: RoomIntentsMap,
+    pub globals: Vec<(UserId, GlobalIntent)>,
+    pub updated_raw_memory: Option<Vec<u8>>,
+    pub updated_segments: BTreeMap<u8, String>,
+    pub active_segments: Option<Vec<u8>>,
+    pub public_segments: Option<Vec<u8>>,
+    pub default_public_segment: Option<Option<u8>>,
+    pub active_foreign_segment: Option<(String, Option<u8>)>,
+    pub visuals: BTreeMap<String, String>,
+    pub map_visual: Option<String>,
+    pub logs: Vec<String>,
+}
+
 /// Zero-copy intent sink for Native Rust bots: synchronously validates every
 /// intent via single-source `validate_intent` and meters `0.2 CPU` per accepted intent.
 pub struct IntentSink<'a> {
@@ -306,9 +415,7 @@ pub struct IntentSink<'a> {
     meter: &'a mut dyn CpuMeter,
     ctx: IntentValidationCtx,
     global_ctx: GlobalValidationCtx,
-    accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
-    global_accepted: Vec<(UserId, GlobalIntent)>,
-    updated_raw_memory: Option<Vec<u8>>,
+    output: SinkOutput,
 }
 
 impl std::fmt::Debug for IntentSink<'_> {
@@ -316,9 +423,18 @@ impl std::fmt::Debug for IntentSink<'_> {
         f.debug_struct("IntentSink")
             .field("user", &self.snapshot.user)
             .field("cpu_used", &self.meter.used())
-            .field("queued_rooms", &self.accepted.len())
+            .field("queued_rooms", &self.output.intents.len())
             .finish()
     }
+}
+
+fn validate_segment_ids(ids: &[u8]) -> Result<(), ErrorCode> {
+    if ids.len() > MEMORY_SEGMENTS_PER_TICK
+        || ids.iter().any(|&id| usize::from(id) >= MEMORY_SEGMENT_COUNT)
+    {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    Ok(())
 }
 
 impl<'a> IntentSink<'a> {
@@ -328,9 +444,7 @@ impl<'a> IntentSink<'a> {
             snapshot,
             meter,
             global_ctx: GlobalValidationCtx::default(),
-            accepted: BTreeMap::new(),
-            global_accepted: Vec::new(),
-            updated_raw_memory: None,
+            output: SinkOutput::default(),
         }
     }
 
@@ -339,12 +453,103 @@ impl<'a> IntentSink<'a> {
         if len > RAW_MEMORY_MAX_BYTES {
             return Err(ErrorCode::InvalidArgs);
         }
-        self.updated_raw_memory = Some(bytes);
+        self.output.updated_raw_memory = Some(bytes);
         Ok(())
     }
 
     pub fn take_raw_memory(&mut self) -> Option<Vec<u8>> {
-        self.updated_raw_memory.take()
+        self.output.updated_raw_memory.take()
+    }
+
+    pub fn write_segment(&mut self, id: u8, data: String) -> Result<(), ErrorCode> {
+        if usize::from(id) >= MEMORY_SEGMENT_COUNT
+            || data.encode_utf16().count() > MEMORY_SEGMENT_MAX_LENGTH
+        {
+            return Err(ErrorCode::InvalidArgs);
+        }
+        if !self.output.updated_segments.contains_key(&id)
+            && self.output.updated_segments.len() >= MEMORY_SEGMENTS_PER_TICK
+        {
+            return Err(ErrorCode::Full);
+        }
+        self.output.updated_segments.insert(id, data);
+        Ok(())
+    }
+
+    pub fn set_active_segments(&mut self, ids: Vec<u8>) -> Result<(), ErrorCode> {
+        validate_segment_ids(&ids)?;
+        self.output.active_segments = Some(ids);
+        Ok(())
+    }
+
+    pub fn set_public_segments(&mut self, ids: Vec<u8>) -> Result<(), ErrorCode> {
+        if ids.iter().any(|&id| usize::from(id) >= MEMORY_SEGMENT_COUNT) {
+            return Err(ErrorCode::InvalidArgs);
+        }
+        self.output.public_segments = Some(ids);
+        Ok(())
+    }
+
+    pub fn set_default_public_segment(&mut self, id: Option<u8>) -> Result<(), ErrorCode> {
+        if id.is_some_and(|i| usize::from(i) >= MEMORY_SEGMENT_COUNT) {
+            return Err(ErrorCode::InvalidArgs);
+        }
+        self.output.default_public_segment = Some(id);
+        Ok(())
+    }
+
+    pub fn set_active_foreign_segment(
+        &mut self,
+        username: Option<String>,
+        id: Option<u8>,
+    ) -> Result<(), ErrorCode> {
+        if id.is_some_and(|i| usize::from(i) >= MEMORY_SEGMENT_COUNT) {
+            return Err(ErrorCode::InvalidArgs);
+        }
+        self.output.active_foreign_segment = Some(match username {
+            Some(u) => (u, id),
+            None => (String::new(), None),
+        });
+        Ok(())
+    }
+
+    pub fn add_room_visual(&mut self, room: RoomName, data: &str) {
+        if data.is_empty() {
+            return;
+        }
+        let key = if room.is_sim() { "sim".to_owned() } else { room.to_string() };
+        let entry = self.output.visuals.entry(key).or_default();
+        if !entry.is_empty() && !entry.ends_with('\n') {
+            entry.push('\n');
+        }
+        entry.push_str(data);
+    }
+
+    pub fn add_map_visual(&mut self, data: &str) {
+        if data.is_empty() {
+            return;
+        }
+        let entry = self.output.map_visual.get_or_insert_with(String::new);
+        if !entry.is_empty() && !entry.ends_with('\n') {
+            entry.push('\n');
+        }
+        entry.push_str(data);
+    }
+
+    pub fn log(&mut self, message: impl Into<String>) {
+        self.output.logs.push(message.into());
+    }
+
+    /// Merges intents already validated by a sandbox runtime without re-validating them.
+    pub fn accept_prevalidated(
+        &mut self,
+        room_intents: RoomIntentsMap,
+        global_intents: Vec<(UserId, GlobalIntent)>,
+    ) {
+        for (room_name, list) in room_intents {
+            self.output.intents.entry(room_name).or_default().extend(list);
+        }
+        self.output.globals.extend(global_intents);
     }
 
     pub fn submit(&mut self, room_name: RoomName, intent: Intent) -> Result<(), ErrorCode> {
@@ -370,25 +575,29 @@ impl<'a> IntentSink<'a> {
                     ..
                 }
             ) {
-                for list in self.accepted.values_mut() {
-                    list.retain(|(u, prev)| {
-                        !(*u == user
-                            && matches!(
-                                prev,
-                                Intent::Controller {
-                                    action: overtick_types::ControllerAction::ActivateSafeMode,
-                                    ..
-                                }
-                            ))
-                    });
-                }
+                self.strip_previous_safe_mode(user);
             }
         } else if !self.can_remove_blind_site(room_name, user, &intent) {
             return Err(ErrorCode::NotFound);
         }
         self.meter.charge_intent();
-        self.accepted.entry(room_name).or_default().push((user, intent));
+        self.output.intents.entry(room_name).or_default().push((user, intent));
         Ok(())
+    }
+
+    fn strip_previous_safe_mode(&mut self, user: UserId) {
+        for list in self.output.intents.values_mut() {
+            list.retain(|(u, prev)| {
+                !(*u == user
+                    && matches!(
+                        prev,
+                        Intent::Controller {
+                            action: overtick_types::ControllerAction::ActivateSafeMode,
+                            ..
+                        }
+                    ))
+            });
+        }
     }
 
     fn can_remove_blind_site(&self, room_name: RoomName, user: UserId, intent: &Intent) -> bool {
@@ -411,7 +620,7 @@ impl<'a> IntentSink<'a> {
         validate_global_intent(self.snapshot.world, user, &intent, &self.global_ctx)?;
         self.global_ctx.record(user, &intent);
         self.meter.charge_intent();
-        self.global_accepted.push((user, intent));
+        self.output.globals.push((user, intent));
         Ok(())
     }
 
@@ -422,12 +631,17 @@ impl<'a> IntentSink<'a> {
 
     #[must_use]
     pub fn into_intents(self) -> RoomIntentsMap {
-        self.accepted
+        self.output.intents
     }
 
     #[must_use]
     pub fn into_parts(self) -> (RoomIntentsMap, Vec<(UserId, GlobalIntent)>) {
-        (self.accepted, self.global_accepted)
+        (self.output.intents, self.output.globals)
+    }
+
+    #[must_use]
+    pub fn into_output(self) -> SinkOutput {
+        self.output
     }
 }
 
@@ -443,11 +657,24 @@ pub struct SimTickStats {
     pub report: TickReport,
 }
 
+#[derive(Debug, Default)]
+struct SimUserStorage {
+    raw_memory: Vec<u8>,
+    segments: BTreeMap<u8, String>,
+    active_segments: Vec<u8>,
+    public_segments: std::collections::BTreeSet<u8>,
+    default_public_segment: Option<u8>,
+    foreign_request: Option<(String, Option<u8>)>,
+    last_visuals: BTreeMap<String, String>,
+    last_map_visual: Option<String>,
+}
+
 /// Multi-user headless simulation runner driving seated native Rust bots at microsecond speed.
 pub struct SimRunner {
     world: World,
     bots: BTreeMap<UserId, Box<dyn Bot>>,
-    raw_memories: BTreeMap<UserId, Vec<u8>>,
+    storage: BTreeMap<UserId, SimUserStorage>,
+    rules: ServerRules,
     rule_mod: Box<dyn RuleMod>,
 }
 
@@ -467,18 +694,39 @@ impl SimRunner {
         Self {
             world,
             bots: BTreeMap::new(),
-            raw_memories: BTreeMap::new(),
+            storage: BTreeMap::new(),
+            rules: ServerRules::default(),
             rule_mod: Box::new(NoopMod),
         }
     }
 
     #[must_use]
+    pub fn with_rules(mut self, rules: ServerRules) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    #[must_use]
     pub fn raw_memory(&self, user: UserId) -> &[u8] {
-        self.raw_memories.get(&user).map_or(&[], Vec::as_slice)
+        self.storage.get(&user).map_or(&[], |s| s.raw_memory.as_slice())
     }
 
     pub fn set_raw_memory(&mut self, user: UserId, bytes: Vec<u8>) {
-        self.raw_memories.insert(user, bytes);
+        self.storage.entry(user).or_default().raw_memory = bytes;
+    }
+
+    #[must_use]
+    pub fn segment(&self, user: UserId, id: u8) -> Option<&str> {
+        self.storage.get(&user)?.segments.get(&id).map(String::as_str)
+    }
+
+    pub fn set_segment(&mut self, user: UserId, id: u8, data: String) {
+        self.storage.entry(user).or_default().segments.insert(id, data);
+    }
+
+    #[must_use]
+    pub fn last_visuals(&self, user: UserId) -> Option<&BTreeMap<String, String>> {
+        self.storage.get(&user).map(|s| &s.last_visuals)
     }
 
     pub fn with_rule_mod(mut self, rule_mod: Box<dyn RuleMod>) -> Self {
@@ -496,6 +744,11 @@ impl SimRunner {
         self.bots.insert(user, bot);
     }
 
+    /// Replaces a bot's heap instance (simulating a global reset) while preserving Memory & segments.
+    pub fn reset_bot(&mut self, user: UserId, bot: Box<dyn Bot>) {
+        self.bots.insert(user, bot);
+    }
+
     #[must_use]
     pub const fn world(&self) -> &World {
         &self.world
@@ -505,31 +758,86 @@ impl SimRunner {
         &mut self.world
     }
 
+    fn active_segments_for(&self, user: UserId) -> BTreeMap<u8, String> {
+        let Some(st) = self.storage.get(&user) else {
+            return BTreeMap::new();
+        };
+        st.active_segments
+            .iter()
+            .filter_map(|&id| st.segments.get(&id).map(|v| (id, v.clone())))
+            .collect()
+    }
+
+    fn resolve_foreign_for(&self, user: UserId) -> Option<ForeignSegment> {
+        let (username, id_opt) = self.storage.get(&user)?.foreign_request.as_ref()?;
+        if username.is_empty() {
+            return None;
+        }
+        let owner = self.world.users.values().find(|u| u.username == username.as_str())?.id;
+        let st = self.storage.get(&owner)?;
+        let seg_id = (*id_opt)
+            .or(st.default_public_segment)
+            .or_else(|| st.public_segments.iter().next().copied())?;
+        if !st.public_segments.contains(&seg_id) {
+            return None;
+        }
+        let data = st.segments.get(&seg_id)?.clone();
+        Some(ForeignSegment { username: username.as_str().into(), id: seg_id, data })
+    }
+
+    fn apply_sink_storage(&mut self, user: UserId, out: &mut SinkOutput) {
+        let st = self.storage.entry(user).or_default();
+        if let Some(mem) = out.updated_raw_memory.take() {
+            st.raw_memory = mem;
+        }
+        for (id, data) in std::mem::take(&mut out.updated_segments) {
+            st.segments.insert(id, data);
+        }
+        if let Some(active) = out.active_segments.take() {
+            st.active_segments = active;
+        }
+        if let Some(pub_ids) = out.public_segments.take() {
+            st.public_segments = pub_ids.into_iter().collect();
+        }
+        if let Some(def_id) = out.default_public_segment.take() {
+            st.default_public_segment = def_id;
+        }
+        if let Some((u, id)) = out.active_foreign_segment.take() {
+            st.foreign_request = (!u.is_empty()).then_some((u, id));
+        }
+        st.last_visuals = std::mem::take(&mut out.visuals);
+        st.last_map_visual = out.map_visual.take();
+    }
+
     pub fn step_tick(&mut self) -> SimTickStats {
         let time = self.world.time;
         let mut combined: BTreeMap<RoomName, Vec<(UserId, Intent)>> = BTreeMap::new();
         let mut combined_global: Vec<(UserId, GlobalIntent)> = Vec::new();
         let mut bot_cpu = BTreeMap::new();
+        let users: Vec<UserId> = self.bots.keys().copied().collect();
 
-        for (&user, bot) in &mut self.bots {
-            let (used_cpu, updated_mem, (intents, globals)) = {
-                let mem = self.raw_memories.get(&user).map_or(&[][..], Vec::as_slice);
-                let snapshot = WorldSnapshot::for_user_with_memory(&self.world, user, mem);
+        for user in users {
+            let active_segs = self.active_segments_for(user);
+            let foreign = self.resolve_foreign_for(user);
+            let (used_cpu, mut out) = {
+                let mem = self.storage.get(&user).map_or(&[][..], |s| s.raw_memory.as_slice());
+                let snapshot = WorldSnapshot::for_user_with_memory(&self.world, user, mem)
+                    .with_segments(&active_segs)
+                    .with_foreign_segment(foreign.as_ref())
+                    .with_rules(&self.rules);
                 let mut meter = UnlimitedMeter::default();
                 let mut sink = IntentSink::new(&snapshot, &mut meter);
-                bot.tick(&snapshot, &mut sink);
-                let used = sink.cpu_used();
-                let updated = sink.take_raw_memory();
-                (used, updated, sink.into_parts())
+                if let Some(bot) = self.bots.get_mut(&user) {
+                    bot.tick(&snapshot, &mut sink);
+                }
+                (sink.cpu_used(), sink.into_output())
             };
             bot_cpu.insert(user, used_cpu);
-            if let Some(updated) = updated_mem {
-                self.raw_memories.insert(user, updated);
-            }
-            for (room_name, list) in intents {
+            self.apply_sink_storage(user, &mut out);
+            for (room_name, list) in out.intents {
                 combined.entry(room_name).or_default().extend(list);
             }
-            combined_global.extend(globals);
+            combined_global.extend(out.globals);
         }
 
         let report = self.world.step_with_global_and_mod(

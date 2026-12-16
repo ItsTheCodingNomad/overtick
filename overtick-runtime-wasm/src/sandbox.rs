@@ -246,6 +246,13 @@ impl WasmBotInstance {
             global_intents,
             logs,
             updated_raw_memory,
+            updated_segments: BTreeMap::new(),
+            active_segments: None,
+            public_segments: None,
+            default_public_segment: None,
+            active_foreign_segment: None,
+            visuals: BTreeMap::new(),
+            map_visual: None,
         };
         self.last_result = Some(result.clone());
         Ok(result)
@@ -282,14 +289,33 @@ impl Bot for WasmBotInstance {
         if let Some(mem) = res.updated_raw_memory {
             let _ = sink.set_raw_memory(mem);
         }
-        for (room_name, list) in res.intents {
-            for (_user, intent) in list {
-                let _ = sink.submit(room_name, intent);
+        for (id, data) in res.updated_segments {
+            let _ = sink.write_segment(id, data);
+        }
+        if let Some(ids) = res.active_segments {
+            let _ = sink.set_active_segments(ids);
+        }
+        if let Some(ids) = res.public_segments {
+            let _ = sink.set_public_segments(ids);
+        }
+        if let Some(id) = res.default_public_segment {
+            let _ = sink.set_default_public_segment(id);
+        }
+        if let Some((u, id)) = res.active_foreign_segment {
+            let _ = sink.set_active_foreign_segment((!u.is_empty()).then_some(u), id);
+        }
+        for (room, data) in res.visuals {
+            if let Ok(rn) = room.parse() {
+                sink.add_room_visual(rn, &data);
             }
         }
-        for (_user, intent) in res.global_intents {
-            let _ = sink.submit_global(intent);
+        if let Some(mv) = res.map_visual {
+            sink.add_map_visual(&mv);
         }
+        for msg in res.logs {
+            sink.log(msg);
+        }
+        sink.accept_prevalidated(res.intents, res.global_intents);
     }
 }
 
