@@ -2263,6 +2263,7 @@ impl ServerState {
         let rules = overtick_types::ServerRules {
             world_size: RoomName::world_size(world.rooms.keys().copied()).unwrap_or(0),
             is_season12: self.inner.config.enable_season12,
+            controller_structures: BTreeMap::new(),
         };
         for (&user, seated) in bots.iter_mut() {
             let mem = self.raw_memory(user);

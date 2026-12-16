@@ -37,7 +37,8 @@ fn sanitize_room_for_user(room: &RoomState, user: UserId) -> RoomState {
 }
 
 static EMPTY_SEGMENTS: BTreeMap<u8, String> = BTreeMap::new();
-static DEFAULT_RULES: ServerRules = ServerRules { world_size: 0, is_season12: false };
+static DEFAULT_RULES: ServerRules =
+    ServerRules { world_size: 0, is_season12: false, controller_structures: BTreeMap::new() };
 
 /// Zero-copy read-only world snapshot scoped strictly to one user's visible rooms.
 #[derive(Debug)]

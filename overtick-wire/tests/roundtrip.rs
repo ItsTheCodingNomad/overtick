@@ -104,6 +104,7 @@ fn tick_frame_and_room_round_trip() {
         object_id: ObjId::from_u64(10),
         kind: EventKind::Harvest { target_id: ObjId::from_u64(30), amount: 2 },
     });
+    room.unknown_obstacles.push(Pos::new(33, 34).unwrap());
 
     let header = TickHeader {
         time: 100,
@@ -325,10 +326,15 @@ fn tick_batch_refusals_and_channels_round_trip() {
     encode_terminal_network(&mut Writer::new(&mut buf), Some(&net));
     assert_eq!(decode_terminal_network(&buf).unwrap(), Some(net));
 
-    let rules = ServerRules { world_size: 20, is_season12: true };
+    let mut controller_structures = BTreeMap::new();
+    controller_structures.insert(StructureType::Spawn, [0, 1, 1, 1, 1, 1, 1, 2, 3]);
+    controller_structures.insert(StructureType::Road, [2500; 9]);
+    let rules = ServerRules { world_size: 20, is_season12: true, controller_structures };
     buf.clear();
     encode_rules(&mut Writer::new(&mut buf), &rules);
     assert_eq!(decode_rules(&buf).unwrap(), rules);
+    assert_eq!(rules.controller_structures(StructureType::Road, 0), 2500);
+    assert_eq!(rules.controller_structures(StructureType::Tower, 8), 6);
 }
 
 #[test]

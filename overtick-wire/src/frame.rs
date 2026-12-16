@@ -394,9 +394,28 @@ pub fn decode_terminal_network(bytes: &[u8]) -> Result<Option<TerminalNetwork>, 
 pub fn encode_rules(w: &mut Writer<'_>, rules: &ServerRules) {
     w.u32(rules.world_size);
     w.bool(rules.is_season12);
+    w.u32(rules.controller_structures.len() as u32);
+    for (&st, caps) in &rules.controller_structures {
+        w.u8(st.as_u8());
+        for &c in caps {
+            w.u16(c);
+        }
+    }
 }
 
 pub fn decode_rules(bytes: &[u8]) -> Result<ServerRules, WireError> {
     let mut r = Reader::new(bytes);
-    Ok(ServerRules { world_size: r.u32()?, is_season12: r.bool()? })
+    let world_size = r.u32()?;
+    let is_season12 = r.bool()?;
+    let n = r.u32()? as usize;
+    let mut controller_structures = BTreeMap::new();
+    for _ in 0..n {
+        let st = r.structure_type()?;
+        let mut caps = [0u16; 9];
+        for c in &mut caps {
+            *c = r.u16()?;
+        }
+        controller_structures.insert(st, caps);
+    }
+    Ok(ServerRules { world_size, is_season12, controller_structures })
 }

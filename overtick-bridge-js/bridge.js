@@ -431,6 +431,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const terrainRawBuf = new Uint8Array(2500);
   const terrainPackBuf = new Uint8Array(625);
   let roomStatusRev = 1;
+  let rulesRev = 1;
+  let lastCtrlStructs;
   // The wire carries expiry ticks; official APIs report epoch ms, so convert with the observed tick rate.
   let msPerTick = 3000;
   let lastLoopMs = 0;
@@ -925,12 +927,15 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     w.u32(0);
     let stWritten = 0;
     let sawController = false;
+    const unknownObstacles = [];
     for (let i = 0; i < structs.length; i++) {
       const st = structs[i];
       if (st.structureType === "controller") sawController = true;
       if (packStructure(w, st, now)) {
         stWritten++;
         pushEffects(st);
+      } else if (st.pos) {
+        unknownObstacles.push(st.pos);
       }
     }
     if (r.controller && !sawController) {
@@ -1119,6 +1124,12 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       if (packEvent(w, e)) evWritten++;
     }
     w.dv.setUint32(evCountPos, evWritten, true);
+
+    w.u32(unknownObstacles.length);
+    for (let i = 0; i < unknownObstacles.length; i++) {
+      const o = unknownObstacles[i];
+      w.pos(o.x, o.y);
+    }
   }
 
   function packEvent(w, e) {
@@ -1400,6 +1411,24 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const worldSize = Game.map && Game.map.getWorldSize ? Game.map.getWorldSize() : 0;
       chanWriter.u32(worldSize | 0);
       chanWriter.bool(false);
+      const cs = globalThis.CONTROLLER_STRUCTURES;
+      const entries = [];
+      if (cs && typeof cs === "object") {
+        for (const k of Object.keys(cs)) {
+          const stId = STRUCTURE_ID[k];
+          if (stId === undefined) continue;
+          const row = cs[k];
+          if (!row) continue;
+          const caps = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+          for (let l = 0; l < 9; l++) caps[l] = row[l] | 0;
+          entries.push([stId, caps]);
+        }
+      }
+      chanWriter.u32(entries.length);
+      for (let i = 0; i < entries.length; i++) {
+        chanWriter.u8(entries[i][0]);
+        for (let l = 0; l < 9; l++) chanWriter.u16(entries[i][1][l]);
+      }
     } else {
       chanWriter.u32(0);
     }
@@ -1876,8 +1905,12 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const usernamesRevPos = writer.at;
     writer.u64(usernamesRev);  // 8 Usernames (patched below)
     writer.u64(now + 1); // 9 MySites
-    writer.u64(1);       // 10 TerminalNetwork
-    writer.u64(1);       // 11 Rules
+    if (globalThis.CONTROLLER_STRUCTURES !== lastCtrlStructs) {
+      lastCtrlStructs = globalThis.CONTROLLER_STRUCTURES;
+      rulesRev++;
+    }
+    writer.u64(1);        // 10 TerminalNetwork
+    writer.u64(rulesRev); // 11 Rules
 
     // Active segments
     const segObj = RawMemory.segments || {};

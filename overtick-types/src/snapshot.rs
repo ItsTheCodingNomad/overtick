@@ -39,6 +39,9 @@ pub struct RoomState {
     /// Official NPC creep `memory_move`, keyed by creep.
     #[serde(default)]
     pub npc_move: BTreeMap<ObjId, NpcMoveMemory>,
+    /// Tiles occupied by unrecognised seasonal structures (e.g. non-standard obstacle types).
+    #[serde(default)]
+    pub unknown_obstacles: Vec<Pos>,
 }
 
 /// Official NPC `memory_move`: the `fake-runtime.js` `moveTo` path cache.
@@ -82,6 +85,7 @@ impl RoomState {
             events: Vec::new(),
             actions: Vec::new(),
             npc_move: BTreeMap::new(),
+            unknown_obstacles: Vec::new(),
         }
     }
 
@@ -404,13 +408,26 @@ impl Default for CpuInfo {
     }
 }
 
-/// Server-level rules (world size, seasonal mode).
+/// Server-level rules (world size, seasonal mode, optional `CONTROLLER_STRUCTURES` overrides).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ServerRules {
     #[serde(default)]
     pub world_size: u32,
     #[serde(default)]
     pub is_season12: bool,
+    #[serde(default)]
+    pub controller_structures: BTreeMap<StructureType, [u16; 9]>,
+}
+
+impl ServerRules {
+    /// Max structures of `structure_type` allowed at `rcl`, applying any server override.
+    #[must_use]
+    pub fn controller_structures(&self, structure_type: StructureType, rcl: u8) -> u16 {
+        let lvl = usize::from(rcl.min(8));
+        self.controller_structures
+            .get(&structure_type)
+            .map_or_else(|| controller_structures(structure_type, rcl), |caps| caps[lvl])
+    }
 }
 
 /// Rejected intent returned from a batch flush (`index` into the submitted batch).

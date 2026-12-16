@@ -31,6 +31,7 @@ pub fn encode_room(w: &mut Writer<'_>, room: &RoomState, include_terrain: bool) 
     encode_slice(w, &room.nukes, encode_nuke);
     encode_effects(w, &room.effects);
     encode_slice(w, &room.events, encode_event);
+    encode_slice(w, &room.unknown_obstacles, |w, p| w.pos(*p));
 }
 
 pub fn decode_room(
@@ -63,6 +64,7 @@ pub fn decode_room(
     r.fill_vec(&mut room.nukes, decode_nuke)?;
     decode_effects(r, &mut room.effects)?;
     r.fill_vec(&mut room.events, decode_event)?;
+    r.fill_vec(&mut room.unknown_obstacles, Reader::pos)?;
     room.actions.clear();
     room.npc_move.clear();
     Ok((room, has_terrain))
