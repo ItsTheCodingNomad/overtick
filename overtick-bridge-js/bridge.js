@@ -1527,10 +1527,12 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.u32(d.damage | 0);
       w.u8(d.attackType || 1);
     } else if (kind === 2) {
-      if (d.type === "creep") w.u8(0);
+      // A power creep or unknown seasonal type is no structure: index 0 would read as a spawn.
+      const st = STRUCTURE_ID[d.type];
+      if (st === undefined) w.u8(0);
       else {
         w.u8(1);
-        w.u8(STRUCTURE_ID[d.type] ?? 0);
+        w.u8(st);
       }
     } else if (kind === 3) {
       // AttackController: no payload
