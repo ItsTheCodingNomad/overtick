@@ -430,6 +430,15 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const roomStatusCache = new Map();
   const terrainRawBuf = new Uint8Array(2500);
   const terrainPackBuf = new Uint8Array(625);
+  const stCounts = new Int32Array(24);
+  const eventMask = typeof opts.eventMask === "number" ? opts.eventMask : 0x1ffe;
+  let eventRe = null;
+  if (eventMask > 0 && eventMask !== 0x1ffe) {
+    const ids = [];
+    for (let k = 1; k <= 12; k++) if (eventMask & (1 << k)) ids.push(k);
+    eventRe = ids.length ? new RegExp(`"event"\\s*:\\s*(?:${ids.join("|")})\\b`) : null;
+  }
+  const marketFilter = opts.marketFilter;
   let roomStatusRev = 1;
   let rulesRev = 1;
   let lastCtrlStructs;
@@ -530,6 +539,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.u32(cap);
         return;
       }
+      st = energyFastObj.store;
     }
     if (!st) {
       w.u32(0);
@@ -698,7 +708,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     w.u8(0); // user_summoned
   }
 
-  function packStructure(w, s, now) {
+  function packStructure(w, s, now, hasCtrl, ctrlOid, ctrlLevel, ctrlTable) {
     const id = s.id;
     let f = fixedStruct.get(id);
     if (f === undefined) {
@@ -729,7 +739,20 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     } else w.u8(0);
     w.u32(s.hits | 0);
     w.u32(f.hitsMax < 0 ? s.hitsMax | 0 : f.hitsMax);
-    w.bool(!f.unowned && typeof s.isActive === "function" && !s.isActive());
+    let isOff = false;
+    if (!f.unowned && f.stId !== 7 && f.stId !== 20 && f.stId !== 21 && hasCtrl) {
+      if (oid !== ctrlOid) {
+        isOff = true;
+      } else if (ctrlTable) {
+        const row = ctrlTable[f.stName];
+        const cap = row ? (row[ctrlLevel] | 0) : 0;
+        if (cap === 0) isOff = true;
+        else if (stCounts[f.stId] > cap) isOff = typeof s.isActive === "function" && !s.isActive();
+      } else {
+        isOff = typeof s.isActive === "function" && !s.isActive();
+      }
+    }
+    w.bool(isOff);
     if (f.stId === 12) {
       const pwr = s.power | 0;
       if (pwr > 0) {
@@ -739,7 +762,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       } else w.u32(0);
       w.u8(0);
       w.u32(pwr);
-    } else if (f.energyFast) writeStore(w, s.store, s, f.stId);
+    } else if (f.energyFast) writeStore(w, undefined, s, f.stId);
     else if (f.hasStore) writeStore(w, s.store, undefined, f.stId);
     else {
       w.u32(0);
@@ -923,6 +946,18 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
     // Structures (include r.controller if omitted from FIND_STRUCTURES)
     const structs = r.find(FIND_STRUCTURES) || [];
+    const ctrl = r.controller;
+    const hasCtrl = Boolean(ctrl);
+    const ctrlOid = hasCtrl ? ownerId(ctrl) : 0;
+    const ctrlLevel = hasCtrl ? (ctrl.level | 0) : 0;
+    const ctrlTable = hasCtrl && globalThis.CONTROLLER_STRUCTURES ? globalThis.CONTROLLER_STRUCTURES : null;
+    if (ctrlTable) {
+      stCounts.fill(0);
+      for (let i = 0; i < structs.length; i++) {
+        const sid = STRUCTURE_ID[structs[i].structureType];
+        if (sid !== undefined) stCounts[sid]++;
+      }
+    }
     const stCountPos = w.at;
     w.u32(0);
     let stWritten = 0;
@@ -931,17 +966,16 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     for (let i = 0; i < structs.length; i++) {
       const st = structs[i];
       if (st.structureType === "controller") sawController = true;
-      if (packStructure(w, st, now)) {
+      if (packStructure(w, st, now, hasCtrl, ctrlOid, ctrlLevel, ctrlTable)) {
         stWritten++;
         pushEffects(st);
       } else if (st.pos) {
         unknownObstacles.push(st.pos);
       }
     }
-    if (r.controller && !sawController) {
-      const ctrl = r.controller;
+    if (ctrl && !sawController) {
       if (!ctrl.structureType) ctrl.structureType = "controller";
-      if (packStructure(w, ctrl, now)) {
+      if (packStructure(w, ctrl, now, hasCtrl, ctrlOid, ctrlLevel, ctrlTable)) {
         stWritten++;
         pushEffects(ctrl);
       }
@@ -1106,22 +1140,24 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
     }
 
-    // Events (skip JSON.parse when raw log has no events of interest)
-    const rawLog = r.getEventLog ? r.getEventLog(true) : [];
+    // Events (skip JSON.parse when raw log has no events matching eventMask)
     let events = [];
-    if (typeof rawLog === "string") {
-      if (rawLog.length > 2) {
-        try {
-          events = JSON.parse(rawLog);
-        } catch {}
-      }
-    } else if (Array.isArray(rawLog)) events = rawLog;
+    if (eventMask !== 0 && r.getEventLog) {
+      const rawLog = r.getEventLog(true);
+      if (typeof rawLog === "string") {
+        if (rawLog.length > 2 && (!eventRe || eventRe.test(rawLog))) {
+          try {
+            events = JSON.parse(rawLog);
+          } catch {}
+        }
+      } else if (Array.isArray(rawLog)) events = rawLog;
+    }
     const evCountPos = w.at;
     w.u32(0);
     let evWritten = 0;
     for (let i = 0; i < events.length; i++) {
       const e = events[i];
-      if (packEvent(w, e)) evWritten++;
+      if ((eventMask & (1 << (e.event | 0))) !== 0 && packEvent(w, e)) evWritten++;
     }
     w.dv.setUint32(evCountPos, evWritten, true);
 
@@ -1206,23 +1242,28 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       chanWriter.at = utf8EncodeInto(raw, chanWriter.buf, 0);
     } else if (chId === 2) {
       const ownOrders = (Game.market && Game.market.orders) || {};
-      let all = [];
+      const ownIds = Object.keys(ownOrders);
+      let orders = [];
       if (Game.market && Game.market.getAllOrders) {
         try {
-          all = Game.market.getAllOrders() || [];
+          orders = Game.market.getAllOrders(marketFilter) || [];
         } catch {
-          all = Game.market.getAllOrders({ type: "buy" }) || [];
+          orders = Game.market.getAllOrders({ type: "buy" }) || [];
         }
       }
-      const seen = new Set();
-      const orders = [];
-      for (let i = 0; i < all.length; i++) {
-        const o = all[i];
-        seen.add(o.id);
-        orders.push(o);
-      }
-      for (const id of Object.keys(ownOrders)) {
-        if (!seen.has(id)) orders.push(ownOrders[id]);
+      if (ownIds.length > 0) {
+        const seen = new Set();
+        const merged = [];
+        for (let i = 0; i < orders.length; i++) {
+          const o = orders[i];
+          seen.add(o.id);
+          merged.push(o);
+        }
+        for (let i = 0; i < ownIds.length; i++) {
+          const id = ownIds[i];
+          if (!seen.has(id)) merged.push(ownOrders[id]);
+        }
+        orders = merged;
       }
       chanWriter.u32(orders.length);
       for (let i = 0; i < orders.length; i++) {
