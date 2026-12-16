@@ -203,55 +203,68 @@ impl<'a> Reader<'a> {
         Self { data, pos: 0 }
     }
 
+    #[inline]
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
-        let end = self.pos.checked_add(n).ok_or(WireError::UnexpectedEof)?;
-        let slice = self.data.get(self.pos..end).ok_or(WireError::UnexpectedEof)?;
-        self.pos = end;
-        Ok(slice)
+        if self.data.len() - self.pos < n {
+            return Err(WireError::UnexpectedEof);
+        }
+        let start = self.pos;
+        self.pos = start + n;
+        Ok(&self.data[start..self.pos])
     }
 
+    #[inline]
     pub fn u8(&mut self) -> Result<u8, WireError> {
         Ok(self.take(1)?[0])
     }
 
+    #[inline]
     pub fn i8(&mut self) -> Result<i8, WireError> {
         Ok(self.u8()?.cast_signed())
     }
 
+    #[inline]
     pub fn bool(&mut self) -> Result<bool, WireError> {
         Ok(self.u8()? != 0)
     }
 
+    #[inline]
     pub fn u16(&mut self) -> Result<u16, WireError> {
         let b = self.take(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
+    #[inline]
     pub fn i16(&mut self) -> Result<i16, WireError> {
         let b = self.take(2)?;
         Ok(i16::from_le_bytes([b[0], b[1]]))
     }
 
+    #[inline]
     pub fn u32(&mut self) -> Result<u32, WireError> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline]
     pub fn i32(&mut self) -> Result<i32, WireError> {
         let b = self.take(4)?;
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline]
     pub fn u64(&mut self) -> Result<u64, WireError> {
         let b: [u8; 8] = self.take(8)?.try_into().map_err(|_| WireError::UnexpectedEof)?;
         Ok(u64::from_le_bytes(b))
     }
 
+    #[inline]
     pub fn i64(&mut self) -> Result<i64, WireError> {
         let b: [u8; 8] = self.take(8)?.try_into().map_err(|_| WireError::UnexpectedEof)?;
         Ok(i64::from_le_bytes(b))
     }
 
+    #[inline]
     pub fn u128(&mut self) -> Result<u128, WireError> {
         let b: [u8; 16] = self.take(16)?.try_into().map_err(|_| WireError::UnexpectedEof)?;
         Ok(u128::from_le_bytes(b))
@@ -274,18 +287,27 @@ impl<'a> Reader<'a> {
         Ok(SmolStr::new(self.str()?))
     }
 
+    #[inline]
     pub fn obj_id(&mut self) -> Result<ObjId, WireError> {
-        Ok(ObjId::from_u96_words([self.u32()?, self.u32()?, self.u32()?]))
+        let b = self.take(12)?;
+        Ok(ObjId::from_u96_words([
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        ]))
     }
 
+    #[inline]
     pub fn user_id(&mut self) -> Result<UserId, WireError> {
         Ok(UserId(self.u64()?))
     }
 
+    #[inline]
     pub fn room_name(&mut self) -> Result<RoomName, WireError> {
         Ok(RoomName::from_coords(self.i16()?, self.i16()?))
     }
 
+    #[inline]
     pub fn pos(&mut self) -> Result<Pos, WireError> {
         let idx = self.u16()?;
         Pos::from_index(idx).ok_or(WireError::InvalidTag("pos", u32::from(idx)))
@@ -414,20 +436,23 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    #[inline]
     pub fn store(&mut self) -> Result<Store, WireError> {
         let held_n = self.u32()? as usize;
-        let mut held = Vec::with_capacity(held_n.min(128));
-        for _ in 0..held_n {
-            held.push((self.resource()?, self.u32()?));
+        if held_n == 0 {
+            return Ok(Store::with_capacities(self.store_capacity()?));
         }
-        let cap = self.store_capacity()?;
-        let mut store = Store::with_capacities(cap);
-        for (res, amt) in held {
+        let mut store = Store::with_general_capacity(0);
+        for _ in 0..held_n {
+            let res = self.resource()?;
+            let amt = self.u32()?;
             store.add_unchecked(res, amt);
         }
+        store.set_capacity(self.store_capacity()?);
         Ok(store)
     }
 
+    #[inline]
     fn store_capacity(&mut self) -> Result<StoreCapacity, WireError> {
         match self.u8()? {
             0 => Ok(StoreCapacity::General(self.u32()?)),

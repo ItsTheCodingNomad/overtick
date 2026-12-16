@@ -103,6 +103,10 @@ impl Store {
         &self.capacity
     }
 
+    pub fn set_capacity(&mut self, capacity: StoreCapacity) {
+        self.capacity = capacity;
+    }
+
     pub fn set_general_capacity(&mut self, capacity: u32) {
         self.capacity = StoreCapacity::General(capacity);
     }

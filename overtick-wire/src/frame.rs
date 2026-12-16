@@ -84,10 +84,13 @@ pub fn decode_tick_frame(
     let mut missing_terrain = Vec::new();
     for _ in 0..room_n {
         let (room, has_terrain) = decode_room(&mut r, pool)?;
-        if !has_terrain {
-            missing_terrain.push(room.name);
+        let name = room.name;
+        if rooms.insert(name, room).is_some() {
+            missing_terrain.retain(|&n| n != name);
         }
-        rooms.insert(room.name, room);
+        if !has_terrain {
+            missing_terrain.push(name);
+        }
     }
     let header =
         TickHeader { time, user, user_state, cpu, season12_score, user_site_count, channel_revs };

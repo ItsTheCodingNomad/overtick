@@ -725,6 +725,7 @@ mod guest {
         else {
             return TICK_ERR_DECODE;
         };
+        let missing_count = missing_terrain.len();
         for rn in missing_terrain {
             let terrain = terrains
                 .entry(rn)
@@ -735,8 +736,10 @@ mod guest {
                 r.terrain = terrain;
             }
         }
-        for (&rn, r) in &frame.rooms {
-            terrains.entry(rn).or_insert_with(|| Some(r.terrain.clone()));
+        if missing_count < frame.rooms.len() {
+            for (&rn, r) in &frame.rooms {
+                terrains.entry(rn).or_insert_with(|| Some(r.terrain.clone()));
+            }
         }
 
         let read_be = WasmReadBackend::new(frame, terrains, &mut channels);
