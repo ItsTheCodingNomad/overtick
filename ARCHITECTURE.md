@@ -1,6 +1,7 @@
 # Architecture
 
-`overtick` is a deterministic, strongly-typed Rust Screeps engine and server.
+`overtick` is a Rust development environment for Screeps bots, built on a
+deterministic, strongly-typed engine.
 It serves three targets from one `ScreepsBot` trait and one `.wasm` artifact:
 a microsecond-level headless simulator for Native Rust bots, a multi-user
 private server (Wasmtime for Rust bots, V8 for JS bots), and the official live
@@ -30,8 +31,8 @@ Screeps server via `overtick-bridge-js` (zero `wasm-bindgen`).
 - `overtick-bridge-js/` — Zero-`wasm-bindgen` Official Screeps JS runtime
   hosting unified `overtick-wire` `.wasm` bots directly on V8.
 - `overtick-server` — Official HTTP/SockJS client protocol, on-demand JSON room
-  diffs for observed rooms only, SQLite/redb snapshot + WAL persistence.
-- `overtick` — Top-level CLI (`serve` / `sim` / `diff`).
+  diffs for observed rooms only, ACID `redb` per-room snapshots (dirty rooms only).
+- `overtick` — Top-level CLI (`sim` / `bench` / `serve`).
 - `oracle/` — Node `@screeps/engine` differential testing harness.
 
 Dependency direction flows strictly downward: `overtick-types` sits at the root

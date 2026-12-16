@@ -1,65 +1,106 @@
 # overtick
 
-Deterministic, strongly-typed Rust Screeps simulation engine and multi-runtime server.
+A Rust development environment for Screeps: write a bot once, test it in a
+microsecond headless simulator, play it on your own server, and deploy the same
+build to Official Screeps. Underneath is a deterministic engine held to official
+`@screeps/engine` behavior by differential tests.
 
-One engine kernel drives three bot execution targets with shared single-source intent validation (`validate_intent`):
+One `ScreepsBot`, compiled once, runs on three targets:
 
-- **Native Rust** (`overtick-sdk` + `SimRunner`): zero-copy `&WorldSnapshot`, microsecond headless simulation (`~2.2 µs/tick`).
-- **Wasmtime `wasm32`** (`overtick-sdk` + `overtick-runtime-wasm`): vision-isolated `postcard` snapshots, deterministic `CalibratedFuel` + epoch interruption + memory limits (`~6.5 µs/tick`, bit-exact parity with Native).
-- **V8 Legacy JS** (`overtick-runtime-v8`): persistent V8 isolate + Screeps JS API shim + `TerminateExecution` watchdog for existing JavaScript bots.
+- **Native headless sim** — the bot runs zero-copy against `SimRunner`.
+- **overtick server** — the same `.wasm` runs in a Wasmtime sandbox (calibrated
+  fuel, epoch timeout, memory cap, vision isolation); JavaScript bots run in V8.
+- **Official Screeps** — the same `.wasm` runs on the live server through
+  `overtick-bridge-js` (no `wasm-bindgen`).
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and crate boundaries.
+Intents are validated by the same rules everywhere (`overtick-rules`).
+Intentional differences from official behavior are listed in
+[docs/DIVERGENCES.md](docs/DIVERGENCES.md); the design is in
+[ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Workspace Crates
+## Workspace
 
 | Crate | Purpose |
 | --- | --- |
-| `overtick-types` | Shared primitives (`Pos`, `RoomName`, `Terrain`, `Store`, `RoomState`), constants, `BOOSTS`/`REACTIONS`, `COMMODITIES`, `Intent`, `ErrorCode`. `wasm32`-clean. |
-| `overtick-pathfinder` | Pure Rust multi-room weighted A* `PathFinder` (`CostMatrix`, `flee`, `maxOps`, room exits). `wasm32`-clean. |
-| `overtick-engine` | Deterministic parallel Room Phase (`rayon`) + sorted-`Outbox` Global Phase, single-source `validate_intent`, NPC AI (Source Keeper / Invader), `RuleMod`, `CpuMeter`, `SimRunner`. |
-| `overtick-sdk` | Dual-target Rust Bot SDK: write one `SdkBot`, run zero-copy on Native or export via `export_bot!` to `wasm32-unknown-unknown`. |
-| `overtick-runtime-wasm` | Wasmtime sandbox with fuel metering, epoch timeout, linear-memory cap, and vision isolation. |
-| `overtick-runtime-v8` | V8 (`v8` 158) isolate runtime with Screeps JS API shim and `TerminateExecution` watchdog. |
-| `overtick-server` | Screeps-compatible HTTP / WebSocket / SockJS server, on-demand incremental room JSON diffs (zero cost for unobserved rooms), and ACID `redb` per-room snapshot persistence. |
-| `overtick` | CLI binary (`sim` / `bench` / `serve`). |
-| `oracle/` | Differential harness running the official engine `processRoom` over the real driver bulk, storage and native pathfinder; `nix develop ./oracle` provides them. |
+| `overtick-types` | Primitives (`Pos`, `RoomName`, `Terrain`, `Store`, `RoomState`), constants, `Intent`, `ErrorCode`. `wasm32`-clean. |
+| `overtick-rules` | Intent validation shared by the engine and the SDK (`local-validate`). `wasm32`-clean. |
+| `overtick-wire` | Compact linear-memory binary ABI between host and `.wasm` bot (`TickFrame`, cached channels, `TickBatch`, `IntentRefusal`, `host_ext`). `wasm32`-clean. |
+| `overtick-pathfinder` | Pure Rust multi-room `PathFinder` with official semantics. `wasm32`-clean. |
+| `overtick-engine` | Deterministic kernel: parallel Room Phase, sorted-`Outbox` Global Phase, NPCs (Source Keeper, Invader, strongholds), sector world generation, `RuleMod`, `CpuMeter`, `SimRunner`. |
+| `overtick-sdk` | Bot SDK: `ScreepsBot`, `WorldView` / `TickOut`, `export_bot!`. Features `native` (zero-copy on `SimRunner`) and `local-validate` (default). |
+| `overtick-runtime-wasm` | Wasmtime host for `overtick-wire` bots. |
+| `overtick-runtime-v8` | V8 isolate with a Screeps JS API shim and a `TerminateExecution` watchdog, for JavaScript bots. |
+| `overtick-bridge-js/` | `bridge.js`: hosts an `overtick-wire` `.wasm` bot on Official Screeps. |
+| `overtick-server` | Screeps-compatible HTTP / WebSocket / SockJS server with room diffs for observed rooms only and `redb` snapshots. |
+| `overtick` | CLI: `sim`, `bench`, `serve`. |
+| `oracle/` | Node harness that runs official `@screeps/engine` with the real driver for differential tests (`nix develop ./oracle`). |
 
-## Quickstart
-
-```bash
-# Full verification gate (nightly rustfmt, native + wasm32 clippy, rustqual, unit + oracle diff + Wasm + V8 + server tests)
-./scripts/check.sh
-
-# Headless Native colony simulation (500 ticks)
-cargo run --release -p overtick -- sim --ticks 500 --rooms 1
-
-# Run a compiled wasm32 overtick-sdk bot inside Wasmtime
-cargo run --release -p overtick -- sim --ticks 500 --rooms 1 \
-  --wasm target/wasm-fixtures/wasm32-unknown-unknown/release/colony_bot.wasm
-
-# Parallel multi-room throughput benchmark
-cargo run --release -p overtick -- bench --ticks 1000 --rooms 8
-
-# Start local Screeps-compatible HTTP/SockJS server with ACID redb persistence
-cargo run --release -p overtick -- serve --bind 127.0.0.1:21025 --db overtick.redb --tick-ms 200 --rooms 4
-```
-
-## Dual-Target Bot Example (`overtick-sdk`)
+## Writing a bot
 
 ```rust
-use overtick_sdk::{GameCtx, SdkBot};
+use overtick_sdk::{ScreepsBot, TickOut, WorldView};
 
 #[derive(Default)]
 pub struct MyBot;
 
-impl SdkBot for MyBot {
-    fn tick(&mut self, ctx: &mut GameCtx<'_>) {
-        if ctx.time() == 1 {
-            ctx.log("online");
+impl ScreepsBot for MyBot {
+    fn tick(&mut self, world: &WorldView<'_>, out: &mut TickOut<'_>) {
+        for creep in world.my_creeps() {
+            let room = creep.room;
+            if let Some(src) = world.sources(room).first() {
+                let _ = out.creep(creep).harvest(src.id);
+            }
         }
     }
 }
 
-// Expands to Wasm exports on wasm32-unknown-unknown and a no-op on native targets.
+// Emits the `overtick-wire` exports on wasm32; does nothing on native targets.
 overtick_sdk::export_bot!(MyBot);
 ```
+
+Build it with `cargo build --release --target wasm32-unknown-unknown`. A full
+example lives in `overtick-runtime-wasm/fixtures/colony-bot`.
+
+On Official Screeps, upload the `.wasm` as a binary module next to `bridge.js`:
+
+```js
+const { createBridge } = require("bridge");
+module.exports.loop = createBridge(require("my_bot"));
+```
+
+## CLI
+
+```bash
+# Headless sim with the built-in native bot, or a wasm32 bot
+cargo run --release -p overtick -- sim --ticks 500 --rooms 1
+cargo run --release -p overtick -- sim --ticks 500 --rooms 1 --wasm path/to/bot.wasm
+
+# Multi-room throughput benchmark
+cargo run --release -p overtick -- bench --ticks 1000 --rooms 8
+
+# Screeps-compatible server
+cargo run --release -p overtick -- serve --db overtick.redb --rooms 4
+```
+
+`serve` options:
+
+| Flag | Effect |
+| --- | --- |
+| `--bind ADDR` | Listen address (default `127.0.0.1:21025`). |
+| `--db PATH` | Persist snapshots to a `redb` file. |
+| `--tick-ms N` | Tick interval (default `200`). |
+| `--rooms N` | Simple world with `N` rooms. |
+| `--sector` / `--sectors WxH` | Generated sector world(s) with highways, keeper rooms, centre rooms and portals. |
+| `--director` | Spawn power banks, deposits, invader cores and invaders. |
+| `--terminal-nodes` | Enable terminal nodes. |
+| `--season12` | Season 12 rules (implies terminal nodes; no portals, highway keepers, NPC-only market, own terminals only). |
+
+## Verification
+
+```bash
+./scripts/check.sh
+```
+
+Runs nightly `rustfmt`, native and `wasm32` clippy, `rustqual`, and
+`cargo test --workspace`, including the differential tests against `oracle/`.
+It enters `nix develop ./oracle` itself.
