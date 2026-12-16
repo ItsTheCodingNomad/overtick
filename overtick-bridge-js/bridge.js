@@ -62,10 +62,14 @@ const STORED_ST = new Set([
 const HAS_TEXT_DECODER = typeof TextDecoder === "function";
 const HAS_TEXT_ENCODER = typeof TextEncoder === "function";
 const HAS_BUFFER = typeof Buffer === "function";
-const TEXT_DECODER = HAS_TEXT_DECODER ? new TextDecoder("utf-8") : null;
+const TEXT_DECODER = HAS_TEXT_DECODER ? new TextDecoder("utf-8", { ignoreBOM: true }) : null;
 const TEXT_ENCODER = HAS_TEXT_ENCODER ? new TextEncoder() : null;
+const ALL_EVENTS_MASK = 0x1ffe;
+const ST_SPAWN = 0, ST_EXTENSION = 1, ST_ROAD = 2, ST_WALL = 3, ST_RAMPART = 4, ST_KEEPER_LAIR = 5,
+  ST_PORTAL = 6, ST_CONTROLLER = 7, ST_LINK = 8, ST_POWER_BANK = 12, ST_CONTAINER = 17,
+  ST_INVADER_CORE = 20, ST_TERMINAL_NODE = 21;
 const EFFECTLESS_ST = new Uint8Array(24);
-for (const k of [1, 2, 5, 6, 8, 17, 21]) EFFECTLESS_ST[k] = 1;
+for (const k of [ST_EXTENSION, ST_KEEPER_LAIR, ST_PORTAL, ST_LINK, ST_TERMINAL_NODE]) EFFECTLESS_ST[k] = 1;
 
 function utf8Decode(bytes, start, len) {
   if (len === 0) return "";
@@ -140,7 +144,7 @@ function utf8Bytes(str) {
   if (TEXT_ENCODER !== null) return TEXT_ENCODER.encode(str);
   const tmp = new Uint8Array(str.length * 3);
   const n = utf8EncodeInto(str, tmp, 0);
-  return tmp.subarray(0, n);
+  return tmp.slice(0, n);
 }
 
 class WireWriter {
@@ -209,7 +213,7 @@ class WireWriter {
     if (this.at + 8 > this.buf.length) this.ensure(8);
     const b = this.buf;
     const a = this.at;
-    if (v >= 0 && v < 4294967296) {
+    if (typeof v === "number" && v >= 0 && v < 4294967296) {
       const lo = v >>> 0;
       b[a] = lo & 0xff; b[a + 1] = (lo >>> 8) & 0xff; b[a + 2] = (lo >>> 16) & 0xff; b[a + 3] = (lo >>> 24) & 0xff;
       b[a + 4] = 0; b[a + 5] = 0; b[a + 6] = 0; b[a + 7] = 0;
@@ -479,9 +483,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const terrainRawBuf = new Uint8Array(2500);
   const terrainPackBuf = new Uint8Array(625);
   const stCounts = new Int32Array(24);
-  const eventMask = typeof opts.eventMask === "number" ? opts.eventMask : 0x1ffe;
+  const ctrlCtx = { hasCtrl: false, oid: 0, level: 0, table: null };
+  const eventMask = (typeof opts.eventMask === "number" ? opts.eventMask : ALL_EVENTS_MASK) & ALL_EVENTS_MASK;
   let eventRe = null;
-  if (eventMask > 0 && eventMask !== 0x1ffe) {
+  if (eventMask > 0 && eventMask !== ALL_EVENTS_MASK) {
     const ids = [];
     for (let k = 1; k <= 12; k++) if (eventMask & (1 << k)) ids.push(k);
     eventRe = ids.length ? new RegExp(`"event"\\s*:\\s*(?:${ids.join("|")})\\b`) : null;
@@ -766,29 +771,35 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     w.u8(0); // user_summoned
   }
 
-  function packStructure(w, s, now, hasCtrl, ctrlOid, ctrlLevel, ctrlTable) {
+  function packStructure(w, s, now, ctx) {
     const id = s.id;
     let f = fixedStruct.get(id);
     if (f === undefined) {
       const words = parseHexId(id);
       const stName = s.structureType;
       const stId = STRUCTURE_ID[stName];
-      if (stId === undefined) return false;
-      const unowned = stId === 2 || stId === 3 || stId === 17 || stId === 5 || stId === 6 || stId === 12;
+      if (stId === undefined) return -1;
+      const unowned =
+        stId === ST_ROAD || stId === ST_WALL || stId === ST_CONTAINER ||
+        stId === ST_KEEPER_LAIR || stId === ST_PORTAL || stId === ST_POWER_BANK;
+      const skipReg =
+        (stId === ST_ROAD || stId === ST_WALL || stId === ST_RAMPART) &&
+        hex8(words[0]) + hex8(words[1]) + hex8(words[2]) === id;
       f = {
         w0: words[0], w1: words[1], w2: words[2],
         stName, stId, x: s.pos.x, y: s.pos.y,
         unowned,
-        hitsMax: stId === 4 ? -1 : s.hitsMax | 0,
-        owner: unowned ? 0 : stId === 7 ? -1 : ownerId(s),
+        skipReg,
+        hitsMax: stId === ST_RAMPART ? -1 : s.hitsMax | 0,
+        owner: unowned ? 0 : stId === ST_CONTROLLER ? -1 : ownerId(s),
         energyFast: ENERGY_ONLY_ST.has(stName),
         hasStore: STORED_ST.has(stName),
-        nameBytes: stId === 0 ? utf8Bytes(s.name || "") : null,
+        nameBytes: stId === ST_SPAWN ? utf8Bytes(s.name || "") : null,
         pass,
       };
       fixedStruct.set(id, f);
     } else f.pass = pass;
-    if (f.stId !== 2 && f.stId !== 3 && f.stId !== 4) regTickObj(f.w0, f.w1, f.w2, s);
+    if (!f.skipReg) regTickObj(f.w0, f.w1, f.w2, s);
     w.ensure(48);
     const b = w.buf;
     let a = w.at;
@@ -812,20 +823,25 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     b[a + 4] = hMax & 0xff; b[a + 5] = (hMax >>> 8) & 0xff; b[a + 6] = (hMax >>> 16) & 0xff; b[a + 7] = (hMax >>> 24) & 0xff;
     a += 8;
     let isOff = false;
-    if (!f.unowned && f.stId !== 7 && f.stId !== 20 && f.stId !== 21 && hasCtrl) {
-      if (oid !== ctrlOid) {
+    if (
+      oid > 0 && !f.unowned &&
+      f.stId !== ST_CONTROLLER && f.stId !== ST_INVADER_CORE && f.stId !== ST_TERMINAL_NODE
+    ) {
+      if (!ctx.hasCtrl || oid !== ctx.oid || ctx.level < 1) {
         isOff = true;
-      } else if (ctrlTable) {
-        const row = ctrlTable[f.stName];
-        const cap = row ? (row[ctrlLevel] | 0) : 0;
-        if (cap === 0) isOff = true;
-        else if (stCounts[f.stId] > cap) isOff = typeof s.isActive === "function" && !s.isActive();
+      } else if (ctx.table) {
+        const row = ctx.table[f.stName];
+        if (row) {
+          const cap = row[ctx.level] | 0;
+          if (cap === 0) isOff = true;
+          else if (stCounts[f.stId] > cap) isOff = typeof s.isActive === "function" && !s.isActive();
+        }
       } else {
         isOff = typeof s.isActive === "function" && !s.isActive();
       }
     }
     b[a++] = isOff ? 1 : 0;
-    if (!f.hasStore && f.stId !== 12) {
+    if (!f.hasStore && f.stId !== ST_POWER_BANK) {
       b[a] = 0; b[a + 1] = 0; b[a + 2] = 0; b[a + 3] = 0;
       b[a + 4] = 0;
       b[a + 5] = 0; b[a + 6] = 0; b[a + 7] = 0; b[a + 8] = 0;
@@ -833,7 +849,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.at = a + 10;
     } else {
       w.at = a;
-      if (f.stId === 12) {
+      if (f.stId === ST_POWER_BANK) {
         const pwr = s.power | 0;
         if (pwr > 0) {
           w.u32(1);
@@ -1023,11 +1039,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     // Structures (include r.controller if omitted from FIND_STRUCTURES)
     const structs = r.find(FIND_STRUCTURES) || [];
     const ctrl = r.controller;
-    const hasCtrl = Boolean(ctrl);
-    const ctrlOid = hasCtrl ? ownerId(ctrl) : 0;
-    const ctrlLevel = hasCtrl ? (ctrl.level | 0) : 0;
-    const ctrlTable = hasCtrl && ctrlOid > 0 && globalThis.CONTROLLER_STRUCTURES ? globalThis.CONTROLLER_STRUCTURES : null;
-    if (ctrlTable) {
+    ctrlCtx.hasCtrl = Boolean(ctrl);
+    ctrlCtx.oid = ctrl ? ownerId(ctrl) : 0;
+    ctrlCtx.level = ctrl ? (ctrl.level | 0) : 0;
+    ctrlCtx.table =
+      ctrlCtx.hasCtrl && ctrlCtx.oid > 0 && ctrlCtx.level > 0 && globalThis.CONTROLLER_STRUCTURES
+        ? globalThis.CONTROLLER_STRUCTURES
+        : null;
+    if (ctrlCtx.table) {
       stCounts.fill(0);
       for (let i = 0; i < structs.length; i++) {
         const sid = STRUCTURE_ID[structs[i].structureType];
@@ -1041,9 +1060,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const unknownObstacles = [];
     for (let i = 0; i < structs.length; i++) {
       const st = structs[i];
-      const stId = packStructure(w, st, now, hasCtrl, ctrlOid, ctrlLevel, ctrlTable);
-      if (stId !== false) {
-        if (stId === 7) sawController = true;
+      const stId = packStructure(w, st, now, ctrlCtx);
+      if (stId >= 0) {
+        if (stId === ST_CONTROLLER) sawController = true;
         stWritten++;
         if (!EFFECTLESS_ST[stId]) pushEffects(st);
       } else if (st.pos) {
@@ -1052,7 +1071,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
     if (ctrl && !sawController) {
       if (!ctrl.structureType) ctrl.structureType = "controller";
-      if (packStructure(w, ctrl, now, hasCtrl, ctrlOid, ctrlLevel, ctrlTable) !== false) {
+      if (packStructure(w, ctrl, now, ctrlCtx) >= 0) {
         stWritten++;
         pushEffects(ctrl);
       }
@@ -1935,6 +1954,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const inst = new WebAssembly.Instance(wasmModule, imports);
     wasm = inst.exports;
     seenRoomTerrains.clear();
+    segUtf8Cache.clear();
   }
   instantiate();
 
@@ -1946,6 +1966,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (++pass % 100 === 0) {
       for (const [k, v] of fixedStruct) if (v.pass !== pass - 1) fixedStruct.delete(k);
       for (const [k, v] of fixedCreep) if (v.pass !== pass - 1) fixedCreep.delete(k);
+      for (const [k, v] of segUtf8Cache) if (v.pass !== pass - 1) segUtf8Cache.delete(k);
     }
 
     const now = Game.time | 0;
@@ -2030,7 +2051,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     writer.u64(1);        // 10 TerminalNetwork
     writer.u64(rulesRev); // 11 Rules
 
-    // Active segments (cache UTF-8 bytes by strict string reference equality)
+    // Active segments
     const segObj = RawMemory.segments || {};
     const segKeys = Object.keys(segObj);
     writer.u32(segKeys.length);
@@ -2041,9 +2062,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       writer.u8(id);
       let cached = segUtf8Cache.get(id);
       if (cached === undefined || cached.text !== text) {
-        cached = { text, bytes: utf8Bytes(text) };
+        cached = { text, bytes: utf8Bytes(text), pass };
         segUtf8Cache.set(id, cached);
-      }
+      } else cached.pass = pass;
       writer.strBytes(cached.bytes);
     }
 
