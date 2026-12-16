@@ -7,9 +7,8 @@ publish.workspace = true
 
 [dependencies]
 overtick-engine.workspace = true
-overtick-sdk.workspace = true
 overtick-types.workspace = true
-postcard.workspace = true
+overtick-wire.workspace = true
 thiserror.workspace = true
 wasmtime.workspace = true
 

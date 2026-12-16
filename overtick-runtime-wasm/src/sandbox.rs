@@ -1,17 +1,28 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_engine::{
     Bot, GlobalValidationCtx, IntentSink, IntentValidationCtx, World, WorldSnapshot,
     validate_global_intent_snapshot, validate_visible_intent,
 };
-use overtick_sdk::wasm_abi::{
-    ABI_MODULE, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED, FN_GET_TERRAIN, FN_LOG,
-    FN_RAW_MEMORY_LEN, FN_READ_RAW_MEMORY, FN_SUBMIT_GLOBAL_INTENT, FN_SUBMIT_INTENT,
-    FN_WRITE_RAW_MEMORY, TICK_OK,
-};
 use overtick_types::{
-    ErrorCode, GlobalIntent, Intent, IntentEnvelope, RoomName, TERRAIN_BYTES, Terrain,
-    TickSnapshot, UserId, constants::RAW_MEMORY_MAX_BYTES,
+    ErrorCode, GlobalIntent, Intent, IntentRefusal, RoomName, TERRAIN_BYTES, Terrain, TickSnapshot,
+    UserId,
+    constants::{
+        MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK,
+        RAW_MEMORY_MAX_BYTES,
+    },
+};
+use overtick_wire::{
+    ABI_MODULE, CHANNEL_COUNT, ChannelId, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED,
+    FN_FETCH_CHANNEL, FN_FLUSH_BATCH, FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG,
+    TICK_OK, TickBatch, TickHeader,
+    codec::Writer,
+    frame::{
+        encode_flags, encode_market_history, encode_market_orders, encode_my_sites,
+        encode_power_creeps, encode_room_status, encode_rules, encode_terminal_network,
+        encode_tick_frame, encode_transactions, encode_usernames,
+    },
+    intent::{decode_tick_batch, encode_refusals},
 };
 use wasmtime::{
     Caller, Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits,
@@ -49,7 +60,6 @@ impl WasmEngine {
         Ok(WasmModule { engine: self.engine.clone(), module })
     }
 
-    /// Advances the global epoch counter, interrupting any guest that exceeded `epoch_ticks_limit`.
     pub fn increment_epoch(&self) {
         self.engine.increment_epoch();
     }
@@ -78,6 +88,13 @@ struct ActiveTick {
     snapshot: TickSnapshot,
     raw_memory: Vec<u8>,
     updated_raw_memory: Option<Vec<u8>>,
+    updated_segments: BTreeMap<u8, String>,
+    active_segments: Option<Vec<u8>>,
+    public_segments: Option<Vec<u8>>,
+    default_public_segment: Option<Option<u8>>,
+    active_foreign_segment: Option<(String, Option<u8>)>,
+    visuals: BTreeMap<String, String>,
+    map_visual: Option<String>,
     validation_ctx: IntentValidationCtx,
     global_ctx: GlobalValidationCtx,
     accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
@@ -85,12 +102,14 @@ struct ActiveTick {
     accepted_count: u32,
     fuel_budget: u64,
     logs: Vec<String>,
+    channel_scratch: Vec<u8>,
 }
 
 struct HostState {
     config: SandboxConfig,
     limits: StoreLimits,
     terrains: BTreeMap<RoomName, Terrain>,
+    sent_terrains: BTreeSet<RoomName>,
     active: Option<ActiveTick>,
 }
 
@@ -102,6 +121,10 @@ pub struct WasmBotInstance {
     memory: Memory,
     alloc_fn: TypedFunc<i32, i32>,
     tick_fn: TypedFunc<(i32, i32), i32>,
+    encode_buf: Vec<u8>,
+    tick_seq: u64,
+    last_revs: [u64; CHANNEL_COUNT],
+    last_channel_hashes: [u64; CHANNEL_COUNT],
     last_result: Option<WasmTickResult>,
 }
 
@@ -124,10 +147,15 @@ impl WasmBotInstance {
         config: SandboxConfig,
     ) -> Result<InstantiatedGuest, WasmError> {
         let limits = StoreLimitsBuilder::new().memory_size(config.max_memory_bytes).build();
-        let state = HostState { config, limits, terrains: BTreeMap::new(), active: None };
+        let state = HostState {
+            config,
+            limits,
+            terrains: BTreeMap::new(),
+            sent_terrains: BTreeSet::new(),
+            active: None,
+        };
         let mut store = Store::new(engine, state);
         store.limiter(|s| &mut s.limits);
-        // Allow bounded fuel + epoch budget for Wasm start/init if any.
         let init_fuel = config.total_fuel_budget().max(1_000_000);
         store.set_fuel(init_fuel).map_err(|e| WasmError::Instantiate(e.to_string()))?;
         store.set_epoch_deadline(config.epoch_ticks_limit.max(1));
@@ -161,12 +189,15 @@ impl WasmBotInstance {
             memory,
             alloc_fn,
             tick_fn,
+            encode_buf: Vec::with_capacity(8192),
+            tick_seq: 0,
+            last_revs: [0; CHANNEL_COUNT],
+            last_channel_hashes: [0; CHANNEL_COUNT],
             last_result: None,
         })
     }
 
     fn reset_after_trap(&mut self, config: SandboxConfig) -> Result<(), WasmError> {
-        // Wasm traps bypass Rust Drop, leaving guest RefCells (BOT_INSTANCE/TERRAIN_CACHE) borrowed.
         let (store, memory, alloc_fn, tick_fn) =
             Self::instantiate_guest(&self.engine, &self.module, config)?;
         self.store = store;
@@ -186,66 +217,89 @@ impl WasmBotInstance {
         self.run_snapshot(&snapshot)
     }
 
+    fn sync_missing_terrains(&mut self, snapshot: &WorldSnapshot<'_>) {
+        let terrains = &mut self.store.data_mut().terrains;
+        let world_rooms = &snapshot.world().rooms;
+        if terrains.len() != world_rooms.len() {
+            for (&rn, room) in world_rooms {
+                terrains.entry(rn).or_insert_with(|| room.terrain.clone());
+            }
+        }
+    }
+
+    fn update_channel_revs(
+        &mut self,
+        snapshot: &WorldSnapshot<'_>,
+        tick_snapshot: &TickSnapshot,
+    ) -> [u64; CHANNEL_COUNT] {
+        let hashes = [
+            hash_bytes(snapshot.raw_memory()),
+            tick_snapshot.orders.len() as u64,
+            tick_snapshot.market_history.len() as u64,
+            tick_snapshot.transactions.len() as u64,
+            tick_snapshot.flags.len() as u64,
+            tick_snapshot.power_creeps.len() as u64,
+            tick_snapshot.room_status.len() as u64,
+            tick_snapshot.usernames.len() as u64,
+            tick_snapshot.my_construction_sites.len() as u64,
+            u64::from(tick_snapshot.terminal_network.is_some()),
+            tick_snapshot.rules.controller_structures.len() as u64
+                | (u64::from(tick_snapshot.rules.world_size) << 16)
+                | (u64::from(tick_snapshot.rules.is_season12) << 48),
+        ];
+        for i in 0..CHANNEL_COUNT {
+            let always_fresh = matches!(i, 1..=8) && hashes[i] != 0;
+            if self.last_revs[i] == 0 || always_fresh || hashes[i] != self.last_channel_hashes[i] {
+                self.last_revs[i] = self.tick_seq;
+                self.last_channel_hashes[i] = hashes[i];
+            }
+        }
+        self.last_revs
+    }
+
     pub fn run_snapshot(
         &mut self,
         snapshot: &WorldSnapshot<'_>,
     ) -> Result<WasmTickResult, WasmError> {
+        self.tick_seq += 1;
         let tick_snapshot = snapshot.to_tick_snapshot();
-        let encoded =
-            postcard::to_allocvec(&tick_snapshot).map_err(|e| WasmError::Encode(e.to_string()))?;
-        let terrains = snapshot.all_terrains();
+        self.sync_missing_terrains(snapshot);
         let config = self.store.data().config;
         let fuel_budget = config.total_fuel_budget();
+        let channel_revs = self.update_channel_revs(snapshot, &tick_snapshot);
+
+        let header = TickHeader {
+            time: tick_snapshot.time,
+            user: tick_snapshot.user,
+            user_state: tick_snapshot.user_state.clone(),
+            cpu: snapshot.cpu_info(),
+            season12_score: tick_snapshot.season12_score,
+            user_site_count: tick_snapshot.user_site_count as u32,
+            channel_revs,
+        };
+
+        self.encode_buf.clear();
+        {
+            let sent = &mut self.store.data_mut().sent_terrains;
+            let room_iter = tick_snapshot.rooms.values().map(|r| {
+                let first_time = sent.insert(r.name);
+                (r, first_time)
+            });
+            encode_tick_frame(
+                &mut Writer::new(&mut self.encode_buf),
+                &header,
+                &tick_snapshot.segments,
+                tick_snapshot.foreign_segment.as_ref(),
+                room_iter,
+                tick_snapshot.rooms.len(),
+            );
+        }
 
         let validation_ctx = IntentValidationCtx::from_snapshot(&tick_snapshot);
-        self.store.data_mut().terrains = terrains;
         self.store.data_mut().active = Some(ActiveTick {
             snapshot: tick_snapshot,
             raw_memory: snapshot.raw_memory().to_vec(),
             updated_raw_memory: None,
-            validation_ctx,
-            global_ctx: GlobalValidationCtx::default(),
-            accepted: BTreeMap::new(),
-            global_accepted: Vec::new(),
-            accepted_count: 0,
-            fuel_budget,
-            logs: Vec::new(),
-        });
-
-        let _ = self.store.set_fuel(fuel_budget);
-        self.store.set_epoch_deadline(config.epoch_ticks_limit.max(1));
-
-        let outcome = self.invoke_guest(&encoded);
-        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
-        let fuel_consumed = fuel_budget.saturating_sub(remaining_fuel);
-        let cpu_used = config.fuel_to_cpu(fuel_consumed);
-
-        let discarded = !matches!(outcome, TickOutcome::Ok | TickOutcome::GuestError(_));
-        let (intents, global_intents, accepted_intents, logs, updated_raw_memory) =
-            match self.store.data_mut().active.take() {
-                Some(active) if discarded => (BTreeMap::new(), Vec::new(), 0, active.logs, None),
-                Some(active) => (
-                    active.accepted,
-                    active.global_accepted,
-                    active.accepted_count,
-                    active.logs,
-                    active.updated_raw_memory,
-                ),
-                None => (BTreeMap::new(), Vec::new(), 0, Vec::new(), None),
-            };
-        if !matches!(outcome, TickOutcome::Ok | TickOutcome::GuestError(_)) {
-            self.reset_after_trap(config)?;
-        }
-
-        let result = WasmTickResult {
-            outcome,
-            cpu_used,
-            fuel_consumed,
-            accepted_intents,
-            intents,
-            global_intents,
-            logs,
-            updated_raw_memory,
             updated_segments: BTreeMap::new(),
             active_segments: None,
             public_segments: None,
@@ -253,24 +307,92 @@ impl WasmBotInstance {
             active_foreign_segment: None,
             visuals: BTreeMap::new(),
             map_visual: None,
-        };
+            validation_ctx,
+            global_ctx: GlobalValidationCtx::default(),
+            accepted: BTreeMap::new(),
+            global_accepted: Vec::new(),
+            accepted_count: 0,
+            fuel_budget,
+            logs: Vec::new(),
+            channel_scratch: Vec::new(),
+        });
+
+        let _ = self.store.set_fuel(fuel_budget);
+        self.store.set_epoch_deadline(config.epoch_ticks_limit.max(1));
+
+        let outcome = self.invoke_guest();
+        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
+        let fuel_consumed = fuel_budget.saturating_sub(remaining_fuel);
+        let cpu_used = config.fuel_to_cpu(fuel_consumed);
+
+        let result = self.finish_tick(outcome, cpu_used, fuel_consumed, config)?;
         self.last_result = Some(result.clone());
         Ok(result)
     }
 
-    fn invoke_guest(&mut self, encoded: &[u8]) -> TickOutcome {
-        let Ok(byte_len) = i32::try_from(encoded.len()) else {
+    fn finish_tick(
+        &mut self,
+        outcome: TickOutcome,
+        cpu_used: f64,
+        fuel_consumed: u64,
+        config: SandboxConfig,
+    ) -> Result<WasmTickResult, WasmError> {
+        let discarded = !matches!(outcome, TickOutcome::Ok | TickOutcome::GuestError(_));
+        let active = self.store.data_mut().active.take();
+        if discarded {
+            self.reset_after_trap(config)?;
+        }
+        Ok(match active {
+            Some(a) if !discarded => WasmTickResult {
+                outcome,
+                cpu_used,
+                fuel_consumed,
+                accepted_intents: a.accepted_count,
+                intents: a.accepted,
+                global_intents: a.global_accepted,
+                logs: a.logs,
+                updated_raw_memory: a.updated_raw_memory,
+                updated_segments: a.updated_segments,
+                active_segments: a.active_segments,
+                public_segments: a.public_segments,
+                default_public_segment: a.default_public_segment,
+                active_foreign_segment: a.active_foreign_segment,
+                visuals: a.visuals,
+                map_visual: a.map_visual,
+            },
+            other => WasmTickResult {
+                outcome,
+                cpu_used,
+                fuel_consumed,
+                accepted_intents: 0,
+                intents: BTreeMap::new(),
+                global_intents: Vec::new(),
+                logs: other.map_or_else(Vec::new, |a| a.logs),
+                updated_raw_memory: None,
+                updated_segments: BTreeMap::new(),
+                active_segments: None,
+                public_segments: None,
+                default_public_segment: None,
+                active_foreign_segment: None,
+                visuals: BTreeMap::new(),
+                map_visual: None,
+            },
+        })
+    }
+
+    fn invoke_guest(&mut self) -> TickOutcome {
+        let Ok(byte_len) = i32::try_from(self.encode_buf.len()) else {
             return TickOutcome::AllocFailed;
         };
         let ptr = match self.alloc_fn.call(&mut self.store, byte_len) {
-            Ok(p) if p > 0 || encoded.is_empty() => p,
+            Ok(p) if p > 0 || self.encode_buf.is_empty() => p,
             Ok(_) => return TickOutcome::AllocFailed,
             Err(err) => return classify_wasm_error(&err),
         };
         let Ok(offset) = usize::try_from(ptr) else {
             return TickOutcome::AllocFailed;
         };
-        if self.memory.write(&mut self.store, offset, encoded).is_err() {
+        if self.memory.write(&mut self.store, offset, &self.encode_buf).is_err() {
             return TickOutcome::AllocFailed;
         }
         match self.tick_fn.call(&mut self.store, (ptr, byte_len)) {
@@ -331,30 +453,16 @@ fn classify_wasm_error(err: &wasmtime::Error) -> TickOutcome {
 }
 
 fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), WasmError> {
+    let map_err = |e: wasmtime::Error| WasmError::Instantiate(e.to_string());
+    linker.func_wrap(ABI_MODULE, FN_GET_TERRAIN, host_get_terrain).map_err(map_err)?;
+    linker.func_wrap(ABI_MODULE, FN_FETCH_CHANNEL, host_fetch_channel).map_err(map_err)?;
+    linker.func_wrap(ABI_MODULE, FN_FLUSH_BATCH, host_flush_batch).map_err(map_err)?;
+    linker.func_wrap(ABI_MODULE, FN_CPU_USED, host_cpu_used).map_err(map_err)?;
+    linker.func_wrap(ABI_MODULE, FN_LOG, host_log).map_err(map_err)?;
     linker
-        .func_wrap(ABI_MODULE, FN_SUBMIT_INTENT, host_submit_intent)
-        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
-    linker
-        .func_wrap(ABI_MODULE, FN_SUBMIT_GLOBAL_INTENT, host_submit_global_intent)
-        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
-    linker
-        .func_wrap(ABI_MODULE, FN_GET_TERRAIN, host_get_terrain)
-        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
-    linker
-        .func_wrap(ABI_MODULE, FN_RAW_MEMORY_LEN, host_raw_memory_len)
-        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
-    linker
-        .func_wrap(ABI_MODULE, FN_READ_RAW_MEMORY, host_read_raw_memory)
-        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
-    linker
-        .func_wrap(ABI_MODULE, FN_WRITE_RAW_MEMORY, host_write_raw_memory)
-        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
-    linker
-        .func_wrap(ABI_MODULE, FN_CPU_USED, host_cpu_used)
-        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
-    linker
-        .func_wrap(ABI_MODULE, FN_LOG, host_log)
-        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
+        .func_wrap(ABI_MODULE, FN_HAS_TERMINAL_CONN, host_has_terminal_connection)
+        .map_err(map_err)?;
+    linker.func_wrap(ABI_MODULE, FN_HOST_EXT, host_ext_noop).map_err(map_err)?;
     Ok(())
 }
 
@@ -375,111 +483,18 @@ fn read_guest_bytes(
     Some(buf)
 }
 
-fn host_submit_intent(caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i32 {
-    host_submit_encoded(
-        caller,
-        ptr,
-        len,
-        |b| postcard::from_bytes::<IntentEnvelope>(b),
-        validate_and_record_intent,
-    )
-}
-
-fn host_submit_global_intent(caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i32 {
-    host_submit_encoded(
-        caller,
-        ptr,
-        len,
-        |b| postcard::from_bytes::<GlobalIntent>(b),
-        validate_and_record_global_intent,
-    )
-}
-
-fn host_submit_encoded<T>(
-    mut caller: Caller<'_, HostState>,
-    ptr: i32,
-    len: i32,
-    decode: impl FnOnce(&[u8]) -> Result<T, postcard::Error>,
-    record: impl FnOnce(&mut HostState, T) -> Result<(), ErrorCode>,
-) -> i32 {
-    let config = caller.data().config;
-    let intent_fuel = config.intent_fuel_cost();
-    let remaining_fuel = caller.get_fuel().unwrap_or(0);
-    if remaining_fuel < intent_fuel {
-        return i32::from(ErrorCode::Busy.as_i8());
-    }
-    let Some(bytes) = read_guest_bytes(&mut caller, ptr, len, config.max_intent_bytes) else {
-        return i32::from(ErrorCode::InvalidArgs.as_i8());
+fn write_guest_bytes(caller: &mut Caller<'_, HostState>, out_ptr: i32, bytes: &[u8]) -> i32 {
+    let Ok(offset) = usize::try_from(out_ptr) else {
+        return 0;
     };
-    let Ok(payload) = decode(&bytes) else {
-        return i32::from(ErrorCode::InvalidArgs.as_i8());
+    let Some(memory) = caller.get_export(EXPORT_MEMORY).and_then(wasmtime::Extern::into_memory)
+    else {
+        return 0;
     };
-    match record(caller.data_mut(), payload) {
-        Ok(()) => {
-            let _ = caller.set_fuel(remaining_fuel.saturating_sub(intent_fuel));
-            0
-        }
-        Err(code) => i32::from(code.as_i8()),
+    if memory.write(caller, offset, bytes).is_err() {
+        return 0;
     }
-}
-
-fn validate_and_record_global_intent(
-    state: &mut HostState,
-    intent: GlobalIntent,
-) -> Result<(), ErrorCode> {
-    let active = state.active.as_mut().ok_or(ErrorCode::Busy)?;
-    validate_global_intent_snapshot(&active.snapshot, &intent, &active.global_ctx)?;
-    let user = active.snapshot.user;
-    active.global_ctx.record(user, &intent);
-    active.accepted_count += 1;
-    active.global_accepted.push((user, intent));
-    Ok(())
-}
-
-fn validate_and_record_intent(
-    state: &mut HostState,
-    envelope: IntentEnvelope,
-) -> Result<(), ErrorCode> {
-    let active = state.active.as_mut().ok_or(ErrorCode::Busy)?;
-    let user = active.snapshot.user;
-    if let Some(room) = active.snapshot.rooms.get(&envelope.room) {
-        validate_visible_intent(
-            room,
-            &active.snapshot.rooms,
-            active.snapshot.time,
-            user,
-            &envelope.intent,
-            &active.validation_ctx,
-            active.snapshot.terminal_network.as_ref(),
-        )?;
-        active.validation_ctx.record_accepted_intent(room, user, &envelope.intent);
-        if matches!(
-            envelope.intent,
-            Intent::Controller { action: overtick_types::ControllerAction::ActivateSafeMode, .. }
-        ) {
-            for list in active.accepted.values_mut() {
-                list.retain(|(u, prev)| {
-                    !(*u == user
-                        && matches!(
-                            prev,
-                            Intent::Controller {
-                                action: overtick_types::ControllerAction::ActivateSafeMode,
-                                ..
-                            }
-                        ))
-                });
-            }
-        }
-    } else if !matches!(
-        envelope.intent,
-        Intent::Room(overtick_types::RoomAction::RemoveConstructionSite(site_id))
-            if active.snapshot.my_construction_sites.iter().any(|(r, s)| *r == envelope.room && s.id == site_id && s.owner == user)
-    ) {
-        return Err(ErrorCode::NotFound);
-    }
-    active.accepted_count += 1;
-    active.accepted.entry(envelope.room).or_default().push((user, envelope.intent));
-    Ok(())
+    i32::try_from(bytes.len()).unwrap_or(0)
 }
 
 fn host_get_terrain(mut caller: Caller<'_, HostState>, wx: i32, wy: i32, out_ptr: i32) -> i32 {
@@ -500,6 +515,279 @@ fn host_get_terrain(mut caller: Caller<'_, HostState>, wx: i32, wy: i32, out_ptr
     i32::from(memory.write(&mut caller, offset, &bytes).is_ok())
 }
 
+fn encode_channel_into(active: &mut ActiveTick, ch: ChannelId) {
+    active.channel_scratch.clear();
+    if ch == ChannelId::RawMemory {
+        let src = active.updated_raw_memory.as_deref().unwrap_or(&active.raw_memory);
+        active.channel_scratch.extend_from_slice(src);
+        return;
+    }
+    let mut w = Writer::new(&mut active.channel_scratch);
+    let s = &active.snapshot;
+    match ch {
+        ChannelId::MarketOrders => encode_market_orders(&mut w, &s.orders),
+        ChannelId::MarketHistory => encode_market_history(&mut w, &s.market_history),
+        ChannelId::Transactions => encode_transactions(&mut w, &s.transactions),
+        ChannelId::Flags => encode_flags(&mut w, &s.flags),
+        ChannelId::PowerCreeps => encode_power_creeps(&mut w, &s.power_creeps),
+        ChannelId::RoomStatus => encode_room_status(&mut w, &s.room_status),
+        ChannelId::Usernames => encode_usernames(&mut w, &s.usernames),
+        ChannelId::MySites => encode_my_sites(&mut w, &s.my_construction_sites),
+        ChannelId::TerminalNetwork => encode_terminal_network(&mut w, s.terminal_network.as_ref()),
+        ChannelId::Rules => encode_rules(&mut w, &s.rules),
+        ChannelId::RawMemory => {}
+    }
+}
+
+fn host_fetch_channel(
+    mut caller: Caller<'_, HostState>,
+    channel_id: i32,
+    out_ptr: i32,
+    out_cap: i32,
+) -> i32 {
+    let (Some(ch), Ok(cap)) = (ChannelId::from_i32(channel_id), usize::try_from(out_cap)) else {
+        return 0;
+    };
+    let bytes = {
+        let Some(active) = caller.data_mut().active.as_mut() else {
+            return 0;
+        };
+        encode_channel_into(active, ch);
+        let len = active.channel_scratch.len();
+        if len > cap {
+            return -i32::try_from(len).unwrap_or(i32::MAX);
+        }
+        active.channel_scratch.clone()
+    };
+    write_guest_bytes(&mut caller, out_ptr, &bytes)
+}
+
+fn host_flush_batch(
+    mut caller: Caller<'_, HostState>,
+    in_ptr: i32,
+    in_len: i32,
+    out_ptr: i32,
+    out_cap: i32,
+) -> i32 {
+    let max_batch = caller.data().config.max_memory_bytes.min(8 * 1024 * 1024);
+    let Some(bytes) = read_guest_bytes(&mut caller, in_ptr, in_len, max_batch) else {
+        return 0;
+    };
+    let Ok(batch) = decode_tick_batch(&bytes) else {
+        return 0;
+    };
+    let refusals = apply_batch(&mut caller, batch);
+    let mut encoded = Vec::new();
+    encode_refusals(&mut Writer::new(&mut encoded), &refusals);
+    let cap = usize::try_from(out_cap).unwrap_or(0);
+    if encoded.len() > cap {
+        return 0;
+    }
+    write_guest_bytes(&mut caller, out_ptr, &encoded)
+}
+
+fn apply_batch(caller: &mut Caller<'_, HostState>, mut batch: TickBatch) -> Vec<IntentRefusal> {
+    let config = caller.data().config;
+    let intent_fuel = config.intent_fuel_cost();
+    let mut refusals = Vec::new();
+    let mut idx = 0u32;
+
+    for (room, intent) in std::mem::take(&mut batch.intents) {
+        let res = submit_one_room_intent(caller, room, intent, intent_fuel);
+        if let Err(code) = res {
+            refusals.push(IntentRefusal { index: idx, code });
+        }
+        idx += 1;
+    }
+    for intent in std::mem::take(&mut batch.global_intents) {
+        let res = submit_one_global_intent(caller, intent, intent_fuel);
+        if let Err(code) = res {
+            refusals.push(IntentRefusal { index: idx, code });
+        }
+        idx += 1;
+    }
+    if let Some(active) = caller.data_mut().active.as_mut() {
+        apply_batch_storage(active, config, batch);
+    }
+    refusals
+}
+
+fn apply_batch_storage(active: &mut ActiveTick, config: SandboxConfig, batch: TickBatch) {
+    apply_batch_segments(active, batch.updated_raw_memory, batch.updated_segments);
+    apply_batch_segment_config(
+        active,
+        batch.active_segments,
+        batch.public_segments,
+        batch.default_public_segment,
+        batch.active_foreign_segment,
+    );
+    apply_batch_visuals_and_logs(active, config, batch.visuals, batch.map_visual, batch.logs);
+}
+
+fn apply_batch_segments(
+    active: &mut ActiveTick,
+    updated_raw_memory: Option<Vec<u8>>,
+    updated_segments: Vec<(u8, String)>,
+) {
+    if let Some(mem) = updated_raw_memory
+        && mem.len() <= RAW_MEMORY_MAX_BYTES
+    {
+        active.updated_raw_memory = Some(mem);
+    }
+    for (id, data) in updated_segments {
+        let valid_id = usize::from(id) < MEMORY_SEGMENT_COUNT;
+        let valid_len = data.encode_utf16().count() <= MEMORY_SEGMENT_MAX_LENGTH;
+        let under_cap = active.updated_segments.contains_key(&id)
+            || active.updated_segments.len() < MEMORY_SEGMENTS_PER_TICK;
+        if valid_id && valid_len && under_cap {
+            active.updated_segments.insert(id, data);
+        }
+    }
+}
+
+fn apply_batch_segment_config(
+    active: &mut ActiveTick,
+    active_segments: Option<Vec<u8>>,
+    public_segments: Option<Vec<u8>>,
+    default_public_segment: Option<Option<u8>>,
+    active_foreign_segment: Option<(String, Option<u8>)>,
+) {
+    if let Some(ids) = active_segments
+        && ids.len() <= MEMORY_SEGMENTS_PER_TICK
+    {
+        active.active_segments = Some(ids);
+    }
+    if let Some(ids) = public_segments {
+        active.public_segments = Some(ids);
+    }
+    if let Some(id) = default_public_segment {
+        active.default_public_segment = Some(id);
+    }
+    if let Some(req) = active_foreign_segment {
+        active.active_foreign_segment = Some(req);
+    }
+}
+
+fn apply_batch_visuals_and_logs(
+    active: &mut ActiveTick,
+    config: SandboxConfig,
+    visuals: Vec<(String, String)>,
+    map_visual: Option<String>,
+    logs: Vec<String>,
+) {
+    for (room, data) in visuals {
+        append_ndjson(active.visuals.entry(room).or_default(), &data);
+    }
+    if let Some(mv) = map_visual {
+        append_ndjson(active.map_visual.get_or_insert_with(String::new), &mv);
+    }
+    for msg in logs {
+        if active.logs.len() < config.max_logs_per_tick && msg.len() <= config.max_log_bytes {
+            active.logs.push(msg);
+        }
+    }
+}
+
+fn append_ndjson(target: &mut String, data: &str) {
+    if !target.is_empty() && !target.ends_with('\n') {
+        target.push('\n');
+    }
+    target.push_str(data);
+}
+
+fn submit_one_room_intent(
+    caller: &mut Caller<'_, HostState>,
+    room: RoomName,
+    intent: Intent,
+    intent_fuel: u64,
+) -> Result<(), ErrorCode> {
+    let remaining = caller.get_fuel().unwrap_or(0);
+    if remaining < intent_fuel {
+        return Err(ErrorCode::Busy);
+    }
+    validate_and_record_intent(caller.data_mut(), room, intent)?;
+    let _ = caller.set_fuel(remaining.saturating_sub(intent_fuel));
+    Ok(())
+}
+
+fn submit_one_global_intent(
+    caller: &mut Caller<'_, HostState>,
+    intent: GlobalIntent,
+    intent_fuel: u64,
+) -> Result<(), ErrorCode> {
+    let remaining = caller.get_fuel().unwrap_or(0);
+    if remaining < intent_fuel {
+        return Err(ErrorCode::Busy);
+    }
+    validate_and_record_global_intent(caller.data_mut(), intent)?;
+    let _ = caller.set_fuel(remaining.saturating_sub(intent_fuel));
+    Ok(())
+}
+
+fn validate_and_record_global_intent(
+    state: &mut HostState,
+    intent: GlobalIntent,
+) -> Result<(), ErrorCode> {
+    let active = state.active.as_mut().ok_or(ErrorCode::Busy)?;
+    validate_global_intent_snapshot(&active.snapshot, &intent, &active.global_ctx)?;
+    let user = active.snapshot.user;
+    active.global_ctx.record(user, &intent);
+    active.accepted_count += 1;
+    active.global_accepted.push((user, intent));
+    Ok(())
+}
+
+fn validate_and_record_intent(
+    state: &mut HostState,
+    room_name: RoomName,
+    intent: Intent,
+) -> Result<(), ErrorCode> {
+    let active = state.active.as_mut().ok_or(ErrorCode::Busy)?;
+    let user = active.snapshot.user;
+    if let Some(room) = active.snapshot.rooms.get(&room_name) {
+        validate_visible_intent(
+            room,
+            &active.snapshot.rooms,
+            active.snapshot.time,
+            user,
+            &intent,
+            &active.validation_ctx,
+            active.snapshot.terminal_network.as_ref(),
+        )?;
+        active.validation_ctx.record_accepted_intent(room, user, &intent);
+        if matches!(
+            intent,
+            Intent::Controller { action: overtick_types::ControllerAction::ActivateSafeMode, .. }
+        ) {
+            strip_safe_mode(&mut active.accepted, user);
+        }
+    } else if !matches!(
+        intent,
+        Intent::Room(overtick_types::RoomAction::RemoveConstructionSite(site_id))
+            if active.snapshot.my_construction_sites.iter().any(|(r, s)| *r == room_name && s.id == site_id && s.owner == user)
+    ) {
+        return Err(ErrorCode::NotFound);
+    }
+    active.accepted_count += 1;
+    active.accepted.entry(room_name).or_default().push((user, intent));
+    Ok(())
+}
+
+fn strip_safe_mode(accepted: &mut BTreeMap<RoomName, Vec<(UserId, Intent)>>, user: UserId) {
+    for list in accepted.values_mut() {
+        list.retain(|(u, prev)| {
+            !(*u == user
+                && matches!(
+                    prev,
+                    Intent::Controller {
+                        action: overtick_types::ControllerAction::ActivateSafeMode,
+                        ..
+                    }
+                ))
+        });
+    }
+}
+
 fn host_cpu_used(caller: Caller<'_, HostState>) -> f64 {
     let config = caller.data().config;
     let budget = caller.data().active.as_ref().map_or(0, |a| a.fuel_budget);
@@ -507,43 +795,24 @@ fn host_cpu_used(caller: Caller<'_, HostState>) -> f64 {
     config.fuel_to_cpu(budget.saturating_sub(remaining))
 }
 
-fn host_raw_memory_len(caller: Caller<'_, HostState>) -> i32 {
-    let len = caller
-        .data()
-        .active
-        .as_ref()
-        .map_or(0, |a| a.updated_raw_memory.as_ref().map_or(a.raw_memory.len(), Vec::len));
-    i32::try_from(len).unwrap_or(0)
-}
-
-fn host_read_raw_memory(mut caller: Caller<'_, HostState>, out_ptr: i32, out_len: i32) -> i32 {
-    let (Ok(offset), Ok(cap)) = (usize::try_from(out_ptr), usize::try_from(out_len)) else {
-        return 0;
-    };
-    let bytes = caller.data().active.as_ref().map_or_else(Vec::new, |a| {
-        let src = a.updated_raw_memory.as_deref().unwrap_or(&a.raw_memory);
-        src[..src.len().min(cap)].to_vec()
-    });
-    let Some(memory) = caller.get_export(EXPORT_MEMORY).and_then(wasmtime::Extern::into_memory)
+fn host_has_terminal_connection(
+    caller: Caller<'_, HostState>,
+    fx: i32,
+    fy: i32,
+    tx: i32,
+    ty: i32,
+) -> i32 {
+    let (Ok(fx), Ok(fy), Ok(tx), Ok(ty)) =
+        (i16::try_from(fx), i16::try_from(fy), i16::try_from(tx), i16::try_from(ty))
     else {
         return 0;
     };
-    if memory.write(&mut caller, offset, &bytes).is_err() {
-        return 0;
-    }
-    i32::try_from(bytes.len()).unwrap_or(0)
-}
-
-fn host_write_raw_memory(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i32 {
-    let Some(bytes) = read_guest_bytes(&mut caller, ptr, len, RAW_MEMORY_MAX_BYTES) else {
-        return i32::from(ErrorCode::InvalidArgs.as_i8());
-    };
-    if let Some(active) = caller.data_mut().active.as_mut() {
-        active.updated_raw_memory = Some(bytes);
-        0
-    } else {
-        i32::from(ErrorCode::Busy.as_i8())
-    }
+    let from = RoomName::from_coords(fx, fy);
+    let to = RoomName::from_coords(tx, ty);
+    let ok = caller.data().active.as_ref().is_none_or(|a| {
+        a.snapshot.terminal_network.as_ref().is_none_or(|n| n.is_connected(from, to))
+    });
+    i32::from(ok)
 }
 
 fn host_log(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) {
@@ -560,4 +829,24 @@ fn host_log(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) {
     if let Some(active) = caller.data_mut().active.as_mut() {
         active.logs.push(msg);
     }
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn host_ext_noop(
+    _caller: Caller<'_, HostState>,
+    _tag: i32,
+    _p: i32,
+    _l: i32,
+    _op: i32,
+    _oc: i32,
+) -> i32 {
+    -1
 }

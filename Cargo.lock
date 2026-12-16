@@ -1890,7 +1890,7 @@ dependencies = [
  "overtick-engine",
  "overtick-sdk",
  "overtick-types",
- "postcard",
+ "overtick-wire",
  "thiserror",
  "wasmtime",
 ]
@@ -1901,8 +1901,9 @@ version = "0.1.0"
 dependencies = [
  "overtick-engine",
  "overtick-pathfinder",
+ "overtick-rules",
  "overtick-types",
- "postcard",
+ "overtick-wire",
  "smallvec",
  "smol_str",
 ]

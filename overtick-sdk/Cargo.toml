@@ -12,12 +12,11 @@ native = ["dep:overtick-engine"]
 [dependencies]
 overtick-engine = { workspace = true, optional = true }
 overtick-pathfinder.workspace = true
+overtick-rules.workspace = true
 overtick-types.workspace = true
+overtick-wire.workspace = true
 smallvec.workspace = true
 smol_str.workspace = true
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-postcard.workspace = true
 
 [lints]
 workspace = true

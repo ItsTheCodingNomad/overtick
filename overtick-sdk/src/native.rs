@@ -1,45 +1,52 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::OnceCell, collections::BTreeMap};
 
 use overtick_engine::runtime::{Bot, IntentSink, WorldSnapshot};
-use overtick_pathfinder::TerrainProvider;
 use overtick_types::{
-    ConstructionSite, ErrorCode, Flag, GlobalIntent, Intent, MarketHistoryEntry, MarketOrder,
-    MarketTransaction, PowerCreepAccount, RoomName, RoomState, RoomStatusInfo, Terrain, UserId,
-    UserState,
+    ConstructionSite, CpuInfo, ErrorCode, Flag, ForeignSegment, GlobalIntent, Intent,
+    IntentRefusal, MarketHistoryEntry, MarketOrder, MarketTransaction, PowerCreepAccount, RoomName,
+    RoomStatusInfo, ServerRules, TerminalNetwork, Terrain, UserId, UserState,
 };
-use smol_str::SmolStr;
 
-use crate::{GameCtx, HostBackend, SdkBot};
+use crate::{
+    ScreepsBot, TickOut, WorldView,
+    out::WriteBackend,
+    view::{ReadBackend, VisibleRoomsRef},
+};
 
-/// Zero-copy native backend wrapping `&WorldSnapshot` and `&mut IntentSink`.
-pub struct NativeBackend<'a, 'b, 'c> {
+/// Zero-copy native read backend wrapping `&WorldSnapshot` with lazy `OnceCell` slices.
+pub struct NativeReadBackend<'a> {
     snapshot: &'a WorldSnapshot<'a>,
-    sink: &'b mut IntentSink<'c>,
-    logs: Vec<String>,
+    orders: OnceCell<Vec<MarketOrder>>,
+    transactions: OnceCell<Vec<MarketTransaction>>,
+    flags: OnceCell<Vec<Flag>>,
+    power_creeps: OnceCell<Vec<PowerCreepAccount>>,
+    my_sites: OnceCell<Vec<(RoomName, ConstructionSite)>>,
 }
 
-impl std::fmt::Debug for NativeBackend<'_, '_, '_> {
+impl std::fmt::Debug for NativeReadBackend<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NativeBackend")
+        f.debug_struct("NativeReadBackend")
             .field("time", &self.snapshot.time())
             .field("user", &self.snapshot.user_id())
-            .field("logs", &self.logs.len())
             .finish()
     }
 }
 
-impl<'a, 'b, 'c> NativeBackend<'a, 'b, 'c> {
-    pub fn new(snapshot: &'a WorldSnapshot<'a>, sink: &'b mut IntentSink<'c>) -> Self {
-        Self { snapshot, sink, logs: Vec::new() }
-    }
-
+impl<'a> NativeReadBackend<'a> {
     #[must_use]
-    pub fn logs(&self) -> &[String] {
-        &self.logs
+    pub const fn new(snapshot: &'a WorldSnapshot<'a>) -> Self {
+        Self {
+            snapshot,
+            orders: OnceCell::new(),
+            transactions: OnceCell::new(),
+            flags: OnceCell::new(),
+            power_creeps: OnceCell::new(),
+            my_sites: OnceCell::new(),
+        }
     }
 }
 
-impl HostBackend for NativeBackend<'_, '_, '_> {
+impl ReadBackend for NativeReadBackend<'_> {
     fn time(&self) -> u32 {
         self.snapshot.time()
     }
@@ -52,84 +59,198 @@ impl HostBackend for NativeBackend<'_, '_, '_> {
         self.snapshot.user()
     }
 
-    fn room_names(&self) -> Vec<RoomName> {
-        self.snapshot.rooms().keys().copied().collect()
+    fn cpu(&self) -> CpuInfo {
+        self.snapshot.cpu_info()
     }
 
-    fn room(&self, name: RoomName) -> Option<&RoomState> {
-        self.snapshot.room(name)
+    fn cpu_used(&self) -> f64 {
+        0.0
     }
 
-    fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>> {
-        self.snapshot.terrain(room)
-    }
-
-    fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
-        self.snapshot.has_terminal_connection(from, to)
-    }
-
-    fn market_orders(&self) -> Vec<MarketOrder> {
-        self.snapshot.orders()
-    }
-
-    fn flags(&self) -> Vec<Flag> {
-        self.snapshot.my_flags()
-    }
-
-    fn power_creeps(&self) -> Vec<PowerCreepAccount> {
-        self.snapshot.my_power_creeps()
-    }
-
-    fn transactions(&self) -> Vec<MarketTransaction> {
-        self.snapshot.my_transactions()
-    }
-
-    fn room_status(&self, room: RoomName) -> Option<RoomStatusInfo> {
-        self.snapshot.room_status(room)
-    }
-
-    fn my_construction_sites(&self) -> Vec<(RoomName, ConstructionSite)> {
-        self.snapshot.my_construction_sites()
-    }
-
-    fn market_history(&self) -> Vec<MarketHistoryEntry> {
-        self.snapshot.market_history()
-    }
-
-    fn username(&self, user: UserId) -> Option<SmolStr> {
-        self.snapshot.username(user)
+    fn rules(&self) -> &ServerRules {
+        self.snapshot.rules()
     }
 
     fn season12_score(&self) -> u64 {
         self.snapshot.season12_score()
     }
 
-    fn submit_intent(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode> {
+    fn user_site_count(&self) -> usize {
+        self.my_construction_sites().len()
+    }
+
+    fn visible_rooms(&self) -> VisibleRoomsRef<'_> {
+        VisibleRoomsRef::Borrowed(self.snapshot.rooms())
+    }
+
+    fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>> {
+        self.snapshot.terrain_ref(room).map(Cow::Borrowed)
+    }
+
+    fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
+        self.snapshot.has_terminal_connection(from, to)
+    }
+
+    fn terminal_network(&self) -> Option<&TerminalNetwork> {
+        self.snapshot.terminal_network()
+    }
+
+    fn orders(&self) -> &[MarketOrder] {
+        self.orders.get_or_init(|| self.snapshot.orders())
+    }
+
+    fn market_history(&self) -> &[MarketHistoryEntry] {
+        &self.snapshot.world().market_history
+    }
+
+    fn transactions(&self) -> &[MarketTransaction] {
+        self.transactions.get_or_init(|| self.snapshot.my_transactions())
+    }
+
+    fn flags(&self) -> &[Flag] {
+        self.flags.get_or_init(|| self.snapshot.my_flags())
+    }
+
+    fn power_creeps(&self) -> &[PowerCreepAccount] {
+        self.power_creeps.get_or_init(|| self.snapshot.my_power_creeps())
+    }
+
+    fn my_construction_sites(&self) -> &[(RoomName, ConstructionSite)] {
+        self.my_sites.get_or_init(|| self.snapshot.my_construction_sites())
+    }
+
+    fn room_status(&self, room: RoomName) -> Option<RoomStatusInfo> {
+        self.snapshot.room_status(room)
+    }
+
+    fn room_statuses(&self) -> &BTreeMap<RoomName, RoomStatusInfo> {
+        &self.snapshot.world().room_status
+    }
+
+    fn username(&self, user: UserId) -> Option<&str> {
+        if user == UserId::INVADER {
+            return Some("Invader");
+        }
+        if user == UserId::SOURCE_KEEPER {
+            return Some("Source Keeper");
+        }
+        self.snapshot.world().users.get(&user).map(|u| u.username.as_str())
+    }
+
+    fn raw_memory(&self) -> &[u8] {
+        self.snapshot.raw_memory()
+    }
+
+    fn segments(&self) -> &BTreeMap<u8, String> {
+        self.snapshot.segments()
+    }
+
+    fn foreign_segment(&self) -> Option<&ForeignSegment> {
+        self.snapshot.foreign_segment()
+    }
+}
+
+/// Zero-copy native write backend wrapping `&mut IntentSink`.
+pub struct NativeWriteBackend<'a, 'b> {
+    sink: &'a mut IntentSink<'b>,
+    pending_refusals: Vec<IntentRefusal>,
+    pushed_count: u32,
+    logs: Vec<String>,
+}
+
+impl std::fmt::Debug for NativeWriteBackend<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeWriteBackend")
+            .field("cpu_used", &self.sink.cpu_used())
+            .field("logs", &self.logs.len())
+            .finish()
+    }
+}
+
+impl<'a, 'b> NativeWriteBackend<'a, 'b> {
+    pub fn new(sink: &'a mut IntentSink<'b>) -> Self {
+        Self { sink, pending_refusals: Vec::new(), pushed_count: 0, logs: Vec::new() }
+    }
+
+    #[must_use]
+    pub fn logs(&self) -> &[String] {
+        &self.logs
+    }
+}
+
+impl WriteBackend for NativeWriteBackend<'_, '_> {
+    fn push_intent(&mut self, room: RoomName, intent: Intent) {
+        let idx = self.pushed_count;
+        self.pushed_count += 1;
+        if let Err(code) = self.sink.submit(room, intent) {
+            self.pending_refusals.push(IntentRefusal { index: idx, code });
+        }
+    }
+
+    fn push_global(&mut self, intent: GlobalIntent) {
+        let idx = self.pushed_count;
+        self.pushed_count += 1;
+        if let Err(code) = self.sink.submit_global(intent) {
+            self.pending_refusals.push(IntentRefusal { index: idx, code });
+        }
+    }
+
+    fn try_submit(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode> {
         self.sink.submit(room, intent)
     }
 
-    fn submit_global(&mut self, intent: GlobalIntent) -> Result<(), ErrorCode> {
+    fn try_submit_global(&mut self, intent: GlobalIntent) -> Result<(), ErrorCode> {
         self.sink.submit_global(intent)
     }
 
-    fn raw_memory(&self) -> Cow<'_, [u8]> {
-        Cow::Borrowed(self.snapshot.raw_memory())
+    fn flush(&mut self) -> Vec<IntentRefusal> {
+        self.pushed_count = 0;
+        std::mem::take(&mut self.pending_refusals)
     }
 
     fn set_raw_memory(&mut self, bytes: &[u8]) -> Result<(), ErrorCode> {
         self.sink.set_raw_memory(bytes.to_vec())
     }
 
-    fn cpu_used(&self) -> f64 {
-        self.sink.cpu_used()
+    fn write_segment(&mut self, id: u8, data: &str) -> Result<(), ErrorCode> {
+        self.sink.write_segment(id, data.to_owned())
+    }
+
+    fn set_active_segments(&mut self, ids: &[u8]) -> Result<(), ErrorCode> {
+        self.sink.set_active_segments(ids.to_vec())
+    }
+
+    fn set_public_segments(&mut self, ids: &[u8]) -> Result<(), ErrorCode> {
+        self.sink.set_public_segments(ids.to_vec())
+    }
+
+    fn set_default_public_segment(&mut self, id: Option<u8>) -> Result<(), ErrorCode> {
+        self.sink.set_default_public_segment(id)
+    }
+
+    fn set_active_foreign_segment(
+        &mut self,
+        username: Option<&str>,
+        id: Option<u8>,
+    ) -> Result<(), ErrorCode> {
+        self.sink.set_active_foreign_segment(username.map(str::to_owned), id)
+    }
+
+    fn add_room_visual(&mut self, room: RoomName, data: &str) {
+        self.sink.add_room_visual(room, data);
+    }
+
+    fn add_map_visual(&mut self, data: &str) {
+        self.sink.add_map_visual(data);
     }
 
     fn log(&mut self, message: &str) {
+        self.sink.log(message);
         self.logs.push(message.to_owned());
     }
 }
 
-/// Adapts any `SdkBot` to plug directly into `overtick_engine::SimRunner`.
+/// Adapts any `ScreepsBot` to plug directly into `overtick_engine::SimRunner` or `overtick-server`.
 #[derive(Debug)]
 pub struct NativeBotAdapter<B> {
     bot: B,
@@ -153,13 +274,15 @@ impl<B> NativeBotAdapter<B> {
     }
 }
 
-impl<B: SdkBot> Bot for NativeBotAdapter<B> {
+impl<B: ScreepsBot> Bot for NativeBotAdapter<B> {
     fn tick(&mut self, snapshot: &WorldSnapshot<'_>, sink: &mut IntentSink<'_>) {
-        let mut backend = NativeBackend::new(snapshot, sink);
+        let read_be = NativeReadBackend::new(snapshot);
+        let mut write_be = NativeWriteBackend::new(sink);
         {
-            let mut ctx = GameCtx::new(&mut backend);
-            self.bot.tick(&mut ctx);
+            let world = WorldView::new(&read_be);
+            let mut out = TickOut::new(&mut write_be);
+            self.bot.tick(&world, &mut out);
         }
-        self.last_logs = backend.logs;
+        self.last_logs = write_be.logs;
     }
 }

@@ -17,10 +17,11 @@ use overtick_engine::{RoomState, SimRunner, World};
 use overtick_runtime_wasm::{SandboxConfig, TickOutcome, WasmEngine};
 use overtick_sdk::NativeBotAdapter;
 use overtick_types::{
-    BodyPart, BodyPartType, Creep, ErrorCode, Intent, IntentEnvelope, ObjId, Pos, ResourceType,
-    RoomName, Source, Store, Structure, StructureData, Terrain, TileTerrain, UserId,
+    BodyPart, BodyPartType, Creep, ErrorCode, Intent, ObjId, Pos, ResourceType, RoomName, Source,
+    Store, Structure, StructureData, Terrain, TileTerrain, UserId,
     constants::{CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS},
 };
+use overtick_wire::{TickBatch, codec::Writer, intent::encode_tick_batch};
 
 fn build_colony_bot_wasm() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
@@ -219,25 +220,26 @@ fn build_minimal_wasm(tick_body: &[u8]) -> Vec<u8> {
     let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
     // Type section (id 1):
-    // type 0: (i32) -> i32             [overtick_alloc]
-    // type 1: (i32, i32) -> i32        [overtick_tick, submit_intent]
-    // type 2: (i32, i32, i32) -> i32   [get_terrain]
-    // type 3: () -> f64                [cpu_used]
-    // type 4: (i32, i32) -> ()         [log]
+    // type 0: (i32) -> i32                      [overtick_alloc]
+    // type 1: (i32, i32) -> i32                 [overtick_tick]
+    // type 2: (i32, i32, i32) -> i32            [get_terrain]
+    // type 3: () -> f64                         [cpu_used]
+    // type 4: (i32, i32) -> ()                  [log]
+    // type 5: (i32, i32, i32, i32) -> i32       [flush_batch]
     let mut types = Vec::new();
-    push_uleb(&mut types, 5);
+    push_uleb(&mut types, 6);
     types.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]);
     types.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 1, 0x7f]);
     types.extend_from_slice(&[0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f]);
     types.extend_from_slice(&[0x60, 0, 1, 0x7c]);
     types.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 0]);
+    types.extend_from_slice(&[0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]);
     push_section(&mut wasm, 1, &types);
 
     // Import section (id 2): 4 host functions (indices 0..4)
     let mut imports = Vec::new();
     push_uleb(&mut imports, 4);
-    for (name, ty_idx) in [("submit_intent", 1u8), ("get_terrain", 2), ("cpu_used", 3), ("log", 4)]
-    {
+    for (name, ty_idx) in [("flush_batch", 5u8), ("get_terrain", 2), ("cpu_used", 3), ("log", 4)] {
         push_vec(&mut imports, b"overtick");
         push_vec(&mut imports, name.as_bytes());
         imports.push(0x00); // func import
@@ -354,55 +356,54 @@ fn memory_limit_blocks_oom_growth() {
 
 #[test]
 fn vision_isolation_rejects_hidden_room_intent_and_allows_static_terrain() {
-    // Build a raw Wasm guest that:
-    // 1. Calls get_terrain(wx=0, wy=-1 [E0N0], out_ptr=0) -> expects 1 (found)
-    // 2. Calls submit_intent(ptr=700, len=env_len) for an intent targeting hidden room E0N0
-    //    -> returns the FFI error code directly (expects ErrorCode::NotFound = -5).
+    // 1. Calls get_terrain(hidden.wx, hidden.wy, 0) -> expects 1 (found)
+    // 2. Calls flush_batch(700, len, 4000, 256) with an intent targeting hidden room E0N0
+    //    -> reads the first refusal's ErrorCode (i8 at offset 4008 = NotFound = -5).
     let (world, _home, hidden, user) = make_test_world();
-    let env = IntentEnvelope {
-        room: hidden,
-        intent: Intent::Creep {
-            actor: ObjId::from_u64(99),
-            action: overtick_types::CreepAction::Suicide,
-        },
+    let batch = TickBatch {
+        intents: vec![(
+            hidden,
+            Intent::Creep {
+                actor: ObjId::from_u64(99),
+                action: overtick_types::CreepAction::Suicide,
+            },
+        )],
+        ..TickBatch::default()
     };
-    let encoded_env = postcard::to_allocvec(&env).unwrap();
+    let mut encoded = Vec::new();
+    encode_tick_batch(&mut Writer::new(&mut encoded), &batch);
 
-    // Build Wasm body:
-    // write encoded_env into guest memory via data? Even simpler: store bytes via i32.store8 at offset 700,
-    // call get_terrain(0, -1, 0), verify == 1 (else return -99), then call submit_intent(700, len) and return it!
     let mut body = Vec::new();
-    for (i, &b) in encoded_env.iter().enumerate() {
-        // i32.const (700 + i)
+    for (i, &b) in encoded.iter().enumerate() {
         body.push(0x41);
         push_sleb(&mut body, 700 + i as i32);
-        // i32.const b
         body.push(0x41);
         push_sleb(&mut body, i32::from(b));
-        // i32.store8 align=0 offset=0
         body.extend_from_slice(&[0x3a, 0x00, 0x00]);
     }
-    // Call get_terrain(hidden.wx, hidden.wy, 0): func index 1
     body.push(0x41);
     push_sleb(&mut body, i32::from(hidden.wx));
     body.push(0x41);
     push_sleb(&mut body, i32::from(hidden.wy));
-    body.extend_from_slice(&[0x41, 0x00]); // out_ptr = 0
-    body.extend_from_slice(&[0x10, 0x01]); // call 1 (get_terrain)
-    // if result != 1, return -99
-    body.extend_from_slice(&[0x41, 0x01, 0x47]); // i32.const 1; i32.ne
-    body.extend_from_slice(&[0x04, 0x40]); // if void
+    body.extend_from_slice(&[0x41, 0x00, 0x10, 0x01]); // call get_terrain
+    body.extend_from_slice(&[0x41, 0x01, 0x47, 0x04, 0x40]); // if != 1
     body.push(0x41);
     push_sleb(&mut body, -99);
-    body.push(0x0f); // return
-    body.push(0x0b); // end if
+    body.extend_from_slice(&[0x0f, 0x0b]);
 
-    // Call submit_intent(700, encoded_env.len()): func index 0
     body.push(0x41);
     push_sleb(&mut body, 700);
     body.push(0x41);
-    push_sleb(&mut body, encoded_env.len() as i32);
-    body.extend_from_slice(&[0x10, 0x00]); // call 0 (submit_intent)
+    push_sleb(&mut body, encoded.len() as i32);
+    body.push(0x41);
+    push_sleb(&mut body, 4000);
+    body.push(0x41);
+    push_sleb(&mut body, 256);
+    body.extend_from_slice(&[0x10, 0x00, 0x1a]); // call flush_batch; drop
+    // Return refusal[0].code (signed i8 at 4000 + 8)
+    body.push(0x41);
+    push_sleb(&mut body, 4008);
+    body.extend_from_slice(&[0x2c, 0x00, 0x00]); // i32.load8_s
 
     let wasm = build_minimal_wasm(&body);
     let engine = WasmEngine::new().unwrap();
@@ -416,7 +417,7 @@ fn vision_isolation_rejects_hidden_room_intent_and_allows_static_terrain() {
 
 #[test]
 fn intent_cpu_budget_returns_busy_when_exhausted() {
-    // Submit two valid spawn-cancel or say intents against a 0.3 CPU budget
+    // Submit two valid say intents in one batch against a 0.3 CPU budget
     // (0.2 CPU per intent -> first succeeds, second hits Busy = -4).
     let (mut world, home, _hidden, user) = make_test_world();
     world.rooms.get_mut(&home).unwrap().creeps.push(Creep {
@@ -435,14 +436,14 @@ fn intent_cpu_budget_returns_busy_when_exhausted() {
         stronghold_id: None,
         user_summoned: None,
     });
-    let env = IntentEnvelope {
-        room: home,
-        intent: Intent::Creep {
-            actor: ObjId::from_u64(50),
-            action: overtick_types::CreepAction::Say { message: "hi".into(), is_public: true },
-        },
+    let say = Intent::Creep {
+        actor: ObjId::from_u64(50),
+        action: overtick_types::CreepAction::Say { message: "hi".into(), is_public: true },
     };
-    let encoded = postcard::to_allocvec(&env).unwrap();
+    let batch =
+        TickBatch { intents: vec![(home, say.clone()), (home, say)], ..TickBatch::default() };
+    let mut encoded = Vec::new();
+    encode_tick_batch(&mut Writer::new(&mut encoded), &batch);
 
     let mut body = Vec::new();
     for (i, &b) in encoded.iter().enumerate() {
@@ -452,18 +453,18 @@ fn intent_cpu_budget_returns_busy_when_exhausted() {
         push_sleb(&mut body, i32::from(b));
         body.extend_from_slice(&[0x3a, 0x00, 0x00]);
     }
-    // First submit_intent -> must succeed (0), drop result
     body.push(0x41);
     push_sleb(&mut body, 700);
     body.push(0x41);
     push_sleb(&mut body, encoded.len() as i32);
-    body.extend_from_slice(&[0x10, 0x00, 0x1a]); // call 0; drop
-    // Second submit_intent -> must return ErrorCode::Busy (-4)
     body.push(0x41);
-    push_sleb(&mut body, 700);
+    push_sleb(&mut body, 4000);
     body.push(0x41);
-    push_sleb(&mut body, encoded.len() as i32);
-    body.extend_from_slice(&[0x10, 0x00]); // call 0
+    push_sleb(&mut body, 256);
+    body.extend_from_slice(&[0x10, 0x00, 0x1a]); // call flush_batch; drop
+    body.push(0x41);
+    push_sleb(&mut body, 4008);
+    body.extend_from_slice(&[0x2c, 0x00, 0x00]); // i32.load8_s (first refusal's code)
 
     let wasm = build_minimal_wasm(&body);
     let engine = WasmEngine::new().unwrap();
@@ -504,12 +505,10 @@ fn wasm_instance_recovers_after_trap_instead_of_bricking() {
     // succeeds when world.time == 101. Since colony_bot allocates/runs cleanly once re-instantiated,
     // verify an unreachable-on-first-call-only wasm recovers cleanly on the same instance.
     let mut body = Vec::new();
-    // Read first byte of snapshot (varies with time=0 vs time=1 via postcard varint `time` field!)
-    // Actually snapshot starts with `time: u32` varint at ptr `local.get 0`:
-    // if (i32.load8_u(ptr) == 0) unreachable else return 0
+    // Snapshot starts with 4-byte WIRE_MAGIC followed by little-endian `time: u32` at offset 4.
     body.extend_from_slice(&[
         0x20, 0x00, // local.get 0 (ptr)
-        0x2d, 0x00, 0x00, // i32.load8_u
+        0x2d, 0x00, 0x04, // i32.load8_u offset=4
         0x45, // i32.eqz (true when time == 0)
         0x04, 0x40, // if
         0x00, // unreachable (trap!)

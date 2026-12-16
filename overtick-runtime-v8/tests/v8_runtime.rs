@@ -6,8 +6,8 @@ use overtick_engine::{RoomState, SimRunner, World};
 use overtick_runtime_v8::{V8BotInstance, V8SandboxConfig, V8TickOutcome};
 use overtick_runtime_wasm::{SandboxConfig, WasmEngine};
 use overtick_sdk::{
-    BodyPartType, ErrorCode, GameCtx, NativeBotAdapter, ObjId, Pos, ResourceType, RoomName, SdkBot,
-    StructureData,
+    BodyPartType, ErrorCode, NativeBotAdapter, ObjId, Pos, ResourceType, RoomName, ScreepsBot,
+    StructureData, TickOut, WorldView,
 };
 use overtick_types::{
     Creep, MarketOrder, OrderType, Source, Store, Structure, Terrain, TileTerrain, UserId,
@@ -248,53 +248,40 @@ struct SimpleNativeBot {
     working: BTreeMap<ObjId, bool>,
 }
 
-impl SdkBot for SimpleNativeBot {
-    fn tick(&mut self, ctx: &mut GameCtx<'_>) {
-        let Some(&home) = ctx.room_names().first() else {
+impl ScreepsBot for SimpleNativeBot {
+    fn tick(&mut self, world: &WorldView<'_>, out: &mut TickOut<'_>) {
+        let Some(home) = world.rooms().next() else {
             return;
         };
-        if ctx.my_creeps().len() < 2
-            && let Some((sid, _)) = ctx.my_spawns().first().map(|(_, s)| (s.id, s.pos))
+        if home.my_creeps().count() < 2
+            && let Some(spawn) = home.my_spawns().next()
         {
             self.seq += 1;
-            let _ = ctx.spawn_creep(
-                home,
-                sid,
+            let _ = out.spawn(home.name, spawn.id).spawn_creep(
                 format!("nat{}", self.seq),
                 vec![BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move],
             );
         }
-        let creeps: Vec<_> = ctx.room(home).map_or_default(|r| {
-            r.creeps
-                .iter()
-                .filter(|c| c.owner == ctx.user_id() && !c.spawning)
-                .map(|c| {
-                    (
-                        c.id,
-                        c.pos,
-                        c.store.amount(ResourceType::Energy),
-                        c.store.free_for(ResourceType::Energy),
-                    )
-                })
-                .collect()
-        });
-        for (id, pos, energy, free) in creeps {
-            let w = self.working.entry(id).or_insert(false);
+        for creep in home.my_creeps().filter(|c| !c.creep.spawning) {
+            let energy = creep.creep.store.amount(ResourceType::Energy);
+            let free = creep.creep.store.free_for(ResourceType::Energy);
+            let w = self.working.entry(creep.id()).or_insert(false);
             if *w && energy == 0 {
                 *w = false;
             } else if !*w && free == 0 {
                 *w = true;
             }
+            let mut cmd = out.creep(creep);
             if !*w {
-                if let Some((sid, spos)) = ctx.sources(home).first().map(|s| (s.id, s.pos))
-                    && ctx.creep_harvest(home, id, sid) == Err(ErrorCode::NotInRange)
+                if let Some(src) = home.sources().first()
+                    && cmd.harvest(src.id) == Err(ErrorCode::NotInRange)
                 {
-                    let _ = ctx.move_towards(home, id, pos, spos, 1);
+                    let _ = cmd.move_towards(world, home.name, src.pos, 1);
                 }
-            } else if let Some((cid, cpos)) = ctx.controller(home).map(|c| (c.id, c.pos))
-                && ctx.creep_upgrade_controller(home, id, cid) == Err(ErrorCode::NotInRange)
+            } else if let Some(ctrl) = home.controller()
+                && cmd.upgrade_controller(ctrl.id) == Err(ErrorCode::NotInRange)
             {
-                let _ = ctx.move_towards(home, id, pos, cpos, 3);
+                let _ = cmd.move_towards(world, home.name, ctrl.pos, 3);
             }
         }
     }
