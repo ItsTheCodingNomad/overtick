@@ -155,7 +155,7 @@ fn js_colony_bot_levels_rcl2_and_persists_memory() {
     // First tick checks log capture & initial spawn intent
     let first = bot.run_tick(&world, user).unwrap();
     assert_eq!(first.outcome, V8TickOutcome::Ok);
-    assert_eq!(first.logs, vec!["js colony online"]);
+    assert_eq!(first.output.logs, vec!["js colony online"]);
     assert_eq!(first.accepted_intents, 1);
 
     // Re-seat a fresh JS bot in SimRunner for 450 ticks -> must reach RCL 2!
@@ -202,7 +202,7 @@ fn js_infinite_loop_halted_by_terminate_execution_and_recovers() {
     world.time = 101;
     let r2 = bot.run_tick(&world, user).unwrap();
     assert_eq!(r2.outcome, V8TickOutcome::Ok);
-    assert_eq!(r2.logs, vec!["recovered at 101"]);
+    assert_eq!(r2.output.logs, vec!["recovered at 101"]);
 }
 
 #[test]
@@ -238,7 +238,7 @@ fn js_vision_isolation_hides_enemy_room_and_rejects_blind_intent() {
     let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
     let res = bot.run_tick(&world, user).unwrap();
     assert_eq!(res.outcome, V8TickOutcome::Ok);
-    assert_eq!(res.logs, vec!["W0N0|-5"]);
+    assert_eq!(res.output.logs, vec!["W0N0|-5"]);
     assert_eq!(res.accepted_intents, 0);
 }
 
@@ -517,7 +517,7 @@ fn js_terminal_node_api_and_connectivity_filter() {
     let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
     let res = bot.run_tick(&world, user).unwrap();
     assert_eq!(res.outcome, V8TickOutcome::Ok);
-    assert_eq!(res.logs, vec!["2000000|400|false|true|false|E2N0|-2"]);
+    assert_eq!(res.output.logs, vec!["2000000|400|false|true|false|E2N0|-2"]);
 }
 
 #[test]
@@ -584,15 +584,15 @@ fn js_power_creep_flag_visual_look_and_map_apis_end_to_end() {
 
     let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
     let r_t1 = bot.run_tick(&world, user).unwrap();
-    assert_eq!(r_t1.outcome, V8TickOutcome::Ok, "tick 1 logs: {:?}", r_t1.logs);
-    assert_eq!(r_t1.logs, vec!["Rally|0|true|1|0|3|2|2|2"]);
+    assert_eq!(r_t1.outcome, V8TickOutcome::Ok, "tick 1 logs: {:?}", r_t1.output.logs);
+    assert_eq!(r_t1.output.logs, vec!["Rally|0|true|1|0|3|2|2|2"]);
     world.step_with_global(&r_t1.intents, &r_t1.global_intents);
 
-    let mem1 = r_t1.updated_raw_memory.unwrap_or_default();
+    let mem1 = r_t1.output.raw_memory.unwrap_or_default();
     let snap2 = overtick_engine::WorldSnapshot::for_user_with_memory(&world, user, &mem1);
     let r_t2 = bot.run_snapshot(&snap2).unwrap();
-    assert_eq!(r_t2.outcome, V8TickOutcome::Ok, "tick 2 logs: {:?}", r_t2.logs);
-    assert_eq!(r_t2.logs, vec!["true|1|true|0|true"]);
+    assert_eq!(r_t2.outcome, V8TickOutcome::Ok, "tick 2 logs: {:?}", r_t2.output.logs);
+    assert_eq!(r_t2.output.logs, vec!["true|1|true|0|true"]);
     world.step_with_global(&r_t2.intents, &r_t2.global_intents);
 
     assert!(world.flags.contains_key(&(user, "Rally".into())));
@@ -679,13 +679,13 @@ fn js_prototypes_cost_matrix_lodash_constants_segments_and_console() {
         )
         .unwrap();
     assert_eq!(r1.outcome, V8TickOutcome::Ok);
-    assert_eq!(r1.logs, vec!["true|true|true|true"]);
+    assert_eq!(r1.output.logs, vec!["true|true|true|true"]);
     assert_eq!(r1.console_results, vec!["console:101"]);
 
     world.time = 101;
     let r2 = bot.run_tick(&world, user).unwrap();
     assert_eq!(r2.outcome, V8TickOutcome::Ok);
-    assert_eq!(r2.logs, vec!["seg5=seg5-payload"]);
+    assert_eq!(r2.output.logs, vec!["seg5=seg5-payload"]);
 }
 
 #[test]
@@ -860,13 +860,13 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
 
     let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
     let r1 = bot.run_tick(&world, user).unwrap();
-    assert_eq!(r1.outcome, V8TickOutcome::Ok, "logs: {:?}", r1.logs);
-    assert_eq!(r1.logs, vec!["true|true|true|true|true|true|true|true|true|true"]);
+    assert_eq!(r1.outcome, V8TickOutcome::Ok, "logs: {:?}", r1.output.logs);
+    assert_eq!(r1.output.logs, vec!["true|true|true|true|true|true|true|true|true|true"]);
     assert_eq!(r1.accepted_intents, 2);
     assert!(
-        r1.visuals.get("W0N0").is_some_and(|v| v.contains(r#""t":"p""#)),
+        r1.output.visuals.get("W0N0").is_some_and(|v| v.contains(r#""t":"p""#)),
         "expected RoomVisual poly from visualizePathStyle: {:?}",
-        r1.visuals
+        r1.output.visuals
     );
 
     // Simulate external POST /api/user/memory update between ticks
@@ -877,8 +877,8 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
         br#"{"creeps":{},"externalFlag":42}"#,
     );
     let r2 = bot.run_snapshot(&snap2).unwrap();
-    assert_eq!(r2.outcome, V8TickOutcome::Ok, "logs: {:?}", r2.logs);
-    assert_eq!(r2.logs, vec!["ext=42"]);
+    assert_eq!(r2.outcome, V8TickOutcome::Ok, "logs: {:?}", r2.output.logs);
+    assert_eq!(r2.output.logs, vec!["ext=42"]);
 }
 
 #[test]
@@ -914,8 +914,8 @@ fn js_bot_loads_binary_wasm_module_via_require() {
 
     let mut bot = V8BotInstance::new_bundle(&bundle, V8SandboxConfig::default()).unwrap();
     let res = bot.run_tick(&world, user).unwrap();
-    assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.logs);
-    assert_eq!(res.logs, vec!["wasm=42|len=41"]);
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.output.logs);
+    assert_eq!(res.output.logs, vec!["wasm=42|len=41"]);
 }
 
 #[test]
@@ -1065,8 +1065,8 @@ fn js_game_api_matches_official_engine_oracle() {
     );
     let mut bot = V8BotInstance::from_main_js(&v8_src, V8SandboxConfig::default()).unwrap();
     let res = bot.run_tick(&world, user).unwrap();
-    assert_eq!(res.outcome, V8TickOutcome::Ok, "v8 logs: {:?}", res.logs);
-    let mut v8_bytes = res.logs[0].clone().into_bytes();
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "v8 logs: {:?}", res.output.logs);
+    let mut v8_bytes = res.output.logs[0].clone().into_bytes();
     let v8_report = simd_json::to_owned_value(&mut v8_bytes).unwrap();
 
     // 2. Run EXACT SAME probe against official @screeps/engine/src/game/game.js
@@ -1277,9 +1277,9 @@ fn js_runtime_global_constants_memhack_segments_and_lodash_parity() {
     let cfg = V8SandboxConfig { max_log_bytes: 65536, ..V8SandboxConfig::default() };
     let mut bot = V8BotInstance::new(&modules, cfg).unwrap();
     let r1 = bot.run_tick(&world, user).unwrap();
-    assert_eq!(r1.outcome, V8TickOutcome::Ok, "tick1 logs: {:?}", r1.logs);
-    assert_eq!(r1.logs.len(), 1, "mismatches: {:?}", r1.logs);
-    let mut raw = r1.logs[0].as_bytes().to_vec();
+    assert_eq!(r1.outcome, V8TickOutcome::Ok, "tick1 logs: {:?}", r1.output.logs);
+    assert_eq!(r1.output.logs.len(), 1, "mismatches: {:?}", r1.output.logs);
+    let mut raw = r1.output.logs[0].as_bytes().to_vec();
     let val = simd_json::to_owned_value(&mut raw).unwrap();
     let expected = simd_json::json!({
         "missing": [],
@@ -1311,8 +1311,8 @@ fn js_runtime_global_constants_memhack_segments_and_lodash_parity() {
 
     world.time = 2;
     let r2 = bot.run_tick(&world, user).unwrap();
-    assert_eq!(r2.outcome, V8TickOutcome::Ok, "tick2 logs: {:?}", r2.logs);
-    assert_eq!(r2.logs, vec![r#"seg0="""#]);
+    assert_eq!(r2.outcome, V8TickOutcome::Ok, "tick2 logs: {:?}", r2.output.logs);
+    assert_eq!(r2.output.logs, vec![r#"seg0="""#]);
 }
 
 #[test]
@@ -1401,9 +1401,9 @@ fn js_room_object_find_closest_by_path_global_site_cap_and_map_visual() {
     let modules = BTreeMap::from([("main".to_owned(), script.to_owned())]);
     let mut bot = V8BotInstance::new(&modules, V8SandboxConfig::default()).unwrap();
     let res = bot.run_tick(&world, user).unwrap();
-    assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.logs);
-    assert_eq!(res.logs.len(), 1);
-    let mut raw = res.logs[0].as_bytes().to_vec();
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.output.logs);
+    assert_eq!(res.output.logs.len(), 1);
+    let mut raw = res.output.logs[0].as_bytes().to_vec();
     let val = simd_json::to_owned_value(&mut raw).unwrap();
     assert_eq!(
         val,
@@ -1420,7 +1420,7 @@ fn js_room_object_find_closest_by_path_global_site_cap_and_map_visual() {
             "site2": -8i64,
         })
     );
-    let mv = res.map_visual.as_deref().unwrap_or("");
+    let mv = res.output.map_visual.as_deref().unwrap_or("");
     assert!(mv.contains(r#""t":"c""#) && mv.contains("#00ff00"), "map_visual={mv}");
 }
 
@@ -1527,8 +1527,8 @@ fn js_phase2_pathfinder_callback_terrain_events_cpu_and_api_parity() {
     let modules = BTreeMap::from([("main".to_owned(), script.to_owned())]);
     let mut bot = V8BotInstance::new(&modules, V8SandboxConfig::default()).unwrap();
     let res = bot.run_tick(&world, user).unwrap();
-    assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.logs);
-    let mut raw = res.logs[0].as_bytes().to_vec();
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.output.logs);
+    let mut raw = res.output.logs[0].as_bytes().to_vec();
     let val = simd_json::to_owned_value(&mut raw).unwrap();
     assert_eq!(
         val,
@@ -1656,9 +1656,9 @@ fn js_audit_v8_parity_memory_isactive_proto_spawn_pathfinder_and_visuals() {
         );
         let raw_res = raw_bot.run_snapshot(&snap_raw).unwrap();
         assert_eq!(raw_res.outcome, V8TickOutcome::Ok);
-        assert_eq!(raw_res.logs, vec!["raw=NON_JSON_RAW_DATA|parsed=true"]);
+        assert_eq!(raw_res.output.logs, vec!["raw=NON_JSON_RAW_DATA|parsed=true"]);
         assert!(
-            raw_res.updated_raw_memory.is_none(),
+            raw_res.output.raw_memory.is_none(),
             "pure RawMemory bot must not overwrite RawMemory"
         );
     }
@@ -1730,11 +1730,11 @@ fn js_audit_v8_parity_memory_isactive_proto_spawn_pathfinder_and_visuals() {
         "#;
         let mut bot = V8BotInstance::from_main_js(audit_src, V8SandboxConfig::default()).unwrap();
         let res = bot.run_tick(&world, user).unwrap();
-        assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.logs);
-        assert_eq!(res.default_public_segment, Some(Some(7)));
-        assert_eq!(res.public_segments.as_ref().map(Vec::len), Some(12));
-        assert_eq!(res.active_foreign_segment, Some(("bob".to_owned(), None)));
-        let mut raw = res.logs[0].as_bytes().to_vec();
+        assert_eq!(res.outcome, V8TickOutcome::Ok, "logs: {:?}", res.output.logs);
+        assert_eq!(res.output.default_public_segment, Some(Some(7)));
+        assert_eq!(res.output.public_segments.as_ref().map(Vec::len), Some(12));
+        assert_eq!(res.output.foreign_request, Some(("bob".to_owned(), None)));
+        let mut raw = res.output.logs[0].as_bytes().to_vec();
         let val = simd_json::to_owned_value(&mut raw).unwrap();
         assert_eq!(
             val,
@@ -1767,8 +1767,8 @@ fn js_audit_v8_parity_memory_isactive_proto_spawn_pathfinder_and_visuals() {
             V8BotInstance::from_main_js(halt_src, V8SandboxConfig::default()).unwrap();
         let halt_res = halt_bot.run_tick(&world, user).unwrap();
         assert_eq!(halt_res.outcome, V8TickOutcome::Ok);
-        assert!(halt_res.logs.is_empty(), "halt must stop before unreachable log");
-        assert!(halt_res.updated_raw_memory.is_none(), "halt must skip Memory writeback");
+        assert!(halt_res.output.logs.is_empty(), "halt must stop before unreachable log");
+        assert!(halt_res.output.raw_memory.is_none(), "halt must skip Memory writeback");
     }
 }
 
@@ -1853,9 +1853,9 @@ fn js_deep_audit_criticals_and_highs_parity() {
     let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
     let r1 = bot.run_tick(&world, user).unwrap();
     assert_eq!(r1.outcome, V8TickOutcome::Ok);
-    assert_eq!(r1.updated_segments.get(&3).map(String::as_str), Some("saved-ok"));
+    assert_eq!(r1.output.segments.get(&3).map(String::as_str), Some("saved-ok"));
     assert!(r1.intents.get(&hidden).is_some_and(|v| !v.is_empty()));
-    let mut log_bytes = r1.logs[0].as_bytes().to_vec();
+    let mut log_bytes = r1.output.logs[0].as_bytes().to_vec();
     let parsed = simd_json::to_owned_value(&mut log_bytes).unwrap();
     assert_eq!(
         parsed,
@@ -1884,7 +1884,7 @@ fn js_deep_audit_criticals_and_highs_parity() {
     let tr = tbot.run_tick(&world, user).unwrap();
     assert_eq!(tr.outcome, V8TickOutcome::TimedOut);
     assert!(!tr.intents.is_empty(), "timed-out tick keeps submitted intents");
-    let mem = String::from_utf8(tr.updated_raw_memory.clone().unwrap()).unwrap();
+    let mem = String::from_utf8(tr.output.raw_memory.clone().unwrap()).unwrap();
     assert!(mem.contains(r#""touched":1"#), "{mem}");
 
     // H15: top-level main without module.exports.loop re-executes every tick
@@ -1893,8 +1893,8 @@ fn js_deep_audit_criticals_and_highs_parity() {
     let s1 = sbot.run_tick(&world, user).unwrap();
     world.time = 201;
     let s2 = sbot.run_tick(&world, user).unwrap();
-    assert_eq!(s1.logs, vec!["tick:200"]);
-    assert_eq!(s2.logs, vec!["tick:201"]);
+    assert_eq!(s1.output.logs, vec!["tick:200"]);
+    assert_eq!(s2.output.logs, vec!["tick:201"]);
 }
 
 #[test]
@@ -1975,7 +1975,7 @@ fn market_history_and_snapshot_privacy_match_official() {
     let r2 = bot.run_tick(&world, user).unwrap();
     assert_eq!(r1.outcome, V8TickOutcome::Ok);
     assert_eq!(r2.outcome, V8TickOutcome::Ok);
-    let mut bytes = r2.logs[0].as_bytes().to_vec();
+    let mut bytes = r2.output.logs[0].as_bytes().to_vec();
     let val = simd_json::to_owned_value(&mut bytes).unwrap();
     assert_eq!(val["avgPrice"], 2.5);
     assert_eq!(val["stddevPrice"], 0.375);
@@ -2050,11 +2050,11 @@ fn v8_p1_memory_reassign_halt_isactive_terrain_nan_and_cancel_order() {
     let res = bot.run_tick(&world, user).unwrap();
     assert_eq!(res.outcome, V8TickOutcome::Ok);
     assert_eq!(
-        res.updated_raw_memory.as_deref(),
+        res.output.raw_memory.as_deref(),
         Some(b"{}".as_slice()),
         "reassigning Memory is ignored, as officially"
     );
-    let mut bytes = res.logs[0].as_bytes().to_vec();
+    let mut bytes = res.output.logs[0].as_bytes().to_vec();
     let val = simd_json::to_owned_value(&mut bytes).unwrap();
     assert_eq!(val["lairActive"], true);
     assert_eq!(val["coreActive"], true);
@@ -2077,7 +2077,7 @@ fn v8_p1_memory_reassign_halt_isactive_terrain_nan_and_cancel_order() {
     let hres = hbot.run_tick(&world, user).unwrap();
     assert_eq!(hres.outcome, V8TickOutcome::Ok);
     assert!(hres.intents.is_empty(), "Game.cpu.halt() must discard pre-halt intents");
-    assert!(hres.updated_raw_memory.is_none(), "Game.cpu.halt() must discard RawMemory");
+    assert!(hres.output.raw_memory.is_none(), "Game.cpu.halt() must discard RawMemory");
 }
 
 fn runtime_parity_world(time: u32) -> (World, UserId) {
@@ -2134,9 +2134,9 @@ fn intent_cpu_charges_once_per_object_action_and_refunds_on_cancel() {
     };
     "#;
     let res = run_js(&world, user, src);
-    assert_eq!(res.outcome, V8TickOutcome::Ok, "{:?}", res.logs);
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "{:?}", res.output.logs);
     assert_eq!(
-        res.logs,
+        res.output.logs,
         vec![r#"{"sayFree":true,"moveCharged":true,"repeatFree":true,"cancelRefund":true}"#]
     );
 }
@@ -2159,7 +2159,7 @@ fn timeout_keeps_tick_results_and_negative_bucket_skips_next_tick() {
     assert!(started.elapsed().as_millis() < 500);
     assert_eq!(r1.outcome, V8TickOutcome::TimedOut);
     assert!(!r1.intents.is_empty(), "official runtime stores intents after a timeout");
-    assert_eq!(r1.updated_raw_memory.as_deref(), Some(br#"{"t":1}"#.as_slice()));
+    assert_eq!(r1.output.raw_memory.as_deref(), Some(br#"{"t":1}"#.as_slice()));
     assert!(r1.cpu_bucket < 0.0 && r1.cpu_bucket.fract() == 0.0, "bucket {}", r1.cpu_bucket);
 
     world.time = 2;
@@ -2170,7 +2170,7 @@ fn timeout_keeps_tick_results_and_negative_bucket_skips_next_tick() {
             "Script execution has been terminated: CPU bucket is empty".to_owned()
         )
     );
-    assert!(r2.intents.is_empty() && r2.updated_raw_memory.is_none());
+    assert!(r2.intents.is_empty() && r2.output.raw_memory.is_none());
     assert_eq!(r2.cpu_bucket, r1.cpu_bucket + 20.0);
 }
 
@@ -2190,8 +2190,8 @@ fn segment_rule_violation_discards_whole_tick() {
         );
         let res = run_js(&world, user, &src);
         assert_eq!(res.outcome, V8TickOutcome::Exception(message.to_owned()));
-        assert!(res.intents.is_empty() && res.updated_raw_memory.is_none());
-        assert!(res.updated_segments.is_empty());
+        assert!(res.intents.is_empty() && res.output.raw_memory.is_none());
+        assert!(res.output.segments.is_empty());
     }
 }
 
@@ -2203,7 +2203,7 @@ fn raw_memory_set_reparses_lazily_and_oversized_memory_is_dropped_silently() {
         user,
         r#"module.exports.loop = function() { RawMemory.set('{"a":1}'); Memory.b = 2; };"#,
     );
-    assert_eq!(lazy.updated_raw_memory.as_deref(), Some(br#"{"a":1,"b":2}"#.as_slice()));
+    assert_eq!(lazy.output.raw_memory.as_deref(), Some(br#"{"a":1,"b":2}"#.as_slice()));
 
     let pinned = run_js(
         &world,
@@ -2215,8 +2215,8 @@ fn raw_memory_set_reparses_lazily_and_oversized_memory_is_dropped_silently() {
           console.log(String(Memory.x));
         };"#,
     );
-    assert_eq!(pinned.logs, vec!["1"]);
-    assert_eq!(pinned.updated_raw_memory.as_deref(), Some(br#"{"raw":true}"#.as_slice()));
+    assert_eq!(pinned.output.logs, vec!["1"]);
+    assert_eq!(pinned.output.raw_memory.as_deref(), Some(br#"{"raw":true}"#.as_slice()));
 
     let huge = run_js(
         &world,
@@ -2227,9 +2227,9 @@ fn raw_memory_set_reparses_lazily_and_oversized_memory_is_dropped_silently() {
         };"#,
     );
     assert_eq!(huge.outcome, V8TickOutcome::Ok);
-    assert!(huge.updated_raw_memory.is_none());
+    assert!(huge.output.raw_memory.is_none());
     assert!(!huge.intents.is_empty());
-    assert!(huge.logs.is_empty());
+    assert!(huge.output.logs.is_empty());
 }
 
 #[test]
@@ -2250,7 +2250,7 @@ fn console_formatting_and_commands_follow_engine_console() {
             &["({ a: 1 })".to_owned(), "[1, 2]".to_owned()],
         )
         .unwrap();
-    assert_eq!(res.logs, vec![r#"null false 0 "" undefined [object Object] 1,2 {}"#]);
+    assert_eq!(res.output.logs, vec![r#"null false 0 "" undefined [object Object] 1,2 {}"#]);
     assert_eq!(res.console_results, vec!["[object Object]", "1,2"]);
 
     let mut throwing = V8BotInstance::from_main_js(
@@ -2289,7 +2289,7 @@ fn pathfinder_validates_positions_and_empty_goals_like_driver() {
     "#;
     let res = run_js(&world, user, src);
     assert_eq!(
-        res.logs,
+        res.output.logs,
         vec![
             r#"{"errs":["Invalid room name","Invalid room name","Invalid room position"],"empty":{"path":[],"ops":0}}"#
         ]
@@ -2316,7 +2316,7 @@ fn return_codes_follow_official_check_order() {
     };
     "#;
     let res = run_js(&world, user, src);
-    let mut bytes = res.logs[0].as_bytes().to_vec();
+    let mut bytes = res.output.logs[0].as_bytes().to_vec();
     let val = simd_json::to_owned_value(&mut bytes).unwrap();
     assert_eq!(
         val,
@@ -2362,7 +2362,7 @@ fn targets_in_other_visible_rooms_return_not_in_range() {
     "#;
     let res = run_js(&world, user, src);
     let nir = ErrorCode::NotInRange.as_i8();
-    assert_eq!(res.logs[0], format!("[{nir},{nir},{nir}]"));
+    assert_eq!(res.output.logs[0], format!("[{nir},{nir},{nir}]"));
 }
 
 /// Runs `probe_fn` in the V8 shim and in official `@screeps/engine` on the same Screeps-format
@@ -2383,8 +2383,8 @@ fn v8_and_oracle_reports(
     let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
     let mut bot = V8BotInstance::from_main_js(&v8_src, config).unwrap();
     let res = bot.run_tick(&loaded.world, loaded.user_ids[user]).unwrap();
-    assert_eq!(res.outcome, V8TickOutcome::Ok, "v8 logs: {:?}", res.logs);
-    let mut v8_bytes = res.logs[0].clone().into_bytes();
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "v8 logs: {:?}", res.output.logs);
+    let mut v8_bytes = res.output.logs[0].clone().into_bytes();
     let v8_report = simd_json::to_owned_value(&mut v8_bytes).unwrap();
 
     let rooms = scenario["rooms"].as_array().unwrap();
@@ -2623,7 +2623,7 @@ fn flag_set_position_off_the_room_removes_the_flag() {
     };
     "#;
     let res = run_js(&world, user, src);
-    assert_eq!(res.logs, vec!["[0,true]"]);
+    assert_eq!(res.output.logs, vec!["[0,true]"]);
     world.step_with_global(&res.intents, &res.global_intents);
     assert!(!world.flags.contains_key(&(user, "Home".into())));
 }
@@ -2666,9 +2666,9 @@ fn pathfinder_coercion_move_visual_and_flag_notify_billing_follow_official() {
     };
     "#;
     let res = run_js(&world, user, src);
-    assert_eq!(res.outcome, V8TickOutcome::Ok, "{:?}", res.logs);
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "{:?}", res.output.logs);
     assert_eq!(
-        res.logs,
+        res.output.logs,
         vec![
             r#"{"wrappedIncomplete":true,"coercedCost":30,"notifyBilled":true,"setPositionBilledTwice":true,"visualStartsAtFirstStep":true}"#
         ]

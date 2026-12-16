@@ -153,6 +153,13 @@ pub enum Intent {
     Room(RoomAction),
 }
 
+impl Intent {
+    #[must_use]
+    pub const fn is_safe_mode_activation(&self) -> bool {
+        matches!(self, Self::Controller { action: ControllerAction::ActivateSafeMode, .. })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum AttackType {

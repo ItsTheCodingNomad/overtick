@@ -9,16 +9,18 @@ sentence, one place for a fact to two, and short reports to long ones.
 ## Boundaries
 
 - **One rule, one place**: every Screeps constant and rule lives once in
-  `overtick-types` or `overtick-engine`. A second copy in a runtime, SDK, or
-  test helper is a bug even when it agrees today.
-- **Zero `unsafe` in core crates**: `overtick-types`, `overtick-pathfinder`, and
-  `overtick-engine` forbid `unsafe_code`.
+  `overtick-types`, `overtick-rules`, or `overtick-engine`. A second copy in a
+  runtime, SDK, or test helper is a bug even when it agrees today.
+- **Zero `unsafe` in core crates**: `overtick-types`, `overtick-rules`,
+  `overtick-wire`, `overtick-pathfinder`, and `overtick-engine` forbid
+  `unsafe_code`.
 - **No panics in engine code**: `unwrap_used` and `expect_used` are denied in
   non-test code; handle invalid input via `ErrorCode` or explicit `Result`.
 - **Determinism**: no wall-clock reads, no unseeded RNG, and no iteration over
   `HashMap`/`HashSet` whose order can leak into state, `Outbox`, or `EventLog`.
-- **Dependency direction (`ARCHITECTURE.md` §1)**: keep `overtick-types`
-  lightweight and `wasm32-unknown-unknown`-clean.
+- **Dependency direction (`ARCHITECTURE.md` §1)**: keep `overtick-types`,
+  `overtick-rules`, and `overtick-wire` lightweight and
+  `wasm32-unknown-unknown`-clean.
 - **Latest dependency versions**: when adding a crate in `Cargo.toml`, check
   `cargo info <crate>` and declare the latest release at its leftmost non-zero
   SemVer component (e.g. `1`, `0.23`, `0.4`).
@@ -37,7 +39,7 @@ sentence, one place for a fact to two, and short reports to long ones.
 Run `./scripts/check.sh` before considering any change done. It enforces:
 1. Nightly `rustfmt --check` matching `rustfmt.toml`.
 2. `cargo clippy --workspace --all-targets -- -D warnings`.
-3. `cargo clippy -p overtick-types --target wasm32-unknown-unknown -- -D warnings`.
+3. `cargo clippy` on the `wasm32-unknown-unknown` crates (see the script).
 4. `rustqual` complexity and duplication checks.
 5. `cargo test --workspace` (including `@screeps/engine` differential tests).
 

@@ -307,6 +307,13 @@ pub struct UserState {
     pub cpu_bucket_milli: i64,
 }
 
+impl UserState {
+    #[must_use]
+    pub fn cpu_bucket(&self) -> f64 {
+        self.cpu_bucket_milli as f64 / 1000.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RoomStatusKind {
@@ -364,6 +371,21 @@ pub struct ForeignSegment {
     pub data: String,
 }
 
+/// A bot tick's memory, segment, visual and console output (everything but intents and CPU).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotOutput {
+    pub raw_memory: Option<Vec<u8>>,
+    pub segments: BTreeMap<u8, String>,
+    pub active_segments: Option<Vec<u8>>,
+    pub public_segments: Option<Vec<u8>>,
+    pub default_public_segment: Option<Option<u8>>,
+    /// `RawMemory.setActiveForeignSegment`; an empty username clears the request.
+    pub foreign_request: Option<(String, Option<u8>)>,
+    pub visuals: BTreeMap<String, String>,
+    pub map_visual: Option<String>,
+    pub logs: Vec<String>,
+}
+
 /// CPU budget metadata for the current tick (`Game.cpu.{limit, tickLimit, bucket}`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CpuInfo {
@@ -374,29 +396,21 @@ pub struct CpuInfo {
 
 impl Default for CpuInfo {
     fn default() -> Self {
-        Self { limit: 20.0, tick_limit: 500.0, bucket: crate::constants::CPU_BUCKET_SIZE }
+        Self {
+            limit: crate::constants::CPU_DEFAULT_LIMIT,
+            tick_limit: crate::constants::CPU_MAX_PER_TICK,
+            bucket: crate::constants::CPU_BUCKET_SIZE,
+        }
     }
 }
 
-/// Server-level rules and seasonal overrides (`CONTROLLER_STRUCTURES`, world size).
+/// Server-level rules (world size, seasonal mode).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ServerRules {
-    #[serde(default)]
-    pub controller_structures: BTreeMap<StructureType, [u16; 9]>,
     #[serde(default)]
     pub world_size: u32,
     #[serde(default)]
     pub is_season12: bool,
-}
-
-impl ServerRules {
-    #[must_use]
-    pub fn allowed_structures(&self, stype: StructureType, rcl: u8) -> u16 {
-        let level = usize::from(rcl.min(8));
-        self.controller_structures
-            .get(&stype)
-            .map_or_else(|| controller_structures(stype, rcl), |row| row[level])
-    }
 }
 
 /// Rejected intent returned from a batch flush (`index` into the submitted batch).

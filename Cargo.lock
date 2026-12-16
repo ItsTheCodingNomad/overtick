@@ -1888,6 +1888,7 @@ name = "overtick-runtime-wasm"
 version = "0.1.0"
 dependencies = [
  "overtick-engine",
+ "overtick-rules",
  "overtick-sdk",
  "overtick-types",
  "overtick-wire",
@@ -1924,6 +1925,7 @@ dependencies = [
  "hex",
  "libc",
  "overtick-engine",
+ "overtick-rules",
  "overtick-runtime-v8",
  "overtick-runtime-wasm",
  "overtick-sdk",

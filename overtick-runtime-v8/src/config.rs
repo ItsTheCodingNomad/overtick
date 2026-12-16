@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use overtick_types::{GlobalIntent, Intent, RoomName, UserId};
+use overtick_types::{BotOutput, GlobalIntent, Intent, RoomName, UserId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -33,7 +33,7 @@ pub struct V8SandboxConfig {
 impl Default for V8SandboxConfig {
     fn default() -> Self {
         Self {
-            cpu_limit: 20.0,
+            cpu_limit: overtick_types::constants::CPU_DEFAULT_LIMIT,
             timeout_ms: 5_000,
             max_heap_bytes: 64 * 1024 * 1024,
             max_logs_per_tick: 64,
@@ -69,16 +69,8 @@ pub struct V8TickResult {
     pub accepted_intents: u32,
     pub intents: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     pub global_intents: Vec<(UserId, GlobalIntent)>,
-    pub logs: Vec<String>,
+    pub output: BotOutput,
     pub console_results: Vec<String>,
     pub console_error: Option<String>,
-    pub visuals: BTreeMap<String, String>,
-    pub map_visual: Option<String>,
-    pub updated_raw_memory: Option<Vec<u8>>,
     pub updated_inter_shard_memory: Option<Option<String>>,
-    pub updated_segments: BTreeMap<u8, String>,
-    pub active_segments: Option<Vec<u8>>,
-    pub public_segments: Option<Vec<u8>>,
-    pub default_public_segment: Option<Option<u8>>,
-    pub active_foreign_segment: Option<(String, Option<u8>)>,
 }

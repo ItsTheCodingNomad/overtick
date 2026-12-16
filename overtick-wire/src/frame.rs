@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use overtick_types::{
     ConstructionSite, CpuInfo, Flag, ForeignSegment, MarketHistoryEntry, MarketOrder,
     MarketTransaction, PowerCreepAccount, RoomName, RoomState, RoomStatusInfo, ServerRules,
-    StructureType, TerminalNetwork, UserId, UserState,
+    TerminalNetwork, UserId, UserState,
 };
 use smol_str::SmolStr;
 
@@ -394,28 +394,9 @@ pub fn decode_terminal_network(bytes: &[u8]) -> Result<Option<TerminalNetwork>, 
 pub fn encode_rules(w: &mut Writer<'_>, rules: &ServerRules) {
     w.u32(rules.world_size);
     w.bool(rules.is_season12);
-    w.u32(rules.controller_structures.len() as u32);
-    for (&st, row) in &rules.controller_structures {
-        w.u8(st.as_u8());
-        for &cap in row {
-            w.u16(cap);
-        }
-    }
 }
 
 pub fn decode_rules(bytes: &[u8]) -> Result<ServerRules, WireError> {
     let mut r = Reader::new(bytes);
-    let world_size = r.u32()?;
-    let is_season12 = r.bool()?;
-    let n = r.u32()? as usize;
-    let mut controller_structures: BTreeMap<StructureType, [u16; 9]> = BTreeMap::new();
-    for _ in 0..n {
-        let st = r.structure_type()?;
-        let mut row = [0u16; 9];
-        for slot in &mut row {
-            *slot = r.u16()?;
-        }
-        controller_structures.insert(st, row);
-    }
-    Ok(ServerRules { controller_structures, world_size, is_season12 })
+    Ok(ServerRules { world_size: r.u32()?, is_season12: r.bool()? })
 }

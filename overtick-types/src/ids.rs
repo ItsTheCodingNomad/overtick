@@ -96,7 +96,25 @@ pub struct UserId(pub u64);
 impl UserId {
     pub const INVADER: Self = Self(2);
     pub const NOBODY: Self = Self(0);
+    pub const NPCS: [Self; 2] = [Self::INVADER, Self::SOURCE_KEEPER];
     pub const SOURCE_KEEPER: Self = Self(3);
+
+    #[must_use]
+    pub const fn npc_username(self) -> Option<&'static str> {
+        match self {
+            Self::INVADER => Some(crate::constants::INVADER_USERNAME),
+            Self::SOURCE_KEEPER => Some(crate::constants::SOURCE_KEEPER_USERNAME),
+            _ => None,
+        }
+    }
+
+    /// Case-insensitive, like official username lookups.
+    #[must_use]
+    pub fn npc_by_username(name: &str) -> Option<Self> {
+        Self::NPCS
+            .into_iter()
+            .find(|id| id.npc_username().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+    }
 }
 
 #[cfg(test)]

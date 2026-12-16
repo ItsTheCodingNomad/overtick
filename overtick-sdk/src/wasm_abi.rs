@@ -15,7 +15,7 @@ mod guest {
 
     #[cfg(feature = "local-validate")]
     use overtick_rules::{
-        GlobalValidationCtx, IntentValidationCtx, validate_global_intent_view,
+        GlobalValidationCtx, GlobalView, IntentValidationCtx, validate_global_intent_view,
         validate_visible_intent,
     };
     use overtick_types::{
@@ -37,6 +37,7 @@ mod guest {
             decode_tick_frame, decode_transactions, decode_usernames,
         },
         intent::{decode_refusals, encode_tick_batch},
+        refusals_capacity,
     };
     use smol_str::SmolStr;
 
@@ -442,10 +443,7 @@ mod guest {
     }
 
     struct WasmWriteBackend<'a> {
-        #[cfg(feature = "local-validate")]
         read: &'a WasmReadBackend,
-        #[cfg(not(feature = "local-validate"))]
-        _read: &'a WasmReadBackend,
         batch: TickBatch,
         room_slots: Vec<u32>,
         global_slots: Vec<u32>,
@@ -461,10 +459,7 @@ mod guest {
     impl<'a> WasmWriteBackend<'a> {
         fn new(read: &'a WasmReadBackend, out_buf: Vec<u8>, refusal_buf: Vec<u8>) -> Self {
             Self {
-                #[cfg(feature = "local-validate")]
                 read,
-                #[cfg(not(feature = "local-validate"))]
-                _read: read,
                 batch: TickBatch::default(),
                 room_slots: Vec::new(),
                 global_slots: Vec::new(),
@@ -501,7 +496,7 @@ mod guest {
                 return Vec::new();
             }
             let total_intents = self.batch.intents.len() + self.batch.global_intents.len();
-            let max_refusal_bytes = (4 + total_intents * 5).max(4096);
+            let max_refusal_bytes = refusals_capacity(total_intents).max(4096);
             if self.refusal_buf.len() < max_refusal_bytes {
                 self.refusal_buf.resize(max_refusal_bytes, 0);
             }
@@ -520,10 +515,15 @@ mod guest {
             let global_slots = std::mem::take(&mut self.global_slots);
             self.pushed_count = 0;
             self.batch.clear();
-            if n <= 0 {
-                return Vec::new();
-            }
-            let mut refusals = decode_refusals(&self.refusal_buf[..n as usize]).unwrap_or_default();
+            let decoded = usize::try_from(n)
+                .ok()
+                .and_then(|n| self.refusal_buf.get(..n))
+                .and_then(|bytes| decode_refusals(bytes).ok());
+            let Some(mut refusals) = decoded else {
+                return (0..total_intents as u32)
+                    .map(|index| IntentRefusal { index, code: ErrorCode::InvalidArgs })
+                    .collect();
+            };
             for r in &mut refusals {
                 let wire_idx = r.index as usize;
                 let mapped = if wire_idx < room_count {
@@ -566,12 +566,10 @@ mod guest {
                     let ctx = self.init_validation_ctx();
                     validate_visible_intent(room, rooms, time, user, &intent, ctx, net)?;
                     ctx.record_accepted_intent(room, user, &intent);
-                } else if !matches!(
-                    intent,
-                    Intent::Room(overtick_types::RoomAction::RemoveConstructionSite(site_id))
-                        if self.read.my_construction_sites().iter().any(|(r, s)| *r == room_name && s.id == site_id && s.owner == user)
-                ) {
-                    return Err(ErrorCode::NotFound);
+                } else {
+                    let sites = self.read.my_construction_sites().iter();
+                    let sites = sites.filter(|(r, _)| *r == room_name).map(|(_, s)| s);
+                    overtick_rules::validate_blind_intent(user, &intent, sites)?;
                 }
             }
             self.push_intent(room_name, intent);
@@ -581,27 +579,18 @@ mod guest {
         fn try_submit_global(&mut self, intent: GlobalIntent) -> Result<(), ErrorCode> {
             #[cfg(feature = "local-validate")]
             {
-                let orders: Vec<&MarketOrder> = self.read.orders().iter().collect();
-                let pcs: Vec<&PowerCreepAccount> = self.read.power_creeps().iter().collect();
-                let flags: Vec<&Flag> = self.read.flags().iter().collect();
-                let (credits, power, user_resources) = self
-                    .read
-                    .user()
-                    .map_or((0, 0, None), |u| (u.credits_milli, u.power, Some(&u.resources)));
-                validate_global_intent_view(
-                    self.read.time(),
-                    self.read.user_id(),
-                    credits,
-                    power,
-                    user_resources,
-                    |rn| self.read.frame.rooms.get(&rn),
-                    &orders,
-                    &pcs,
-                    &flags,
-                    self.read.terminal_network(),
-                    &intent,
-                    &self.global_ctx,
-                )?;
+                let read = self.read;
+                let view = GlobalView {
+                    time: read.time(),
+                    user: read.user_id(),
+                    account: read.user(),
+                    room_in: |rn| read.frame.rooms.get(&rn),
+                    orders: read.orders().iter().collect(),
+                    power_creeps: read.power_creeps().iter().collect(),
+                    flags: read.flags().iter().collect(),
+                    terminal_network: read.terminal_network(),
+                };
+                validate_global_intent_view(&view, &intent, &self.global_ctx)?;
                 self.global_ctx.record(self.read.user_id(), &intent);
             }
             self.push_global(intent);
@@ -619,8 +608,9 @@ mod guest {
         }
 
         fn write_segment(&mut self, id: u8, data: &str) -> Result<(), ErrorCode> {
-            let exists = self.batch.updated_segments.iter().any(|(i, _)| *i == id);
-            validate_segment_write(id, data, exists, self.batch.updated_segments.len())?;
+            let loaded = self.read.frame.segments.keys().copied();
+            let queued = self.batch.updated_segments.iter().map(|(i, _)| *i);
+            validate_segment_write(id, data, loaded.chain(queued))?;
             if let Some(slot) = self.batch.updated_segments.iter_mut().find(|(i, _)| *i == id) {
                 slot.1 = data.to_owned();
             } else {
@@ -672,10 +662,11 @@ mod guest {
                 return;
             }
             let entry = self.batch.map_visual.get_or_insert_with(String::new);
-            if !entry.is_empty() && !entry.ends_with('\n') {
-                entry.push('\n');
-            }
-            entry.push_str(data);
+            let _ = overtick_types::constants::append_visual(
+                entry,
+                data,
+                overtick_types::constants::MAP_VISUAL_MAX_LENGTH,
+            );
         }
 
         fn log(&mut self, message: &str) {

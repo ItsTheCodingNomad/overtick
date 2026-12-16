@@ -17,6 +17,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 overtick-engine.workspace = true
+overtick-rules.workspace = true
 overtick-runtime-v8.workspace = true
 overtick-runtime-wasm.workspace = true
 overtick-types.workspace = true

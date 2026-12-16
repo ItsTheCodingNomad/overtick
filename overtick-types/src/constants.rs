@@ -7,6 +7,8 @@ pub const MEMORY_SEGMENT_COUNT: usize = 100;
 pub const MEMORY_SEGMENT_MAX_LENGTH: usize = 100 * 1024;
 /// Both the active-segment and the saved-per-tick limit.
 pub const MEMORY_SEGMENTS_PER_TICK: usize = 10;
+/// Official per-tick `Game.cpu.limit` of a fresh account.
+pub const CPU_DEFAULT_LIMIT: f64 = 20.0;
 pub const CPU_BUCKET_SIZE: f64 = 10_000.0;
 pub const CPU_MAX_PER_TICK: f64 = 500.0;
 
@@ -228,13 +230,8 @@ pub const WORLD_HEIGHT: u32 = 202;
 pub const TERRAIN_MASK_WALL: u8 = 1;
 pub const TERRAIN_MASK_SWAMP: u8 = 2;
 pub const TERRAIN_MASK_LAVA: u8 = 4;
-pub const ROOM_SIZE: u32 = crate::coords::ROOM_SIZE as u32;
-pub const ROOM_AREA: usize = crate::coords::TILE_COUNT;
-pub const MOVE_COST_ROAD: u32 = 1;
-pub const MOVE_COST_PLAIN: u32 = 2;
-pub const MOVE_COST_SWAMP: u32 = 10;
-pub const CREEP_RANGED_ACTION_RANGE: u32 = 3;
-pub const LAB_REACTION_RANGE: u32 = 2;
+pub const CREEP_RANGED_ACTION_RANGE: u8 = 3;
+pub const LAB_REACTION_RANGE: u8 = 2;
 pub const INVADER_USERNAME: &str = "Invader";
 pub const SOURCE_KEEPER_USERNAME: &str = "Source Keeper";
 pub const SYSTEM_USERNAME: &str = "Screeps";
@@ -762,6 +759,8 @@ pub const ACCOUNT_RESOURCES: [ResourceType; 4] = [
 impl ResourceType {
     /// Total dense slots returned by [`Self::index`] (`0..84` standard, `84..88` account, `88` custom).
     pub const COUNT: usize = RESOURCES_ALL.len() + ACCOUNT_RESOURCES.len() + 1;
+    /// Wire tag of `Custom`; a `u16` custom id follows it.
+    pub const WIRE_CUSTOM_TAG: u8 = 255;
 
     /// O(1) dense index matching `RESOURCES_ALL` (`0..84`), `ACCOUNT_RESOURCES` (`84..88`), and `Custom` (`88`).
     #[must_use]
@@ -769,11 +768,11 @@ impl ResourceType {
         ResourceDiscriminant::from(self) as usize
     }
 
-    /// Returns `(tag, custom_id)`: `0..84` = `RESOURCES_ALL`, `84..88` = account resources, `255` = `Custom`.
+    /// Returns `(tag, custom_id)`: `0..84` = `RESOURCES_ALL`, `84..88` = account resources.
     #[must_use]
     pub fn to_wire(self) -> (u8, u16) {
         match self {
-            Self::Custom(id) => (255, id),
+            Self::Custom(id) => (Self::WIRE_CUSTOM_TAG, id),
             other => (other.index() as u8, 0),
         }
     }
@@ -788,7 +787,7 @@ impl ResourceType {
         if acc < ACCOUNT_RESOURCES.len() {
             return Some(ACCOUNT_RESOURCES[acc]);
         }
-        if tag == 255 { Some(Self::Custom(custom_id)) } else { None }
+        if tag == Self::WIRE_CUSTOM_TAG { Some(Self::Custom(custom_id)) } else { None }
     }
 
     #[must_use]
@@ -1089,20 +1088,44 @@ pub fn validate_raw_memory(bytes: &[u8]) -> Result<(), ErrorCode> {
     if len > RAW_MEMORY_MAX_BYTES { Err(ErrorCode::InvalidArgs) } else { Ok(()) }
 }
 
+/// `occupied` is this tick's loaded active segments plus queued writes: official
+/// `RawMemory.segments` starts pre-filled with the former, so both count toward the limit.
 pub fn validate_segment_write(
     id: u8,
     data: &str,
-    already_queued: bool,
-    queued_count: usize,
+    occupied: impl IntoIterator<Item = u8>,
 ) -> Result<(), ErrorCode> {
     if usize::from(id) >= MEMORY_SEGMENT_COUNT
         || data.encode_utf16().count() > MEMORY_SEGMENT_MAX_LENGTH
     {
         return Err(ErrorCode::InvalidArgs);
     }
-    if !already_queued && queued_count >= MEMORY_SEGMENTS_PER_TICK {
+    let occupied: std::collections::BTreeSet<u8> = occupied.into_iter().collect();
+    if !occupied.contains(&id) && occupied.len() >= MEMORY_SEGMENTS_PER_TICK {
         return Err(ErrorCode::Full);
     }
+    Ok(())
+}
+
+/// Official `console.addVisual` caps in UTF-16 units: 500 KB per room, 1000 KB for the map.
+pub const ROOM_VISUAL_MAX_LENGTH: usize = 500 * 1024;
+pub const MAP_VISUAL_MAX_LENGTH: usize = 1000 * 1024;
+
+/// Appends one NDJSON visual chunk; over `max_len` it is refused (official throws).
+pub fn append_visual(target: &mut String, data: &str, max_len: usize) -> Result<(), ErrorCode> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let sep = usize::from(!target.is_empty() && !target.ends_with('\n'));
+    if target.len() + sep + data.len() > max_len
+        && target.encode_utf16().count() + sep + data.encode_utf16().count() > max_len
+    {
+        return Err(ErrorCode::Full);
+    }
+    if sep == 1 {
+        target.push('\n');
+    }
+    target.push_str(data);
     Ok(())
 }
 

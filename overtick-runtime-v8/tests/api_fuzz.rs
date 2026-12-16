@@ -684,10 +684,10 @@ impl ApiCase {
         let config = V8SandboxConfig { max_log_bytes: 1 << 24, ..V8SandboxConfig::default() };
         let mut bot = V8BotInstance::from_main_js(&src, config).map_err(|e| format!("{e:?}"))?;
         let res = bot.run_tick(&world, U1).map_err(|e| format!("{e:?}"))?;
-        if res.outcome != V8TickOutcome::Ok || res.logs.len() != 1 {
-            return Err(format!("{:?}: {:?}", res.outcome, res.logs));
+        if res.outcome != V8TickOutcome::Ok || res.output.logs.len() != 1 {
+            return Err(format!("{:?}: {:?}", res.outcome, res.output.logs));
         }
-        let mut bytes = res.logs[0].clone().into_bytes();
+        let mut bytes = res.output.logs[0].clone().into_bytes();
         let results = simd_json::to_owned_value(&mut bytes).map_err(|e| e.to_string())?;
         let intents: Vec<Value> =
             res.intents.values().flatten().map(|(u, i)| intent_to_oracle(*u, i)).collect();

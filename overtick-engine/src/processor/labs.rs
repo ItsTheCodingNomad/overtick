@@ -1,4 +1,4 @@
-pub(crate) use overtick_rules::lab_mineral;
+use overtick_rules::lab_mineral;
 use overtick_types::{
     BodyPartType, EffectId, LoggedActionKind, ObjId, Pos, PowerId, ResourceType, StructureData,
     StructureType,
@@ -79,8 +79,8 @@ fn validate_reaction_exec(
     let lab2 = room.structure(lab2_id)?;
     if lab1.structure_type() != StructureType::Lab
         || lab2.structure_type() != StructureType::Lab
-        || !lab.pos.in_range_to(lab1.pos, 2)
-        || !lab.pos.in_range_to(lab2.pos, 2)
+        || !lab.pos.in_range_to(lab1.pos, overtick_types::constants::LAB_REACTION_RANGE)
+        || !lab.pos.in_range_to(lab2.pos, overtick_types::constants::LAB_REACTION_RANGE)
     {
         return None;
     }

@@ -84,8 +84,8 @@ downward, never the reverse.
   validation layer.
 - **Compute cost** via pluggable `CpuMeter`:
   - Native sim: `Unlimited` (passive timing only).
-  - Pure Rust / Wasmtime: `CalibratedFuel` + explicit host-call metering + epoch
-    hard timeout.
+  - Pure Rust / Wasmtime: `CalibratedFuel` + host calls charged per byte copied
+    (`host_fuel_per_byte`) + epoch hard timeout.
   - Mixed Rust + V8 server: `CLOCK_THREAD_CPUTIME_ID` + epoch /
     `TerminateExecution`.
 

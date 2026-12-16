@@ -748,7 +748,9 @@ fn validate_lab_reverse_reaction(
     {
         return Err(ErrorCode::InvalidTarget);
     }
-    if lab.pos.range_to(l1.pos) > 2 || lab.pos.range_to(l2.pos) > 2 {
+    if lab.pos.range_to(l1.pos) > overtick_types::constants::LAB_REACTION_RANGE
+        || lab.pos.range_to(l2.pos) > overtick_types::constants::LAB_REACTION_RANGE
+    {
         return Err(ErrorCode::NotInRange);
     }
     if l1.id == l2.id {
@@ -821,7 +823,9 @@ fn validate_lab_reaction(
     {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !lab.pos.in_range_to(lab1.pos, 2) || !lab.pos.in_range_to(lab2.pos, 2) {
+    if !lab.pos.in_range_to(lab1.pos, overtick_types::constants::LAB_REACTION_RANGE)
+        || !lab.pos.in_range_to(lab2.pos, overtick_types::constants::LAB_REACTION_RANGE)
+    {
         return Err(ErrorCode::NotInRange);
     }
     check_lab_reaction_stores(room, time, lab, lab1, lab2)
@@ -1491,7 +1495,7 @@ fn validate_build(
         return Err(ErrorCode::NotEnough);
     }
     let site = r.target.site(target_id).ok_or(ErrorCode::InvalidTarget)?;
-    if !r.in_range(creep.pos, site.pos, 3) {
+    if !r.in_range(creep.pos, site.pos, overtick_types::constants::CREEP_RANGED_ACTION_RANGE) {
         return Err(ErrorCode::NotInRange);
     }
     if r.target.is_build_tile_blocked(site.pos, site.structure_type, user, time) {
@@ -1511,7 +1515,7 @@ fn validate_repair(r: Reach<'_>, creep: &Creep, target_id: ObjId) -> Result<(), 
     if !target.structure_type().is_constructible() {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !r.in_range(creep.pos, target.pos, 3) {
+    if !r.in_range(creep.pos, target.pos, overtick_types::constants::CREEP_RANGED_ACTION_RANGE) {
         return Err(ErrorCode::NotInRange);
     }
     Ok(())
@@ -1561,7 +1565,7 @@ fn validate_upgrade(
     if upgrade_blocked.is_some_and(|end| end > time) {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !r.in_range(creep.pos, target.pos, 3) {
+    if !r.in_range(creep.pos, target.pos, overtick_types::constants::CREEP_RANGED_ACTION_RANGE) {
         return Err(ErrorCode::NotInRange);
     }
     if target.owner != Some(user) {
@@ -2082,49 +2086,44 @@ impl GlobalValidationCtx {
     }
 }
 
+/// What global-intent validation reads about the submitting user's world.
+#[derive(Debug)]
+pub struct GlobalView<'a, R> {
+    pub time: u32,
+    pub user: UserId,
+    pub account: Option<&'a overtick_types::UserState>,
+    pub room_in: R,
+    pub orders: Vec<&'a overtick_types::MarketOrder>,
+    pub power_creeps: Vec<&'a PowerCreepAccount>,
+    pub flags: Vec<&'a Flag>,
+    pub terminal_network: Option<&'a TerminalNetwork>,
+}
+
 pub fn validate_global_intent_snapshot(
     snapshot: &overtick_types::TickSnapshot,
     intent: &GlobalIntent,
     ctx: &GlobalValidationCtx,
 ) -> Result<(), ErrorCode> {
-    let orders: Vec<&overtick_types::MarketOrder> = snapshot.orders.iter().collect();
-    let pcs: Vec<&PowerCreepAccount> = snapshot.power_creeps.iter().collect();
-    let flags: Vec<&Flag> = snapshot.flags.iter().collect();
-    let (credits, power, user_resources) = snapshot
-        .user_state
-        .as_ref()
-        .map_or((0, 0, None), |u| (u.credits_milli, u.power, Some(&u.resources)));
-    validate_global_intent_view(
-        snapshot.time,
-        snapshot.user,
-        credits,
-        power,
-        user_resources,
-        |room_name| snapshot.rooms.get(&room_name),
-        &orders,
-        &pcs,
-        &flags,
-        snapshot.terminal_network.as_ref(),
-        intent,
-        ctx,
-    )
+    let view = GlobalView {
+        time: snapshot.time,
+        user: snapshot.user,
+        account: snapshot.user_state.as_ref(),
+        room_in: |room_name| snapshot.rooms.get(&room_name),
+        orders: snapshot.orders.iter().collect(),
+        power_creeps: snapshot.power_creeps.iter().collect(),
+        flags: snapshot.flags.iter().collect(),
+        terminal_network: snapshot.terminal_network.as_ref(),
+    };
+    validate_global_intent_view(&view, intent, ctx)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn validate_global_intent_view<'a>(
-    time: u32,
-    user: UserId,
-    credits_milli: u64,
-    user_power: u64,
-    user_resources: Option<&BTreeMap<ResourceType, u32>>,
-    room_in: impl Fn(RoomName) -> Option<&'a RoomState>,
-    orders: &[&overtick_types::MarketOrder],
-    power_creeps: &[&PowerCreepAccount],
-    flags: &[&Flag],
-    terminal_network: Option<&TerminalNetwork>,
+    view: &GlobalView<'a, impl Fn(RoomName) -> Option<&'a RoomState>>,
     intent: &GlobalIntent,
     ctx: &GlobalValidationCtx,
 ) -> Result<(), ErrorCode> {
+    let GlobalView { time, user, account, room_in, orders, power_creeps, flags, terminal_network } =
+        view;
     let terminal_in = |room_name: RoomName| {
         room_in(room_name)?
             .structures
@@ -2133,25 +2132,25 @@ pub fn validate_global_intent_view<'a>(
     };
     match intent {
         GlobalIntent::Market(action) => validate_market_global_action(
-            time,
-            user,
-            credits_milli,
-            user_resources,
+            *time,
+            *user,
+            account.map_or(0, |u| u.credits_milli),
+            account.map(|u| &u.resources),
             &terminal_in,
             orders,
-            terminal_network,
+            *terminal_network,
             action,
             ctx,
         ),
         GlobalIntent::PowerCreep(action) => validate_power_creep_global_action(
-            time,
-            user,
-            user_power,
-            &room_in,
+            *time,
+            *user,
+            account.map_or(0, |u| u.power),
+            room_in,
             power_creeps,
             action,
         ),
-        GlobalIntent::Flag(action) => validate_flag_global_action(user, flags, action, ctx),
+        GlobalIntent::Flag(action) => validate_flag_global_action(*user, flags, action, ctx),
     }
 }
 

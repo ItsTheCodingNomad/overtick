@@ -770,13 +770,9 @@ async fn api_user_find(
                 parse_user_id(id_str)
             } else if let Some(uname) = q.username.as_deref() {
                 let t = uname.trim();
-                if t.eq_ignore_ascii_case("Invader") {
-                    Some(UserId::INVADER)
-                } else if t.eq_ignore_ascii_case("Source Keeper") {
-                    Some(UserId::SOURCE_KEEPER)
-                } else {
+                UserId::npc_by_username(t).or_else(|| {
                     world.users.values().find(|u| u.username.eq_ignore_ascii_case(t)).map(|u| u.id)
-                }
+                })
             } else {
                 None
             }?;
@@ -789,8 +785,7 @@ async fn api_user_find(
                     "badge": state.user_badge(u.id),
                 }));
             }
-            if uid == UserId::INVADER || uid == UserId::SOURCE_KEEPER {
-                let name = if uid == UserId::INVADER { "Invader" } else { "Source Keeper" };
+            if let Some(name) = uid.npc_username() {
                 return Some(json!({
                     "_id": format_user_id(uid),
                     "username": name,

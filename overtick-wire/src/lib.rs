@@ -12,7 +12,7 @@ pub mod frame;
 pub mod intent;
 pub mod room;
 
-pub const WIRE_MAGIC: u32 = 0x4F54_5702;
+pub const WIRE_MAGIC: u32 = 0x4F54_5703;
 
 pub const ABI_MODULE: &str = "overtick";
 pub const EXPORT_MEMORY: &str = "memory";
@@ -30,6 +30,16 @@ pub const FN_HOST_EXT: &str = "host_ext";
 pub const TICK_OK: i32 = 0;
 pub const TICK_ERR_DECODE: i32 = -1;
 pub const TICK_ERR_INVALID_PTR: i32 = -2;
+
+/// `flush_batch` failures; on either the host applied nothing, so every intent is refused.
+pub const FLUSH_ERR_DECODE: i32 = -1;
+pub const FLUSH_ERR_REFUSAL_CAP: i32 = -2;
+
+/// Refusal buffer bytes `flush_batch` needs when all `intents` are refused.
+#[must_use]
+pub const fn refusals_capacity(intents: usize) -> usize {
+    4 + intents * 5
+}
 
 /// Built-in `host_ext` tag: query `RoomStatusInfo` for a `(wx: i16, wy: i16)` room coordinate.
 pub const HOST_EXT_ROOM_STATUS: i32 = 0x4F54_0001;

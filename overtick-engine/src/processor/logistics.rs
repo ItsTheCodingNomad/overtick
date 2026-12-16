@@ -1,9 +1,10 @@
+use overtick_rules::lab_mineral;
 use overtick_types::{
     EventKind, ObjId, Pos, PowerId, ResourceType, RoomEvent, StructureType, UserId,
     constants::LAB_MINERAL_CAPACITY,
 };
 
-use crate::{processor::labs::lab_mineral, state::RoomState};
+use crate::state::RoomState;
 
 pub(crate) fn exec_transfer(
     room: &mut RoomState,

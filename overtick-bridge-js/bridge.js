@@ -1,9 +1,10 @@
 // overtick-bridge-js: zero-wasm-bindgen Official Screeps JS runtime for unified overtick-wire .wasm bots.
 "use strict";
 
-const WIRE_MAGIC = 0x4f545702;
+const WIRE_MAGIC = 0x4f545703;
 const CHANNEL_COUNT = 11;
 const HOST_EXT_ROOM_STATUS = 0x4f540001;
+const FLUSH_ERR_REFUSAL_CAP = -2;
 
 const FIND_HOSTILE_CREEPS = 103;
 const FIND_SOURCES = 105;
@@ -430,6 +431,32 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const terrainRawBuf = new Uint8Array(2500);
   const terrainPackBuf = new Uint8Array(625);
   let roomStatusRev = 1;
+  // The wire carries expiry ticks; official APIs report epoch ms, so convert with the observed tick rate.
+  let msPerTick = 3000;
+  let lastLoopMs = 0;
+  let lastLoopTick = -1;
+
+  function epochMsToTick(ms) {
+    if (ms == null) return undefined;
+    const remaining = ms - Date.now();
+    return remaining <= 0 ? Game.time : (Game.time + Math.ceil(remaining / msPerTick)) >>> 0;
+  }
+
+  function lookupRoomStatus(rname) {
+    try {
+      return Game.map.getRoomStatus(rname) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function refreshRoomStatuses() {
+    for (const [rname, prev] of roomStatusCache) {
+      const info = lookupRoomStatus(rname);
+      if ((info && info.status) !== (prev && prev.status) || (info && info.timestamp) !== (prev && prev.timestamp)) roomStatusRev++;
+      roomStatusCache.set(rname, info);
+    }
+  }
 
   function regTickObj(w0, w1, w2, obj) {
     const prev = tickByLo.get(w2);
@@ -1319,8 +1346,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           chanWriter.u8(ps.level | 0);
           chanWriter.u32(ps.cooldown ? now + ps.cooldown : 0);
         }
-        chanWriter.optU32(pc.spawnCooldownTime != null ? Math.floor(pc.spawnCooldownTime / 1000) : undefined);
-        chanWriter.optU32(pc.deleteTime != null ? Math.floor(pc.deleteTime / 1000) : undefined);
+        chanWriter.optU32(epochMsToTick(pc.spawnCooldownTime));
+        chanWriter.optU32(epochMsToTick(pc.deleteTime));
         if (pc.room && pc.room.name) {
           chanWriter.u8(1);
           const [wx, wy] = parseRoomName(pc.room.name);
@@ -1339,7 +1366,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         chanWriter.roomCoords(wx, wy);
         const st = info.status === "closed" ? 1 : info.status === "novice" ? 2 : info.status === "respawn" ? 3 : 0;
         chanWriter.u8(st);
-        chanWriter.optU32(info.timestamp ? Math.floor(info.timestamp / 1000) : undefined);
+        chanWriter.optU32(info.timestamp ? epochMsToTick(info.timestamp) : undefined);
       }
     } else if (chId === 8) {
       chanWriter.u32(idToUser.size + (myUsername ? 1 : 0));
@@ -1373,14 +1400,6 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const worldSize = Game.map && Game.map.getWorldSize ? Game.map.getWorldSize() : 0;
       chanWriter.u32(worldSize | 0);
       chanWriter.bool(false);
-      const cs = typeof CONTROLLER_STRUCTURES === "object" ? CONTROLLER_STRUCTURES : {};
-      const entries = Object.keys(cs).filter((k) => STRUCTURE_ID[k] !== undefined);
-      chanWriter.u32(entries.length);
-      for (let i = 0; i < entries.length; i++) {
-        const k = entries[i], row = cs[k];
-        chanWriter.u8(STRUCTURE_ID[k]);
-        for (let l = 0; l < 9; l++) chanWriter.u16(row[l] || 0);
-      }
     } else {
       chanWriter.u32(0);
     }
@@ -1662,6 +1681,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         let idx = 0;
 
         const nIntents = rd.u32();
+        const nGlobals = rd.u32();
+        if (4 + (nIntents + nGlobals) * 5 > outCap) return FLUSH_ERR_REFUSAL_CAP;
         for (let i = 0; i < nIntents; i++) {
           let code = -10;
           try {
@@ -1670,7 +1691,6 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           if (code !== 0) refusals.push(idx, code);
           idx++;
         }
-        const nGlobals = rd.u32();
         for (let i = 0; i < nGlobals; i++) {
           let code = -10;
           try {
@@ -1711,7 +1731,6 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         for (let i = 0; i < nLogs; i++) console.log(rd.str());
 
         const needed = 4 + (refusals.length >> 1) * 5;
-        if (needed > outCap) return 0;
         const dv = new DataView(wasm.memory.buffer, outPtr, needed);
         const u8 = new Uint8Array(wasm.memory.buffer, outPtr, needed);
         dv.setUint32(0, refusals.length >> 1, true);
@@ -1743,11 +1762,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           const rname = formatRoomName(dvIn.getInt16(0, true), dvIn.getInt16(2, true));
           let info = roomStatusCache.get(rname);
           if (info === undefined) {
-            try {
-              info = Game.map.getRoomStatus(rname) || null;
-            } catch {
-              info = null;
-            }
+            info = lookupRoomStatus(rname);
             roomStatusCache.set(rname, info);
             if (info && info.status) roomStatusRev++;
           }
@@ -1757,7 +1772,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           out[0] = info.status === "closed" ? 1 : info.status === "novice" ? 2 : info.status === "respawn" ? 3 : 0;
           if (info.timestamp) {
             out[1] = 1;
-            dvOut.setUint32(2, Math.floor(info.timestamp / 1000) >>> 0, true);
+            dvOut.setUint32(2, epochMsToTick(info.timestamp), true);
             return 6;
           }
           out[1] = 0;
@@ -1787,6 +1802,13 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
 
     const now = Game.time | 0;
+    const nowMs = Date.now();
+    if (lastLoopTick >= 0 && now > lastLoopTick) {
+      msPerTick = msPerTick * 0.9 + ((nowMs - lastLoopMs) / (now - lastLoopTick)) * 0.1;
+    }
+    lastLoopMs = nowMs;
+    lastLoopTick = now;
+    if (pass % 100 === 0) refreshRoomStatuses();
     const roomNames = Object.keys(Game.rooms).sort();
     const myCreepsByRoom = new Map();
     const allMyCreeps = Game.creeps ? Object.values(Game.creeps) : [];

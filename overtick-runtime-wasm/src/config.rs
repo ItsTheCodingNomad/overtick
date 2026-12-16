@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use overtick_types::{GlobalIntent, Intent, RoomName, UserId, constants::INTENT_CPU_COST};
+use overtick_types::{
+    BotOutput, GlobalIntent, Intent, RoomName, UserId, constants::INTENT_CPU_COST,
+};
 use thiserror::Error;
 
 /// Per-instance resource and metering configuration for a Wasmtime bot sandbox.
@@ -18,20 +20,20 @@ pub struct SandboxConfig {
     pub max_logs_per_tick: usize,
     /// Maximum UTF-8 byte length of a single log entry.
     pub max_log_bytes: usize,
-    /// Maximum byte length of a serialized `IntentEnvelope`.
-    pub max_intent_bytes: usize,
+    /// Fuel charged per byte a host call copies across the guest boundary.
+    pub host_fuel_per_byte: u64,
 }
 
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
-            cpu_limit: 20.0,
+            cpu_limit: overtick_types::constants::CPU_DEFAULT_LIMIT,
             fuel_per_cpu: 1_000_000,
             max_memory_bytes: 64 * 1024 * 1024,
             epoch_ticks_limit: 50,
             max_logs_per_tick: 64,
             max_log_bytes: 1024,
-            max_intent_bytes: 64 * 1024,
+            host_fuel_per_byte: 1,
         }
     }
 }
@@ -93,13 +95,5 @@ pub struct WasmTickResult {
     pub accepted_intents: u32,
     pub intents: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     pub global_intents: Vec<(UserId, GlobalIntent)>,
-    pub logs: Vec<String>,
-    pub updated_raw_memory: Option<Vec<u8>>,
-    pub updated_segments: BTreeMap<u8, String>,
-    pub active_segments: Option<Vec<u8>>,
-    pub public_segments: Option<Vec<u8>>,
-    pub default_public_segment: Option<Option<u8>>,
-    pub active_foreign_segment: Option<(String, Option<u8>)>,
-    pub visuals: BTreeMap<String, String>,
-    pub map_visual: Option<String>,
+    pub output: BotOutput,
 }

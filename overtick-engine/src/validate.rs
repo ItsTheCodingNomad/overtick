@@ -1,9 +1,9 @@
 pub use overtick_rules::{
-    GlobalValidationCtx, IntentValidationCtx, VisibleRooms, validate_global_intent_snapshot,
-    validate_global_intent_view, validate_intent, validate_intent_with_network,
-    validate_visible_intent,
+    GlobalValidationCtx, GlobalView, IntentValidationCtx, VisibleRooms,
+    validate_global_intent_snapshot, validate_global_intent_view, validate_intent,
+    validate_intent_with_network, validate_visible_intent,
 };
-use overtick_types::{ErrorCode, Flag, GlobalIntent, MarketOrder, PowerCreepAccount, UserId};
+use overtick_types::{ErrorCode, GlobalIntent, UserId};
 
 use crate::state::World;
 
@@ -28,25 +28,15 @@ pub fn validate_global_intent(
     intent: &GlobalIntent,
     ctx: &GlobalValidationCtx,
 ) -> Result<(), ErrorCode> {
-    let orders: Vec<&MarketOrder> = world.orders.values().collect();
-    let pcs: Vec<&PowerCreepAccount> = world.power_creeps.values().collect();
-    let flags: Vec<&Flag> = world.flags.values().collect();
-    let (credits, power, user_resources) = world
-        .users
-        .get(&user)
-        .map_or((0, 0, None), |u| (u.credits_milli, u.power, Some(&u.resources)));
-    validate_global_intent_view(
-        world.time,
+    let view = GlobalView {
+        time: world.time,
         user,
-        credits,
-        power,
-        user_resources,
-        |room_name| world.rooms.get(&room_name),
-        &orders,
-        &pcs,
-        &flags,
-        world.terminal_network.as_ref(),
-        intent,
-        ctx,
-    )
+        account: world.users.get(&user),
+        room_in: |room_name| world.rooms.get(&room_name),
+        orders: world.orders.values().collect(),
+        power_creeps: world.power_creeps.values().collect(),
+        flags: world.flags.values().collect(),
+        terminal_network: world.terminal_network.as_ref(),
+    };
+    validate_global_intent_view(&view, intent, ctx)
 }

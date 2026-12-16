@@ -1069,13 +1069,9 @@ pub fn collect_room_users_with_badges(
     let mut out = Map::new();
     for uid in collect_room_user_ids(room) {
         let key = format_user_id(uid);
-        let username = if uid == UserId::INVADER {
-            "Invader"
-        } else if uid == UserId::SOURCE_KEEPER {
-            "Source Keeper"
-        } else {
-            world.users.get(&uid).map_or("", |u| u.username.as_str())
-        };
+        let username = uid
+            .npc_username()
+            .unwrap_or_else(|| world.users.get(&uid).map_or("", |u| u.username.as_str()));
         let badge = badges.get(&uid).cloned().unwrap_or_else(|| default_user_badge(uid));
         out.insert(key.clone(), json!({ "_id": key, "username": username, "badge": badge }));
     }

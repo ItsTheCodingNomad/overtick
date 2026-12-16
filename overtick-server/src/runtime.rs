@@ -15,8 +15,8 @@ use overtick_engine::{
 use overtick_runtime_v8::{ForeignSegment, JsModule, V8BotWorker, V8SandboxConfig};
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
 use overtick_types::{
-    GlobalIntent, Intent, ObjId, Pos, ResourceType, RoomName, RoomStatusKind, Store, Structure,
-    StructureData, StructureType, TileTerrain, UserId,
+    BotOutput, GlobalIntent, Intent, ObjId, Pos, ResourceType, RoomName, RoomStatusKind, Store,
+    Structure, StructureData, StructureType, TileTerrain, UserId, UserState,
     constants::{
         CPU_BUCKET_SIZE, NEWBIE_INVADER_GOAL, PLACE_SPAWN_RUIN_DECAY, RAW_MEMORY_MAX_BYTES,
         RESPAWN_RUIN_DECAY, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
@@ -859,7 +859,7 @@ impl ServerState {
         if let Ok(world) = self.inner.world.read()
             && let Some(u) = world.users.get(&user)
         {
-            worker.set_cpu_bucket(u.cpu_bucket_milli as f64 / 1000.0);
+            worker.set_cpu_bucket(u.cpu_bucket());
         }
     }
 
@@ -2189,10 +2189,11 @@ impl ServerState {
         let Ok(all) = self.inner.user_segments.read() else {
             return BTreeMap::new();
         };
-        let Some(segs) = all.get(&user) else {
-            return BTreeMap::new();
-        };
-        active.into_iter().filter_map(|id| segs.get(&id).map(|v| (id, v.clone()))).collect()
+        let segs = all.get(&user);
+        active
+            .into_iter()
+            .map(|id| (id, segs.and_then(|s| s.get(&id)).cloned().unwrap_or_default()))
+            .collect()
     }
 
     fn resolve_foreign_segment(&self, world: &World, requester: UserId) -> Option<ForeignSegment> {
@@ -2201,10 +2202,8 @@ impl ServerState {
         let owner = world.users.values().find(|u| u.username == username)?.id;
         let pub_ids = self.inner.user_public_segments.read().ok()?.get(&owner)?.clone();
         let default_id = self.inner.user_default_public_segment.read().ok()?.get(&owner).copied();
-        let seg_id = id_opt.or(default_id).or_else(|| pub_ids.iter().next().copied())?;
-        if !pub_ids.contains(&seg_id) {
-            return None;
-        }
+        let seg_id =
+            overtick_rules::foreign_segment_id(id_opt, default_id, |id| pub_ids.contains(&id))?;
         let data = self.inner.user_segments.read().ok()?.get(&owner)?.get(&seg_id)?.clone();
         Some(ForeignSegment { username: username.into(), id: seg_id, data })
     }
@@ -2243,7 +2242,7 @@ impl ServerState {
             input.cmds,
             input.foreign,
         );
-        let mem_len = outcome.updated_memory.as_ref().map_or(mem_len_before, Vec::len);
+        let mem_len = outcome.output.raw_memory.as_ref().map_or(mem_len_before, Vec::len);
         let cpu = (!outcome.cpu_limit_hit).then_some(outcome.cpu_used);
         batch.cpu_by_user.insert(user, (cpu, mem_len));
         if let Some(bucket) = outcome.cpu_bucket {
@@ -2262,7 +2261,6 @@ impl ServerState {
             return v8_inputs;
         };
         let rules = overtick_types::ServerRules {
-            controller_structures: BTreeMap::new(),
             world_size: RoomName::world_size(world.rooms.keys().copied()).unwrap_or(0),
             is_season12: self.inner.config.enable_season12,
         };
@@ -2283,32 +2281,25 @@ impl ServerState {
                 });
             } else {
                 let segments = self.active_segments_map(user);
-                let bucket = world
-                    .users
-                    .get(&user)
-                    .map_or(CPU_BUCKET_SIZE, |u| u.cpu_bucket_milli as f64 / 1000.0);
+                let bucket = world.users.get(&user).map_or(CPU_BUCKET_SIZE, UserState::cpu_bucket);
                 let limit = self.inner.config.sandbox.cpu_limit;
                 let cpu_info = overtick_types::CpuInfo {
                     limit,
                     tick_limit: overtick_types::constants::cpu_tick_limit(bucket, limit),
                     bucket,
                 };
-                let mut outcome = run_non_v8_bot(
-                    &world,
-                    user,
-                    &mem,
-                    &segments,
-                    foreign.as_ref(),
-                    cpu_info,
-                    &rules,
-                    seated,
-                );
+                let snapshot = WorldSnapshot::for_user_with_memory(&world, user, &mem)
+                    .with_segments(&segments)
+                    .with_foreign_segment(foreign.as_ref())
+                    .with_cpu(cpu_info)
+                    .with_rules(&rules);
+                let mut outcome = run_non_v8_bot(&snapshot, seated);
                 if !cmds.is_empty() {
                     outcome
                         .console_results
                         .push("Console evaluation is only available for JS/V8 bots".to_owned());
                 }
-                let mem_len = outcome.updated_memory.as_ref().map_or(mem.len(), Vec::len);
+                let mem_len = outcome.output.raw_memory.as_ref().map_or(mem.len(), Vec::len);
                 batch.cpu_by_user.insert(user, (Some(outcome.cpu_used), mem_len));
                 record_bot_outcome(batch, user, outcome);
             }
@@ -2357,11 +2348,14 @@ impl ServerState {
             let outcome = BotRunOutcome {
                 intents: res.intents,
                 globals: res.global_intents,
-                logs: res.logs,
+                output: BotOutput {
+                    raw_memory: res.output.raw_memory,
+                    logs: res.output.logs,
+                    ..BotOutput::default()
+                },
                 console_results: res.console_results,
                 errors,
                 cpu_used: res.cpu_used,
-                updated_memory: res.updated_raw_memory,
                 ..BotRunOutcome::default()
             };
             record_bot_outcome(batch, user, outcome);
@@ -3175,7 +3169,7 @@ fn reload_persisted_bots(
 ) -> Result<(), ServerError> {
     let seed_bucket = |uid: UserId, worker: &V8BotWorker| {
         if let Some(u) = world.users.get(&uid) {
-            worker.set_cpu_bucket(u.cpu_bucket_milli as f64 / 1000.0);
+            worker.set_cpu_bucket(u.cpu_bucket());
         }
     };
     for (uid, wasm) in db.list_user_wasms()? {
@@ -3213,20 +3207,12 @@ fn reload_persisted_bots(
 struct BotRunOutcome {
     intents: RoomIntentsMap,
     globals: GlobalIntentsVec,
-    logs: Vec<String>,
+    output: BotOutput,
     console_results: Vec<String>,
     errors: Vec<String>,
     cpu_used: f64,
     cpu_bucket: Option<f64>,
     cpu_limit_hit: bool,
-    visuals: BTreeMap<String, String>,
-    map_visual: Option<String>,
-    updated_memory: Option<Vec<u8>>,
-    updated_segments: BTreeMap<u8, String>,
-    active_segments: Option<Vec<u8>>,
-    public_segments: Option<Vec<u8>>,
-    default_public_segment: Option<Option<u8>>,
-    foreign_request: Option<(String, Option<u8>)>,
 }
 
 fn merge_visuals(dest: &mut BTreeMap<String, String>, incoming: BTreeMap<String, String>) {
@@ -3399,94 +3385,67 @@ fn step_world_with_configured_mods(
     }
 }
 
-fn record_bot_segments(batch: &mut BotTickBatch, user: UserId, outcome: &mut BotRunOutcome) {
-    if !outcome.updated_segments.is_empty() {
-        batch.updated_segments.insert(user, std::mem::take(&mut outcome.updated_segments));
+fn record_bot_output(batch: &mut BotTickBatch, user: UserId, out: BotOutput) {
+    if !out.visuals.is_empty() {
+        merge_visuals(batch.visuals.entry(user).or_default(), out.visuals);
     }
-    if let Some(act_ids) = outcome.active_segments.take() {
+    if let Some(mv) = out.map_visual
+        && !mv.is_empty()
+    {
+        batch.map_visuals.insert(user, mv);
+    }
+    if let Some(bytes) = out.raw_memory {
+        batch.updated_memories.insert(user, bytes);
+    }
+    if !out.segments.is_empty() {
+        batch.updated_segments.insert(user, out.segments);
+    }
+    if let Some(act_ids) = out.active_segments {
         batch.updated_active_segments.insert(user, act_ids);
     }
-    if let Some(pub_ids) = outcome.public_segments.take() {
+    if let Some(pub_ids) = out.public_segments {
         batch.updated_public_segments.insert(user, pub_ids);
     }
-    if let Some(def_pub) = outcome.default_public_segment.take() {
+    if let Some(def_pub) = out.default_public_segment {
         batch.updated_default_public_segments.insert(user, def_pub);
     }
-    if let Some(req) = outcome.foreign_request.take() {
+    if let Some(req) = out.foreign_request {
         batch.updated_foreign_requests.insert(user, req);
     }
 }
 
 fn record_bot_outcome(batch: &mut BotTickBatch, user: UserId, mut outcome: BotRunOutcome) {
-    if !outcome.visuals.is_empty() {
-        merge_visuals(batch.visuals.entry(user).or_default(), std::mem::take(&mut outcome.visuals));
-    }
-    if let Some(mv) = outcome.map_visual.take()
-        && !mv.is_empty()
-    {
-        batch.map_visuals.insert(user, mv);
-    }
-    if !outcome.logs.is_empty() || !outcome.console_results.is_empty() || !outcome.errors.is_empty()
-    {
+    let logs = std::mem::take(&mut outcome.output.logs);
+    if !logs.is_empty() || !outcome.console_results.is_empty() || !outcome.errors.is_empty() {
         batch.logs_by_user.insert(
             user,
-            UserTickLogs {
-                logs: std::mem::take(&mut outcome.logs),
-                results: std::mem::take(&mut outcome.console_results),
-                errors: std::mem::take(&mut outcome.errors),
-            },
+            UserTickLogs { logs, results: outcome.console_results, errors: outcome.errors },
         );
     }
-    if let Some(bytes) = outcome.updated_memory.take() {
-        batch.updated_memories.insert(user, bytes);
-    }
-    record_bot_segments(batch, user, &mut outcome);
+    record_bot_output(batch, user, outcome.output);
     for (room_name, list) in outcome.intents {
         batch.room_intents.entry(room_name).or_default().extend(list);
     }
     batch.global_intents.extend(outcome.globals);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_non_v8_bot(
-    world: &World,
-    user: UserId,
-    raw_memory: &[u8],
-    segments: &BTreeMap<u8, String>,
-    foreign: Option<&ForeignSegment>,
-    cpu_info: overtick_types::CpuInfo,
-    rules: &overtick_types::ServerRules,
-    seated: &mut SeatedBot,
-) -> BotRunOutcome {
-    let snapshot = WorldSnapshot::for_user_with_memory(world, user, raw_memory)
-        .with_segments(segments)
-        .with_foreign_segment(foreign)
-        .with_cpu(cpu_info)
-        .with_rules(rules);
+fn run_non_v8_bot(snapshot: &WorldSnapshot<'_>, seated: &mut SeatedBot) -> BotRunOutcome {
     match seated {
-        SeatedBot::Wasm(inst) => match inst.run_snapshot(&snapshot) {
+        SeatedBot::Wasm(inst) => match inst.run_snapshot(snapshot) {
             Ok(res) => wasm_result_to_outcome(res),
             Err(e) => BotRunOutcome { errors: vec![e.to_string()], ..BotRunOutcome::default() },
         },
         SeatedBot::Native(bot) => {
             let mut meter = UnlimitedMeter::default();
-            let mut sink = IntentSink::new(&snapshot, &mut meter);
-            bot.tick(&snapshot, &mut sink);
+            let mut sink = IntentSink::new(snapshot, &mut meter);
+            bot.tick(snapshot, &mut sink);
             let cpu_used = sink.cpu_used();
             let out = sink.into_output();
             BotRunOutcome {
                 intents: out.intents,
                 globals: out.globals,
-                logs: out.logs,
+                output: out.bot,
                 cpu_used,
-                visuals: out.visuals,
-                map_visual: out.map_visual,
-                updated_memory: out.updated_raw_memory,
-                updated_segments: out.updated_segments,
-                active_segments: out.active_segments,
-                public_segments: out.public_segments,
-                default_public_segment: out.default_public_segment,
-                foreign_request: out.active_foreign_segment,
                 ..BotRunOutcome::default()
             }
         }
@@ -3515,17 +3474,9 @@ fn wasm_result_to_outcome(res: overtick_runtime_wasm::WasmTickResult) -> BotRunO
     BotRunOutcome {
         intents: res.intents,
         globals: res.global_intents,
-        logs: res.logs,
+        output: res.output,
         errors,
         cpu_used: res.cpu_used,
-        visuals: res.visuals,
-        map_visual: res.map_visual,
-        updated_memory: res.updated_raw_memory,
-        updated_segments: res.updated_segments,
-        active_segments: res.active_segments,
-        public_segments: res.public_segments,
-        default_public_segment: res.default_public_segment,
-        foreign_request: res.active_foreign_segment,
         ..BotRunOutcome::default()
     }
 }
@@ -3561,20 +3512,12 @@ fn run_v8_worker(
             BotRunOutcome {
                 intents: res.intents,
                 globals: res.global_intents,
-                logs: res.logs,
+                output: res.output,
                 console_results: res.console_results,
                 errors,
                 cpu_used: res.cpu_used,
                 cpu_bucket: Some(res.cpu_bucket),
                 cpu_limit_hit,
-                visuals: res.visuals,
-                map_visual: res.map_visual,
-                updated_memory: res.updated_raw_memory,
-                updated_segments: res.updated_segments,
-                active_segments: res.active_segments,
-                public_segments: res.public_segments,
-                default_public_segment: res.default_public_segment,
-                foreign_request: res.active_foreign_segment,
             }
         }
         Err(e) => BotRunOutcome { errors: vec![e.to_string()], ..BotRunOutcome::default() },

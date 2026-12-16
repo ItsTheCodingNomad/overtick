@@ -681,7 +681,7 @@ pub(crate) fn room_terminal_owner(world: &World, room_name: RoomName) -> Option<
     find_room_terminal(world, room_name).and_then(|t| t.owner)
 }
 
-pub(crate) use overtick_rules::terminal_cooldown_time;
+use overtick_rules::terminal_cooldown_time;
 
 fn operate_terminal_multiplier(
     world: &World,

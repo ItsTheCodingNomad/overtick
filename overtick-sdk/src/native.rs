@@ -237,11 +237,11 @@ impl WriteBackend for NativeWriteBackend<'_, '_> {
     }
 
     fn add_room_visual(&mut self, room: RoomName, data: &str) {
-        self.sink.add_room_visual(room, data);
+        let _ = self.sink.add_room_visual(room, data);
     }
 
     fn add_map_visual(&mut self, data: &str) {
-        self.sink.add_map_visual(data);
+        let _ = self.sink.add_map_visual(data);
     }
 
     fn log(&mut self, message: &str) {

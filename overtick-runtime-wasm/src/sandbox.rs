@@ -5,17 +5,18 @@ use overtick_engine::{
     validate_global_intent_snapshot, validate_visible_intent,
 };
 use overtick_types::{
-    ErrorCode, GlobalIntent, Intent, IntentRefusal, RoomName, RoomStatusKind, TERRAIN_BYTES,
-    Terrain, TickSnapshot, UserId,
+    BotOutput, ErrorCode, GlobalIntent, Intent, IntentRefusal, RoomName, RoomStatusKind,
+    TERRAIN_BYTES, Terrain, TickSnapshot, UserId,
     constants::{
-        validate_active_segments, validate_raw_memory, validate_segment_id, validate_segment_ids,
-        validate_segment_write,
+        MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH, append_visual, validate_active_segments,
+        validate_raw_memory, validate_segment_id, validate_segment_ids, validate_segment_write,
     },
 };
 use overtick_wire::{
-    ABI_MODULE, CHANNEL_COUNT, ChannelId, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED,
-    FN_FETCH_CHANNEL, FN_FLUSH_BATCH, FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG,
-    HOST_EXT_ROOM_STATUS, TICK_OK, TickBatch, TickHeader,
+    ABI_MODULE, CHANNEL_COUNT, ChannelId, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK,
+    FLUSH_ERR_DECODE, FLUSH_ERR_REFUSAL_CAP, FN_CPU_USED, FN_FETCH_CHANNEL, FN_FLUSH_BATCH,
+    FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG, HOST_EXT_ROOM_STATUS, TICK_OK,
+    TickBatch, TickHeader,
     codec::Writer,
     frame::{
         encode_flags, encode_market_history, encode_market_orders, encode_my_sites,
@@ -23,6 +24,7 @@ use overtick_wire::{
         encode_tick_frame, encode_transactions, encode_usernames,
     },
     intent::{decode_tick_batch, encode_refusals},
+    refusals_capacity,
 };
 use wasmtime::{
     Caller, Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits,
@@ -87,21 +89,13 @@ impl WasmModule {
 struct ActiveTick {
     snapshot: TickSnapshot,
     raw_memory: Vec<u8>,
-    updated_raw_memory: Option<Vec<u8>>,
-    updated_segments: BTreeMap<u8, String>,
-    active_segments: Option<Vec<u8>>,
-    public_segments: Option<Vec<u8>>,
-    default_public_segment: Option<Option<u8>>,
-    active_foreign_segment: Option<(String, Option<u8>)>,
-    visuals: BTreeMap<String, String>,
-    map_visual: Option<String>,
+    out: BotOutput,
     validation_ctx: IntentValidationCtx,
     global_ctx: GlobalValidationCtx,
     accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     global_accepted: Vec<(UserId, GlobalIntent)>,
     accepted_count: u32,
     fuel_budget: u64,
-    logs: Vec<String>,
     channel_scratch: Vec<u8>,
 }
 
@@ -252,8 +246,10 @@ impl WasmBotInstance {
             hash_bytes(&net_buf),
             hash_bytes(&rules_buf),
         ];
+        // These channels are fingerprinted by length only, so a non-empty one is always resent.
+        let length_only = ChannelId::MarketOrders.index()..=ChannelId::MySites.index();
         for i in 0..CHANNEL_COUNT {
-            let always_fresh = matches!(i, 1..=8) && hashes[i] != 0;
+            let always_fresh = length_only.contains(&i) && hashes[i] != 0;
             if self.last_revs[i] == 0 || always_fresh || hashes[i] != self.last_channel_hashes[i] {
                 self.last_revs[i] = self.tick_seq;
                 self.last_channel_hashes[i] = hashes[i];
@@ -304,21 +300,13 @@ impl WasmBotInstance {
         self.store.data_mut().active = Some(ActiveTick {
             snapshot: tick_snapshot,
             raw_memory: snapshot.raw_memory().to_vec(),
-            updated_raw_memory: None,
-            updated_segments: BTreeMap::new(),
-            active_segments: None,
-            public_segments: None,
-            default_public_segment: None,
-            active_foreign_segment: None,
-            visuals: BTreeMap::new(),
-            map_visual: None,
+            out: BotOutput::default(),
             validation_ctx,
             global_ctx: GlobalValidationCtx::default(),
             accepted: BTreeMap::new(),
             global_accepted: Vec::new(),
             accepted_count: 0,
             fuel_budget,
-            logs: Vec::new(),
             channel_scratch: Vec::new(),
         });
 
@@ -355,15 +343,7 @@ impl WasmBotInstance {
                 accepted_intents: a.accepted_count,
                 intents: a.accepted,
                 global_intents: a.global_accepted,
-                logs: a.logs,
-                updated_raw_memory: a.updated_raw_memory,
-                updated_segments: a.updated_segments,
-                active_segments: a.active_segments,
-                public_segments: a.public_segments,
-                default_public_segment: a.default_public_segment,
-                active_foreign_segment: a.active_foreign_segment,
-                visuals: a.visuals,
-                map_visual: a.map_visual,
+                output: a.out,
             },
             other => WasmTickResult {
                 outcome,
@@ -372,15 +352,10 @@ impl WasmBotInstance {
                 accepted_intents: 0,
                 intents: BTreeMap::new(),
                 global_intents: Vec::new(),
-                logs: other.map_or_else(Vec::new, |a| a.logs),
-                updated_raw_memory: None,
-                updated_segments: BTreeMap::new(),
-                active_segments: None,
-                public_segments: None,
-                default_public_segment: None,
-                active_foreign_segment: None,
-                visuals: BTreeMap::new(),
-                map_visual: None,
+                output: BotOutput {
+                    logs: other.map_or_else(Vec::new, |a| a.out.logs),
+                    ..BotOutput::default()
+                },
             },
         })
     }
@@ -413,35 +388,7 @@ impl Bot for WasmBotInstance {
         let Ok(res) = self.run_snapshot(snapshot) else {
             return;
         };
-        if let Some(mem) = res.updated_raw_memory {
-            let _ = sink.set_raw_memory(mem);
-        }
-        for (id, data) in res.updated_segments {
-            let _ = sink.write_segment(id, data);
-        }
-        if let Some(ids) = res.active_segments {
-            let _ = sink.set_active_segments(ids);
-        }
-        if let Some(ids) = res.public_segments {
-            let _ = sink.set_public_segments(ids);
-        }
-        if let Some(id) = res.default_public_segment {
-            let _ = sink.set_default_public_segment(id);
-        }
-        if let Some((u, id)) = res.active_foreign_segment {
-            let _ = sink.set_active_foreign_segment((!u.is_empty()).then_some(u), id);
-        }
-        for (room, data) in res.visuals {
-            if let Ok(rn) = room.parse() {
-                sink.add_room_visual(rn, &data);
-            }
-        }
-        if let Some(mv) = res.map_visual {
-            sink.add_map_visual(&mv);
-        }
-        for msg in res.logs {
-            sink.log(msg);
-        }
+        sink.accept_bot_output(res.output);
         sink.accept_prevalidated(res.intents, res.global_intents);
     }
 }
@@ -502,6 +449,15 @@ fn write_guest_bytes(caller: &mut Caller<'_, HostState>, out_ptr: i32, bytes: &[
     i32::try_from(bytes.len()).unwrap_or(0)
 }
 
+/// Host work is invisible to Wasmtime's fuel counter, so bulk copies are charged explicitly;
+/// running dry makes the guest trap on its next instruction.
+fn charge_host_bytes(caller: &mut Caller<'_, HostState>, bytes: usize) {
+    let per_byte = caller.data().config.host_fuel_per_byte;
+    let cost = per_byte.saturating_mul(u64::try_from(bytes).unwrap_or(u64::MAX));
+    let remaining = caller.get_fuel().unwrap_or(0);
+    let _ = caller.set_fuel(remaining.saturating_sub(cost));
+}
+
 fn host_get_terrain(mut caller: Caller<'_, HostState>, wx: i32, wy: i32, out_ptr: i32) -> i32 {
     let (Ok(rx), Ok(ry), Ok(offset)) =
         (i16::try_from(wx), i16::try_from(wy), usize::try_from(out_ptr))
@@ -523,7 +479,7 @@ fn host_get_terrain(mut caller: Caller<'_, HostState>, wx: i32, wy: i32, out_ptr
 fn encode_channel_into(active: &mut ActiveTick, ch: ChannelId) {
     active.channel_scratch.clear();
     if ch == ChannelId::RawMemory {
-        let src = active.updated_raw_memory.as_deref().unwrap_or(&active.raw_memory);
+        let src = active.out.raw_memory.as_deref().unwrap_or(&active.raw_memory);
         active.channel_scratch.extend_from_slice(src);
         return;
     }
@@ -553,19 +509,24 @@ fn host_fetch_channel(
     let (Some(ch), Ok(cap)) = (ChannelId::from_i32(channel_id), usize::try_from(out_cap)) else {
         return 0;
     };
-    let bytes = {
-        let Some(active) = caller.data_mut().active.as_mut() else {
-            return 0;
-        };
-        encode_channel_into(active, ch);
-        let len = active.channel_scratch.len();
-        if len > cap {
-            return -i32::try_from(len).unwrap_or(i32::MAX);
-        }
-        active.channel_scratch.clone()
+    let Some(active) = caller.data_mut().active.as_mut() else {
+        return 0;
     };
-    write_guest_bytes(&mut caller, out_ptr, &bytes)
+    encode_channel_into(active, ch);
+    let bytes = std::mem::take(&mut active.channel_scratch);
+    charge_host_bytes(&mut caller, bytes.len());
+    let written = if bytes.len() > cap {
+        -i32::try_from(bytes.len()).unwrap_or(i32::MAX)
+    } else {
+        write_guest_bytes(&mut caller, out_ptr, &bytes)
+    };
+    if let Some(active) = caller.data_mut().active.as_mut() {
+        active.channel_scratch = bytes;
+    }
+    written
 }
+
+const MAX_FLUSH_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 fn host_flush_batch(
     mut caller: Caller<'_, HostState>,
@@ -574,20 +535,21 @@ fn host_flush_batch(
     out_ptr: i32,
     out_cap: i32,
 ) -> i32 {
-    let max_batch = caller.data().config.max_memory_bytes.min(8 * 1024 * 1024);
+    let max_batch = caller.data().config.max_memory_bytes.min(MAX_FLUSH_BATCH_BYTES);
     let Some(bytes) = read_guest_bytes(&mut caller, in_ptr, in_len, max_batch) else {
-        return 0;
+        return FLUSH_ERR_DECODE;
     };
+    charge_host_bytes(&mut caller, bytes.len());
     let Ok(batch) = decode_tick_batch(&bytes) else {
-        return 0;
+        return FLUSH_ERR_DECODE;
     };
+    let cap = usize::try_from(out_cap).unwrap_or(0);
+    if refusals_capacity(batch.intents.len() + batch.global_intents.len()) > cap {
+        return FLUSH_ERR_REFUSAL_CAP;
+    }
     let refusals = apply_batch(&mut caller, batch);
     let mut encoded = Vec::new();
     encode_refusals(&mut Writer::new(&mut encoded), &refusals);
-    let cap = usize::try_from(out_cap).unwrap_or(0);
-    if encoded.len() > cap {
-        return 0;
-    }
     write_guest_bytes(&mut caller, out_ptr, &encoded)
 }
 
@@ -637,12 +599,12 @@ fn apply_batch_segments(
     if let Some(mem) = updated_raw_memory
         && validate_raw_memory(&mem).is_ok()
     {
-        active.updated_raw_memory = Some(mem);
+        active.out.raw_memory = Some(mem);
     }
     for (id, data) in updated_segments {
-        let exists = active.updated_segments.contains_key(&id);
-        if validate_segment_write(id, &data, exists, active.updated_segments.len()).is_ok() {
-            active.updated_segments.insert(id, data);
+        let occupied = active.snapshot.segments.keys().chain(active.out.segments.keys());
+        if validate_segment_write(id, &data, occupied.copied()).is_ok() {
+            active.out.segments.insert(id, data);
         }
     }
 }
@@ -657,22 +619,22 @@ fn apply_batch_segment_config(
     if let Some(ids) = active_segments
         && validate_active_segments(&ids).is_ok()
     {
-        active.active_segments = Some(ids);
+        active.out.active_segments = Some(ids);
     }
     if let Some(ids) = public_segments
         && validate_segment_ids(&ids).is_ok()
     {
-        active.public_segments = Some(ids);
+        active.out.public_segments = Some(ids);
     }
     if let Some(id) = default_public_segment
         && validate_segment_id(id).is_ok()
     {
-        active.default_public_segment = Some(id);
+        active.out.default_public_segment = Some(id);
     }
     if let Some(req) = active_foreign_segment
         && validate_segment_id(req.1).is_ok()
     {
-        active.active_foreign_segment = Some(req);
+        active.out.foreign_request = Some(req);
     }
 }
 
@@ -684,23 +646,20 @@ fn apply_batch_visuals_and_logs(
     logs: Vec<String>,
 ) {
     for (room, data) in visuals {
-        append_ndjson(active.visuals.entry(room).or_default(), &data);
-    }
-    if let Some(mv) = map_visual {
-        append_ndjson(active.map_visual.get_or_insert_with(String::new), &mv);
-    }
-    for msg in logs {
-        if active.logs.len() < config.max_logs_per_tick && msg.len() <= config.max_log_bytes {
-            active.logs.push(msg);
+        if room.parse::<RoomName>().is_ok() {
+            let entry = active.out.visuals.entry(room).or_default();
+            let _ = append_visual(entry, &data, ROOM_VISUAL_MAX_LENGTH);
         }
     }
-}
-
-fn append_ndjson(target: &mut String, data: &str) {
-    if !target.is_empty() && !target.ends_with('\n') {
-        target.push('\n');
+    if let Some(mv) = map_visual {
+        let entry = active.out.map_visual.get_or_insert_with(String::new);
+        let _ = append_visual(entry, &mv, MAP_VISUAL_MAX_LENGTH);
     }
-    target.push_str(data);
+    for msg in logs {
+        if active.out.logs.len() < config.max_logs_per_tick && msg.len() <= config.max_log_bytes {
+            active.out.logs.push(msg);
+        }
+    }
 }
 
 fn submit_one_room_intent(
@@ -763,37 +722,14 @@ fn validate_and_record_intent(
             active.snapshot.terminal_network.as_ref(),
         )?;
         active.validation_ctx.record_accepted_intent(room, user, &intent);
-        if matches!(
-            intent,
-            Intent::Controller { action: overtick_types::ControllerAction::ActivateSafeMode, .. }
-        ) {
-            strip_safe_mode(&mut active.accepted, user);
-        }
-    } else if !matches!(
-        intent,
-        Intent::Room(overtick_types::RoomAction::RemoveConstructionSite(site_id))
-            if active.snapshot.my_construction_sites.iter().any(|(r, s)| *r == room_name && s.id == site_id && s.owner == user)
-    ) {
-        return Err(ErrorCode::NotFound);
+    } else {
+        let sites = active.snapshot.my_construction_sites.iter();
+        let sites = sites.filter(|(r, _)| *r == room_name).map(|(_, s)| s);
+        overtick_rules::validate_blind_intent(user, &intent, sites)?;
     }
     active.accepted_count += 1;
-    active.accepted.entry(room_name).or_default().push((user, intent));
+    overtick_rules::push_accepted(&mut active.accepted, room_name, user, intent);
     Ok(())
-}
-
-fn strip_safe_mode(accepted: &mut BTreeMap<RoomName, Vec<(UserId, Intent)>>, user: UserId) {
-    for list in accepted.values_mut() {
-        list.retain(|(u, prev)| {
-            !(*u == user
-                && matches!(
-                    prev,
-                    Intent::Controller {
-                        action: overtick_types::ControllerAction::ActivateSafeMode,
-                        ..
-                    }
-                ))
-        });
-    }
 }
 
 fn host_cpu_used(caller: Caller<'_, HostState>) -> f64 {
@@ -826,16 +762,17 @@ fn host_has_terminal_connection(
 fn host_log(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) {
     let config = caller.data().config;
     let under_cap =
-        caller.data().active.as_ref().is_some_and(|a| a.logs.len() < config.max_logs_per_tick);
+        caller.data().active.as_ref().is_some_and(|a| a.out.logs.len() < config.max_logs_per_tick);
     if !under_cap {
         return;
     }
     let Some(bytes) = read_guest_bytes(&mut caller, ptr, len, config.max_log_bytes) else {
         return;
     };
+    charge_host_bytes(&mut caller, bytes.len());
     let msg = String::from_utf8_lossy(&bytes).into_owned();
     if let Some(active) = caller.data_mut().active.as_mut() {
-        active.logs.push(msg);
+        active.out.logs.push(msg);
     }
 }
 

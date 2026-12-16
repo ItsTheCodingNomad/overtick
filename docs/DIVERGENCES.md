@@ -101,7 +101,7 @@ ordering:
 
 - **Terminal Nodes (`StructureTerminalNode`)**: Disabled by default (`World::terminal_nodes_enabled == false`) for classic MMO parity; opt-in via `World::enable_terminal_nodes()`.
 - **Season 12 (`Season12Mod`)**: Optional `RuleMod` (`--season12` / `ServerConfig::enable_season12`), keeping classic rules untouched when off.
-- **CPU Metering (`CpuMeter`)**: Native headless simulation uses `UnlimitedMeter`; Wasmtime uses a fixed deterministic `CalibratedFuel` budget per tick (no bucket, `tickLimit` or segments API); V8 follows the official bucket/`tickLimit`/intent-cost rules on wall-clock CPU, and its timeout also covers building the game snapshot.
+- **CPU Metering (`CpuMeter`)**: Native headless simulation uses `UnlimitedMeter`; Wasmtime uses a fixed deterministic `CalibratedFuel` budget per tick (`Game.cpu` reports bucket and `tickLimit`, but they do not change the budget); V8 follows the official bucket/`tickLimit`/intent-cost rules on wall-clock CPU, and its timeout also covers building the game snapshot.
 - **Single-Shard Scope**: Single shard (`shard0`) only — inter-shard `Portal` destinations (`{ shard, room }`), system `Controller.hardSign`, `Game.cpu.generatePixel()`, and `Game.cpu.unlock()` are intentionally omitted.
 
 ---
@@ -131,6 +131,8 @@ ordering:
 | Message index | Grouped by `message.user` (always the viewer: one entry) | One entry per respondent, newest conversation first | `overtick-server/src/http_extra.rs` |
 | `create-flag` empty name | Stores a flag named `""` | Generates `FlagN` | `overtick-server/src/runtime.rs` |
 | Console | `console.log` only; command errors abort output | Also `console.warn`/`console.error`; command errors reported separately | `overtick-runtime-v8/src/shim.js` |
+| Over-limit segment save or visual (Rust SDK / Wasmtime) | `RawMemory.segments` past 10 (loaded active segments included) or a visual past 500 KB room / 1000 KB map throws, failing the tick | Only that write is refused (`ERR_FULL`); the tick's other output stands | `overtick-types/src/constants.rs` |
+| Wasm bots on official servers (`bridge.js`) | Room status `timestamp`, `PowerCreep.spawnCooldownTime`/`deleteTime` are epoch ms | Converted to ticks with the observed tick rate; expired values read as the current tick | `overtick-bridge-js/bridge.js` |
 | Console output | Unbounded per tick | Capped at 64 lines × 1024 bytes per tick | `overtick-runtime-v8/src/config.rs` |
 | Object constructors | `new Creep(id)` etc. build a new object on each call | Return the tick's own object (`new Creep(id) === Game.getObjectById(id)`) | `overtick-runtime-v8/src/shim.js` |
 | `PowerCreep.usePower` at a non-object (a `RoomPosition`, an id string) | Accepted as a target: range-checked, then an intent naming no object | `ERR_INVALID_TARGET` (an intent names objects only) | `overtick-runtime-v8/src/shim.js` |

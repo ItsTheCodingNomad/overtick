@@ -1374,7 +1374,7 @@ fn pre_tick_transfer_free(room: &RoomState, target_id: ObjId, resource: Resource
     }
     if let Some(s) = room.structure(target_id) {
         if s.structure_type() == StructureType::Lab && resource != ResourceType::Energy {
-            return match crate::processor::labs::lab_mineral(&s.store) {
+            return match overtick_rules::lab_mineral(&s.store) {
                 Some((cur, _)) if cur != resource => 0,
                 _ => LAB_MINERAL_CAPACITY.saturating_sub(s.store.amount(resource)),
             };

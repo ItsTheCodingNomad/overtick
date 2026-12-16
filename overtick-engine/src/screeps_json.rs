@@ -205,8 +205,9 @@ impl UserMapper {
 }
 
 fn load_users(root: &Value, world: &mut World, mapper: &mut UserMapper) {
-    world.register_user(UserId::INVADER, "Invader");
-    world.register_user(UserId::SOURCE_KEEPER, "Source Keeper");
+    for npc in UserId::NPCS {
+        world.register_user(npc, npc.npc_username().unwrap_or_default());
+    }
     let default_gcl = root.get("gcl").and_then(json_u64).unwrap_or(0);
 
     if let Some(obj) = root.get("users").and_then(Value::as_object) {

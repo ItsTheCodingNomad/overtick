@@ -93,7 +93,7 @@ impl<'a> Writer<'a> {
     pub fn resource(&mut self, r: ResourceType) {
         let (tag, custom) = r.to_wire();
         self.u8(tag);
-        if tag == 255 {
+        if tag == ResourceType::WIRE_CUSTOM_TAG {
             self.u16(custom);
         }
     }
@@ -313,7 +313,7 @@ impl<'a> Reader<'a> {
 
     pub fn resource(&mut self) -> Result<ResourceType, WireError> {
         let tag = self.u8()?;
-        let custom = if tag == 255 { self.u16()? } else { 0 };
+        let custom = if tag == ResourceType::WIRE_CUSTOM_TAG { self.u16()? } else { 0 };
         ResourceType::from_wire(tag, custom)
             .ok_or(WireError::InvalidTag("resource", u32::from(tag)))
     }
@@ -381,9 +381,18 @@ impl<'a> Reader<'a> {
 
     pub fn vec<T>(
         &mut self,
-        mut f: impl FnMut(&mut Self) -> Result<T, WireError>,
+        f: impl FnMut(&mut Self) -> Result<T, WireError>,
     ) -> Result<Vec<T>, WireError> {
         let n = self.u32()? as usize;
+        self.vec_of(n, f)
+    }
+
+    /// Like [`Self::vec`] for a count read earlier.
+    pub fn vec_of<T>(
+        &mut self,
+        n: usize,
+        mut f: impl FnMut(&mut Self) -> Result<T, WireError>,
+    ) -> Result<Vec<T>, WireError> {
         let mut out = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
             out.push(f(self)?);

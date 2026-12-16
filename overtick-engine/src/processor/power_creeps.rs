@@ -18,7 +18,6 @@ use crate::{
         intents::{MoveTarget, PowerCreepIntentSet},
         logistics::{take_from_target, transfer_into_target},
         movement::{MovementPlanner, execute_power_creep_move},
-        room_intents::tile_accepts_site,
     },
     state::{Outbox, PowerCreepExit, RoomIdGen, RoomState, World},
 };
@@ -597,7 +596,7 @@ fn check_use_power_preconditions(
     Some((pc.pos, pc.owner, state.level, ops))
 }
 
-pub(crate) use overtick_rules::{has_stronger_power_effect, power_target_pos};
+use overtick_rules::{has_stronger_power_effect, power_target_pos, tile_accepts_site};
 
 fn exec_pwr_generate_ops(
     room: &mut RoomState,

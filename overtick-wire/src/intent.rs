@@ -10,13 +10,14 @@ use crate::{
     codec::{Reader, Writer},
 };
 
+/// Both intent counts lead, so a host can size the refusal buffer before applying any intent.
 pub fn encode_tick_batch(w: &mut Writer<'_>, batch: &TickBatch) {
     w.u32(batch.intents.len() as u32);
+    w.u32(batch.global_intents.len() as u32);
     for (room, intent) in &batch.intents {
         w.room_name(*room);
         encode_intent(w, intent);
     }
-    w.u32(batch.global_intents.len() as u32);
     for g in &batch.global_intents {
         encode_global_intent(w, g);
     }
@@ -49,8 +50,10 @@ pub fn encode_tick_batch(w: &mut Writer<'_>, batch: &TickBatch) {
 
 pub fn decode_tick_batch(bytes: &[u8]) -> Result<TickBatch, WireError> {
     let mut r = Reader::new(bytes);
-    let intents = r.vec(|r| Ok((r.room_name()?, decode_intent(r)?)))?;
-    let global_intents = r.vec(decode_global_intent)?;
+    let room_count = r.u32()? as usize;
+    let global_count = r.u32()? as usize;
+    let intents = r.vec_of(room_count, |r| Ok((r.room_name()?, decode_intent(r)?)))?;
+    let global_intents = r.vec_of(global_count, decode_global_intent)?;
     let updated_raw_memory = r.opt(|r| Ok(r.bytes()?.to_vec()))?;
     let updated_segments = r.vec(|r| Ok((r.u8()?, r.string()?)))?;
     let active_segments = r.opt(|r| Ok(r.bytes()?.to_vec()))?;

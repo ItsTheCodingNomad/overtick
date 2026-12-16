@@ -188,7 +188,7 @@ fn wasm_tick_metering_is_deterministic_and_captures_logs() {
     assert_eq!(res_b.outcome, TickOutcome::Ok);
     assert_eq!(res_a.fuel_consumed, res_b.fuel_consumed);
     assert_eq!(res_a.accepted_intents, 1);
-    assert_eq!(res_a.logs, vec!["colony online"]);
+    assert_eq!(res_a.output.logs, vec!["colony online"]);
     assert!(res_a.cpu_used > 0.2, "cpu_used should include fuel + 0.2 intent cost");
 }
 

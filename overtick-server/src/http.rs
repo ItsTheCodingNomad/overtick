@@ -808,13 +808,9 @@ fn insert_map_stat_user(
     if users_out.contains_key(&key) {
         return;
     }
-    let username = if uid == UserId::INVADER {
-        "Invader"
-    } else if uid == UserId::SOURCE_KEEPER {
-        "Source Keeper"
-    } else if let Some(u) = world.users.get(&uid) {
-        u.username.as_str()
-    } else {
+    let Some(username) =
+        uid.npc_username().or_else(|| world.users.get(&uid).map(|u| u.username.as_str()))
+    else {
         return;
     };
     users_out.insert(

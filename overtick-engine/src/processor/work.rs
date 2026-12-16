@@ -93,7 +93,9 @@ fn can_build_site(
     stype: StructureType,
     time: u32,
 ) -> bool {
-    if !stype.is_constructible() || !creep_pos.in_range_to(site_pos, 3) {
+    if !stype.is_constructible()
+        || !creep_pos.in_range_to(site_pos, overtick_types::constants::CREEP_RANGED_ACTION_RANGE)
+    {
         return false;
     }
     if room.structures.iter().any(|s| s.pos == site_pos && s.structure_type() == stype) {
@@ -304,7 +306,9 @@ pub(crate) fn exec_repair(room: &mut RoomState, creep_id: ObjId, target_id: ObjI
     let target = &room.structures[s_idx];
     if !target.structure_type().is_constructible()
         || target.hits >= target.hits_max
-        || !room.creeps[c_idx].pos.in_range_to(target.pos, 3)
+        || !room.creeps[c_idx]
+            .pos
+            .in_range_to(target.pos, overtick_types::constants::CREEP_RANGED_ACTION_RANGE)
     {
         return;
     }

@@ -1,3 +1,4 @@
+use overtick_rules::is_invulnerable;
 use overtick_types::{
     BodyPartType, BoostAction, ControllerSign, EventKind, ObjId, PowerId, Reservation,
     ResourceType, RoomEvent, StructureData, StructureType, UserId,
@@ -10,10 +11,7 @@ use overtick_types::{
 };
 use smol_str::SmolStr;
 
-use crate::{
-    processor::{combat::is_invulnerable, work::boosted_work_bonus},
-    state::RoomState,
-};
+use crate::{processor::work::boosted_work_bonus, state::RoomState};
 
 #[derive(Debug, Default)]
 pub(crate) struct ControllerTickState {
@@ -51,7 +49,10 @@ pub(crate) fn exec_upgrade_controller(
         return;
     };
     if room.structures[s_idx].owner != Some(room.creeps[c_idx].owner)
-        || !room.creeps[c_idx].pos.in_range_to(room.structures[s_idx].pos, 3)
+        || !room.creeps[c_idx].pos.in_range_to(
+            room.structures[s_idx].pos,
+            overtick_types::constants::CREEP_RANGED_ACTION_RANGE,
+        )
     {
         return;
     }

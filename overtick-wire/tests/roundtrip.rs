@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_types::{
     BodyPartType, Color, ConstructionSite, ControllerAction, CpuInfo, Creep, CreepAction, Deposit,
@@ -11,14 +11,17 @@ use overtick_types::{
 };
 use overtick_wire::{
     CHANNEL_COUNT, TickBatch, TickHeader,
-    codec::Writer,
+    codec::{Reader, Writer},
     frame::{
         decode_flags, decode_market_orders, decode_my_sites, decode_room_status, decode_rules,
         decode_terminal_network, decode_tick_frame, decode_usernames, encode_flags,
         encode_market_orders, encode_my_sites, encode_room_status, encode_rules,
         encode_terminal_network, encode_tick_frame, encode_usernames,
     },
-    intent::{decode_refusals, decode_tick_batch, encode_refusals, encode_tick_batch},
+    intent::{
+        decode_global_intent, decode_intent, decode_refusals, decode_tick_batch,
+        encode_global_intent, encode_intent, encode_refusals, encode_tick_batch,
+    },
 };
 use smallvec::smallvec;
 
@@ -322,14 +325,7 @@ fn tick_batch_refusals_and_channels_round_trip() {
     encode_terminal_network(&mut Writer::new(&mut buf), Some(&net));
     assert_eq!(decode_terminal_network(&buf).unwrap(), Some(net));
 
-    let rules = ServerRules {
-        controller_structures: BTreeMap::from([(
-            StructureType::Tower,
-            [0, 0, 0, 1, 1, 2, 2, 3, 6],
-        )]),
-        world_size: 20,
-        is_season12: true,
-    };
+    let rules = ServerRules { world_size: 20, is_season12: true };
     buf.clear();
     encode_rules(&mut Writer::new(&mut buf), &rules);
     assert_eq!(decode_rules(&buf).unwrap(), rules);
@@ -361,8 +357,11 @@ fn decode_refusals_rejects_ok_and_unknown_codes_and_bridge_js_tables_match_types
     // UTF-16 code unit memory validation rejects >2MB ASCII and validates segment IDs < 100.
     assert!(validate_raw_memory(&vec![b'a'; 2 * 1024 * 1024]).is_ok());
     assert!(validate_raw_memory(&vec![b'a'; 2 * 1024 * 1024 + 1]).is_err());
-    assert!(validate_segment_write(99, "ok", false, 0).is_ok());
-    assert!(validate_segment_write(100, "bad", false, 0).is_err());
+    assert!(validate_segment_write(99, "ok", []).is_ok());
+    assert!(validate_segment_write(100, "bad", []).is_err());
+    let loaded = 0..10u8;
+    assert!(validate_segment_write(5, "rewrite", loaded.clone()).is_ok());
+    assert!(validate_segment_write(10, "eleventh", loaded).is_err());
 
     // Parity check: bridge.js enum tables match overtick-types wire indices exactly.
     let js = include_str!("../../overtick-bridge-js/bridge.js");
@@ -384,4 +383,406 @@ fn decode_refusals_rejects_ok_and_unknown_codes_and_bridge_js_tables_match_types
     let rs_res: Vec<String> =
         RESOURCES_ALL.iter().chain(&ACCOUNT_RESOURCES).map(ToString::to_string).collect();
     assert_eq!(js_res, rs_res);
+
+    let js_int = |name: &str| -> i64 {
+        let decl = format!("const {name} = ");
+        let start = js.find(&decl).expect("scalar decl in bridge.js") + decl.len();
+        let lit = &js[start..start + js[start..].find(';').expect("closing ;")];
+        lit.strip_prefix("0x").map_or_else(
+            || lit.parse().expect("decimal literal"),
+            |hex| i64::from_str_radix(hex, 16).expect("hex literal"),
+        )
+    };
+    assert_eq!(js_int("WIRE_MAGIC"), i64::from(overtick_wire::WIRE_MAGIC));
+    assert_eq!(js_int("CHANNEL_COUNT"), overtick_wire::CHANNEL_COUNT as i64);
+    assert_eq!(js_int("HOST_EXT_ROOM_STATUS"), i64::from(overtick_wire::HOST_EXT_ROOM_STATUS));
+    assert_eq!(js_int("FLUSH_ERR_REFUSAL_CAP"), i64::from(overtick_wire::FLUSH_ERR_REFUSAL_CAP));
+}
+
+const INTENT_SHAPE: [usize; 14] = [24, 5, 3, 4, 2, 1, 1, 1, 1, 1, 1, 1, 10, 3];
+const GLOBAL_INTENT_SHAPE: [usize; 3] = [5, 7, 4];
+
+const fn creep_tag(a: &CreepAction) -> usize {
+    match a {
+        CreepAction::Move(_) => 0,
+        CreepAction::MoveToCreep(_) => 1,
+        CreepAction::Pull(_) => 2,
+        CreepAction::Harvest(_) => 3,
+        CreepAction::Attack(_) => 4,
+        CreepAction::RangedAttack(_) => 5,
+        CreepAction::RangedMassAttack => 6,
+        CreepAction::Heal(_) => 7,
+        CreepAction::RangedHeal(_) => 8,
+        CreepAction::Build(_) => 9,
+        CreepAction::Repair(_) => 10,
+        CreepAction::Dismantle(_) => 11,
+        CreepAction::UpgradeController(_) => 12,
+        CreepAction::ClaimController(_) => 13,
+        CreepAction::ReserveController(_) => 14,
+        CreepAction::AttackController(_) => 15,
+        CreepAction::GenerateSafeMode(_) => 16,
+        CreepAction::SignController { .. } => 17,
+        CreepAction::Drop { .. } => 18,
+        CreepAction::Pickup(_) => 19,
+        CreepAction::Transfer { .. } => 20,
+        CreepAction::Withdraw { .. } => 21,
+        CreepAction::Say { .. } => 22,
+        CreepAction::Suicide => 23,
+    }
+}
+
+const fn spawn_tag(a: &SpawnAction) -> usize {
+    match a {
+        SpawnAction::SpawnCreep { .. } => 0,
+        SpawnAction::RenewCreep(_) => 1,
+        SpawnAction::RecycleCreep(_) => 2,
+        SpawnAction::CancelSpawning => 3,
+        SpawnAction::SetDirections(_) => 4,
+    }
+}
+
+const fn tower_tag(a: &TowerAction) -> usize {
+    match a {
+        TowerAction::Attack(_) => 0,
+        TowerAction::Heal(_) => 1,
+        TowerAction::Repair(_) => 2,
+    }
+}
+
+const fn lab_tag(a: &LabAction) -> usize {
+    match a {
+        LabAction::RunReaction { .. } => 0,
+        LabAction::ReverseReaction { .. } => 1,
+        LabAction::BoostCreep { .. } => 2,
+        LabAction::UnboostCreep(_) => 3,
+    }
+}
+
+const fn controller_tag(a: &ControllerAction) -> usize {
+    match a {
+        ControllerAction::Unclaim => 0,
+        ControllerAction::ActivateSafeMode => 1,
+    }
+}
+
+const fn room_tag(a: &RoomAction) -> usize {
+    match a {
+        RoomAction::CreateConstructionSite { .. } => 0,
+        RoomAction::RemoveConstructionSite(_) => 1,
+        RoomAction::DestroyStructure(_) => 2,
+    }
+}
+
+const fn power_creep_tag(a: &PowerCreepAction) -> usize {
+    match a {
+        PowerCreepAction::Move(_) => 0,
+        PowerCreepAction::MoveToCreep(_) => 1,
+        PowerCreepAction::UsePower { .. } => 2,
+        PowerCreepAction::EnableRoom(_) => 3,
+        PowerCreepAction::Renew(_) => 4,
+        PowerCreepAction::Transfer { .. } => 5,
+        PowerCreepAction::Withdraw { .. } => 6,
+        PowerCreepAction::Pickup(_) => 7,
+        PowerCreepAction::Drop { .. } => 8,
+        PowerCreepAction::Say { .. } => 9,
+    }
+}
+
+const fn intent_tag(i: &Intent) -> (usize, usize) {
+    match i {
+        Intent::Creep { action, .. } => (0, creep_tag(action)),
+        Intent::Spawn { action, .. } => (1, spawn_tag(action)),
+        Intent::Tower { action, .. } => (2, tower_tag(action)),
+        Intent::Lab { action, .. } => (3, lab_tag(action)),
+        Intent::Controller { action, .. } => (4, controller_tag(action)),
+        Intent::LinkTransfer { .. } => (5, 0),
+        Intent::TerminalSend { .. } => (6, 0),
+        Intent::ObserveRoom { .. } => (7, 0),
+        Intent::ProcessPower { .. } => (8, 0),
+        Intent::LaunchNuke { .. } => (9, 0),
+        Intent::FactoryProduce { .. } => (10, 0),
+        Intent::SetPublic { .. } => (11, 0),
+        Intent::PowerCreep { action, .. } => (12, power_creep_tag(action)),
+        Intent::Room(action) => (13, room_tag(action)),
+    }
+}
+
+const fn global_intent_tag(g: &GlobalIntent) -> (usize, usize) {
+    match g {
+        GlobalIntent::Market(a) => (
+            0,
+            match a {
+                MarketAction::CreateOrder { .. } => 0,
+                MarketAction::CancelOrder(_) => 1,
+                MarketAction::ChangeOrderPrice { .. } => 2,
+                MarketAction::ExtendOrder { .. } => 3,
+                MarketAction::Deal { .. } => 4,
+            },
+        ),
+        GlobalIntent::PowerCreep(a) => (
+            1,
+            match a {
+                PowerCreepGlobalAction::Create { .. } => 0,
+                PowerCreepGlobalAction::Upgrade { .. } => 1,
+                PowerCreepGlobalAction::Spawn { .. } => 2,
+                PowerCreepGlobalAction::Suicide(_) => 3,
+                PowerCreepGlobalAction::Delete { .. } => 4,
+                PowerCreepGlobalAction::CancelDelete { .. } => 5,
+                PowerCreepGlobalAction::Rename { .. } => 6,
+            },
+        ),
+        GlobalIntent::Flag(a) => (
+            2,
+            match a {
+                FlagAction::Create { .. } => 0,
+                FlagAction::Remove { .. } => 1,
+                FlagAction::SetPosition { .. } => 2,
+                FlagAction::SetColor { .. } => 3,
+            },
+        ),
+    }
+}
+
+fn assert_covers(shape: &[usize], seen: impl IntoIterator<Item = (usize, usize)>) {
+    let seen: BTreeSet<_> = seen.into_iter().collect();
+    let want: BTreeSet<_> =
+        shape.iter().enumerate().flat_map(|(top, &n)| (0..n).map(move |sub| (top, sub))).collect();
+    assert_eq!(seen, want);
+}
+
+fn intent_samples(pos: Pos) -> Vec<Intent> {
+    let id = ObjId::from_u64;
+    let a = id(1);
+    let t = id(2);
+    let room = RoomName::from_coords(-3, 7);
+    let custom = ResourceType::Custom(u16::MAX);
+    let mut creep: Vec<CreepAction> = Direction::ALL.into_iter().map(CreepAction::Move).collect();
+    creep.extend([
+        CreepAction::MoveToCreep(t),
+        CreepAction::Pull(t),
+        CreepAction::Harvest(t),
+        CreepAction::Attack(t),
+        CreepAction::RangedAttack(t),
+        CreepAction::RangedMassAttack,
+        CreepAction::Heal(t),
+        CreepAction::RangedHeal(t),
+        CreepAction::Build(t),
+        CreepAction::Repair(t),
+        CreepAction::Dismantle(t),
+        CreepAction::UpgradeController(t),
+        CreepAction::ClaimController(t),
+        CreepAction::ReserveController(t),
+        CreepAction::AttackController(t),
+        CreepAction::GenerateSafeMode(t),
+        CreepAction::SignController { target: t, text: "ünï 署名".into() },
+        CreepAction::SignController { target: t, text: "".into() },
+        CreepAction::Drop { resource: ResourceType::Energy, amount: None },
+        CreepAction::Drop { resource: custom, amount: Some(u32::MAX) },
+        CreepAction::Pickup(t),
+        CreepAction::Transfer { target: t, resource: ResourceType::Pixel, amount: None },
+        CreepAction::Transfer { target: t, resource: custom, amount: Some(0) },
+        CreepAction::Withdraw { target: t, resource: ResourceType::Hydrogen, amount: None },
+        CreepAction::Withdraw { target: t, resource: ResourceType::Custom(0), amount: Some(7) },
+        CreepAction::Say { message: "hi".into(), is_public: true },
+        CreepAction::Say { message: "".into(), is_public: false },
+        CreepAction::Suicide,
+    ]);
+    let spawn = [
+        SpawnAction::SpawnCreep {
+            name: "w1".into(),
+            body: BodyPartType::ALL.to_vec(),
+            directions: Some(Direction::ALL.into_iter().collect()),
+            energy_structures: Some(vec![id(3), id(4)]),
+        },
+        SpawnAction::SpawnCreep {
+            name: "w2".into(),
+            body: Vec::new(),
+            directions: Some(smallvec![]),
+            energy_structures: Some(Vec::new()),
+        },
+        SpawnAction::SpawnCreep {
+            name: "w3".into(),
+            body: vec![BodyPartType::Move],
+            directions: None,
+            energy_structures: None,
+        },
+        SpawnAction::RenewCreep(t),
+        SpawnAction::RecycleCreep(t),
+        SpawnAction::CancelSpawning,
+        SpawnAction::SetDirections(smallvec![]),
+        SpawnAction::SetDirections(smallvec![Direction::TopLeft, Direction::Bottom]),
+    ];
+    let tower = [TowerAction::Attack(t), TowerAction::Heal(t), TowerAction::Repair(t)];
+    let lab = [
+        LabAction::RunReaction { lab1: id(3), lab2: id(4) },
+        LabAction::ReverseReaction { lab1: id(3), lab2: id(4) },
+        LabAction::BoostCreep { target: t, body_parts_count: None },
+        LabAction::BoostCreep { target: t, body_parts_count: Some(i8::MIN) },
+        LabAction::BoostCreep { target: t, body_parts_count: Some(i8::MAX) },
+        LabAction::UnboostCreep(t),
+    ];
+    let pc = [
+        PowerCreepAction::Move(Direction::BottomRight),
+        PowerCreepAction::MoveToCreep(t),
+        PowerCreepAction::UsePower { power: PowerId::GenerateOps, target: None },
+        PowerCreepAction::UsePower { power: PowerId::OperateFactory, target: Some(t) },
+        PowerCreepAction::EnableRoom(t),
+        PowerCreepAction::Renew(t),
+        PowerCreepAction::Transfer { target: t, resource: ResourceType::Ops, amount: None },
+        PowerCreepAction::Transfer { target: t, resource: custom, amount: Some(5) },
+        PowerCreepAction::Withdraw { target: t, resource: ResourceType::Energy, amount: None },
+        PowerCreepAction::Withdraw { target: t, resource: custom, amount: Some(u32::MAX) },
+        PowerCreepAction::Pickup(t),
+        PowerCreepAction::Drop { resource: ResourceType::Power, amount: None },
+        PowerCreepAction::Drop { resource: custom, amount: Some(1) },
+        PowerCreepAction::Say { message: "op".into(), is_public: true },
+        PowerCreepAction::Say { message: "".into(), is_public: false },
+    ];
+    let rooms = [
+        RoomAction::CreateConstructionSite {
+            pos,
+            structure_type: StructureType::Spawn,
+            name: Some("Spawn1".into()),
+        },
+        RoomAction::CreateConstructionSite { pos, structure_type: StructureType::Road, name: None },
+        RoomAction::RemoveConstructionSite(t),
+        RoomAction::DestroyStructure(t),
+    ];
+
+    let mut out: Vec<Intent> =
+        creep.into_iter().map(|action| Intent::Creep { actor: a, action }).collect();
+    out.extend(spawn.into_iter().map(|action| Intent::Spawn { actor: a, action }));
+    out.extend(tower.into_iter().map(|action| Intent::Tower { actor: a, action }));
+    out.extend(lab.into_iter().map(|action| Intent::Lab { actor: a, action }));
+    out.extend(
+        [ControllerAction::Unclaim, ControllerAction::ActivateSafeMode]
+            .into_iter()
+            .map(|action| Intent::Controller { actor: a, action }),
+    );
+    out.extend([
+        Intent::LinkTransfer { actor: a, target: t, amount: None },
+        Intent::LinkTransfer { actor: a, target: t, amount: Some(800) },
+        Intent::TerminalSend {
+            actor: a,
+            resource: ResourceType::Energy,
+            amount: 1000,
+            target_room: room,
+            description: None,
+        },
+        Intent::TerminalSend {
+            actor: a,
+            resource: custom,
+            amount: u32::MAX,
+            target_room: room,
+            description: Some("trade 交易".into()),
+        },
+        Intent::ObserveRoom { actor: a, target_room: room },
+        Intent::ProcessPower { actor: a },
+        Intent::LaunchNuke { actor: a, target_room: room, target_pos: pos },
+        Intent::FactoryProduce { actor: a, resource: ResourceType::Battery },
+        Intent::FactoryProduce { actor: a, resource: custom },
+        Intent::SetPublic { actor: a, is_public: true },
+        Intent::SetPublic { actor: a, is_public: false },
+    ]);
+    out.extend(pc.into_iter().map(|action| Intent::PowerCreep { actor: a, action }));
+    out.extend(rooms.into_iter().map(Intent::Room));
+    out
+}
+
+fn global_intent_samples(pos: Pos) -> Vec<GlobalIntent> {
+    let id = ObjId::from_u64;
+    let room = RoomName::from_coords(5, -6);
+    let market = [
+        MarketAction::CreateOrder {
+            order_type: OrderType::Buy,
+            resource_type: ResourceType::Energy,
+            price_milli: u64::MAX,
+            total_amount: 1,
+            room_name: Some(room),
+        },
+        MarketAction::CreateOrder {
+            order_type: OrderType::Sell,
+            resource_type: ResourceType::Custom(9),
+            price_milli: 0,
+            total_amount: u32::MAX,
+            room_name: None,
+        },
+        MarketAction::CancelOrder(id(1)),
+        MarketAction::ChangeOrderPrice { order_id: id(1), new_price_milli: 1_500 },
+        MarketAction::ExtendOrder { order_id: id(1), add_amount: 250 },
+        MarketAction::Deal { order_id: id(1), amount: 100, target_room: Some(room) },
+        MarketAction::Deal { order_id: id(1), amount: 100, target_room: None },
+    ];
+    let pc = [
+        PowerCreepGlobalAction::Create { name: "pc1".into(), class: PowerClass::Operator },
+        PowerCreepGlobalAction::Upgrade { id: id(2), power: PowerId::OperateController },
+        PowerCreepGlobalAction::Spawn { name: "pc1".into(), power_spawn_id: id(3), room },
+        PowerCreepGlobalAction::Suicide(id(2)),
+        PowerCreepGlobalAction::Delete { id: id(2) },
+        PowerCreepGlobalAction::CancelDelete { id: id(2) },
+        PowerCreepGlobalAction::Rename { id: id(2), name: "新名".into() },
+    ];
+    let flags = [
+        FlagAction::Create {
+            room,
+            pos,
+            name: Some("F1".into()),
+            color: Color::Red,
+            secondary_color: Color::White,
+        },
+        FlagAction::Create {
+            room,
+            pos,
+            name: None,
+            color: Color::White,
+            secondary_color: Color::Red,
+        },
+        FlagAction::Remove { name: "F1".into() },
+        FlagAction::SetPosition { name: "F1".into(), room, pos },
+        FlagAction::SetColor {
+            name: "F1".into(),
+            color: Color::Brown,
+            secondary_color: Color::Grey,
+        },
+    ];
+    market
+        .into_iter()
+        .map(GlobalIntent::Market)
+        .chain(pc.into_iter().map(GlobalIntent::PowerCreep))
+        .chain(flags.into_iter().map(GlobalIntent::Flag))
+        .collect()
+}
+
+#[test]
+fn every_intent_and_global_intent_variant_round_trips() {
+    let intents = intent_samples(Pos::new(49, 0).unwrap());
+    let globals = global_intent_samples(Pos::new(0, 49).unwrap());
+    assert_covers(&INTENT_SHAPE, intents.iter().map(intent_tag));
+    assert_covers(&GLOBAL_INTENT_SHAPE, globals.iter().map(global_intent_tag));
+
+    let mut buf = Vec::new();
+    for intent in &intents {
+        buf.clear();
+        encode_intent(&mut Writer::new(&mut buf), intent);
+        let mut r = Reader::new(&buf);
+        assert_eq!(&decode_intent(&mut r).unwrap(), intent);
+        assert!(r.take(1).is_err(), "trailing bytes after {intent:?}");
+    }
+    for global in &globals {
+        buf.clear();
+        encode_global_intent(&mut Writer::new(&mut buf), global);
+        let mut r = Reader::new(&buf);
+        assert_eq!(&decode_global_intent(&mut r).unwrap(), global);
+        assert!(r.take(1).is_err(), "trailing bytes after {global:?}");
+    }
+
+    let room = RoomName::from_coords(0, 0);
+    let batch = TickBatch {
+        intents: intents.into_iter().map(|i| (room, i)).collect(),
+        global_intents: globals,
+        ..TickBatch::default()
+    };
+    buf.clear();
+    encode_tick_batch(&mut Writer::new(&mut buf), &batch);
+    assert_eq!(decode_tick_batch(&buf).unwrap(), batch);
 }

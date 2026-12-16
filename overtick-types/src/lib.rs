@@ -49,8 +49,8 @@ pub use power::{
     PowerState, power_creep_delete_cost, power_level,
 };
 pub use snapshot::{
-    CpuInfo, ForeignSegment, IntentEnvelope, IntentRefusal, NpcMoveMemory, NpcPath, NpcRoute,
-    RoomState, RoomStatusInfo, RoomStatusKind, ServerRules, TickSnapshot, UserState,
+    BotOutput, CpuInfo, ForeignSegment, IntentEnvelope, IntentRefusal, NpcMoveMemory, NpcPath,
+    NpcRoute, RoomState, RoomStatusInfo, RoomStatusKind, ServerRules, TickSnapshot, UserState,
 };
 pub use store::{Store, StoreCapacity};
 pub use terminal_network::TerminalNetwork;

@@ -38,7 +38,7 @@ pub(crate) fn exec_create_construction_site(
     });
 }
 
-pub(crate) use overtick_rules::{can_place_construction_site, tile_accepts_site};
+use overtick_rules::can_place_construction_site;
 
 pub(crate) fn exec_remove_construction_site(
     room: &mut RoomState,

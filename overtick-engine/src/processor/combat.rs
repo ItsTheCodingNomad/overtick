@@ -46,7 +46,7 @@ impl CombatLedger {
     }
 }
 
-pub(crate) use overtick_rules::{has_fortify_effect, is_invulnerable};
+use overtick_rules::has_fortify_effect;
 
 pub(crate) fn is_structure_fortified(
     room: &RoomState,
@@ -231,7 +231,7 @@ fn collect_mass_attack_targets(
     for pc in &room.power_creeps {
         if pc.owner != owner
             && pc.hits > 0
-            && origin.in_range_to(pc.pos, 3)
+            && origin.in_range_to(pc.pos, overtick_types::constants::CREEP_RANGED_ACTION_RANGE)
             && !has_fortify_effect(room, pc.id, time, true)
         {
             let dmg = mass_attack_damage(base_power, origin.range_to(pc.pos));
@@ -261,7 +261,7 @@ fn is_mass_attack_creep(
     c.owner != owner
         && !c.spawning
         && c.hits > 0
-        && origin.in_range_to(c.pos, 3)
+        && origin.in_range_to(c.pos, overtick_types::constants::CREEP_RANGED_ACTION_RANGE)
         && !has_fortify_effect(room, c.id, time, true)
 }
 
@@ -276,7 +276,7 @@ fn is_mass_attack_structure(
         s.owner.is_some_and(|o| o != owner) || s.structure_type() == StructureType::PowerBank;
     is_enemy
         && s.hits > 0
-        && origin.in_range_to(s.pos, 3)
+        && origin.in_range_to(s.pos, overtick_types::constants::CREEP_RANGED_ACTION_RANGE)
         && !has_fortify_effect(room, s.id, time, true)
 }
 

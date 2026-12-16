@@ -13,8 +13,8 @@ use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchAbort, SearchOpts, WorldPos, search_checked,
 };
 use overtick_types::{
-    ControllerAction, CreepAction, ErrorCode, GlobalIntent, Intent, LabAction, ObjId, Pos,
-    PowerCreepAction, ROOM_SIZE, RoomAction, RoomName, RoomStatusKind, SpawnAction, Terrain,
+    BotOutput, ControllerAction, CreepAction, ErrorCode, GlobalIntent, Intent, LabAction, ObjId,
+    Pos, PowerCreepAction, ROOM_SIZE, RoomAction, RoomName, RoomStatusKind, SpawnAction, Terrain,
     TickSnapshot, TileTerrain, TowerAction, UserId,
     constants::{
         INTENT_CPU_COST, MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK,
@@ -28,16 +28,11 @@ use crate::config::{ForeignSegment, V8SandboxConfig};
 pub(crate) struct ActiveV8Tick {
     pub snapshot: TickSnapshot,
     pub raw_memory: Vec<u8>,
-    pub updated_raw_memory: Option<Vec<u8>>,
+    pub out: BotOutput,
     pub inter_shard_memory: Option<String>,
     pub updated_inter_shard_memory: Option<Option<String>>,
     pub segments: BTreeMap<u8, String>,
-    pub updated_segments: BTreeMap<u8, String>,
-    pub active_segments: Option<Vec<u8>>,
     pub foreign_segment: Option<ForeignSegment>,
-    pub public_segments: Option<Vec<u8>>,
-    pub default_public_segment: Option<Option<u8>>,
-    pub active_foreign_segment: Option<(String, Option<u8>)>,
     pub terrains: Arc<BTreeMap<RoomName, Terrain>>,
     pub validation_ctx: IntentValidationCtx,
     pub global_ctx: GlobalValidationCtx,
@@ -49,11 +44,8 @@ pub(crate) struct ActiveV8Tick {
     pub cpu_bucket: f64,
     pub tick_limit: f64,
     pub halt_requested: bool,
-    pub logs: Vec<String>,
     pub console_results: Vec<String>,
     pub console_error: Option<String>,
-    pub visuals: BTreeMap<String, String>,
-    pub map_visual: Option<String>,
     pub start: Instant,
 }
 
@@ -738,10 +730,14 @@ fn cb_cpu_info(
     _args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
 ) {
-    let (limit, tick_limit, bucket) = scope
-        .get_slot::<V8HostSlot>()
-        .and_then(|s| s.active.as_ref())
-        .map_or((20.0, 500.0, 10_000.0), |a| (a.cpu_limit, a.tick_limit, a.cpu_bucket));
+    let (limit, tick_limit, bucket) =
+        scope.get_slot::<V8HostSlot>().and_then(|s| s.active.as_ref()).map_or_else(
+            || {
+                let d = overtick_types::CpuInfo::default();
+                (d.limit, d.tick_limit, d.bucket)
+            },
+            |a| (a.cpu_limit, a.tick_limit, a.cpu_bucket),
+        );
     let json = format!(r#"{{"limit":{limit},"tickLimit":{tick_limit},"bucket":{bucket}}}"#);
     if let Some(s) = v8::String::new(scope, &json) {
         rv.set(s.into());
@@ -802,7 +798,7 @@ fn cb_get_raw_memory(
     let text = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_ref()).map_or_else(
         String::new,
         |a| {
-            let src = a.updated_raw_memory.as_deref().unwrap_or(&a.raw_memory);
+            let src = a.out.raw_memory.as_deref().unwrap_or(&a.raw_memory);
             String::from_utf8_lossy(src).into_owned()
         },
     );
@@ -825,12 +821,12 @@ fn cb_set_raw_memory(
     if text.encode_utf16().count() > RAW_MEMORY_MAX_BYTES {
         // Driver `saveUserMemory` rejects an oversized end-of-tick Memory, keeping the stored one.
         if end_of_tick {
-            active.updated_raw_memory = None;
+            active.out.raw_memory = None;
         }
         rv.set_int32(i32::from(ErrorCode::InvalidArgs.as_i8()));
         return;
     }
-    active.updated_raw_memory = Some(text.into_bytes());
+    active.out.raw_memory = Some(text.into_bytes());
     rv.set_int32(0);
 }
 
@@ -931,7 +927,7 @@ fn cb_set_active_segments(
         && ids.iter().all(|&id| usize::from(id) < MEMORY_SEGMENT_COUNT)
         && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
     {
-        active.active_segments = Some(ids);
+        active.out.active_segments = Some(ids);
     }
 }
 
@@ -947,7 +943,7 @@ fn cb_save_segments(
         Ok(segments) => {
             if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
             {
-                active.updated_segments = segments;
+                active.out.segments = segments;
             }
             String::new()
         }
@@ -1074,7 +1070,7 @@ fn cb_set_public_segments(
         && ids.iter().all(|&id| usize::from(id) < MEMORY_SEGMENT_COUNT)
         && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
     {
-        active.public_segments = Some(ids);
+        active.out.public_segments = Some(ids);
     }
 }
 
@@ -1094,7 +1090,7 @@ fn cb_set_default_public_segment(
         return;
     };
     if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
-        active.default_public_segment = Some(id_opt);
+        active.out.default_public_segment = Some(id_opt);
     }
 }
 
@@ -1118,7 +1114,7 @@ fn cb_set_active_foreign_segment(
             .and_then(|n| ((n as usize) < MEMORY_SEGMENT_COUNT).then_some(n as u8))
     };
     if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
-        active.active_foreign_segment = Some((username, id_opt));
+        active.out.foreign_request = Some((username, id_opt));
     }
 }
 
@@ -1147,7 +1143,7 @@ fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, msg: String, is_result:
     let Some(active) = slot.active.as_mut() else {
         return;
     };
-    let dest = if is_result { &mut active.console_results } else { &mut active.logs };
+    let dest = if is_result { &mut active.console_results } else { &mut active.out.logs };
     if dest.len() >= max_logs {
         return;
     }
@@ -1202,7 +1198,7 @@ fn cb_save_visuals(
     {
         for (room, payload) in map {
             if payload.encode_utf16().count() <= 500 * 1024 {
-                active.visuals.insert(room, payload);
+                active.out.visuals.insert(room, payload);
             }
         }
     }
@@ -1217,6 +1213,6 @@ fn cb_save_map_visual(
     if payload.encode_utf16().count() <= 1000 * 1024
         && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
     {
-        active.map_visual = Some(payload);
+        active.out.map_visual = Some(payload);
     }
 }

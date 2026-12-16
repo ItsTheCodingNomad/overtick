@@ -7,7 +7,7 @@ use std::{
 
 use overtick_engine::{Bot, IntentSink, World, WorldSnapshot};
 use overtick_types::{
-    RoomName, Terrain, TickSnapshot, UserId,
+    BotOutput, RoomName, Terrain, TickSnapshot, UserId,
     constants::{CPU_BUCKET_SIZE, cpu_bucket_after_run, cpu_bucket_after_skip, cpu_tick_limit},
 };
 
@@ -206,16 +206,11 @@ impl V8BotInstance {
             slot.active = Some(ActiveV8Tick {
                 snapshot: tick_snapshot,
                 raw_memory,
-                updated_raw_memory: None,
+                out: BotOutput::default(),
                 inter_shard_memory: self.inter_shard_memory.clone(),
                 updated_inter_shard_memory: None,
                 segments: active_segs,
-                updated_segments: BTreeMap::new(),
-                active_segments: None,
                 foreign_segment,
-                public_segments: None,
-                default_public_segment: None,
-                active_foreign_segment: None,
                 terrains: Arc::new(terrains),
                 validation_ctx,
                 global_ctx: Default::default(),
@@ -227,11 +222,8 @@ impl V8BotInstance {
                 cpu_bucket: self.cpu_bucket.max(0.0),
                 tick_limit,
                 halt_requested: false,
-                logs: Vec::new(),
                 console_results: Vec::new(),
                 console_error: None,
-                visuals: BTreeMap::new(),
-                map_visual: None,
                 start: Instant::now(),
             });
         }
@@ -291,16 +283,16 @@ impl V8BotInstance {
                 res.updated_inter_shard_memory = active.updated_inter_shard_memory;
             }
             res.cpu_used = cpu_used;
-            res.logs = active.logs;
+            res.output.logs = active.out.logs;
             res.console_results = active.console_results;
             res.console_error = active.console_error;
             return res;
         }
         self.cpu_bucket = cpu_bucket_after_run(self.cpu_bucket, active.cpu_limit, cpu_used);
-        for (&id, val) in &active.updated_segments {
+        for (&id, val) in &active.out.segments {
             self.segments.insert(id, val.clone());
         }
-        if let Some(ref next_active) = active.active_segments {
+        if let Some(ref next_active) = active.out.active_segments {
             self.active_segments = next_active.clone();
         }
         if let Some(ref next_ism) = active.updated_inter_shard_memory {
@@ -313,18 +305,10 @@ impl V8BotInstance {
             accepted_intents: active.accepted_count,
             intents: active.accepted,
             global_intents: active.global_accepted,
-            logs: active.logs,
+            output: active.out,
             console_results: active.console_results,
             console_error: active.console_error,
-            visuals: active.visuals,
-            map_visual: active.map_visual,
-            updated_raw_memory: active.updated_raw_memory,
             updated_inter_shard_memory: active.updated_inter_shard_memory,
-            updated_segments: active.updated_segments,
-            active_segments: active.active_segments,
-            public_segments: active.public_segments,
-            default_public_segment: active.default_public_segment,
-            active_foreign_segment: active.active_foreign_segment,
         }
     }
 }
@@ -337,18 +321,10 @@ fn empty_result(outcome: V8TickOutcome, cpu_bucket: f64) -> V8TickResult {
         accepted_intents: 0,
         intents: BTreeMap::new(),
         global_intents: Vec::new(),
-        logs: Vec::new(),
+        output: BotOutput::default(),
         console_results: Vec::new(),
         console_error: None,
-        visuals: BTreeMap::new(),
-        map_visual: None,
-        updated_raw_memory: None,
         updated_inter_shard_memory: None,
-        updated_segments: BTreeMap::new(),
-        active_segments: None,
-        public_segments: None,
-        default_public_segment: None,
-        active_foreign_segment: None,
     }
 }
 
@@ -466,7 +442,7 @@ impl Bot for V8BotInstance {
 }
 
 fn forward_v8_result(res: V8TickResult, sink: &mut IntentSink<'_>) {
-    if let Some(mem) = res.updated_raw_memory {
+    if let Some(mem) = res.output.raw_memory {
         let _ = sink.set_raw_memory(mem);
     }
     for (room_name, list) in res.intents {
