@@ -333,6 +333,63 @@ fn mixed_native_wasm_and_js_bots_coexist_in_one_world() {
 }
 
 #[test]
+fn tri_target_same_wasm_runs_on_native_wasmtime_and_official_js_bridge() {
+    use base64::Engine as _;
+    use overtick_runtime_v8::JsModule;
+
+    let u_wasm = UserId(21);
+    let u_js_bridge = UserId(22);
+    let r_wasm: RoomName = "W0N0".parse().unwrap();
+    let r_bridge: RoomName = "E0N0".parse().unwrap();
+
+    let mut world = World::new(100);
+    world.insert_room(make_colony_room(r_wasm, 100, u_wasm));
+    world.insert_room(make_colony_room(r_bridge, 200, u_js_bridge));
+
+    let wasm_bytes = colony_wasm_bytes();
+    let wasm_engine = WasmEngine::new().unwrap();
+    let wasm_mod = wasm_engine.compile(wasm_bytes).unwrap();
+    let wasm_bot = wasm_mod.instantiate(SandboxConfig::default()).unwrap();
+
+    let bridge_src = include_str!("../../overtick-bridge-js/bridge.js");
+    let main_src = "const { createBridge } = require('bridge');\nconst loop = createBridge(require('bot'));\nmodule.exports.loop = loop;\n";
+    let mut bundle = BTreeMap::new();
+    bundle.insert("main".to_owned(), JsModule::Text(main_src.to_owned()));
+    bundle.insert("bridge".to_owned(), JsModule::Text(bridge_src.to_owned()));
+    bundle.insert(
+        "bot".to_owned(),
+        JsModule::Binary { binary: base64::engine::general_purpose::STANDARD.encode(wasm_bytes) },
+    );
+    let js_bridge_bot = V8BotInstance::new_bundle(&bundle, V8SandboxConfig::default()).unwrap();
+
+    let mut runner = SimRunner::new(world);
+    runner.seat_bot(u_wasm, "wasmtime_bot", Box::new(wasm_bot));
+    runner.seat_bot(u_js_bridge, "official_js_bridge_bot", Box::new(js_bridge_bot));
+
+    runner.run_ticks(450);
+
+    let gcl_wasm = runner.world().users[&u_wasm].gcl;
+    let gcl_bridge = runner.world().users[&u_js_bridge].gcl;
+    assert!(gcl_wasm > 200, "wasmtime bot should upgrade past RCL2, got gcl={gcl_wasm}");
+    assert_eq!(
+        gcl_bridge, gcl_wasm,
+        "EXACT SAME colony_bot.wasm must achieve identical GCL via overtick-bridge-js ({gcl_bridge}) and Wasmtime ({gcl_wasm})"
+    );
+    for (label, rn) in [("wasmtime", r_wasm), ("bridge-js", r_bridge)] {
+        let ctrl = runner.world().rooms[&rn].controller().unwrap();
+        match ctrl.data {
+            StructureData::Controller { level, progress, .. } => {
+                assert!(
+                    level >= 2,
+                    "{label} should reach RCL2 (level={level}, progress={progress})"
+                );
+            }
+            _ => panic!("expected controller"),
+        }
+    }
+}
+
+#[test]
 fn js_terminal_node_api_and_connectivity_filter() {
     let user = UserId(1);
     let r0: RoomName = "E0N0".parse().unwrap();

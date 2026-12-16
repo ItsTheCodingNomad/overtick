@@ -1,0 +1,1508 @@
+// overtick-bridge-js: zero-wasm-bindgen Official Screeps JS runtime for unified overtick-wire .wasm bots.
+"use strict";
+
+const WIRE_MAGIC = 0x4f545702;
+const CHANNEL_COUNT = 11;
+
+const BODY_PARTS = ["move", "work", "carry", "attack", "ranged_attack", "tough", "heal", "claim"];
+const BODY_PART_ID = Object.fromEntries(BODY_PARTS.map((k, i) => [k, i]));
+
+const STRUCTURES = [
+  "spawn", "extension", "road", "constructedWall", "rampart", "keeperLair", "portal",
+  "controller", "link", "storage", "tower", "observer", "powerBank", "powerSpawn",
+  "extractor", "lab", "terminal", "container", "nuker", "factory", "invaderCore", "terminalNode",
+];
+const STRUCTURE_ID = Object.fromEntries(STRUCTURES.map((k, i) => [k, i]));
+
+const RESOURCES = [
+  "energy", "power", "H", "O", "U", "K", "L", "Z", "X", "G",
+  "OH", "ZK", "UL", "UH", "UO", "KH", "KO", "LH", "LO", "ZH", "ZO", "GH", "GO",
+  "UH2O", "UHO2", "KH2O", "KHO2", "LH2O", "LHO2", "ZH2O", "ZHO2", "GH2O", "GHO2",
+  "XUH2O", "XUHO2", "XKH2O", "XKHO2", "XLH2O", "XLHO2", "XZH2O", "XZHO2", "XGH2O", "XGHO2",
+  "ops", "silicon", "metal", "biomass", "mist",
+  "utrium_bar", "lemergium_bar", "zynthium_bar", "keanium_bar", "ghodium_melt",
+  "oxidant", "reductant", "purifier", "battery", "composite", "crystal", "liquid",
+  "wire", "switch", "transistor", "microchip", "circuit", "device",
+  "cell", "phlegm", "tissue", "muscle", "organoid", "organism",
+  "alloy", "tube", "fixtures", "frame", "hydraulics", "machine",
+  "condensate", "concentrate", "extract", "spirit", "emanation", "essence",
+  "token", "cpuUnlock", "pixel", "accessKey",
+];
+const RESOURCE_ID = Object.fromEntries(RESOURCES.map((k, i) => [k, i]));
+
+const ENERGY_ONLY_ST = new Set(["spawn", "extension", "tower", "link"]);
+const STORED_ST = new Set([
+  "spawn", "extension", "tower", "container", "storage", "link",
+  "terminal", "lab", "factory", "powerSpawn", "nuker", "invaderCore", "powerBank",
+]);
+
+function utf8Decode(bytes, start, len) {
+  let out = "";
+  const end = start + len;
+  for (let i = start; i < end; ) {
+    let s = i;
+    while (s < end && s - i < 8192 && bytes[s] < 0x80) s++;
+    if (s > i) {
+      out += String.fromCharCode.apply(null, bytes.subarray(i, s));
+      i = s;
+      continue;
+    }
+    const c = bytes[i++];
+    if (c < 0xe0) out += String.fromCharCode(((c & 0x1f) << 6) | (bytes[i++] & 0x3f));
+    else if (c < 0xf0)
+      out += String.fromCharCode(((c & 0x0f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f));
+    else {
+      const cp =
+        (((c & 7) << 18) | ((bytes[i++] & 0x3f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f)) -
+        0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    }
+  }
+  return out;
+}
+
+function utf8EncodeInto(str, dst, pos) {
+  for (let i = 0; i < str.length; i++) {
+    let c = str.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+      const lo = str.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        c = ((c - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+        i++;
+      } else c = 0xfffd;
+    } else if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd;
+    if (c < 0x80) dst[pos++] = c;
+    else if (c < 0x800) {
+      dst[pos++] = 0xc0 | (c >> 6);
+      dst[pos++] = 0x80 | (c & 0x3f);
+    } else if (c < 0x10000) {
+      dst[pos++] = 0xe0 | (c >> 12);
+      dst[pos++] = 0x80 | ((c >> 6) & 0x3f);
+      dst[pos++] = 0x80 | (c & 0x3f);
+    } else {
+      dst[pos++] = 0xf0 | (c >> 18);
+      dst[pos++] = 0x80 | ((c >> 12) & 0x3f);
+      dst[pos++] = 0x80 | ((c >> 6) & 0x3f);
+      dst[pos++] = 0x80 | (c & 0x3f);
+    }
+  }
+  return pos;
+}
+
+class WireWriter {
+  constructor(initialCap = 65536) {
+    this.buf = new Uint8Array(initialCap);
+    this.dv = new DataView(this.buf.buffer);
+    this.at = 0;
+  }
+  reset() {
+    this.at = 0;
+  }
+  ensure(need) {
+    if (this.at + need <= this.buf.length) return;
+    let cap = this.buf.length * 2;
+    while (this.at + need > cap) cap *= 2;
+    const grown = new Uint8Array(cap);
+    grown.set(this.buf.subarray(0, this.at));
+    this.buf = grown;
+    this.dv = new DataView(this.buf.buffer);
+  }
+  u8(v) {
+    this.ensure(1);
+    this.buf[this.at++] = v & 0xff;
+  }
+  bool(v) {
+    this.u8(v ? 1 : 0);
+  }
+  u16(v) {
+    this.ensure(2);
+    this.dv.setUint16(this.at, v, true);
+    this.at += 2;
+  }
+  i16(v) {
+    this.ensure(2);
+    this.dv.setInt16(this.at, v, true);
+    this.at += 2;
+  }
+  u32(v) {
+    this.ensure(4);
+    this.dv.setUint32(this.at, v >>> 0, true);
+    this.at += 4;
+  }
+  i32(v) {
+    this.ensure(4);
+    this.dv.setInt32(this.at, v | 0, true);
+    this.at += 4;
+  }
+  u64(v) {
+    this.ensure(8);
+    const n = typeof v === "number" ? Math.max(0, Math.floor(v)) : 0;
+    this.dv.setUint32(this.at, n >>> 0, true);
+    this.dv.setUint32(this.at + 4, Math.floor(n / 4294967296) >>> 0, true);
+    this.at += 8;
+  }
+  i64(v) {
+    this.ensure(8);
+    const n = typeof v === "number" ? Math.floor(v) : 0;
+    const lo = n >>> 0;
+    const hi = Math.floor((n - lo) / 4294967296) | 0;
+    this.dv.setUint32(this.at, lo, true);
+    this.dv.setInt32(this.at + 4, hi, true);
+    this.at += 8;
+  }
+  u128Zero() {
+    this.ensure(16);
+    this.buf.fill(0, this.at, this.at + 16);
+    this.at += 16;
+  }
+  raw(bytes) {
+    this.ensure(bytes.length);
+    this.buf.set(bytes, this.at);
+    this.at += bytes.length;
+  }
+  str(s) {
+    if (!s) {
+      this.u32(0);
+      return;
+    }
+    this.ensure(4 + s.length * 3);
+    const lenPos = this.at;
+    this.at += 4;
+    const end = utf8EncodeInto(s, this.buf, this.at);
+    this.dv.setUint32(lenPos, end - this.at, true);
+    this.at = end;
+  }
+  optStr(s) {
+    if (s === undefined || s === null) this.u8(0);
+    else {
+      this.u8(1);
+      this.str(String(s));
+    }
+  }
+  optU32(v) {
+    if (v === undefined || v === null) this.u8(0);
+    else {
+      this.u8(1);
+      this.u32(v);
+    }
+  }
+  optI32(v) {
+    if (v === undefined || v === null || Number.isNaN(v)) this.u8(0);
+    else {
+      this.u8(1);
+      this.i32(v);
+    }
+  }
+  objIdWords(w0, w1, w2) {
+    this.ensure(12);
+    this.dv.setUint32(this.at, w0 >>> 0, true);
+    this.dv.setUint32(this.at + 4, w1 >>> 0, true);
+    this.dv.setUint32(this.at + 8, w2 >>> 0, true);
+    this.at += 12;
+  }
+  roomCoords(wx, wy) {
+    this.i16(wx);
+    this.i16(wy);
+  }
+  pos(x, y) {
+    this.u16(y * 50 + x);
+  }
+  resource(name) {
+    this.u8(RESOURCE_ID[name] ?? 0);
+  }
+}
+
+class WireReader {
+  constructor(buf, offset, len) {
+    this.buf = buf;
+    this.dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    this.at = offset;
+    this.end = offset + len;
+  }
+  u8() {
+    return this.buf[this.at++];
+  }
+  i8() {
+    const v = this.buf[this.at++];
+    return v > 127 ? v - 256 : v;
+  }
+  bool() {
+    return this.u8() !== 0;
+  }
+  u16() {
+    const v = this.dv.getUint16(this.at, true);
+    this.at += 2;
+    return v;
+  }
+  i16() {
+    const v = this.dv.getInt16(this.at, true);
+    this.at += 2;
+    return v;
+  }
+  u32() {
+    const v = this.dv.getUint32(this.at, true);
+    this.at += 4;
+    return v;
+  }
+  u64() {
+    const lo = this.dv.getUint32(this.at, true);
+    const hi = this.dv.getUint32(this.at + 4, true);
+    this.at += 8;
+    return hi * 4294967296 + lo;
+  }
+  bytes() {
+    const n = this.u32();
+    const out = this.buf.subarray(this.at, this.at + n);
+    this.at += n;
+    return out;
+  }
+  str() {
+    const n = this.u32();
+    const s = n === 0 ? "" : utf8Decode(this.buf, this.at, n);
+    this.at += n;
+    return s;
+  }
+  opt(fn) {
+    return this.bool() ? fn() : undefined;
+  }
+  objId() {
+    const w0 = this.u32(), w1 = this.u32(), w2 = this.u32();
+    return [w0, w1, w2];
+  }
+  roomName() {
+    return formatRoomName(this.i16(), this.i16());
+  }
+  pos() {
+    const idx = this.u16();
+    return [idx % 50, Math.floor(idx / 50)];
+  }
+  resource() {
+    const tag = this.u8();
+    if (tag === 255) {
+      this.u16();
+      return "energy";
+    }
+    return RESOURCES[tag] ?? "energy";
+  }
+}
+
+const roomCoordsCache = new Map();
+function parseRoomName(name) {
+  let c = roomCoordsCache.get(name);
+  if (c !== undefined) return c;
+  if (name === "sim") {
+    c = [-32768, -32768];
+    roomCoordsCache.set(name, c);
+    return c;
+  }
+  const m = /^([EW])(\d+)([NS])(\d+)$/.exec(name);
+  if (!m) return [-32768, -32768];
+  const wx = m[1] === "W" ? -(Number(m[2]) + 1) : Number(m[2]);
+  const wy = m[3] === "N" ? -(Number(m[4]) + 1) : Number(m[4]);
+  c = [wx, wy];
+  roomCoordsCache.set(name, c);
+  return c;
+}
+
+function formatRoomName(wx, wy) {
+  if (wx === -32768 && wy === -32768) return "sim";
+  const hx = wx < 0 ? "W" : "E";
+  const ax = wx < 0 ? -(wx + 1) : wx;
+  const hy = wy < 0 ? "N" : "S";
+  const ay = wy < 0 ? -(wy + 1) : wy;
+  return `${hx}${ax}${hy}${ay}`;
+}
+
+function hex8(u) {
+  return (u >>> 0).toString(16).padStart(8, "0");
+}
+
+function parseHexId(id) {
+  if (typeof id !== "string" || id.length === 0 || id.length > 24) return [0, 0, 0];
+  const pad = id.padStart(24, "0");
+  return [
+    parseInt(pad.slice(0, 8), 16) >>> 0,
+    parseInt(pad.slice(8, 16), 16) >>> 0,
+    parseInt(pad.slice(16, 24), 16) >>> 0,
+  ];
+}
+
+function createBridge(wasmModuleOrBytes, opts = {}) {
+  const wasmModule =
+    wasmModuleOrBytes instanceof WebAssembly.Module
+      ? wasmModuleOrBytes
+      : new WebAssembly.Module(wasmModuleOrBytes);
+
+  const writer = new WireWriter(65536);
+  const chanWriter = new WireWriter(16384);
+
+  // Persistent username <-> u64 UserId intern table matching overtick-types constants.
+  let myUsername = "";
+  const userToId = new Map([["Invader", 2], ["Source Keeper", 3]]);
+  const idToUser = new Map([[2, "Invader"], [3, "Source Keeper"]]);
+  let nextUserId = 4;
+  let usernamesRev = 1;
+
+  function internUser(name) {
+    if (!name) return 0;
+    if (name === myUsername) return 1;
+    let id = userToId.get(name);
+    if (id === undefined) {
+      id = nextUserId++;
+      userToId.set(name, id);
+      idToUser.set(id, name);
+      usernamesRev++;
+    }
+    return id;
+  }
+
+  function ownerId(obj) {
+    if (obj.my === true) return 1;
+    if (obj.owner && obj.owner.username) return internUser(obj.owner.username);
+    return 0;
+  }
+
+  // Immutable per-object caches (like fabot read.js) + tick-scoped O(1) object handle table.
+  let fixedStruct = new Map();
+  let fixedCreep = new Map();
+  let pass = 0;
+  const tickByLo = new Map();
+  const seenRoomTerrains = new Set();
+  const roomStatusCache = new Map();
+  let roomStatusRev = 1;
+
+  function regTickObj(w0, w1, w2, obj) {
+    const prev = tickByLo.get(w2);
+    if (prev === undefined) tickByLo.set(w2, { w0, w1, obj, next: null });
+    else tickByLo.set(w2, { w0, w1, obj, next: prev });
+  }
+
+  function resolveObj(words) {
+    const [w0, w1, w2] = words;
+    let node = tickByLo.get(w2);
+    while (node !== undefined && node !== null) {
+      if (node.w0 === w0 && node.w1 === w1) return node.obj;
+      node = node.next;
+    }
+    try {
+      return Game.getObjectById(hex8(w0) + hex8(w1) + hex8(w2)) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function writeStore(w, st, energyFastObj) {
+    if (energyFastObj !== undefined) {
+      const cap = energyFastObj.energyCapacity;
+      if (typeof cap === "number") {
+        const e = energyFastObj.energy | 0;
+        if (e > 0) {
+          w.u32(1);
+          w.u8(0);
+          w.u32(e);
+        } else {
+          w.u32(0);
+        }
+        w.u8(1); // PerResource
+        w.u32(1);
+        w.u8(0);
+        w.u32(cap);
+        return;
+      }
+    }
+    if (!st) {
+      w.u32(0);
+      w.u8(0);
+      w.u32(0);
+      return;
+    }
+    const keys = Object.keys(st);
+    const nonZero = [];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i], v = st[k];
+      if (v > 0) nonZero.push(k, v);
+    }
+    w.u32(nonZero.length >> 1);
+    for (let i = 0; i < nonZero.length; i += 2) {
+      w.resource(nonZero[i]);
+      w.u32(nonZero[i + 1]);
+    }
+    const gen = st.getCapacity ? st.getCapacity() : null;
+    if (typeof gen === "number" && gen > 0) {
+      const eCap = st.getCapacity("energy");
+      if (typeof eCap === "number" && eCap > 0 && eCap < gen) {
+        w.u8(2); // Hybrid (empty lab)
+        w.u32(gen);
+        w.u32(1);
+        w.u8(0);
+        w.u32(eCap);
+      } else {
+        w.u8(0); // General
+        w.u32(gen);
+      }
+      return;
+    }
+    const per = [];
+    if (st.getCapacity) {
+      const eCap = st.getCapacity("energy");
+      if (typeof eCap === "number" && eCap > 0) per.push("energy", eCap);
+      for (let i = 0; i < nonZero.length; i += 2) {
+        const k = nonZero[i];
+        if (k === "energy") continue;
+        const c = st.getCapacity(k);
+        if (typeof c === "number" && c > 0) per.push(k, c);
+      }
+    }
+    if (per.length > 0) {
+      w.u8(1);
+      w.u32(per.length >> 1);
+      for (let i = 0; i < per.length; i += 2) {
+        w.resource(per[i]);
+        w.u32(per[i + 1]);
+      }
+    } else {
+      w.u8(0);
+      w.u32(0);
+    }
+  }
+
+  function packCreep(w, c, now) {
+    const id = c.id;
+    let f = fixedCreep.get(id);
+    if (f === undefined) {
+      const words = parseHexId(id);
+      const body = Array.isArray(c.body) ? c.body : [];
+      const types = new Uint8Array(body.length);
+      for (let i = 0; i < body.length; i++) types[i] = BODY_PART_ID[body[i].type] ?? 5;
+      f = { w0: words[0], w1: words[1], w2: words[2], name: c.name, owner: ownerId(c), hitsMax: c.hitsMax | 0, types, pass };
+      fixedCreep.set(id, f);
+    } else f.pass = pass;
+    regTickObj(f.w0, f.w1, f.w2, c);
+    w.objIdWords(f.w0, f.w1, f.w2);
+    w.str(f.name);
+    w.u64(f.owner);
+    w.pos(c.pos.x, c.pos.y);
+    w.u32(c.hits | 0);
+    w.u32(f.hitsMax);
+    w.u32(c.fatigue | 0);
+    if (typeof c.ticksToLive === "number") w.optU32(now + c.ticksToLive);
+    else w.u8(0);
+    w.bool(c.spawning === true);
+    const body = c.body;
+    const len = f.types.length;
+    w.u32(len);
+    for (let i = 0; i < len; i++) {
+      const p = body[i];
+      w.u8(f.types[i]);
+      w.u8(p ? p.hits | 0 : 0);
+      if (p && p.boost) {
+        w.u8(1);
+        w.resource(p.boost);
+      } else w.u8(0);
+    }
+    writeStore(w, c.store, undefined);
+    if (c.saying !== undefined && c.saying !== null) {
+      w.u8(1);
+      w.str(c.saying);
+      w.bool(true);
+    } else w.u8(0);
+    w.u8(0); // stronghold_id
+    w.u8(0); // user_summoned
+  }
+
+  function packStructure(w, s, now) {
+    const id = s.id;
+    let f = fixedStruct.get(id);
+    if (f === undefined) {
+      const words = parseHexId(id);
+      const stName = s.structureType;
+      const stId = STRUCTURE_ID[stName];
+      if (stId === undefined) return false;
+      f = {
+        w0: words[0], w1: words[1], w2: words[2],
+        stName, stId, x: s.pos.x, y: s.pos.y,
+        energyFast: ENERGY_ONLY_ST.has(stName),
+        hasStore: STORED_ST.has(stName),
+        pass,
+      };
+      fixedStruct.set(id, f);
+    } else f.pass = pass;
+    regTickObj(f.w0, f.w1, f.w2, s);
+    w.objIdWords(f.w0, f.w1, f.w2);
+    w.pos(f.x, f.y);
+    const oid = ownerId(s);
+    if (oid > 0) {
+      w.u8(1);
+      w.u64(oid);
+    } else w.u8(0);
+    w.u32(s.hits | 0);
+    w.u32(s.hitsMax | 0);
+    w.bool(false); // off (checked by isActive if needed)
+    if (f.energyFast) writeStore(w, s.store, s);
+    else if (f.hasStore) writeStore(w, s.store, undefined);
+    else {
+      w.u32(0);
+      w.u8(0);
+      w.u32(0);
+    }
+    w.u8(f.stId);
+    packStructureData(w, f.stId, s, now);
+    return true;
+  }
+
+  function packSpawning(w, sp, now) {
+    w.str(sp.name);
+    w.u32(sp.needTime | 0);
+    w.u32(now + (sp.remainingTime | 0));
+    const dirs = Array.isArray(sp.directions) ? sp.directions : [];
+    w.u8(dirs.length);
+    for (let i = 0; i < dirs.length; i++) w.u8(dirs[i]);
+  }
+
+  function packStructureData(w, stId, s, now) {
+    switch (stId) {
+      case 0: // Spawn
+        w.str(s.name || "");
+        if (s.spawning) {
+          w.u8(1);
+          packSpawning(w, s.spawning, now);
+        } else w.u8(0);
+        break;
+      case 2: // Road
+      case 17: // Container
+        w.u32(now + (s.ticksToDecay | 0));
+        break;
+      case 3: // ConstructedWall
+        w.optU32(s.ticksToDecay !== undefined ? now + s.ticksToDecay : undefined);
+        w.bool(s.hits === undefined);
+        break;
+      case 4: // Rampart
+        w.bool(s.isPublic === true);
+        w.u32(now + (s.ticksToDecay | 0));
+        break;
+      case 5: // KeeperLair
+        w.optU32(s.ticksToSpawn !== undefined ? now + s.ticksToSpawn : undefined);
+        break;
+      case 6: // Portal
+        if (s.destination && s.destination.roomName) {
+          const [wx, wy] = parseRoomName(s.destination.roomName);
+          w.roomCoords(wx, wy);
+          w.pos(s.destination.x | 0, s.destination.y | 0);
+        } else {
+          w.roomCoords(0, 0);
+          w.pos(25, 25);
+        }
+        w.optU32(s.ticksToDecay !== undefined ? now + s.ticksToDecay : undefined);
+        w.u8(0);
+        break;
+      case 7: // Controller
+        w.u8(s.level | 0);
+        w.u32(s.progress | 0);
+        w.optU32(s.ticksToDowngrade !== undefined ? now + s.ticksToDowngrade : undefined);
+        w.optU32(s.safeMode ? now + s.safeMode : undefined);
+        w.u16(s.safeModeAvailable | 0);
+        w.optU32(s.safeModeCooldown ? now + s.safeModeCooldown : undefined);
+        w.optU32(s.upgradeBlocked ? now + s.upgradeBlocked : undefined);
+        if (s.reservation) {
+          w.u8(1);
+          w.u64(internUser(s.reservation.username));
+          w.u32(now + (s.reservation.ticksToEnd | 0));
+        } else w.u8(0);
+        if (s.sign) {
+          w.u8(1);
+          w.u64(internUser(s.sign.username));
+          w.str(s.sign.text || "");
+          w.u32(s.sign.time | 0);
+          w.u64(s.sign.datetime ? +s.sign.datetime : 0);
+        } else w.u8(0);
+        break;
+      case 8: // Link
+      case 14: // Extractor
+        w.u16(s.cooldown | 0);
+        break;
+      case 15: // Lab
+      case 16: // Terminal
+      case 18: // Nuker
+        w.u32(s.cooldown ? now + s.cooldown : 0);
+        break;
+      case 19: // Factory
+        w.u8(s.level | 0);
+        w.u32(s.cooldown ? now + s.cooldown : 0);
+        break;
+      case 20: // InvaderCore
+        w.u8(s.level | 0);
+        w.optU32(s.ticksToDeploy !== undefined ? now + s.ticksToDeploy : undefined);
+        w.u8(0); // template_name
+        w.u8(0); // deposit_type
+        if (s.spawning) {
+          w.u8(1);
+          packSpawning(w, s.spawning, now);
+        } else w.u8(0);
+        w.u8(0); // stronghold_id
+        w.u8(0); // next_expand_time
+        break;
+      case 12: // PowerBank
+        w.u32(now + (s.ticksToDecay | 0));
+        break;
+      case 21: // TerminalNode
+        w.bool(typeof s.isActive === "function" ? s.isActive() : true);
+        break;
+      default:
+        break;
+    }
+  }
+
+  function packRoomTerrainBytes(roomName) {
+    const out = new Uint8Array(625);
+    const raw = Game.map.getRoomTerrain(roomName).getRawBuffer();
+    for (let i = 0, o = 0; o < 625; i += 4, o++) {
+      out[o] = (raw[i] & 3) | ((raw[i + 1] & 3) << 2) | ((raw[i + 2] & 3) << 4) | ((raw[i + 3] & 3) << 6);
+    }
+    return out;
+  }
+
+  function packRoom(w, r, now) {
+    const [wx, wy] = parseRoomName(r.name);
+    w.roomCoords(wx, wy);
+    const embedTerrain = !seenRoomTerrains.has(r.name);
+    w.bool(embedTerrain);
+    if (embedTerrain) {
+      w.raw(packRoomTerrainBytes(r.name));
+      seenRoomTerrains.add(r.name);
+    }
+    w.bool(Boolean(r.controller && r.controller.isPowerEnabled));
+
+    // Creeps
+    const creeps = r.find(FIND_CREEPS);
+    w.u32(creeps.length);
+    for (let i = 0; i < creeps.length; i++) packCreep(w, creeps[i], now);
+
+    // PowerCreeps
+    const pcs = typeof FIND_POWER_CREEPS !== "undefined" ? r.find(FIND_POWER_CREEPS) : [];
+    w.u32(pcs.length);
+    for (let i = 0; i < pcs.length; i++) {
+      const pc = pcs[i];
+      const [w0, w1, w2] = parseHexId(pc.id);
+      regTickObj(w0, w1, w2, pc);
+      w.objIdWords(w0, w1, w2);
+      w.str(pc.name);
+      w.u64(ownerId(pc));
+      w.u8(0);
+      w.pos(pc.pos.x, pc.pos.y);
+      w.u8(pc.level | 0);
+      w.u32(pc.hits | 0);
+      w.u32(pc.hitsMax | 0);
+      w.u32(now + (pc.ticksToLive | 0));
+      writeStore(w, pc.store, undefined);
+      const pkeys = pc.powers ? Object.keys(pc.powers) : [];
+      w.u32(pkeys.length);
+      for (let j = 0; j < pkeys.length; j++) {
+        const pid = Number(pkeys[j]), ps = pc.powers[pid];
+        w.u16(pid);
+        w.u8(ps.level | 0);
+        w.u32(ps.cooldown ? now + ps.cooldown : 0);
+      }
+      w.u8(0);
+    }
+
+    // Structures
+    const structs = r.find(FIND_STRUCTURES);
+    const stCountPos = w.at;
+    w.u32(0);
+    let stWritten = 0;
+    const effects = [];
+    for (let i = 0; i < structs.length; i++) {
+      const st = structs[i];
+      if (packStructure(w, st, now)) {
+        stWritten++;
+        if (Array.isArray(st.effects) && st.effects.length > 0) effects.push([st.id, st.effects]);
+      }
+    }
+    w.dv.setUint32(stCountPos, stWritten, true);
+
+    // Sources
+    const sources = r.find(FIND_SOURCES);
+    w.u32(sources.length);
+    for (let i = 0; i < sources.length; i++) {
+      const s = sources[i];
+      const [w0, w1, w2] = parseHexId(s.id);
+      regTickObj(w0, w1, w2, s);
+      w.objIdWords(w0, w1, w2);
+      w.pos(s.pos.x, s.pos.y);
+      w.u32(s.energy | 0);
+      w.u32(s.energyCapacity | 0);
+      w.optU32(s.ticksToRegeneration !== undefined ? now + s.ticksToRegeneration : undefined);
+      w.u32(0);
+    }
+
+    // Minerals
+    const minerals = r.find(FIND_MINERALS);
+    w.u32(minerals.length);
+    for (let i = 0; i < minerals.length; i++) {
+      const m = minerals[i];
+      const [w0, w1, w2] = parseHexId(m.id);
+      regTickObj(w0, w1, w2, m);
+      w.objIdWords(w0, w1, w2);
+      w.pos(m.pos.x, m.pos.y);
+      w.resource(m.mineralType);
+      w.u32(m.mineralAmount | 0);
+      w.u8(m.density | 0);
+      w.optU32(m.ticksToRegeneration !== undefined ? now + m.ticksToRegeneration : undefined);
+    }
+
+    // Deposits
+    const deposits = typeof FIND_DEPOSITS !== "undefined" ? r.find(FIND_DEPOSITS) : [];
+    w.u32(deposits.length);
+    for (let i = 0; i < deposits.length; i++) {
+      const d = deposits[i];
+      const [w0, w1, w2] = parseHexId(d.id);
+      regTickObj(w0, w1, w2, d);
+      w.objIdWords(w0, w1, w2);
+      w.pos(d.pos.x, d.pos.y);
+      w.resource(d.depositType);
+      w.u32(0);
+      w.u32(d.cooldown ? now + d.cooldown : 0);
+      w.u32(now + (d.ticksToDecay | 0));
+    }
+
+    // Dropped resources
+    const piles = r.find(FIND_DROPPED_RESOURCES);
+    w.u32(piles.length);
+    for (let i = 0; i < piles.length; i++) {
+      const p = piles[i];
+      const [w0, w1, w2] = parseHexId(p.id);
+      regTickObj(w0, w1, w2, p);
+      w.objIdWords(w0, w1, w2);
+      w.pos(p.pos.x, p.pos.y);
+      w.resource(p.resourceType);
+      w.u32(p.amount | 0);
+    }
+
+    // Tombstones
+    const tombs = r.find(FIND_TOMBSTONES);
+    w.u32(tombs.length);
+    for (let i = 0; i < tombs.length; i++) {
+      const t = tombs[i];
+      const [w0, w1, w2] = parseHexId(t.id);
+      regTickObj(w0, w1, w2, t);
+      w.objIdWords(w0, w1, w2);
+      w.pos(t.pos.x, t.pos.y);
+      const c = t.creep || {};
+      const [cw0, cw1, cw2] = parseHexId(c.id || "");
+      w.objIdWords(cw0, cw1, cw2);
+      w.str(c.name || "");
+      w.u64(ownerId(c));
+      const body = Array.isArray(c.body) ? c.body : [];
+      w.u32(body.length);
+      for (let j = 0; j < body.length; j++) w.u8(BODY_PART_ID[body[j].type] ?? 5);
+      w.optI32(c.ticksToLive);
+      w.u8(0);
+      w.u8(0);
+      w.u32(t.deathTime | 0);
+      w.u32(now + (t.ticksToDecay | 0));
+      writeStore(w, t.store, undefined);
+    }
+
+    // Ruins
+    const ruins = typeof FIND_RUINS !== "undefined" ? r.find(FIND_RUINS) : [];
+    w.u32(ruins.length);
+    for (let i = 0; i < ruins.length; i++) {
+      const rn = ruins[i];
+      const [w0, w1, w2] = parseHexId(rn.id);
+      regTickObj(w0, w1, w2, rn);
+      w.objIdWords(w0, w1, w2);
+      w.pos(rn.pos.x, rn.pos.y);
+      const st = rn.structure || {};
+      const [sw0, sw1, sw2] = parseHexId(st.id || "");
+      w.objIdWords(sw0, sw1, sw2);
+      w.u8(STRUCTURE_ID[st.structureType] ?? 0);
+      const soid = ownerId(st);
+      if (soid > 0) {
+        w.u8(1);
+        w.u64(soid);
+      } else w.u8(0);
+      w.u32(st.hitsMax | 0);
+      w.u32(rn.destroyTime | 0);
+      w.u32(now + (rn.ticksToDecay | 0));
+      writeStore(w, rn.store, undefined);
+    }
+
+    // Construction sites
+    const sites = r.find(FIND_CONSTRUCTION_SITES);
+    w.u32(sites.length);
+    for (let i = 0; i < sites.length; i++) {
+      const s = sites[i];
+      const [w0, w1, w2] = parseHexId(s.id);
+      regTickObj(w0, w1, w2, s);
+      w.objIdWords(w0, w1, w2);
+      w.pos(s.pos.x, s.pos.y);
+      w.u64(ownerId(s));
+      w.u8(STRUCTURE_ID[s.structureType] ?? 0);
+      w.u32(s.progress | 0);
+      w.u32(s.progressTotal | 0);
+      w.optStr(s.name);
+    }
+
+    // Nukes
+    const nukes = typeof FIND_NUKES !== "undefined" ? r.find(FIND_NUKES) : [];
+    w.u32(nukes.length);
+    for (let i = 0; i < nukes.length; i++) {
+      const n = nukes[i];
+      const [w0, w1, w2] = parseHexId(n.id);
+      w.objIdWords(w0, w1, w2);
+      w.pos(n.pos.x, n.pos.y);
+      const [lwx, lwy] = parseRoomName(n.launchRoomName);
+      w.roomCoords(lwx, lwy);
+      w.u32(now + (n.timeToLand | 0));
+    }
+
+    // Effects
+    w.u32(effects.length);
+    for (let i = 0; i < effects.length; i++) {
+      const [id, list] = effects[i];
+      const [w0, w1, w2] = parseHexId(id);
+      w.objIdWords(w0, w1, w2);
+      w.u32(list.length);
+      for (let j = 0; j < list.length; j++) {
+        const e = list[j];
+        w.u16(e.effect | 0);
+        w.u8(e.level | 0);
+        w.u32(now + (e.ticksRemaining | 0));
+      }
+    }
+
+    // Events (skip JSON.parse when raw log has no events of interest)
+    const rawLog = r.getEventLog ? r.getEventLog(true) : [];
+    let events = [];
+    if (typeof rawLog === "string") {
+      if (rawLog.length > 2) {
+        try {
+          events = JSON.parse(rawLog);
+        } catch {}
+      }
+    } else if (Array.isArray(rawLog)) events = rawLog;
+    const evCountPos = w.at;
+    w.u32(0);
+    let evWritten = 0;
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i];
+      if (packEvent(w, e)) evWritten++;
+    }
+    w.dv.setUint32(evCountPos, evWritten, true);
+  }
+
+  function packEvent(w, e) {
+    const kind = e.event | 0;
+    const d = e.data || {};
+    if (kind < 1 || kind > 12) return false;
+    const [w0, w1, w2] = parseHexId(e.objectId || "");
+    w.objIdWords(w0, w1, w2);
+    w.u8(kind);
+    if (kind === 1) {
+      const [tw0, tw1, tw2] = parseHexId(d.targetId || "");
+      w.objIdWords(tw0, tw1, tw2);
+      w.u32(d.damage | 0);
+      w.u8(d.attackType || 1);
+    } else if (kind === 2) {
+      if (d.type === "creep") w.u8(0);
+      else {
+        w.u8(1);
+        w.u8(STRUCTURE_ID[d.type] ?? 0);
+      }
+    } else if (kind === 3) {
+      // AttackController: no payload
+    } else if (kind === 4) {
+      const [tw0, tw1, tw2] = parseHexId(d.targetId || "");
+      w.objIdWords(tw0, tw1, tw2);
+      w.u32(d.amount | 0);
+      w.u8(STRUCTURE_ID[d.structureType] ?? 0);
+      w.pos(d.x | 0, d.y | 0);
+      w.bool(Boolean(d.incomplete));
+    } else if (kind === 5) {
+      const [tw0, tw1, tw2] = parseHexId(d.targetId || "");
+      w.objIdWords(tw0, tw1, tw2);
+      w.u32(d.amount | 0);
+    } else if (kind === 6) {
+      const [tw0, tw1, tw2] = parseHexId(d.targetId || "");
+      w.objIdWords(tw0, tw1, tw2);
+      w.u32(d.amount | 0);
+      w.u8(d.healType || 1);
+    } else if (kind === 7) {
+      const [tw0, tw1, tw2] = parseHexId(d.targetId || "");
+      w.objIdWords(tw0, tw1, tw2);
+      w.u32(d.amount | 0);
+      w.u32(d.energySpent | 0);
+    } else if (kind === 8) w.u32(d.amount | 0);
+    else if (kind === 9) {
+      w.u32(d.amount | 0);
+      w.u32(d.energySpent | 0);
+    } else if (kind === 10) {
+      const [wx, wy] = parseRoomName(d.room || "W0N0");
+      w.roomCoords(wx, wy);
+      w.pos(d.x | 0, d.y | 0);
+    } else if (kind === 11) {
+      w.u16(d.power || 1);
+      if (d.targetId) {
+        w.u8(1);
+        const [tw0, tw1, tw2] = parseHexId(d.targetId);
+        w.objIdWords(tw0, tw1, tw2);
+      } else w.u8(0);
+    } else if (kind === 12) {
+      const [tw0, tw1, tw2] = parseHexId(d.targetId || "");
+      w.objIdWords(tw0, tw1, tw2);
+      w.resource(d.resourceType);
+      w.u32(d.amount | 0);
+    }
+    return true;
+  }
+
+  function encodeChannel(chId) {
+    chanWriter.reset();
+    if (chId === 1) {
+      // RawMemory: raw UTF-8 bytes
+      const raw = RawMemory.get() || "";
+      chanWriter.ensure(raw.length * 3);
+      chanWriter.at = utf8EncodeInto(raw, chanWriter.buf, 0);
+    } else if (chId === 2) {
+      const orders = Game.market && Game.market.getAllOrders ? Game.market.getAllOrders() : [];
+      chanWriter.u32(orders.length);
+      for (let i = 0; i < orders.length; i++) {
+        const o = orders[i];
+        const [w0, w1, w2] = parseHexId(o.id);
+        chanWriter.objIdWords(w0, w1, w2);
+        chanWriter.u8(0); // user
+        chanWriter.u8(o.type === "sell" ? 1 : 0);
+        chanWriter.resource(o.resourceType);
+        if (o.roomName) {
+          chanWriter.u8(1);
+          const [wx, wy] = parseRoomName(o.roomName);
+          chanWriter.roomCoords(wx, wy);
+        } else chanWriter.u8(0);
+        chanWriter.u64(Math.round((o.price || 0) * 1000));
+        chanWriter.u32(o.totalAmount | 0);
+        chanWriter.u32(o.remainingAmount | 0);
+        chanWriter.u32(o.amount | 0);
+        chanWriter.bool(o.active !== false);
+        chanWriter.u32(o.created | 0);
+      }
+    } else if (chId === 5) {
+      const flags = Object.values(Game.flags || {});
+      chanWriter.u32(flags.length);
+      for (let i = 0; i < flags.length; i++) {
+        const fl = flags[i];
+        chanWriter.str(fl.name);
+        chanWriter.u64(1);
+        const [wx, wy] = parseRoomName(fl.pos.roomName);
+        chanWriter.roomCoords(wx, wy);
+        chanWriter.pos(fl.pos.x, fl.pos.y);
+        chanWriter.u8(fl.color || 1);
+        chanWriter.u8(fl.secondaryColor || 1);
+      }
+    } else if (chId === 7) {
+      chanWriter.u32(roomStatusCache.size);
+      for (const [rname, info] of roomStatusCache.entries()) {
+        const [wx, wy] = parseRoomName(rname);
+        chanWriter.roomCoords(wx, wy);
+        const st = info.status === "closed" ? 1 : info.status === "novice" ? 2 : info.status === "respawn" ? 3 : 0;
+        chanWriter.u8(st);
+        chanWriter.optU32(info.timestamp ? Math.floor(info.timestamp / 1000) : undefined);
+      }
+    } else if (chId === 8) {
+      chanWriter.u32(idToUser.size + (myUsername ? 1 : 0));
+      if (myUsername) {
+        chanWriter.u64(1);
+        chanWriter.str(myUsername);
+      }
+      for (const [id, name] of idToUser.entries()) {
+        chanWriter.u64(id);
+        chanWriter.str(name);
+      }
+    } else if (chId === 9) {
+      const sites = Object.values(Game.constructionSites || {});
+      chanWriter.u32(sites.length);
+      for (let i = 0; i < sites.length; i++) {
+        const s = sites[i];
+        const [wx, wy] = parseRoomName(s.pos.roomName);
+        chanWriter.roomCoords(wx, wy);
+        const [w0, w1, w2] = parseHexId(s.id);
+        chanWriter.objIdWords(w0, w1, w2);
+        chanWriter.pos(s.pos.x, s.pos.y);
+        chanWriter.u64(1);
+        chanWriter.u8(STRUCTURE_ID[s.structureType] ?? 0);
+        chanWriter.u32(s.progress | 0);
+        chanWriter.u32(s.progressTotal | 0);
+        chanWriter.optStr(s.name);
+      }
+    } else if (chId === 10) {
+      chanWriter.u8(0); // terminal_network: official uses Game.map.hasTerminalConnection
+    } else if (chId === 11) {
+      const worldSize = Game.map && Game.map.getWorldSize ? Game.map.getWorldSize() : 0;
+      chanWriter.u32(worldSize | 0);
+      chanWriter.bool(false);
+      const cs = typeof CONTROLLER_STRUCTURES === "object" ? CONTROLLER_STRUCTURES : {};
+      const entries = Object.keys(cs).filter((k) => STRUCTURE_ID[k] !== undefined);
+      chanWriter.u32(entries.length);
+      for (let i = 0; i < entries.length; i++) {
+        const k = entries[i], row = cs[k];
+        chanWriter.u8(STRUCTURE_ID[k]);
+        for (let l = 0; l < 9; l++) chanWriter.u16(row[l] || 0);
+      }
+    } else {
+      chanWriter.u32(0);
+    }
+    return chanWriter.buf.subarray(0, chanWriter.at);
+  }
+
+  function execRoomIntent(rd) {
+    const rname = rd.roomName();
+    const tag = rd.u8();
+    if (tag === 0) {
+      // Creep
+      const actor = resolveObj(rd.objId());
+      const act = rd.u8();
+      let res = -5;
+      if (act === 0) {
+        const dir = rd.u8();
+        res = actor ? actor.move(dir) : -5;
+      } else if (act === 1) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.move(t) : -5;
+      } else if (act === 2) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.pull(t) : -5;
+      } else if (act === 3) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.harvest(t) : -5;
+      } else if (act === 4) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.attack(t) : -5;
+      } else if (act === 5) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.rangedAttack(t) : -5;
+      } else if (act === 6) {
+        res = actor ? actor.rangedMassAttack() : -5;
+      } else if (act === 7) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.heal(t) : -5;
+      } else if (act === 8) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.rangedHeal(t) : -5;
+      } else if (act === 9) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.build(t) : -5;
+      } else if (act === 10) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.repair(t) : -5;
+      } else if (act === 11) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.dismantle(t) : -5;
+      } else if (act === 12) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.upgradeController(t) : -5;
+      } else if (act === 13) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.claimController(t) : -5;
+      } else if (act === 14) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.reserveController(t) : -5;
+      } else if (act === 15) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.attackController(t) : -5;
+      } else if (act === 16) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.generateSafeMode(t) : -5;
+      } else if (act === 17) {
+        const t = resolveObj(rd.objId()), text = rd.str();
+        res = actor && t ? actor.signController(t, text) : -5;
+      } else if (act === 18) {
+        const r = rd.resource(), amt = rd.opt(() => rd.u32());
+        res = actor ? (amt !== undefined ? actor.drop(r, amt) : actor.drop(r)) : -5;
+      } else if (act === 19) {
+        const t = resolveObj(rd.objId());
+        res = actor && t ? actor.pickup(t) : -5;
+      } else if (act === 20) {
+        const t = resolveObj(rd.objId()), r = rd.resource(), amt = rd.opt(() => rd.u32());
+        res = actor && t ? (amt !== undefined ? actor.transfer(t, r, amt) : actor.transfer(t, r)) : -5;
+      } else if (act === 21) {
+        const t = resolveObj(rd.objId()), r = rd.resource(), amt = rd.opt(() => rd.u32());
+        res = actor && t ? (amt !== undefined ? actor.withdraw(t, r, amt) : actor.withdraw(t, r)) : -5;
+      } else if (act === 22) {
+        const msg = rd.str(), pub = rd.bool();
+        res = actor ? actor.say(msg, pub) : -5;
+      } else if (act === 23) {
+        res = actor ? actor.suicide() : -5;
+      }
+      return res | 0;
+    }
+    if (tag === 1) {
+      const actor = resolveObj(rd.objId());
+      const act = rd.u8();
+      if (act === 0) {
+        const name = rd.str();
+        const blen = rd.u32();
+        const body = new Array(blen);
+        for (let i = 0; i < blen; i++) body[i] = BODY_PARTS[rd.u8()];
+        const dirs = rd.opt(() => {
+          const n = rd.u8();
+          const arr = new Array(n);
+          for (let i = 0; i < n; i++) arr[i] = rd.u8();
+          return arr;
+        });
+        const es = rd.opt(() => {
+          const n = rd.u32();
+          const arr = new Array(n);
+          for (let i = 0; i < n; i++) arr[i] = resolveObj(rd.objId());
+          return arr;
+        });
+        const opts = {};
+        if (dirs !== undefined) opts.directions = dirs;
+        if (es !== undefined) opts.energyStructures = es;
+        return actor ? actor.spawnCreep(body, name, opts) | 0 : -5;
+      }
+      if (act === 1) {
+        const t = resolveObj(rd.objId());
+        return actor && t ? actor.renewCreep(t) | 0 : -5;
+      }
+      if (act === 2) {
+        const t = resolveObj(rd.objId());
+        return actor && t ? actor.recycleCreep(t) | 0 : -5;
+      }
+      if (act === 3) return actor && actor.spawning ? actor.spawning.cancel() | 0 : -5;
+      if (act === 4) {
+        const n = rd.u8(), arr = new Array(n);
+        for (let i = 0; i < n; i++) arr[i] = rd.u8();
+        return actor && actor.spawning ? actor.spawning.setDirections(arr) | 0 : -5;
+      }
+      return -10;
+    }
+    if (tag === 2) {
+      const actor = resolveObj(rd.objId()), act = rd.u8(), t = resolveObj(rd.objId());
+      if (!actor || !t) return -5;
+      return (act === 0 ? actor.attack(t) : act === 1 ? actor.heal(t) : actor.repair(t)) | 0;
+    }
+    if (tag === 3) {
+      const actor = resolveObj(rd.objId()), act = rd.u8();
+      if (act === 0 || act === 1) {
+        const l1 = resolveObj(rd.objId()), l2 = resolveObj(rd.objId());
+        if (!actor || !l1 || !l2) return -5;
+        return (act === 0 ? actor.runReaction(l1, l2) : actor.reverseReaction(l1, l2)) | 0;
+      }
+      if (act === 2) {
+        const t = resolveObj(rd.objId()), cnt = rd.opt(() => rd.i8());
+        if (!actor || !t) return -5;
+        return (cnt !== undefined ? actor.boostCreep(t, cnt) : actor.boostCreep(t)) | 0;
+      }
+      const t = resolveObj(rd.objId());
+      return actor && t ? actor.unboostCreep(t) | 0 : -5;
+    }
+    if (tag === 4) {
+      const actor = resolveObj(rd.objId()), act = rd.u8();
+      if (!actor) return -5;
+      return (act === 0 ? actor.unclaim() : actor.activateSafeMode()) | 0;
+    }
+    if (tag === 5) {
+      const actor = resolveObj(rd.objId()), t = resolveObj(rd.objId()), amt = rd.opt(() => rd.u32());
+      if (!actor || !t) return -5;
+      return (amt !== undefined ? actor.transferEnergy(t, amt) : actor.transferEnergy(t)) | 0;
+    }
+    if (tag === 6) {
+      const actor = resolveObj(rd.objId()), r = rd.resource(), amt = rd.u32(), dst = rd.roomName(), desc = rd.opt(() => rd.str());
+      if (!actor) return -5;
+      return (desc !== undefined ? actor.send(r, amt, dst, desc) : actor.send(r, amt, dst)) | 0;
+    }
+    if (tag === 7) {
+      const actor = resolveObj(rd.objId()), dst = rd.roomName();
+      return actor ? actor.observeRoom(dst) | 0 : -5;
+    }
+    if (tag === 8) {
+      const actor = resolveObj(rd.objId());
+      return actor ? actor.processPower() | 0 : -5;
+    }
+    if (tag === 9) {
+      const actor = resolveObj(rd.objId()), dst = rd.roomName(), [x, y] = rd.pos();
+      return actor ? actor.launchNuke(new RoomPosition(x, y, dst)) | 0 : -5;
+    }
+    if (tag === 10) {
+      const actor = resolveObj(rd.objId()), r = rd.resource();
+      return actor ? actor.produce(r) | 0 : -5;
+    }
+    if (tag === 11) {
+      const actor = resolveObj(rd.objId()), pub = rd.bool();
+      return actor ? actor.setPublic(pub) | 0 : -5;
+    }
+    if (tag === 12) {
+      const actor = resolveObj(rd.objId()), act = rd.u8();
+      if (act === 0) return actor ? actor.move(rd.u8()) | 0 : -5;
+      if (act === 1) { const t = resolveObj(rd.objId()); return actor && t ? actor.move(t) | 0 : -5; }
+      if (act === 2) { const p = rd.u16(), t = rd.opt(() => resolveObj(rd.objId())); return actor ? (t ? actor.usePower(p, t) : actor.usePower(p)) | 0 : -5; }
+      if (act === 3) { const t = resolveObj(rd.objId()); return actor && t ? actor.enableRoom(t) | 0 : -5; }
+      if (act === 4) { const t = resolveObj(rd.objId()); return actor && t ? actor.renew(t) | 0 : -5; }
+      if (act === 5) { const t = resolveObj(rd.objId()), r = rd.resource(), a = rd.opt(() => rd.u32()); return actor && t ? actor.transfer(t, r, a) | 0 : -5; }
+      if (act === 6) { const t = resolveObj(rd.objId()), r = rd.resource(), a = rd.opt(() => rd.u32()); return actor && t ? actor.withdraw(t, r, a) | 0 : -5; }
+      if (act === 7) { const t = resolveObj(rd.objId()); return actor && t ? actor.pickup(t) | 0 : -5; }
+      if (act === 8) { const r = rd.resource(), a = rd.opt(() => rd.u32()); return actor ? actor.drop(r, a) | 0 : -5; }
+      const msg = rd.str(), pub = rd.bool();
+      return actor ? actor.say(msg, pub) | 0 : -5;
+    }
+    if (tag === 13) {
+      const act = rd.u8();
+      if (act === 0) {
+        const [x, y] = rd.pos(), st = STRUCTURES[rd.u8()], name = rd.opt(() => rd.str());
+        const room = Game.rooms[rname];
+        if (!room) return -5;
+        return (name !== undefined ? room.createConstructionSite(x, y, st, name) : room.createConstructionSite(x, y, st)) | 0;
+      }
+      const obj = resolveObj(rd.objId());
+      if (!obj) return -5;
+      return (act === 1 ? obj.remove() : obj.destroy()) | 0;
+    }
+    return -10;
+  }
+
+  function execGlobalIntent(rd) {
+    const tag = rd.u8();
+    if (tag === 0) {
+      const act = rd.u8();
+      if (act === 0) {
+        const type = rd.u8() === 1 ? "sell" : "buy", r = rd.resource(), price = rd.u64() / 1000, totalAmount = rd.u32(), roomName = rd.opt(() => rd.roomName());
+        return Game.market.createOrder({ type, resourceType: r, price, totalAmount, roomName }) | 0;
+      }
+      if (act === 1) { const [w0, w1, w2] = rd.objId(); return Game.market.cancelOrder(hex8(w0) + hex8(w1) + hex8(w2)) | 0; }
+      if (act === 2) { const [w0, w1, w2] = rd.objId(), p = rd.u64() / 1000; return Game.market.changeOrderPrice(hex8(w0) + hex8(w1) + hex8(w2), p) | 0; }
+      if (act === 3) { const [w0, w1, w2] = rd.objId(), a = rd.u32(); return Game.market.extendOrder(hex8(w0) + hex8(w1) + hex8(w2), a) | 0; }
+      const [w0, w1, w2] = rd.objId(), amt = rd.u32(), roomName = rd.opt(() => rd.roomName());
+      return Game.market.deal(hex8(w0) + hex8(w1) + hex8(w2), amt, roomName) | 0;
+    }
+    if (tag === 1) {
+      const act = rd.u8();
+      if (act === 0) { const name = rd.str(); rd.u8(); return PowerCreep.create(name, POWER_CLASS.OPERATOR) | 0; }
+      if (act === 1) { const pc = resolveObj(rd.objId()), p = rd.u16(); return pc ? pc.upgrade(p) | 0 : -5; }
+      if (act === 2) { const name = rd.str(), ps = resolveObj(rd.objId()); rd.roomName(); const pc = Game.powerCreeps[name]; return pc && ps ? pc.spawn(ps) | 0 : -5; }
+      if (act === 6) { const pc = resolveObj(rd.objId()), name = rd.str(); return pc ? pc.rename(name) | 0 : -5; }
+      const pc = resolveObj(rd.objId());
+      if (!pc) return -5;
+      return (act === 3 ? pc.suicide() : act === 4 ? pc.delete() : pc.delete(true)) | 0;
+    }
+    if (tag === 2) {
+      const act = rd.u8();
+      if (act === 0) {
+        const rn = rd.roomName(), [x, y] = rd.pos(), name = rd.opt(() => rd.str()), c1 = rd.u8(), c2 = rd.u8();
+        const r = Game.rooms[rn];
+        return r ? (typeof r.createFlag(x, y, name, c1, c2) === "string" ? 0 : -10) : -5;
+      }
+      const name = rd.str(), fl = Game.flags[name];
+      if (act === 1) return fl ? fl.remove() | 0 : -5;
+      if (act === 2) { const rn = rd.roomName(), [x, y] = rd.pos(); return fl ? fl.setPosition(new RoomPosition(x, y, rn)) | 0 : -5; }
+      const c1 = rd.u8(), c2 = rd.u8();
+      return fl ? fl.setColor(c1, c2) | 0 : -5;
+    }
+    return -10;
+  }
+
+  let wasm = null;
+  let running = false;
+
+  const imports = {
+    overtick: {
+      get_terrain(wx, wy, outPtr) {
+        try {
+          const bytes = packRoomTerrainBytes(formatRoomName(wx, wy));
+          new Uint8Array(wasm.memory.buffer, outPtr, 625).set(bytes);
+          return 1;
+        } catch {
+          return 0;
+        }
+      },
+      fetch_channel(chId, outPtr, outCap) {
+        const bytes = encodeChannel(chId);
+        if (bytes.length > outCap) return -bytes.length;
+        new Uint8Array(wasm.memory.buffer, outPtr, bytes.length).set(bytes);
+        return bytes.length;
+      },
+      flush_batch(inPtr, inLen, outPtr, outCap) {
+        const mem = new Uint8Array(wasm.memory.buffer);
+        const rd = new WireReader(mem, inPtr, inLen);
+        const refusals = [];
+        let idx = 0;
+
+        const nIntents = rd.u32();
+        for (let i = 0; i < nIntents; i++) {
+          let code = -100;
+          try {
+            code = execRoomIntent(rd);
+          } catch {}
+          if (code !== 0) refusals.push(idx, code);
+          idx++;
+        }
+        const nGlobals = rd.u32();
+        for (let i = 0; i < nGlobals; i++) {
+          let code = -100;
+          try {
+            code = execGlobalIntent(rd);
+          } catch {}
+          if (code !== 0) refusals.push(idx, code);
+          idx++;
+        }
+        const rawMem = rd.opt(() => rd.bytes());
+        if (rawMem !== undefined) RawMemory.set(utf8Decode(rawMem, 0, rawMem.length));
+
+        const nSegs = rd.u32();
+        for (let i = 0; i < nSegs; i++) {
+          const id = rd.u8(), data = rd.str();
+          RawMemory.segments[id] = data;
+        }
+        const activeSegs = rd.opt(() => Array.from(rd.bytes()));
+        if (activeSegs !== undefined) RawMemory.setActiveSegments(activeSegs);
+        const pubSegs = rd.opt(() => Array.from(rd.bytes()));
+        if (pubSegs !== undefined && RawMemory.setPublicSegments) RawMemory.setPublicSegments(pubSegs);
+        const defPub = rd.opt(() => rd.opt(() => rd.u8()));
+        if (defPub !== undefined && RawMemory.setDefaultPublicSegment)
+          RawMemory.setDefaultPublicSegment(defPub === undefined ? null : defPub);
+        const foreignReq = rd.opt(() => [rd.str(), rd.opt(() => rd.u8())]);
+        if (foreignReq !== undefined && RawMemory.setActiveForeignSegment)
+          RawMemory.setActiveForeignSegment(foreignReq[0] || null, foreignReq[1]);
+
+        const nVis = rd.u32();
+        for (let i = 0; i < nVis; i++) {
+          const rn = rd.str(), data = rd.str();
+          if (console.addVisual) console.addVisual(rn, data);
+        }
+        const mapVis = rd.opt(() => rd.str());
+        if (mapVis !== undefined && console.addVisual) console.addVisual("map", mapVis);
+
+        const nLogs = rd.u32();
+        for (let i = 0; i < nLogs; i++) console.log(rd.str());
+
+        const needed = 4 + (refusals.length >> 1) * 5;
+        if (needed > outCap) return 0;
+        const dv = new DataView(wasm.memory.buffer, outPtr, needed);
+        const u8 = new Uint8Array(wasm.memory.buffer, outPtr, needed);
+        dv.setUint32(0, refusals.length >> 1, true);
+        let at = 4;
+        for (let i = 0; i < refusals.length; i += 2) {
+          dv.setUint32(at, refusals[i], true);
+          u8[at + 4] = refusals[i + 1] & 0xff;
+          at += 5;
+        }
+        return needed;
+      },
+      cpu_used() {
+        return Game.cpu.getUsed();
+      },
+      log(ptr, len) {
+        const mem = new Uint8Array(wasm.memory.buffer);
+        console.log(utf8Decode(mem, ptr, len));
+      },
+      has_terminal_connection(fx, fy, tx, ty) {
+        if (Game.map && typeof Game.map.hasTerminalConnection === "function") {
+          return Game.map.hasTerminalConnection(formatRoomName(fx, fy), formatRoomName(tx, ty)) ? 1 : 0;
+        }
+        return 1;
+      },
+      host_ext(tag, ptr, len, outPtr, outCap) {
+        if (typeof opts.hostExt === "function") return opts.hostExt(wasm, tag, ptr, len, outPtr, outCap);
+        return -1;
+      },
+    },
+  };
+
+  function instantiate() {
+    const inst = new WebAssembly.Instance(wasmModule, imports);
+    wasm = inst.exports;
+    seenRoomTerrains.clear();
+  }
+  instantiate();
+
+  return function loop() {
+    if (running) instantiate();
+    running = true;
+    try {
+      tickByLo.clear();
+      if (++pass % 100 === 0) {
+        for (const [k, v] of fixedStruct) if (v.pass !== pass - 1) fixedStruct.delete(k);
+        for (const [k, v] of fixedCreep) if (v.pass !== pass - 1) fixedCreep.delete(k);
+      }
+
+      const now = Game.time | 0;
+      const roomNames = Object.keys(Game.rooms).sort();
+      if (!myUsername) {
+        const sp = Object.values(Game.spawns)[0];
+        const cr = Object.values(Game.creeps)[0];
+        const mine = roomNames.map((k) => Game.rooms[k]).find((r) => r.controller && r.controller.my);
+        myUsername =
+          (sp && sp.owner && sp.owner.username) ||
+          (cr && cr.owner && cr.owner.username) ||
+          (mine && mine.controller && mine.controller.owner && mine.controller.owner.username) ||
+          "";
+      }
+
+      writer.reset();
+      writer.u32(WIRE_MAGIC);
+      writer.u32(now);
+      writer.u64(1); // Me = UserId(1)
+      // UserState
+      writer.u8(1);
+      writer.u64(1);
+      writer.str(myUsername);
+      writer.u64(Game.gcl ? Game.gcl.progress || 0 : 0);
+      writer.u64(Game.gpl ? Game.gpl.progress || 0 : 0);
+      writer.u64(Game.market ? Math.round((Game.market.credits || 0) * 1000) : 0);
+      writer.i64(Math.round((Game.cpu.bucket || 0) * 1000));
+      writer.u32(0); // intershard resources
+
+      // CpuInfo
+      writer.u32(Math.round((Game.cpu.limit || 20) * 1000));
+      writer.u32(Math.round((Game.cpu.tickLimit || 500) * 1000));
+      writer.i64(Math.round((Game.cpu.bucket || 0) * 1000));
+
+      writer.u64(0); // season12_score
+      writer.u32(Object.keys(Game.constructionSites || {}).length);
+
+      // Channel revisions: RawMemory/Orders/Sites bump each tick; Rules static (1); Usernames/Status track cache.
+      writer.u64(now + 1); // 1 RawMemory
+      writer.u64(now + 1); // 2 MarketOrders
+      writer.u64(1);       // 3 MarketHistory
+      writer.u64(now + 1); // 4 Transactions
+      writer.u64(now + 1); // 5 Flags
+      writer.u64(now + 1); // 6 PowerCreeps
+      writer.u64(roomStatusRev); // 7 RoomStatus
+      writer.u64(usernamesRev);  // 8 Usernames
+      writer.u64(now + 1); // 9 MySites
+      writer.u64(1);       // 10 TerminalNetwork
+      writer.u64(1);       // 11 Rules
+
+      // Active segments
+      const segObj = RawMemory.segments || {};
+      const segKeys = Object.keys(segObj);
+      writer.u32(segKeys.length);
+      for (let i = 0; i < segKeys.length; i++) {
+        const k = segKeys[i];
+        writer.u8(Number(k));
+        writer.str(String(segObj[k]));
+      }
+
+      // Foreign segment
+      const fs = RawMemory.foreignSegment;
+      if (fs && typeof fs.data === "string") {
+        writer.u8(1);
+        writer.str(fs.username || "");
+        writer.u8(fs.id | 0);
+        writer.str(fs.data);
+      } else writer.u8(0);
+
+      // Visible rooms
+      writer.u32(roomNames.length);
+      for (let i = 0; i < roomNames.length; i++) packRoom(writer, Game.rooms[roomNames[i]], now);
+
+      const len = writer.at;
+      const ptr = wasm.overtick_alloc(len);
+      new Uint8Array(wasm.memory.buffer, ptr, len).set(writer.buf.subarray(0, len));
+      const rc = wasm.overtick_tick(ptr, len);
+      if (rc !== 0) console.log(`overtick_tick returned ${rc}`);
+    } finally {
+      running = false;
+    }
+  };
+}
+
+module.exports = { createBridge };
