@@ -530,6 +530,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const skipDecayTimers = opts.skipDecayTimers === true;
   const skipTerminalNodeActive = opts.skipTerminalNodeActive === true;
   const skipSaying = opts.skipSaying === true;
+  const skipForeignTombBodies = opts.skipForeignTombBodies === true;
+  const skipRuinStructures = opts.skipRuinStructures === true;
   const prevSegs = new Map();
   let segmentsRev = 1;
   let roomStatusRev = 1;
@@ -1395,8 +1397,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const [cw0, cw1, cw2] = parseHexId(c.id || "");
       w.objIdWords(cw0, cw1, cw2);
       w.str(c.name || "");
-      w.u64(ownerId(c));
-      const body = Array.isArray(c.body) ? c.body : [];
+      const coid = ownerId(c);
+      w.u64(coid);
+      const body = (skipForeignTombBodies && coid !== 1) || !Array.isArray(c.body) ? [] : c.body;
       w.u32(body.length);
       for (let j = 0; j < body.length; j++) w.u8(BODY_PART_ID[body[j].type] ?? 5);
       w.optI32(c.ticksToLive);
@@ -1421,7 +1424,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.objIdWords(w0, w1, w2);
       const rp = rn.pos;
       w.pos(rp.x, rp.y);
-      const st = rn.structure || {};
+      const st = (!skipRuinStructures && rn.structure) || {};
       const [sw0, sw1, sw2] = parseHexId(st.id || "");
       w.objIdWords(sw0, sw1, sw2);
       w.u8(STRUCTURE_ID[st.structureType] ?? 0);
