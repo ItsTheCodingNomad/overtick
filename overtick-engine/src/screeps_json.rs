@@ -914,7 +914,7 @@ fn parse_structure_data(
         },
         StructureType::Extension => StructureData::Extension,
         StructureType::Road => {
-            StructureData::Road { next_decay_time: u32_opt("nextDecayTime").unwrap_or(time + 1000) }
+            StructureData::Road { next_decay_time: u32_opt("nextDecayTime").unwrap_or(0) }
         }
         StructureType::ConstructedWall => {
             let decay_time = parse_wall_decay_time(obj, time, ref_epoch_ms);
@@ -925,7 +925,7 @@ fn parse_structure_data(
         }
         StructureType::Rampart => StructureData::Rampart {
             is_public: obj.get("isPublic").and_then(Value::as_bool).unwrap_or(false),
-            next_decay_time: u32_opt("nextDecayTime").unwrap_or(time + 100),
+            next_decay_time: u32_opt("nextDecayTime").unwrap_or(0),
         },
         StructureType::Controller => parse_controller_data(obj, mapper),
         StructureType::Tower => StructureData::Tower,
@@ -933,9 +933,9 @@ fn parse_structure_data(
             StructureData::Link { cooldown: u32_opt("cooldown").unwrap_or(0) as u16 }
         }
         StructureType::Storage => StructureData::Storage,
-        StructureType::Container => StructureData::Container {
-            next_decay_time: u32_opt("nextDecayTime").unwrap_or(time + 5000),
-        },
+        StructureType::Container => {
+            StructureData::Container { next_decay_time: u32_opt("nextDecayTime").unwrap_or(0) }
+        }
         StructureType::Lab => StructureData::Lab {
             cooldown_time: u32_opt("cooldownTime")
                 .unwrap_or_else(|| time + u32_opt("cooldown").unwrap_or(0)),

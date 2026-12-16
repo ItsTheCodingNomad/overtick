@@ -1523,6 +1523,35 @@ fn diff_power_creep_dying_on_a_container_leaves_its_store_in_the_tombstone() {
 }
 
 #[test]
+fn diff_decay_times_left_out_decay_on_the_first_tick() {
+    let doc = simd_json::json!({
+        "time": 100,
+        "users": { "u1": "p1" },
+        "rooms": [{
+            "name": "W1N1",
+            "terrain": "0".repeat(2500),
+            "objects": [
+                { "type": "controller", "x": 5, "y": 5, "user": "u1", "level": 3, "progress": 0, "downgradeTime": 20000 },
+                { "type": "road", "x": 10, "y": 10, "hits": 5000, "hitsMax": 5000 },
+                { "type": "rampart", "x": 11, "y": 10, "user": "u1", "hits": 50000, "hitsMax": 3000000 },
+                { "type": "container", "x": 12, "y": 10, "hits": 250000, "hitsMax": 250000, "store": {} }
+            ]
+        }]
+    });
+    let loaded = overtick_engine::screeps_json::load_screeps_world_json(&doc).unwrap();
+    let room = &loaded.world.rooms[&"W1N1".parse().unwrap()];
+    for s in &room.structures {
+        if let StructureData::Road { next_decay_time }
+        | StructureData::Rampart { next_decay_time, .. }
+        | StructureData::Container { next_decay_time } = s.data
+        {
+            assert_eq!(next_decay_time, 0, "{:?}", s.structure_type());
+        }
+    }
+    assert_parity(room, 100, &[vec![], vec![], vec![]]);
+}
+
+#[test]
 fn diff_renew_of_an_empty_body_is_full() {
     let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
     room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 3, None));
