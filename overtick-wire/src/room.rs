@@ -1,0 +1,741 @@
+use overtick_types::{
+    AttackType, BodyPart, ConstructionSite, ControllerSign, Creep, Deposit, DestroyedObjectType,
+    DroppedResource, Effect, EffectId, EventKind, HealType, Mineral, Nuke, PowerCreep,
+    PowerCreepTombstone, Reservation, RoomEvent, RoomState, Ruin, Say, Source, SpawningCreep,
+    Structure, StructureData, TERRAIN_BYTES, Terrain, Tombstone,
+};
+use smallvec::SmallVec;
+
+use crate::{
+    WireError,
+    codec::{Reader, Writer},
+};
+
+pub fn encode_room(w: &mut Writer<'_>, room: &RoomState, include_terrain: bool) {
+    w.room_name(room.name);
+    w.bool(include_terrain);
+    if include_terrain {
+        w.raw(room.terrain.as_bytes());
+    }
+    w.bool(room.power_enabled);
+    encode_slice(w, &room.creeps, encode_creep);
+    encode_slice(w, &room.power_creeps, encode_power_creep);
+    encode_slice(w, &room.structures, encode_structure);
+    encode_slice(w, &room.sources, encode_source);
+    encode_slice(w, &room.minerals, encode_mineral);
+    encode_slice(w, &room.deposits, encode_deposit);
+    encode_slice(w, &room.resources, encode_dropped);
+    encode_slice(w, &room.tombstones, encode_tombstone);
+    encode_slice(w, &room.ruins, encode_ruin);
+    encode_slice(w, &room.sites, encode_site);
+    encode_slice(w, &room.nukes, encode_nuke);
+    encode_effects(w, &room.effects);
+    encode_slice(w, &room.events, encode_event);
+}
+
+pub fn decode_room(
+    r: &mut Reader<'_>,
+    pool: &mut Vec<RoomState>,
+) -> Result<(RoomState, bool), WireError> {
+    let name = r.room_name()?;
+    let has_terrain = r.bool()?;
+    let terrain = if has_terrain {
+        let raw: [u8; TERRAIN_BYTES] =
+            r.take(TERRAIN_BYTES)?.try_into().map_err(|_| WireError::UnexpectedEof)?;
+        Terrain::from_bytes(raw)
+    } else {
+        Terrain::plain()
+    };
+    let mut room = pool.pop().unwrap_or_else(|| RoomState::empty(name, Terrain::plain()));
+    room.name = name;
+    room.terrain = terrain;
+    room.power_enabled = r.bool()?;
+    r.fill_vec(&mut room.creeps, decode_creep)?;
+    r.fill_vec(&mut room.power_creeps, decode_power_creep)?;
+    r.fill_vec(&mut room.structures, decode_structure)?;
+    r.fill_vec(&mut room.sources, decode_source)?;
+    r.fill_vec(&mut room.minerals, decode_mineral)?;
+    r.fill_vec(&mut room.deposits, decode_deposit)?;
+    r.fill_vec(&mut room.resources, decode_dropped)?;
+    r.fill_vec(&mut room.tombstones, decode_tombstone)?;
+    r.fill_vec(&mut room.ruins, decode_ruin)?;
+    r.fill_vec(&mut room.sites, decode_site)?;
+    r.fill_vec(&mut room.nukes, decode_nuke)?;
+    decode_effects(r, &mut room.effects)?;
+    r.fill_vec(&mut room.events, decode_event)?;
+    room.actions.clear();
+    room.npc_move.clear();
+    Ok((room, has_terrain))
+}
+
+fn encode_slice<T>(w: &mut Writer<'_>, xs: &[T], mut f: impl FnMut(&mut Writer<'_>, &T)) {
+    w.u32(xs.len() as u32);
+    for x in xs {
+        f(w, x);
+    }
+}
+
+fn encode_say(w: &mut Writer<'_>, s: &Say) {
+    w.str(&s.message);
+    w.bool(s.is_public);
+}
+
+fn decode_say(r: &mut Reader<'_>) -> Result<Say, WireError> {
+    Ok(Say { message: r.smol_str()?, is_public: r.bool()? })
+}
+
+fn encode_creep(w: &mut Writer<'_>, c: &Creep) {
+    w.obj_id(c.id);
+    w.str(&c.name);
+    w.user_id(c.owner);
+    w.pos(c.pos);
+    w.u32(c.hits);
+    w.u32(c.hits_max);
+    w.u32(c.fatigue);
+    w.opt_u32(c.age_time);
+    w.bool(c.spawning);
+    w.u32(c.body.len() as u32);
+    for p in &c.body {
+        w.u8(p.kind.as_u8());
+        w.u8(p.hits);
+        w.opt(p.boost.as_ref(), |w, &b| w.resource(b));
+    }
+    w.store(&c.store);
+    w.opt(c.say.as_ref(), encode_say);
+    w.opt_obj_id(c.stronghold_id);
+    w.opt_user_id(c.user_summoned);
+}
+
+fn decode_creep(r: &mut Reader<'_>) -> Result<Creep, WireError> {
+    let id = r.obj_id()?;
+    let name = r.smol_str()?;
+    let owner = r.user_id()?;
+    let pos = r.pos()?;
+    let hits = r.u32()?;
+    let hits_max = r.u32()?;
+    let fatigue = r.u32()?;
+    let age_time = r.opt_u32()?;
+    let spawning = r.bool()?;
+    let body = r.vec(|r| {
+        Ok(BodyPart { kind: r.body_part()?, hits: r.u8()?, boost: r.opt(Reader::resource)? })
+    })?;
+    let store = r.store()?;
+    let say = r.opt(decode_say)?;
+    let stronghold_id = r.opt_obj_id()?;
+    let user_summoned = r.opt_user_id()?;
+    Ok(Creep {
+        id,
+        name,
+        owner,
+        pos,
+        body,
+        hits,
+        hits_max,
+        fatigue,
+        age_time,
+        spawning,
+        store,
+        say,
+        stronghold_id,
+        user_summoned,
+    })
+}
+
+fn encode_power_creep(w: &mut Writer<'_>, pc: &PowerCreep) {
+    w.obj_id(pc.id);
+    w.str(&pc.name);
+    w.user_id(pc.owner);
+    w.u8(0);
+    w.pos(pc.pos);
+    w.u8(pc.level);
+    w.u32(pc.hits);
+    w.u32(pc.hits_max);
+    w.u32(pc.age_time);
+    w.store(&pc.store);
+    w.powers_map(&pc.powers);
+    w.opt(pc.say.as_ref(), encode_say);
+}
+
+fn decode_power_creep(r: &mut Reader<'_>) -> Result<PowerCreep, WireError> {
+    Ok(PowerCreep {
+        id: r.obj_id()?,
+        name: r.smol_str()?,
+        owner: r.user_id()?,
+        class: r.power_class()?,
+        pos: r.pos()?,
+        level: r.u8()?,
+        hits: r.u32()?,
+        hits_max: r.u32()?,
+        age_time: r.u32()?,
+        store: r.store()?,
+        powers: r.powers_map()?,
+        say: r.opt(decode_say)?,
+    })
+}
+
+fn encode_spawning(w: &mut Writer<'_>, sp: &SpawningCreep) {
+    w.str(&sp.name);
+    w.u32(sp.need_time);
+    w.u32(sp.spawn_time);
+    w.u8(sp.directions.len() as u8);
+    for &d in &sp.directions {
+        w.u8(d.as_u8());
+    }
+}
+
+fn decode_spawning(r: &mut Reader<'_>) -> Result<SpawningCreep, WireError> {
+    let name = r.smol_str()?;
+    let need_time = r.u32()?;
+    let spawn_time = r.u32()?;
+    let n = r.u8()? as usize;
+    let mut directions = SmallVec::with_capacity(n.min(8));
+    for _ in 0..n {
+        directions.push(r.direction()?);
+    }
+    Ok(SpawningCreep { name, need_time, spawn_time, directions })
+}
+
+fn encode_structure(w: &mut Writer<'_>, s: &Structure) {
+    w.obj_id(s.id);
+    w.pos(s.pos);
+    w.opt_user_id(s.owner);
+    w.u32(s.hits);
+    w.u32(s.hits_max);
+    w.bool(s.off);
+    w.store(&s.store);
+    w.u8(s.structure_type().as_u8());
+    encode_structure_data(w, &s.data);
+}
+
+fn encode_structure_data(w: &mut Writer<'_>, data: &StructureData) {
+    match data {
+        StructureData::Spawn { name, spawning } => {
+            w.str(name);
+            w.opt(spawning.as_ref(), encode_spawning);
+        }
+        StructureData::Road { next_decay_time } | StructureData::Container { next_decay_time } => {
+            w.u32(*next_decay_time)
+        }
+        StructureData::ConstructedWall { decay_time, newbie_wall } => {
+            w.opt_u32(*decay_time);
+            w.bool(*newbie_wall);
+        }
+        StructureData::Rampart { is_public, next_decay_time } => {
+            w.bool(*is_public);
+            w.u32(*next_decay_time);
+        }
+        StructureData::Controller { .. } => encode_controller_data(w, data),
+        StructureData::Link { cooldown } | StructureData::Extractor { cooldown } => {
+            w.u16(*cooldown);
+        }
+        StructureData::Lab { cooldown_time }
+        | StructureData::Terminal { cooldown_time }
+        | StructureData::Nuker { cooldown_time } => w.u32(*cooldown_time),
+        _ => encode_structure_data_extra(w, data),
+    }
+}
+
+fn encode_controller_data(w: &mut Writer<'_>, data: &StructureData) {
+    if let StructureData::Controller {
+        level,
+        progress,
+        downgrade_time,
+        safe_mode,
+        safe_mode_available,
+        safe_mode_cooldown,
+        upgrade_blocked,
+        reservation,
+        sign,
+    } = data
+    {
+        w.u8(*level);
+        w.u32(*progress);
+        w.opt_u32(*downgrade_time);
+        w.opt_u32(*safe_mode);
+        w.u16(*safe_mode_available);
+        w.opt_u32(*safe_mode_cooldown);
+        w.opt_u32(*upgrade_blocked);
+        w.opt(reservation.as_ref(), |w, res| {
+            w.user_id(res.user);
+            w.u32(res.end_time);
+        });
+        w.opt(sign.as_ref(), |w, sg| {
+            w.user_id(sg.user);
+            w.str(&sg.text);
+            w.u32(sg.time);
+            w.u64(sg.datetime_ms);
+        });
+    }
+}
+
+fn encode_structure_data_extra(w: &mut Writer<'_>, data: &StructureData) {
+    match data {
+        StructureData::Factory { level, cooldown_time } => {
+            w.u8(*level);
+            w.u32(*cooldown_time);
+        }
+        StructureData::KeeperLair { next_spawn_time } => w.opt_u32(*next_spawn_time),
+        StructureData::InvaderCore {
+            level,
+            deploy_time,
+            template_name,
+            deposit_type,
+            spawning,
+            stronghold_id,
+            next_expand_time,
+        } => {
+            w.u8(*level);
+            w.opt_u32(*deploy_time);
+            w.opt_str(template_name.as_deref());
+            w.opt(deposit_type.as_ref(), |w, &d| w.resource(d));
+            w.opt(spawning.as_ref(), encode_spawning);
+            w.opt_obj_id(*stronghold_id);
+            w.opt_u32(*next_expand_time);
+        }
+        StructureData::PowerBank { decay_time } => w.u32(*decay_time),
+        StructureData::Portal { destination_room, destination_pos, decay_time, unstable_time } => {
+            w.room_name(*destination_room);
+            w.pos(*destination_pos);
+            w.opt_u32(*decay_time);
+            w.opt_u32(*unstable_time);
+        }
+        StructureData::TerminalNode { active } => w.bool(*active),
+        _ => {}
+    }
+}
+
+fn decode_structure(r: &mut Reader<'_>) -> Result<Structure, WireError> {
+    let id = r.obj_id()?;
+    let pos = r.pos()?;
+    let owner = r.opt_user_id()?;
+    let hits = r.u32()?;
+    let hits_max = r.u32()?;
+    let off = r.bool()?;
+    let store = r.store()?;
+    let stype = r.structure_type()?;
+    let data = decode_structure_data(r, stype)?;
+    Ok(Structure { id, pos, owner, hits, hits_max, store, off, data })
+}
+
+fn decode_structure_data(
+    r: &mut Reader<'_>,
+    stype: overtick_types::StructureType,
+) -> Result<StructureData, WireError> {
+    use overtick_types::StructureType as S;
+    Ok(match stype {
+        S::Spawn => StructureData::Spawn { name: r.smol_str()?, spawning: r.opt(decode_spawning)? },
+        S::Extension => StructureData::Extension,
+        S::Road => StructureData::Road { next_decay_time: r.u32()? },
+        S::ConstructedWall => {
+            StructureData::ConstructedWall { decay_time: r.opt_u32()?, newbie_wall: r.bool()? }
+        }
+        S::Rampart => StructureData::Rampart { is_public: r.bool()?, next_decay_time: r.u32()? },
+        S::Controller => decode_controller_data(r)?,
+        S::Tower => StructureData::Tower,
+        S::Link => StructureData::Link { cooldown: r.u16()? },
+        S::Storage => StructureData::Storage,
+        S::Container => StructureData::Container { next_decay_time: r.u32()? },
+        other => decode_structure_data_extra(r, other)?,
+    })
+}
+
+fn decode_controller_data(r: &mut Reader<'_>) -> Result<StructureData, WireError> {
+    Ok(StructureData::Controller {
+        level: r.u8()?,
+        progress: r.u32()?,
+        downgrade_time: r.opt_u32()?,
+        safe_mode: r.opt_u32()?,
+        safe_mode_available: r.u16()?,
+        safe_mode_cooldown: r.opt_u32()?,
+        upgrade_blocked: r.opt_u32()?,
+        reservation: r.opt(|r| Ok(Reservation { user: r.user_id()?, end_time: r.u32()? }))?,
+        sign: r.opt(|r| {
+            Ok(ControllerSign {
+                user: r.user_id()?,
+                text: r.smol_str()?,
+                time: r.u32()?,
+                datetime_ms: r.u64()?,
+            })
+        })?,
+    })
+}
+
+fn decode_structure_data_extra(
+    r: &mut Reader<'_>,
+    stype: overtick_types::StructureType,
+) -> Result<StructureData, WireError> {
+    use overtick_types::StructureType as S;
+    Ok(match stype {
+        S::Lab => StructureData::Lab { cooldown_time: r.u32()? },
+        S::Terminal => StructureData::Terminal { cooldown_time: r.u32()? },
+        S::Observer => StructureData::Observer,
+        S::Extractor => StructureData::Extractor { cooldown: r.u16()? },
+        S::PowerSpawn => StructureData::PowerSpawn,
+        S::Nuker => StructureData::Nuker { cooldown_time: r.u32()? },
+        S::Factory => StructureData::Factory { level: r.u8()?, cooldown_time: r.u32()? },
+        S::KeeperLair => StructureData::KeeperLair { next_spawn_time: r.opt_u32()? },
+        S::InvaderCore => StructureData::InvaderCore {
+            level: r.u8()?,
+            deploy_time: r.opt_u32()?,
+            template_name: r.opt_smol_str()?,
+            deposit_type: r.opt(Reader::resource)?,
+            spawning: r.opt(decode_spawning)?,
+            stronghold_id: r.opt_obj_id()?,
+            next_expand_time: r.opt_u32()?,
+        },
+        S::PowerBank => StructureData::PowerBank { decay_time: r.u32()? },
+        S::Portal => StructureData::Portal {
+            destination_room: r.room_name()?,
+            destination_pos: r.pos()?,
+            decay_time: r.opt_u32()?,
+            unstable_time: r.opt_u32()?,
+        },
+        _ => StructureData::TerminalNode { active: r.bool()? },
+    })
+}
+
+fn encode_source(w: &mut Writer<'_>, s: &Source) {
+    w.obj_id(s.id);
+    w.pos(s.pos);
+    w.u32(s.energy);
+    w.u32(s.energy_capacity);
+    w.opt_u32(s.next_regeneration_time);
+    w.u32(s.invader_harvested);
+}
+
+fn decode_source(r: &mut Reader<'_>) -> Result<Source, WireError> {
+    Ok(Source {
+        id: r.obj_id()?,
+        pos: r.pos()?,
+        energy: r.u32()?,
+        energy_capacity: r.u32()?,
+        next_regeneration_time: r.opt_u32()?,
+        invader_harvested: r.u32()?,
+    })
+}
+
+fn encode_mineral(w: &mut Writer<'_>, m: &Mineral) {
+    w.obj_id(m.id);
+    w.pos(m.pos);
+    w.resource(m.mineral_type);
+    w.u32(m.amount);
+    w.u8(m.density);
+    w.opt_u32(m.next_regeneration_time);
+}
+
+fn decode_mineral(r: &mut Reader<'_>) -> Result<Mineral, WireError> {
+    Ok(Mineral {
+        id: r.obj_id()?,
+        pos: r.pos()?,
+        mineral_type: r.resource()?,
+        amount: r.u32()?,
+        density: r.u8()?,
+        next_regeneration_time: r.opt_u32()?,
+    })
+}
+
+fn encode_deposit(w: &mut Writer<'_>, d: &Deposit) {
+    w.obj_id(d.id);
+    w.pos(d.pos);
+    w.resource(d.deposit_type);
+    w.u32(d.harvested);
+    w.u32(d.cooldown_time);
+    w.u32(d.decay_time);
+}
+
+fn decode_deposit(r: &mut Reader<'_>) -> Result<Deposit, WireError> {
+    Ok(Deposit {
+        id: r.obj_id()?,
+        pos: r.pos()?,
+        deposit_type: r.resource()?,
+        harvested: r.u32()?,
+        cooldown_time: r.u32()?,
+        decay_time: r.u32()?,
+    })
+}
+
+fn encode_dropped(w: &mut Writer<'_>, p: &DroppedResource) {
+    w.obj_id(p.id);
+    w.pos(p.pos);
+    w.resource(p.resource_type);
+    w.u32(p.amount);
+}
+
+fn decode_dropped(r: &mut Reader<'_>) -> Result<DroppedResource, WireError> {
+    Ok(DroppedResource {
+        id: r.obj_id()?,
+        pos: r.pos()?,
+        resource_type: r.resource()?,
+        amount: r.u32()?,
+    })
+}
+
+fn encode_tombstone(w: &mut Writer<'_>, t: &Tombstone) {
+    w.obj_id(t.id);
+    w.pos(t.pos);
+    w.obj_id(t.creep_id);
+    w.str(&t.creep_name);
+    w.user_id(t.creep_owner);
+    w.u32(t.creep_body.len() as u32);
+    for &p in &t.creep_body {
+        w.u8(p.as_u8());
+    }
+    w.opt_i32(t.creep_ticks_to_live);
+    w.opt_str(t.creep_saying.as_deref());
+    w.opt(t.power_creep.as_ref(), |w, pc| {
+        w.u8(0);
+        w.u8(pc.level);
+        w.powers_map(&pc.powers);
+    });
+    w.u32(t.death_time);
+    w.u32(t.decay_time);
+    w.store(&t.store);
+}
+
+fn decode_tombstone(r: &mut Reader<'_>) -> Result<Tombstone, WireError> {
+    Ok(Tombstone {
+        id: r.obj_id()?,
+        pos: r.pos()?,
+        creep_id: r.obj_id()?,
+        creep_name: r.smol_str()?,
+        creep_owner: r.user_id()?,
+        creep_body: r.vec(Reader::body_part)?,
+        creep_ticks_to_live: r.opt_i32()?,
+        creep_saying: r.opt_smol_str()?,
+        power_creep: r.opt(|r| {
+            Ok(PowerCreepTombstone {
+                class: r.power_class()?,
+                level: r.u8()?,
+                powers: r.powers_map()?,
+            })
+        })?,
+        death_time: r.u32()?,
+        decay_time: r.u32()?,
+        store: r.store()?,
+    })
+}
+
+fn encode_ruin(w: &mut Writer<'_>, rn: &Ruin) {
+    w.obj_id(rn.id);
+    w.pos(rn.pos);
+    w.obj_id(rn.structure_id);
+    w.u8(rn.structure_type.as_u8());
+    w.opt_user_id(rn.structure_owner);
+    w.u32(rn.structure_hits_max);
+    w.u32(rn.destroy_time);
+    w.u32(rn.decay_time);
+    w.store(&rn.store);
+}
+
+fn decode_ruin(r: &mut Reader<'_>) -> Result<Ruin, WireError> {
+    Ok(Ruin {
+        id: r.obj_id()?,
+        pos: r.pos()?,
+        structure_id: r.obj_id()?,
+        structure_type: r.structure_type()?,
+        structure_owner: r.opt_user_id()?,
+        structure_hits_max: r.u32()?,
+        destroy_time: r.u32()?,
+        decay_time: r.u32()?,
+        store: r.store()?,
+    })
+}
+
+fn encode_site(w: &mut Writer<'_>, s: &ConstructionSite) {
+    w.obj_id(s.id);
+    w.pos(s.pos);
+    w.user_id(s.owner);
+    w.u8(s.structure_type.as_u8());
+    w.u32(s.progress);
+    w.u32(s.progress_total);
+    w.opt_str(s.name.as_deref());
+}
+
+fn decode_site(r: &mut Reader<'_>) -> Result<ConstructionSite, WireError> {
+    Ok(ConstructionSite {
+        id: r.obj_id()?,
+        pos: r.pos()?,
+        owner: r.user_id()?,
+        structure_type: r.structure_type()?,
+        progress: r.u32()?,
+        progress_total: r.u32()?,
+        name: r.opt_smol_str()?,
+    })
+}
+
+fn encode_nuke(w: &mut Writer<'_>, n: &Nuke) {
+    w.obj_id(n.id);
+    w.pos(n.pos);
+    w.room_name(n.launch_room);
+    w.u32(n.land_time);
+}
+
+fn decode_nuke(r: &mut Reader<'_>) -> Result<Nuke, WireError> {
+    Ok(Nuke { id: r.obj_id()?, pos: r.pos()?, launch_room: r.room_name()?, land_time: r.u32()? })
+}
+
+fn encode_effects(
+    w: &mut Writer<'_>,
+    map: &std::collections::BTreeMap<overtick_types::ObjId, SmallVec<[Effect; 2]>>,
+) {
+    w.u32(map.len() as u32);
+    for (&id, list) in map {
+        w.obj_id(id);
+        w.u32(list.len() as u32);
+        for e in list {
+            w.u16(e.id.0);
+            w.u8(e.level);
+            w.u32(e.end_time);
+        }
+    }
+}
+
+fn decode_effects(
+    r: &mut Reader<'_>,
+    out: &mut std::collections::BTreeMap<overtick_types::ObjId, SmallVec<[Effect; 2]>>,
+) -> Result<(), WireError> {
+    out.clear();
+    let n = r.u32()? as usize;
+    for _ in 0..n {
+        let id = r.obj_id()?;
+        let m = r.u32()? as usize;
+        let mut list = SmallVec::with_capacity(m.min(16));
+        for _ in 0..m {
+            list.push(Effect { id: EffectId(r.u16()?), level: r.u8()?, end_time: r.u32()? });
+        }
+        out.insert(id, list);
+    }
+    Ok(())
+}
+
+fn encode_event(w: &mut Writer<'_>, e: &RoomEvent) {
+    w.obj_id(e.object_id);
+    w.u8(e.kind.event_id());
+    match e.kind {
+        EventKind::Attack { target_id, damage, attack_type } => {
+            w.obj_id(target_id);
+            w.u32(damage);
+            w.u8(attack_type as u8);
+        }
+        EventKind::ObjectDestroyed { object_type } => match object_type {
+            DestroyedObjectType::Creep => w.u8(0),
+            DestroyedObjectType::Structure(st) => {
+                w.u8(1);
+                w.u8(st.as_u8());
+            }
+        },
+        EventKind::AttackController => {}
+        EventKind::Build { target_id, amount, structure_type, pos, incomplete } => {
+            w.obj_id(target_id);
+            w.u32(amount);
+            w.u8(structure_type.as_u8());
+            w.pos(pos);
+            w.bool(incomplete);
+        }
+        EventKind::Harvest { target_id, amount } => {
+            w.obj_id(target_id);
+            w.u32(amount);
+        }
+        EventKind::Heal { target_id, amount, heal_type } => {
+            w.obj_id(target_id);
+            w.u32(amount);
+            w.u8(heal_type as u8);
+        }
+        _ => encode_event_extra(w, &e.kind),
+    }
+}
+
+fn encode_event_extra(w: &mut Writer<'_>, kind: &EventKind) {
+    match *kind {
+        EventKind::Repair { target_id, amount, energy_spent } => {
+            w.obj_id(target_id);
+            w.u32(amount);
+            w.u32(energy_spent);
+        }
+        EventKind::ReserveController { amount } => w.u32(amount),
+        EventKind::UpgradeController { amount, energy_spent } => {
+            w.u32(amount);
+            w.u32(energy_spent);
+        }
+        EventKind::Exit { room, pos } => {
+            w.room_name(room);
+            w.pos(pos);
+        }
+        EventKind::Power { power, target_id } => {
+            w.u16(power as u16);
+            w.opt_obj_id(target_id);
+        }
+        EventKind::Transfer { target_id, resource_type, amount } => {
+            w.obj_id(target_id);
+            w.resource(resource_type);
+            w.u32(amount);
+        }
+        _ => {}
+    }
+}
+
+fn decode_event(r: &mut Reader<'_>) -> Result<RoomEvent, WireError> {
+    let object_id = r.obj_id()?;
+    let tag = r.u8()?;
+    let kind = if tag <= 6 { decode_event_low(r, tag)? } else { decode_event_high(r, tag)? };
+    Ok(RoomEvent { object_id, kind })
+}
+
+fn decode_event_low(r: &mut Reader<'_>, tag: u8) -> Result<EventKind, WireError> {
+    Ok(match tag {
+        1 => {
+            let target_id = r.obj_id()?;
+            let damage = r.u32()?;
+            let at = r.u8()?;
+            let attack_type = AttackType::ALL
+                .get((at as usize).wrapping_sub(1))
+                .copied()
+                .ok_or(WireError::InvalidTag("attack_type", u32::from(at)))?;
+            EventKind::Attack { target_id, damage, attack_type }
+        }
+        2 => {
+            let object_type = match r.u8()? {
+                0 => DestroyedObjectType::Creep,
+                1 => DestroyedObjectType::Structure(r.structure_type()?),
+                v => return Err(WireError::InvalidTag("destroyed", u32::from(v))),
+            };
+            EventKind::ObjectDestroyed { object_type }
+        }
+        3 => EventKind::AttackController,
+        4 => EventKind::Build {
+            target_id: r.obj_id()?,
+            amount: r.u32()?,
+            structure_type: r.structure_type()?,
+            pos: r.pos()?,
+            incomplete: r.bool()?,
+        },
+        5 => EventKind::Harvest { target_id: r.obj_id()?, amount: r.u32()? },
+        6 => {
+            let target_id = r.obj_id()?;
+            let amount = r.u32()?;
+            let ht = r.u8()?;
+            let heal_type = HealType::ALL
+                .get((ht as usize).wrapping_sub(1))
+                .copied()
+                .ok_or(WireError::InvalidTag("heal_type", u32::from(ht)))?;
+            EventKind::Heal { target_id, amount, heal_type }
+        }
+        _ => return Err(WireError::InvalidTag("event", u32::from(tag))),
+    })
+}
+
+fn decode_event_high(r: &mut Reader<'_>, tag: u8) -> Result<EventKind, WireError> {
+    Ok(match tag {
+        7 => EventKind::Repair { target_id: r.obj_id()?, amount: r.u32()?, energy_spent: r.u32()? },
+        8 => EventKind::ReserveController { amount: r.u32()? },
+        9 => EventKind::UpgradeController { amount: r.u32()?, energy_spent: r.u32()? },
+        10 => EventKind::Exit { room: r.room_name()?, pos: r.pos()? },
+        11 => EventKind::Power { power: r.power_id()?, target_id: r.opt_obj_id()? },
+        12 => EventKind::Transfer {
+            target_id: r.obj_id()?,
+            resource_type: r.resource()?,
+            amount: r.u32()?,
+        },
+        _ => return Err(WireError::InvalidTag("event", u32::from(tag))),
+    })
+}

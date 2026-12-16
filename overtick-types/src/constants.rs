@@ -363,6 +363,27 @@ pub enum BodyPartType {
 }
 
 impl BodyPartType {
+    pub const ALL: [Self; 8] = [
+        Self::Move,
+        Self::Work,
+        Self::Carry,
+        Self::Attack,
+        Self::RangedAttack,
+        Self::Tough,
+        Self::Heal,
+        Self::Claim,
+    ];
+
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        if (v as usize) < Self::ALL.len() { Some(Self::ALL[v as usize]) } else { None }
+    }
+
     #[must_use]
     pub const fn cost(self) -> u32 {
         match self {
@@ -661,6 +682,43 @@ pub const RESOURCES_ALL: [ResourceType; 84] = [
     ResourceType::Essence,
 ];
 
+pub const ACCOUNT_RESOURCES: [ResourceType; 4] = [
+    ResourceType::SubscriptionToken,
+    ResourceType::CpuUnlock,
+    ResourceType::Pixel,
+    ResourceType::AccessKey,
+];
+
+impl ResourceType {
+    /// Returns `(tag, custom_id)`: `0..84` = `RESOURCES_ALL`, `84..88` = account resources, `255` = `Custom`.
+    #[must_use]
+    pub fn to_wire(self) -> (u8, u16) {
+        if let Self::Custom(id) = self {
+            return (255, id);
+        }
+        if let Some(i) = RESOURCES_ALL.iter().position(|&r| r == self) {
+            return (i as u8, 0);
+        }
+        if let Some(i) = ACCOUNT_RESOURCES.iter().position(|&r| r == self) {
+            return ((RESOURCES_ALL.len() + i) as u8, 0);
+        }
+        (0, 0)
+    }
+
+    #[must_use]
+    pub const fn from_wire(tag: u8, custom_id: u16) -> Option<Self> {
+        let idx = tag as usize;
+        if idx < RESOURCES_ALL.len() {
+            return Some(RESOURCES_ALL[idx]);
+        }
+        let acc = idx - RESOURCES_ALL.len();
+        if acc < ACCOUNT_RESOURCES.len() {
+            return Some(ACCOUNT_RESOURCES[acc]);
+        }
+        if tag == 255 { Some(Self::Custom(custom_id)) } else { None }
+    }
+}
+
 /// JS `FIND_*` query constants (`@screeps/common`).
 pub const FIND_CONSTANTS: [(&str, u8); 28] = [
     ("FIND_EXIT_TOP", 1),
@@ -727,32 +785,68 @@ impl ResourceType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[repr(u8)]
 pub enum StructureType {
-    Spawn,
-    Extension,
-    Road,
-    ConstructedWall,
-    Rampart,
-    KeeperLair,
-    Portal,
-    Controller,
-    Link,
-    Storage,
-    Tower,
-    Observer,
-    PowerBank,
-    PowerSpawn,
-    Extractor,
-    Lab,
-    Terminal,
-    Container,
-    Nuker,
-    Factory,
-    InvaderCore,
-    TerminalNode,
+    Spawn = 0,
+    Extension = 1,
+    Road = 2,
+    ConstructedWall = 3,
+    Rampart = 4,
+    KeeperLair = 5,
+    Portal = 6,
+    Controller = 7,
+    Link = 8,
+    Storage = 9,
+    Tower = 10,
+    Observer = 11,
+    PowerBank = 12,
+    PowerSpawn = 13,
+    Extractor = 14,
+    Lab = 15,
+    Terminal = 16,
+    Container = 17,
+    Nuker = 18,
+    Factory = 19,
+    InvaderCore = 20,
+    TerminalNode = 21,
 }
 
 impl StructureType {
+    pub const ALL: [Self; 22] = [
+        Self::Spawn,
+        Self::Extension,
+        Self::Road,
+        Self::ConstructedWall,
+        Self::Rampart,
+        Self::KeeperLair,
+        Self::Portal,
+        Self::Controller,
+        Self::Link,
+        Self::Storage,
+        Self::Tower,
+        Self::Observer,
+        Self::PowerBank,
+        Self::PowerSpawn,
+        Self::Extractor,
+        Self::Lab,
+        Self::Terminal,
+        Self::Container,
+        Self::Nuker,
+        Self::Factory,
+        Self::InvaderCore,
+        Self::TerminalNode,
+    ];
+
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        if (v as usize) < Self::ALL.len() { Some(Self::ALL[v as usize]) } else { None }
+    }
+
     #[must_use]
     pub const fn is_constructible(self) -> bool {
         self.construction_cost() > 0
