@@ -863,18 +863,23 @@ impl ServerState {
         }
     }
 
-    /// Issues a fresh `X-Token` for `user_id`, as a sign-in would.
-    pub fn issue_token(&self, user_id: UserId) -> Result<String, ServerError> {
+    fn issue_token(&self, user_id: UserId) -> Result<String, ServerError> {
         let token = auth::generate_token();
+        self.grant_token(&token, user_id)?;
+        Ok(token)
+    }
+
+    /// Makes `token` sign in as `user_id`: a tool seating its own world can hand a viewer a fixed one.
+    pub fn grant_token(&self, token: &str, user_id: UserId) -> Result<(), ServerError> {
         if let Ok(mut tokens) = self.inner.tokens.write() {
-            tokens.insert(token.clone(), user_id);
+            tokens.insert(token.to_owned(), user_id);
         }
         if let Some(ref db_lock) = self.inner.store
             && let Ok(db) = db_lock.lock()
         {
-            db.save_token(&token, user_id)?;
+            db.save_token(token, user_id)?;
         }
-        Ok(token)
+        Ok(())
     }
 
     /// Registers a new user with a salted PBKDF2 password hash and returns `(UserId, token)`.

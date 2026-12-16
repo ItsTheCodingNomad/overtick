@@ -18,9 +18,9 @@ use crate::runtime::ServerState;
 
 const ROOM: usize = 50;
 const PLAIN: [u8; 3] = [0x2b, 0x2b, 0x2b];
-const WALL: [u8; 3] = [0x11, 0x11, 0x11];
+// lazycreep decodes a room tile back to terrain by these exact colours.
+const WALL: [u8; 3] = [0, 0, 0];
 const SWAMP: [u8; 3] = [0x23, 0x25, 0x13];
-const VOID: [u8; 3] = [0, 0, 0];
 
 pub(crate) fn mount_map_tile_routes(router: Router<ServerState>) -> Router<ServerState> {
     router
@@ -60,13 +60,12 @@ fn corner(file: &str, rooms: i16) -> Option<RoomName> {
     (name.wx.rem_euclid(rooms) == 0 && name.wy.rem_euclid(rooms) == 0).then_some(name)
 }
 
-/// A `size`-pixel square covering `rooms`×`rooms` rooms from `corner`, sampled nearest-tile.
 fn tile(state: &ServerState, corner: RoomName, rooms: usize, size: usize) -> Response {
     let terrains: Vec<Option<Vec<u8>>> = (0..rooms * rooms)
         .map(|i| {
             let (dx, dy) = ((i % rooms) as i16, (i / rooms) as i16);
-            let room = RoomName::from_coords(corner.wx + dx, corner.wy + dy);
-            state.room_terrain_encoded(room).map(String::into_bytes)
+            let (wx, wy) = (corner.wx.checked_add(dx)?, corner.wy.checked_add(dy)?);
+            state.room_terrain_encoded(RoomName::from_coords(wx, wy)).map(String::into_bytes)
         })
         .collect();
     let mut rgb = Vec::with_capacity(size * size * 3);
@@ -77,10 +76,9 @@ fn tile(state: &ServerState, corner: RoomName, rooms: usize, size: usize) -> Res
             let terrain = &terrains[(gy / ROOM) * rooms + gx / ROOM];
             let cell = terrain.as_ref().map(|t| t[(gy % ROOM) * ROOM + gx % ROOM] - b'0');
             rgb.extend_from_slice(match cell {
-                None => &VOID,
-                Some(c) if c & 1 != 0 => &WALL,
-                Some(c) if c & 2 != 0 => &SWAMP,
-                Some(_) => &PLAIN,
+                Some(0) => &PLAIN,
+                Some(2) => &SWAMP,
+                _ => &WALL,
             });
         }
     }
@@ -90,7 +88,6 @@ fn tile(state: &ServerState, corner: RoomName, rooms: usize, size: usize) -> Res
     }
 }
 
-/// An 8-bit RGB PNG, unfiltered.
 fn png(size: usize, rgb: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut zlib = ZlibEncoder::new(Vec::new(), Compression::fast());
     for row in rgb.chunks(size * 3) {
