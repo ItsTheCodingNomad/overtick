@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use strum::{Display, EnumDiscriminants, EnumString, IntoStaticStr, VariantArray};
 
 pub const INTENT_CPU_COST: f64 = 0.2;
 pub const RAW_MEMORY_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -227,6 +228,15 @@ pub const WORLD_HEIGHT: u32 = 202;
 pub const TERRAIN_MASK_WALL: u8 = 1;
 pub const TERRAIN_MASK_SWAMP: u8 = 2;
 pub const TERRAIN_MASK_LAVA: u8 = 4;
+pub const ROOM_SIZE: u32 = 50;
+pub const ROOM_AREA: usize = 2500;
+pub const MOVE_COST_ROAD: u32 = 1;
+pub const MOVE_COST_PLAIN: u32 = 2;
+pub const MOVE_COST_SWAMP: u32 = 10;
+pub const CREEP_RANGED_ACTION_RANGE: u32 = 3;
+pub const LAB_REACTION_RANGE: u32 = 2;
+pub const INVADER_USERNAME: &str = "Invader";
+pub const SOURCE_KEEPER_USERNAME: &str = "Source Keeper";
 pub const SYSTEM_USERNAME: &str = "Screeps";
 pub const SIGN_PLANNED_AREA: &str = "A new Novice or Respawn Area is being planned somewhere in this sector. Please make sure all important rooms are reserved.";
 pub const FLAGS_LIMIT: usize = 10_000;
@@ -348,8 +358,24 @@ impl Color {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Display,
+    EnumString,
+    IntoStaticStr,
+    VariantArray,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 #[repr(u8)]
 pub enum BodyPartType {
     Move = 0,
@@ -363,16 +389,7 @@ pub enum BodyPartType {
 }
 
 impl BodyPartType {
-    pub const ALL: [Self; 8] = [
-        Self::Move,
-        Self::Work,
-        Self::Carry,
-        Self::Attack,
-        Self::RangedAttack,
-        Self::Tough,
-        Self::Heal,
-        Self::Claim,
-    ];
+    pub const ALL: &'static [Self] = Self::VARIANTS;
 
     #[must_use]
     pub const fn as_u8(self) -> u8 {
@@ -398,107 +415,156 @@ impl BodyPartType {
     }
 
     #[must_use]
-    pub const fn screeps_name(self) -> &'static str {
-        match self {
-            Self::Move => "move",
-            Self::Work => "work",
-            Self::Carry => "carry",
-            Self::Attack => "attack",
-            Self::RangedAttack => "ranged_attack",
-            Self::Tough => "tough",
-            Self::Heal => "heal",
-            Self::Claim => "claim",
-        }
+    pub fn screeps_name(self) -> &'static str {
+        self.into()
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Display,
+    EnumString,
+    IntoStaticStr,
+    EnumDiscriminants,
+)]
+#[strum_discriminants(name(ResourceDiscriminant))]
+#[strum(serialize_all = "snake_case")]
 pub enum ResourceType {
     #[serde(rename = "energy")]
     Energy,
     #[serde(rename = "power")]
     Power,
     #[serde(rename = "H")]
+    #[strum(serialize = "H")]
     Hydrogen,
     #[serde(rename = "O")]
+    #[strum(serialize = "O")]
     Oxygen,
     #[serde(rename = "U")]
+    #[strum(serialize = "U")]
     Utrium,
     #[serde(rename = "K")]
+    #[strum(serialize = "K")]
     Keanium,
     #[serde(rename = "L")]
+    #[strum(serialize = "L")]
     Lemergium,
     #[serde(rename = "Z")]
+    #[strum(serialize = "Z")]
     Zynthium,
     #[serde(rename = "X")]
+    #[strum(serialize = "X")]
     Catalyst,
     #[serde(rename = "G")]
+    #[strum(serialize = "G")]
     Ghodium,
     #[serde(rename = "OH")]
+    #[strum(serialize = "OH")]
     Hydroxide,
     #[serde(rename = "ZK")]
+    #[strum(serialize = "ZK")]
     ZynthiumKeanite,
     #[serde(rename = "UL")]
+    #[strum(serialize = "UL")]
     UtriumLemergite,
     #[serde(rename = "UH")]
+    #[strum(serialize = "UH")]
     UtriumHydride,
     #[serde(rename = "UO")]
+    #[strum(serialize = "UO")]
     UtriumOxide,
     #[serde(rename = "KH")]
+    #[strum(serialize = "KH")]
     KeaniumHydride,
     #[serde(rename = "KO")]
+    #[strum(serialize = "KO")]
     KeaniumOxide,
     #[serde(rename = "LH")]
+    #[strum(serialize = "LH")]
     LemergiumHydride,
     #[serde(rename = "LO")]
+    #[strum(serialize = "LO")]
     LemergiumOxide,
     #[serde(rename = "ZH")]
+    #[strum(serialize = "ZH")]
     ZynthiumHydride,
     #[serde(rename = "ZO")]
+    #[strum(serialize = "ZO")]
     ZynthiumOxide,
     #[serde(rename = "GH")]
+    #[strum(serialize = "GH")]
     GhodiumHydride,
     #[serde(rename = "GO")]
+    #[strum(serialize = "GO")]
     GhodiumOxide,
     #[serde(rename = "UH2O")]
+    #[strum(serialize = "UH2O")]
     UtriumAcid,
     #[serde(rename = "UHO2")]
+    #[strum(serialize = "UHO2")]
     UtriumAlkalide,
     #[serde(rename = "KH2O")]
+    #[strum(serialize = "KH2O")]
     KeaniumAcid,
     #[serde(rename = "KHO2")]
+    #[strum(serialize = "KHO2")]
     KeaniumAlkalide,
     #[serde(rename = "LH2O")]
+    #[strum(serialize = "LH2O")]
     LemergiumAcid,
     #[serde(rename = "LHO2")]
+    #[strum(serialize = "LHO2")]
     LemergiumAlkalide,
     #[serde(rename = "ZH2O")]
+    #[strum(serialize = "ZH2O")]
     ZynthiumAcid,
     #[serde(rename = "ZHO2")]
+    #[strum(serialize = "ZHO2")]
     ZynthiumAlkalide,
     #[serde(rename = "GH2O")]
+    #[strum(serialize = "GH2O")]
     GhodiumAcid,
     #[serde(rename = "GHO2")]
+    #[strum(serialize = "GHO2")]
     GhodiumAlkalide,
     #[serde(rename = "XUH2O")]
+    #[strum(serialize = "XUH2O")]
     CatalyzedUtriumAcid,
     #[serde(rename = "XUHO2")]
+    #[strum(serialize = "XUHO2")]
     CatalyzedUtriumAlkalide,
     #[serde(rename = "XKH2O")]
+    #[strum(serialize = "XKH2O")]
     CatalyzedKeaniumAcid,
     #[serde(rename = "XKHO2")]
+    #[strum(serialize = "XKHO2")]
     CatalyzedKeaniumAlkalide,
     #[serde(rename = "XLH2O")]
+    #[strum(serialize = "XLH2O")]
     CatalyzedLemergiumAcid,
     #[serde(rename = "XLHO2")]
+    #[strum(serialize = "XLHO2")]
     CatalyzedLemergiumAlkalide,
     #[serde(rename = "XZH2O")]
+    #[strum(serialize = "XZH2O")]
     CatalyzedZynthiumAcid,
     #[serde(rename = "XZHO2")]
+    #[strum(serialize = "XZHO2")]
     CatalyzedZynthiumAlkalide,
     #[serde(rename = "XGH2O")]
+    #[strum(serialize = "XGH2O")]
     CatalyzedGhodiumAcid,
     #[serde(rename = "XGHO2")]
+    #[strum(serialize = "XGHO2")]
     CatalyzedGhodiumAlkalide,
     #[serde(rename = "ops")]
     Ops,
@@ -583,14 +649,18 @@ pub enum ResourceType {
     #[serde(rename = "essence")]
     Essence,
     #[serde(rename = "token")]
+    #[strum(serialize = "token")]
     SubscriptionToken,
     #[serde(rename = "cpuUnlock")]
+    #[strum(serialize = "cpuUnlock")]
     CpuUnlock,
     #[serde(rename = "pixel")]
     Pixel,
     #[serde(rename = "accessKey")]
+    #[strum(serialize = "accessKey")]
     AccessKey,
     /// Escape hatch for Season / RuleMod custom resources.
+    #[strum(to_string = "custom_{0}")]
     Custom(u16),
 }
 
@@ -690,19 +760,22 @@ pub const ACCOUNT_RESOURCES: [ResourceType; 4] = [
 ];
 
 impl ResourceType {
+    /// Total dense slots returned by [`Self::index`] (`0..84` standard, `84..88` account, `88` custom).
+    pub const COUNT: usize = RESOURCES_ALL.len() + ACCOUNT_RESOURCES.len() + 1;
+
+    /// O(1) dense index matching `RESOURCES_ALL` (`0..84`), `ACCOUNT_RESOURCES` (`84..88`), and `Custom` (`88`).
+    #[must_use]
+    pub fn index(self) -> usize {
+        ResourceDiscriminant::from(self) as usize
+    }
+
     /// Returns `(tag, custom_id)`: `0..84` = `RESOURCES_ALL`, `84..88` = account resources, `255` = `Custom`.
     #[must_use]
     pub fn to_wire(self) -> (u8, u16) {
-        if let Self::Custom(id) = self {
-            return (255, id);
+        match self {
+            Self::Custom(id) => (255, id),
+            other => (other.index() as u8, 0),
         }
-        if let Some(i) = RESOURCES_ALL.iter().position(|&r| r == self) {
-            return (i as u8, 0);
-        }
-        if let Some(i) = ACCOUNT_RESOURCES.iter().position(|&r| r == self) {
-            return ((RESOURCES_ALL.len() + i) as u8, 0);
-        }
-        (0, 0)
     }
 
     #[must_use]
@@ -716,6 +789,31 @@ impl ResourceType {
             return Some(ACCOUNT_RESOURCES[acc]);
         }
         if tag == 255 { Some(Self::Custom(custom_id)) } else { None }
+    }
+
+    #[must_use]
+    pub fn screeps_name(self) -> Option<&'static str> {
+        (!matches!(self, Self::Custom(_))).then(|| self.into())
+    }
+
+    #[must_use]
+    pub fn reaction_components(self) -> Option<[Self; 2]> {
+        crate::boosts::reaction_components(self)
+    }
+
+    #[must_use]
+    pub const fn reaction_time(self) -> Option<u32> {
+        crate::boosts::reaction_time(self)
+    }
+
+    #[must_use]
+    pub fn commodity_recipe(self) -> Option<&'static crate::commodities::CommodityRecipe> {
+        crate::commodities::commodity_recipe(self)
+    }
+
+    #[must_use]
+    pub const fn is_boost(self) -> bool {
+        crate::boosts::is_boost(self)
     }
 }
 
@@ -783,8 +881,24 @@ impl ResourceType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Display,
+    EnumString,
+    IntoStaticStr,
+    VariantArray,
+)]
 #[serde(rename_all = "camelCase")]
+#[strum(serialize_all = "camelCase")]
 #[repr(u8)]
 pub enum StructureType {
     Spawn = 0,
@@ -812,30 +926,7 @@ pub enum StructureType {
 }
 
 impl StructureType {
-    pub const ALL: [Self; 22] = [
-        Self::Spawn,
-        Self::Extension,
-        Self::Road,
-        Self::ConstructedWall,
-        Self::Rampart,
-        Self::KeeperLair,
-        Self::Portal,
-        Self::Controller,
-        Self::Link,
-        Self::Storage,
-        Self::Tower,
-        Self::Observer,
-        Self::PowerBank,
-        Self::PowerSpawn,
-        Self::Extractor,
-        Self::Lab,
-        Self::Terminal,
-        Self::Container,
-        Self::Nuker,
-        Self::Factory,
-        Self::InvaderCore,
-        Self::TerminalNode,
-    ];
+    pub const ALL: &'static [Self] = Self::VARIANTS;
 
     #[must_use]
     pub const fn as_u8(self) -> u8 {
@@ -905,31 +996,8 @@ impl StructureType {
     }
 
     #[must_use]
-    pub const fn screeps_name(self) -> &'static str {
-        match self {
-            Self::Spawn => "spawn",
-            Self::Extension => "extension",
-            Self::Road => "road",
-            Self::ConstructedWall => "constructedWall",
-            Self::Rampart => "rampart",
-            Self::KeeperLair => "keeperLair",
-            Self::Portal => "portal",
-            Self::Controller => "controller",
-            Self::Link => "link",
-            Self::Storage => "storage",
-            Self::Tower => "tower",
-            Self::Observer => "observer",
-            Self::PowerBank => "powerBank",
-            Self::PowerSpawn => "powerSpawn",
-            Self::Extractor => "extractor",
-            Self::Lab => "lab",
-            Self::Terminal => "terminal",
-            Self::Container => "container",
-            Self::Nuker => "nuker",
-            Self::Factory => "factory",
-            Self::InvaderCore => "invaderCore",
-            Self::TerminalNode => "terminalNode",
-        }
+    pub fn screeps_name(self) -> &'static str {
+        self.into()
     }
 }
 
@@ -1052,5 +1120,31 @@ pub const fn controller_structures(structure_type: StructureType, rcl: u8) -> u1
         | StructureType::PowerBank
         | StructureType::InvaderCore
         | StructureType::TerminalNode => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_structure_and_part_names_round_trip_and_match_wire_index() {
+        for (i, &r) in RESOURCES_ALL.iter().chain(&ACCOUNT_RESOURCES).enumerate() {
+            assert_eq!(r.index(), i);
+            assert_eq!(r.to_wire(), (i as u8, 0));
+            assert_eq!(ResourceType::from_wire(i as u8, 0), Some(r));
+            let name = r.screeps_name().expect("standard resource has name");
+            assert_eq!(r.to_string(), name);
+            assert_eq!(name.parse::<ResourceType>(), Ok(r));
+        }
+        assert_eq!(ResourceType::Custom(7).index(), 88);
+        assert_eq!(ResourceType::Custom(7).to_wire(), (255, 7));
+        assert_eq!(ResourceType::Custom(7).to_string(), "custom_7");
+        for &s in StructureType::ALL {
+            assert_eq!(s.to_string().parse::<StructureType>(), Ok(s));
+        }
+        for &p in BodyPartType::ALL {
+            assert_eq!(p.to_string().parse::<BodyPartType>(), Ok(p));
+        }
     }
 }

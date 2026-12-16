@@ -57,6 +57,21 @@ pub const fn tough_damage_ratio(part: BodyPartType, boost: Option<ResourceType>)
     }
 }
 
+/// Returns `true` if `mineral` is a valid creep boost compound for any body part.
+#[must_use]
+pub const fn is_boost(mineral: ResourceType) -> bool {
+    work_harvest_mult(mineral) > 1.0
+        || work_build_mult(mineral) > 1.0
+        || work_dismantle_mult(mineral) > 1.0
+        || work_upgrade_mult(mineral) > 1.0
+        || attack_mult(mineral) > 1.0
+        || ranged_mult(mineral) > 1.0
+        || heal_mult(mineral) > 1.0
+        || carry_mult(mineral) > 1.0
+        || move_mult(mineral) > 1.0
+        || tough_damage_ratio(BodyPartType::Tough, Some(mineral)) < 1.0
+}
+
 #[must_use]
 pub const fn can_boost_part(part: BodyPartType, mineral: ResourceType) -> bool {
     match part {
@@ -199,6 +214,12 @@ pub const REACTIONS: &[(ResourceType, ResourceType, ResourceType)] = {
         (ZynthiumKeanite, UtriumLemergite, Ghodium),
     ]
 };
+
+/// Official `REACTIONS` input reagents `[a, b]` that produce `product`.
+#[must_use]
+pub fn reaction_components(product: ResourceType) -> Option<[ResourceType; 2]> {
+    REACTIONS.iter().find(|&&(_, _, p)| p == product).map(|&(a, b, _)| [a, b])
+}
 
 /// Official `REACTIONS[a][b]` commutative reaction product table.
 #[must_use]
