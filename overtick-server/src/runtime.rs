@@ -863,7 +863,8 @@ impl ServerState {
         }
     }
 
-    fn issue_token(&self, user_id: UserId) -> Result<String, ServerError> {
+    /// Issues a fresh `X-Token` for `user_id`, as a sign-in would.
+    pub fn issue_token(&self, user_id: UserId) -> Result<String, ServerError> {
         let token = auth::generate_token();
         if let Ok(mut tokens) = self.inner.tokens.write() {
             tokens.insert(token.clone(), user_id);
