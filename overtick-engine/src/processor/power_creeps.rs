@@ -597,28 +597,7 @@ fn check_use_power_preconditions(
     Some((pc.pos, pc.owner, state.level, ops))
 }
 
-pub(crate) fn power_target_pos(room: &RoomState, id: ObjId) -> Option<Pos> {
-    if let Some(s) = room.structure(id) {
-        return Some(s.pos);
-    }
-    if let Some(src) = room.source(id) {
-        return Some(src.pos);
-    }
-    room.minerals.iter().find(|m| m.id == id).map(|m| m.pos)
-}
-
-pub(crate) fn has_stronger_power_effect(
-    room: &RoomState,
-    target_id: ObjId,
-    power: PowerId,
-    level: u8,
-    time: u32,
-) -> bool {
-    let eid = power.effect_id();
-    room.effects.get(&target_id).is_some_and(|list| {
-        list.iter().any(|e| e.id == eid && e.level > level && e.end_time > time)
-    })
-}
+pub(crate) use overtick_rules::{has_stronger_power_effect, power_target_pos};
 
 fn exec_pwr_generate_ops(
     room: &mut RoomState,

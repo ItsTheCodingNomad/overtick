@@ -12,13 +12,7 @@ pub enum JsModule {
     Binary { binary: String },
 }
 
-/// Foreign memory segment payload delivered into `RawMemory.foreignSegment`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForeignSegment {
-    pub username: String,
-    pub id: u8,
-    pub data: String,
-}
+pub use overtick_types::ForeignSegment;
 
 /// Resource limits and CPU metering configuration for a V8 JS bot isolate.
 #[derive(Debug, Clone, Copy, PartialEq)]

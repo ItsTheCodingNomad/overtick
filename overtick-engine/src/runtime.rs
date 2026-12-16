@@ -14,6 +14,7 @@ use crate::{
     state::{RoomState, TickReport, UserState, World},
     validate::{
         GlobalValidationCtx, IntentValidationCtx, validate_global_intent, validate_visible_intent,
+        validation_ctx_for_world,
     },
 };
 
@@ -219,6 +220,11 @@ impl<'a> WorldSnapshot<'a> {
             user_site_count,
             my_construction_sites,
             market_history: self.world.market_history.clone(),
+            segments: BTreeMap::new(),
+            foreign_segment: None,
+            rules: overtick_types::ServerRules::default(),
+            cpu_limit_milli: 20_000,
+            cpu_tick_limit_milli: 500_000,
         }
     }
 
@@ -318,7 +324,7 @@ impl std::fmt::Debug for IntentSink<'_> {
 impl<'a> IntentSink<'a> {
     pub fn new(snapshot: &'a WorldSnapshot<'a>, meter: &'a mut dyn CpuMeter) -> Self {
         Self {
-            ctx: IntentValidationCtx::from_world(snapshot.world),
+            ctx: validation_ctx_for_world(snapshot.world),
             snapshot,
             meter,
             global_ctx: GlobalValidationCtx::default(),

@@ -36,7 +36,7 @@ pub use stronghold::{
 pub use validate::{
     GlobalValidationCtx, IntentValidationCtx, VisibleRooms, validate_global_intent,
     validate_global_intent_snapshot, validate_intent, validate_intent_with_network,
-    validate_visible_intent,
+    validate_visible_intent, validation_ctx_for_world,
 };
 pub use worldgen::{
     RoomKind, SectorConfig, classify_room, generate_sector_world, is_highway_corridor,

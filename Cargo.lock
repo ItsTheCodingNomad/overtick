@@ -1837,6 +1837,7 @@ name = "overtick-engine"
 version = "0.1.0"
 dependencies = [
  "overtick-pathfinder",
+ "overtick-rules",
  "overtick-types",
  "rayon",
  "rustc-hash",
@@ -1853,6 +1854,15 @@ version = "0.1.0"
 dependencies = [
  "overtick-types",
  "rustc-hash",
+]
+
+[[package]]
+name = "overtick-rules"
+version = "0.1.0"
+dependencies = [
+ "overtick-types",
+ "smallvec",
+ "smol_str",
 ]
 
 [[package]]

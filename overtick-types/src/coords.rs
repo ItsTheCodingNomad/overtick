@@ -3,8 +3,9 @@ use std::{fmt, str::FromStr};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 pub const ROOM_SIZE: u8 = 50;
-const TILE_COUNT: usize = (ROOM_SIZE as usize) * (ROOM_SIZE as usize);
+pub const TILE_COUNT: usize = (ROOM_SIZE as usize) * (ROOM_SIZE as usize);
 pub const TERRAIN_BYTES: usize = TILE_COUNT / 4;
+pub const TILE_MASK_WORDS: usize = TILE_COUNT.div_ceil(64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -180,9 +181,51 @@ pub struct RoomName {
 }
 
 impl RoomName {
+    pub const SIM: Self = Self { wx: i16::MIN, wy: i16::MIN };
+
     #[must_use]
     pub const fn from_coords(wx: i16, wy: i16) -> Self {
         Self { wx, wy }
+    }
+
+    #[must_use]
+    pub const fn is_sim(self) -> bool {
+        self.wx == i16::MIN && self.wy == i16::MIN
+    }
+
+    #[must_use]
+    pub const fn sector(self) -> (i16, i16) {
+        (self.wx.div_euclid(10), self.wy.div_euclid(10))
+    }
+
+    #[must_use]
+    const fn in_sector(self) -> (u16, u16) {
+        const fn local(c: i16) -> u16 {
+            let v = if c < 0 { -(c as i32) - 1 } else { c as i32 };
+            (v % 10) as u16
+        }
+        (local(self.wx), local(self.wy))
+    }
+
+    #[must_use]
+    pub const fn is_highway(self) -> bool {
+        let (x, y) = self.in_sector();
+        x == 0 || y == 0
+    }
+
+    #[must_use]
+    pub const fn is_center_room(self) -> bool {
+        let (x, y) = self.in_sector();
+        x == 5 && y == 5
+    }
+
+    #[must_use]
+    pub const fn is_keeper_room(self) -> bool {
+        let (x, y) = self.in_sector();
+        let dx = x.abs_diff(5);
+        let dy = y.abs_diff(5);
+        let d = if dx > dy { dx } else { dy };
+        d == 1
     }
 
     #[must_use]
@@ -246,6 +289,9 @@ impl RoomName {
 
 impl fmt::Display for RoomName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_sim() {
+            return f.write_str("sim");
+        }
         let (hx, ax) =
             if self.wx < 0 { ('W', -(i32::from(self.wx) + 1)) } else { ('E', i32::from(self.wx)) };
         let (hy, ay) =
@@ -262,6 +308,9 @@ impl FromStr for RoomName {
     type Err = RoomNameParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "sim" {
+            return Ok(Self::SIM);
+        }
         let bytes = s.as_bytes();
         let (hx, rest) = bytes.split_first().ok_or(RoomNameParseError)?;
         let y_pos = rest.iter().position(|&b| b == b'N' || b == b'S').ok_or(RoomNameParseError)?;
@@ -369,6 +418,48 @@ impl Terrain {
             *byte = four.iter().rev().fold(0, |b, t| (b << 2) | (t & 0b11));
         }
         Self(bytes)
+    }
+
+    /// Unpacks 2-bit terrain into one byte per tile (`Room.Terrain.getRawBuffer` layout).
+    pub fn unpack_tiles(&self, out: &mut [u8; TILE_COUNT]) {
+        for (&byte, four) in self.0.iter().zip(out.as_chunks_mut::<4>().0) {
+            four[0] = byte & 0b11;
+            four[1] = (byte >> 2) & 0b11;
+            four[2] = (byte >> 4) & 0b11;
+            four[3] = (byte >> 6) & 0b11;
+        }
+    }
+
+    #[must_use]
+    pub fn to_tiles(&self) -> [u8; TILE_COUNT] {
+        let mut out = [0u8; TILE_COUNT];
+        self.unpack_tiles(&mut out);
+        out
+    }
+
+    #[must_use]
+    pub fn tile_mask(&self, match_bits: impl Fn(u8) -> bool) -> [u64; TILE_MASK_WORDS] {
+        let mut mask = [0u64; TILE_MASK_WORDS];
+        for (byte_idx, &byte) in self.0.iter().enumerate() {
+            let base = byte_idx * 4;
+            for sub in 0..4 {
+                if match_bits((byte >> (sub * 2)) & 0b11) {
+                    let idx = base + sub;
+                    mask[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+        }
+        mask
+    }
+
+    #[must_use]
+    pub fn wall_mask(&self) -> [u64; TILE_MASK_WORDS] {
+        self.tile_mask(|b| b & 0b01 != 0)
+    }
+
+    #[must_use]
+    pub fn swamp_mask(&self) -> [u64; TILE_MASK_WORDS] {
+        self.tile_mask(|b| b == 0b10)
     }
 
     #[must_use]

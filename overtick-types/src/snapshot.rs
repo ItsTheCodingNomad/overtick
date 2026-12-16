@@ -356,6 +356,56 @@ impl RoomStatusInfo {
     }
 }
 
+/// Foreign memory segment payload delivered into `RawMemory.foreignSegment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignSegment {
+    pub username: SmolStr,
+    pub id: u8,
+    pub data: String,
+}
+
+/// CPU budget metadata for the current tick (`Game.cpu.{limit, tickLimit, bucket}`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CpuInfo {
+    pub limit: f64,
+    pub tick_limit: f64,
+    pub bucket: f64,
+}
+
+impl Default for CpuInfo {
+    fn default() -> Self {
+        Self { limit: 20.0, tick_limit: 500.0, bucket: crate::constants::CPU_BUCKET_SIZE }
+    }
+}
+
+/// Server-level rules and seasonal overrides (`CONTROLLER_STRUCTURES`, world size).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ServerRules {
+    #[serde(default)]
+    pub controller_structures: BTreeMap<StructureType, [u16; 9]>,
+    #[serde(default)]
+    pub world_size: u32,
+    #[serde(default)]
+    pub is_season12: bool,
+}
+
+impl ServerRules {
+    #[must_use]
+    pub fn allowed_structures(&self, stype: StructureType, rcl: u8) -> u16 {
+        let level = usize::from(rcl.min(8));
+        self.controller_structures
+            .get(&stype)
+            .map_or_else(|| controller_structures(stype, rcl), |row| row[level])
+    }
+}
+
+/// Rejected intent returned from a batch flush (`index` into the submitted batch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentRefusal {
+    pub index: u32,
+    pub code: crate::ErrorCode,
+}
+
 /// Vision-isolated snapshot serialized into sandboxed runtimes each tick.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickSnapshot {
@@ -392,6 +442,21 @@ pub struct TickSnapshot {
     /// Rolling market history entries for `Game.market.getHistory`.
     #[serde(default)]
     pub market_history: Vec<crate::MarketHistoryEntry>,
+    /// Active memory segments delivered this tick (`RawMemory.segments`).
+    #[serde(default)]
+    pub segments: BTreeMap<u8, String>,
+    /// Foreign memory segment delivered this tick (`RawMemory.foreignSegment`).
+    #[serde(default)]
+    pub foreign_segment: Option<ForeignSegment>,
+    /// Server-level rule overrides (e.g. seasonal `CONTROLLER_STRUCTURES`).
+    #[serde(default)]
+    pub rules: ServerRules,
+    /// Per-tick CPU limit in millicpu (`20_000 == 20.0`).
+    #[serde(default)]
+    pub cpu_limit_milli: u32,
+    /// Per-tick CPU tick limit in millicpu (`500_000 == 500.0`).
+    #[serde(default)]
+    pub cpu_tick_limit_milli: u32,
 }
 
 /// Single intent envelope sent from a sandboxed guest to the host validation layer.

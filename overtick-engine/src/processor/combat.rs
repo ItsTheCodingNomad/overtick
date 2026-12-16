@@ -1,6 +1,6 @@
 use overtick_types::{
-    AttackType, BodyPartType, BoostAction, Creep, DestroyedObjectType, EffectId, EventKind,
-    HealType, ObjId, Pos, ResourceType, RoomEvent, Store, StructureType, Tombstone, UserId,
+    AttackType, BodyPartType, BoostAction, Creep, DestroyedObjectType, EventKind, HealType, ObjId,
+    Pos, ResourceType, RoomEvent, Store, StructureType, Tombstone, UserId,
     boosts::tough_damage_ratio,
     constants::{
         ATTACK_POWER, BODYPART_HITS, CREEP_CORPSE_RATE, CREEP_PART_MAX_ENERGY, HEAL_POWER,
@@ -46,20 +46,7 @@ impl CombatLedger {
     }
 }
 
-pub(crate) fn is_invulnerable(room: &RoomState, id: ObjId, time: u32) -> bool {
-    room.effects.get(&id).is_some_and(|list| {
-        list.iter().any(|e| e.id == EffectId::INVULNERABILITY && e.end_time > time)
-    })
-}
-
-pub(crate) fn has_fortify_effect(room: &RoomState, id: ObjId, time: u32, inclusive: bool) -> bool {
-    room.effects.get(&id).is_some_and(|list| {
-        list.iter().any(|e| {
-            let active = if inclusive { e.end_time >= time } else { e.end_time > time };
-            active && matches!(e.id, EffectId::PWR_FORTIFY | EffectId::INVULNERABILITY)
-        })
-    })
-}
+pub(crate) use overtick_rules::{has_fortify_effect, is_invulnerable};
 
 pub(crate) fn is_structure_fortified(
     room: &RoomState,

@@ -168,6 +168,11 @@ pub const SAFE_MODE_COST: u32 = 1000;
 pub const DEPOSIT_EXHAUST_MULTIPLY: f64 = 0.001;
 pub const DEPOSIT_EXHAUST_POW: f64 = 1.2;
 pub const DEPOSIT_DECAY_TIME: u32 = 50_000;
+
+#[must_use]
+pub fn deposit_cooldown(harvested: u32) -> u32 {
+    (DEPOSIT_EXHAUST_MULTIPLY * f64::from(harvested).powf(DEPOSIT_EXHAUST_POW)).ceil() as u32
+}
 pub const POWER_BANK_HITS: u32 = 2_000_000;
 pub const POWER_BANK_CAPACITY_MIN: u32 = 500;
 pub const POWER_BANK_CAPACITY_MAX: u32 = 5_000;

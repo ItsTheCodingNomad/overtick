@@ -8,9 +8,9 @@ use std::{
 };
 
 use overtick_engine::{
-    ChainedMod, GlobalValidationCtx, IntentSink, IntentValidationCtx, RuleMod, Season12Mod,
-    UnlimitedMeter, World, WorldDirectorMod, WorldSnapshot, validate_global_intent,
-    validate_visible_intent,
+    ChainedMod, GlobalValidationCtx, IntentSink, RuleMod, Season12Mod, UnlimitedMeter, World,
+    WorldDirectorMod, WorldSnapshot, validate_global_intent, validate_visible_intent,
+    validation_ctx_for_world,
 };
 use overtick_runtime_v8::{ForeignSegment, JsModule, V8BotWorker, V8SandboxConfig};
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
@@ -1240,7 +1240,7 @@ impl ServerState {
         {
             let world = self.inner.world.read().map_err(|_| ServerError::LockPoisoned)?;
             let room = world.rooms.get(&room_name).ok_or(ServerError::RoomNotFound)?;
-            let ctx = IntentValidationCtx::from_world(&world);
+            let ctx = validation_ctx_for_world(&world);
             validate_visible_intent(
                 room,
                 &world.rooms,
@@ -2175,7 +2175,7 @@ impl ServerState {
             return None;
         }
         let data = self.inner.user_segments.read().ok()?.get(&owner)?.get(&seg_id)?.clone();
-        Some(ForeignSegment { username, id: seg_id, data })
+        Some(ForeignSegment { username: username.into(), id: seg_id, data })
     }
 
     fn run_all_bots(&self) -> BotTickBatch {

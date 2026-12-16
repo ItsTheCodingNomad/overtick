@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 overtick-pathfinder.workspace = true
+overtick-rules.workspace = true
 overtick-types.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true

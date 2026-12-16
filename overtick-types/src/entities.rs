@@ -83,6 +83,11 @@ impl Creep {
     }
 
     #[must_use]
+    pub fn ticks_to_live(&self, now: u32) -> Option<u32> {
+        self.age_time.map(|t| t.saturating_sub(now))
+    }
+
+    #[must_use]
     pub fn active_parts(&self, kind: BodyPartType) -> u32 {
         self.body.iter().filter(|p| p.kind == kind && p.hits > 0).count() as u32
     }
@@ -332,8 +337,52 @@ impl Structure {
             _ => false,
         }
     }
-}
 
+    #[must_use]
+    pub const fn is_public_rampart(&self) -> bool {
+        matches!(self.data, StructureData::Rampart { is_public: true, .. })
+    }
+
+    #[must_use]
+    pub const fn cooldown_left(&self, now: u32) -> u32 {
+        match self.data {
+            StructureData::Link { cooldown } | StructureData::Extractor { cooldown } => {
+                cooldown as u32
+            }
+            StructureData::Lab { cooldown_time }
+            | StructureData::Terminal { cooldown_time }
+            | StructureData::Nuker { cooldown_time }
+            | StructureData::Factory { cooldown_time, .. } => cooldown_time.saturating_sub(now),
+            _ => 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn ticks_to_decay(&self, now: u32) -> Option<u32> {
+        match self.data {
+            StructureData::Road { next_decay_time }
+            | StructureData::Rampart { next_decay_time, .. }
+            | StructureData::Container { next_decay_time } => {
+                Some(next_decay_time.saturating_sub(now))
+            }
+            StructureData::PowerBank { decay_time } => Some(decay_time.saturating_sub(now)),
+            StructureData::ConstructedWall { decay_time: Some(t), .. }
+            | StructureData::Portal { decay_time: Some(t), .. } => Some(t.saturating_sub(now)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn ticks_to_spawn(&self, now: u32) -> Option<u32> {
+        match &self.data {
+            StructureData::KeeperLair { next_spawn_time: Some(t) } => Some(t.saturating_sub(now)),
+            StructureData::Spawn { spawning: Some(s), .. } => {
+                Some(s.spawn_time.saturating_sub(now))
+            }
+            _ => None,
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
     pub id: ObjId,
@@ -343,6 +392,13 @@ pub struct Source {
     pub next_regeneration_time: Option<u32>,
     #[serde(default)]
     pub invader_harvested: u32,
+}
+
+impl Source {
+    #[must_use]
+    pub fn ticks_to_regeneration(&self, now: u32) -> u32 {
+        self.next_regeneration_time.map_or(0, |t| t.saturating_sub(now))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +411,13 @@ pub struct Mineral {
     pub next_regeneration_time: Option<u32>,
 }
 
+impl Mineral {
+    #[must_use]
+    pub fn ticks_to_regeneration(&self, now: u32) -> u32 {
+        self.next_regeneration_time.map_or(0, |t| t.saturating_sub(now))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Deposit {
     pub id: ObjId,
@@ -363,6 +426,23 @@ pub struct Deposit {
     pub harvested: u32,
     pub cooldown_time: u32,
     pub decay_time: u32,
+}
+
+impl Deposit {
+    #[must_use]
+    pub const fn cooldown_left(&self, now: u32) -> u32 {
+        self.cooldown_time.saturating_sub(now)
+    }
+
+    #[must_use]
+    pub fn last_cooldown(&self) -> u32 {
+        crate::constants::deposit_cooldown(self.harvested)
+    }
+
+    #[must_use]
+    pub const fn ticks_to_decay(&self, now: u32) -> u32 {
+        self.decay_time.saturating_sub(now)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

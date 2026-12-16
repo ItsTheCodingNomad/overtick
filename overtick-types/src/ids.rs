@@ -22,15 +22,32 @@ impl ObjId {
     pub const fn raw(self) -> u128 {
         self.0
     }
+
+    #[must_use]
+    pub const fn from_u96_words(words: [u32; 3]) -> Self {
+        Self(((words[0] as u128) << 64) | ((words[1] as u128) << 32) | (words[2] as u128))
+    }
+
+    #[must_use]
+    pub const fn to_u96_words(self) -> [u32; 3] {
+        [(self.0 >> 64) as u32, (self.0 >> 32) as u32, self.0 as u32]
+    }
+
+    #[must_use]
+    pub const fn as_hex_buf(self) -> [u8; 24] {
+        let mut hex = [0u8; 24];
+        let mut i = 0;
+        while i < 24 {
+            hex[i] = b"0123456789abcdef"[((self.0 >> (4 * (23 - i))) & 0xf) as usize];
+            i += 1;
+        }
+        hex
+    }
 }
 
 impl fmt::Display for ObjId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // By hand: `{:024x}` on a u128 shows in profiles of every serialized room.
-        let mut hex = [0u8; 24];
-        for (i, digit) in hex.iter_mut().enumerate() {
-            *digit = b"0123456789abcdef"[((self.0 >> (4 * (23 - i))) & 0xf) as usize];
-        }
+        let hex = self.as_hex_buf();
         f.write_str(std::str::from_utf8(&hex).map_err(|_| fmt::Error)?)
     }
 }
@@ -78,6 +95,7 @@ pub struct UserId(pub u64);
 
 impl UserId {
     pub const INVADER: Self = Self(2);
+    pub const NOBODY: Self = Self(0);
     pub const SOURCE_KEEPER: Self = Self(3);
 }
 

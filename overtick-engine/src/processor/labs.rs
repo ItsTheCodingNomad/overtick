@@ -1,6 +1,7 @@
+pub(crate) use overtick_rules::lab_mineral;
 use overtick_types::{
-    BodyPartType, EffectId, LoggedActionKind, ObjId, Pos, PowerId, ResourceType, Store,
-    StructureData, StructureType,
+    BodyPartType, EffectId, LoggedActionKind, ObjId, Pos, PowerId, ResourceType, StructureData,
+    StructureType,
     boosts::{
         can_boost_part, reaction_product, reaction_time, reverse_reaction_reagents,
         total_reaction_time,
@@ -15,10 +16,6 @@ use crate::{
     processor::{combat::recalc_creep_body, harvest::create_dropped_resource},
     state::{RoomIdGen, RoomState},
 };
-
-pub(crate) fn lab_mineral(store: &Store) -> Option<(ResourceType, u32)> {
-    store.iter().find(|&(r, amt)| r != ResourceType::Energy && amt > 0)
-}
 
 fn lab_reaction_amount(room: &RoomState, lab_id: ObjId, time: u32) -> u32 {
     let bonus = room.effects.get(&lab_id).map_or(0, |list| {

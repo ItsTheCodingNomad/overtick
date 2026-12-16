@@ -2,10 +2,10 @@ use overtick_types::{
     BodyPartType, BoostAction, DroppedResource, EventKind, ObjId, Pos, PowerId, ResourceType,
     RoomEvent, StructureData, StructureType,
     constants::{
-        DEPOSIT_DECAY_TIME, DEPOSIT_EXHAUST_MULTIPLY, DEPOSIT_EXHAUST_POW, ENERGY_DECAY,
-        ENERGY_REGEN_TIME, EXTRACTOR_COOLDOWN, HARVEST_DEPOSIT_POWER, HARVEST_MINERAL_POWER,
-        HARVEST_POWER, MINERAL_DENSITY, MINERAL_REGEN_TIME, SOURCE_ENERGY_CAPACITY,
-        SOURCE_ENERGY_KEEPER_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY,
+        DEPOSIT_DECAY_TIME, ENERGY_DECAY, ENERGY_REGEN_TIME, EXTRACTOR_COOLDOWN,
+        HARVEST_DEPOSIT_POWER, HARVEST_MINERAL_POWER, HARVEST_POWER, MINERAL_DENSITY,
+        MINERAL_REGEN_TIME, SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_KEEPER_CAPACITY,
+        SOURCE_ENERGY_NEUTRAL_CAPACITY, deposit_cooldown,
     },
 };
 
@@ -201,8 +201,7 @@ fn exec_harvest_deposit(
         room.deposits[d_idx].harvested = room.deposits[d_idx].harvested.saturating_add(amount);
     }
     let harvested = room.deposits[d_idx].harvested;
-    let cd =
-        (DEPOSIT_EXHAUST_MULTIPLY * f64::from(harvested).powf(DEPOSIT_EXHAUST_POW)).ceil() as u32;
+    let cd = deposit_cooldown(harvested);
     if cd > 1 {
         deposit_cooldowns.push((deposit_id, cd));
     }

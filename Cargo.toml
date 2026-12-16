@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "overtick-types",
+  "overtick-rules",
   "overtick-pathfinder",
   "overtick-engine",
   "overtick-sdk",
@@ -20,6 +21,7 @@ publish = false
 
 [workspace.dependencies]
 overtick-types = { path = "overtick-types" }
+overtick-rules = { path = "overtick-rules" }
 overtick-pathfinder = { path = "overtick-pathfinder" }
 overtick-engine = { path = "overtick-engine" }
 overtick-sdk = { path = "overtick-sdk" }

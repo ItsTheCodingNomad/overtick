@@ -681,12 +681,7 @@ pub(crate) fn room_terminal_owner(world: &World, room_name: RoomName) -> Option<
     find_room_terminal(world, room_name).and_then(|t| t.owner)
 }
 
-pub(crate) fn terminal_cooldown_time(term: &overtick_types::Structure) -> u32 {
-    match term.data {
-        overtick_types::StructureData::Terminal { cooldown_time } => cooldown_time,
-        _ => 0,
-    }
-}
+pub(crate) use overtick_rules::terminal_cooldown_time;
 
 fn operate_terminal_multiplier(
     world: &World,
