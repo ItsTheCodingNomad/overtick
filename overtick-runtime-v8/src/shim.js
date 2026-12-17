@@ -522,8 +522,28 @@ Object.defineProperties(RoomPosition.prototype, {
     enumerable: true,
     configurable: true,
   },
+  // engine rooms.js packing; screeps-game-api builds positions as `Object.create` + this setter.
+  __packedPos: {
+    get() {
+      const [rx, ry] = this._roomName === 'sim' ? [-128, -128] : roomNameToXY(this._roomName);
+      return (rx + 128) << 24 | (ry + 128) << 16 | this._x << 8 | this._y;
+    },
+    set(v) {
+      const room = v >>> 16;
+      const name = room === 0 ? 'sim' : roomNameFromXY((v >>> 24) - 128, (room & 0xff) - 128);
+      for (const [key, value] of [['_x', v >> 8 & 0xff], ['_y', v & 0xff], ['_roomName', name]]) {
+        Object.defineProperty(this, key, { value, writable: true, enumerable: false, configurable: true });
+      }
+    },
+    configurable: true,
+  },
 });
 globalThis.RoomPosition = RoomPosition;
+
+// engine utils.js `getRoomNameFromXY`.
+function roomNameFromXY(x, y) {
+  return (x < 0 ? `W${-x - 1}` : `E${x}`) + (y < 0 ? `N${-y - 1}` : `S${y}`);
+}
 
 // engine game/store.js, over the `store`/`storeCapacity`/`storeCapacityResource` fields an
 // official object holds, rebuilt from overtick's capacity.

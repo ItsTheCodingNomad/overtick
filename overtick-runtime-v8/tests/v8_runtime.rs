@@ -2111,6 +2111,34 @@ fn run_js(world: &World, user: UserId, src: &str) -> overtick_runtime_v8::V8Tick
 }
 
 #[test]
+fn room_position_packs_like_official_for_prototype_built_positions() {
+    // screeps-game-api builds positions as `Object.create(RoomPosition.prototype)` plus the
+    // `__packedPos` setter, and reads them back through the getter.
+    let (world, user) = runtime_parity_world(1);
+    let src = r#"
+    module.exports.loop = function() {
+      const probe = (x, y, room) => {
+        const made = new RoomPosition(x, y, room);
+        const p = Object.create(RoomPosition.prototype);
+        p.__packedPos = made.__packedPos;
+        return [made.__packedPos, p.x, p.y, p.roomName, JSON.stringify(p), p.isEqualTo(made)];
+      };
+      console.log(JSON.stringify([probe(25, 13, 'E3S7'), probe(0, 49, 'W0N0'), probe(10, 10, 'sim')]));
+    };
+    "#;
+    let res = run_js(&world, user, src);
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "{:?}", res.output.logs);
+    assert_eq!(
+        res.output.logs,
+        vec![concat!(
+            r#"[[-2088298227,25,13,"E3S7","{\"x\":25,\"y\":13,\"roomName\":\"E3S7\"}",true],"#,
+            r#"[2139029553,0,49,"W0N0","{\"x\":0,\"y\":49,\"roomName\":\"W0N0\"}",true],"#,
+            r#"[2570,10,10,"sim","{\"x\":10,\"y\":10,\"roomName\":\"sim\"}",true]]"#
+        )]
+    );
+}
+
+#[test]
 fn intent_cpu_charges_once_per_object_action_and_refunds_on_cancel() {
     let (world, user) = runtime_parity_world(1);
     let src = r#"
