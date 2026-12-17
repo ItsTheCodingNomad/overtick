@@ -10,7 +10,7 @@
       modulesFor =
         pkgs:
         let
-          nodejs = pkgs.nodejs_24;
+          nodejs = pkgs.nodejs_26;
           npm =
             name: version: hash:
             pkgs.fetchurl {
@@ -25,14 +25,15 @@
           backend = npm "@screeps/backend" "3.3.3" "sha512-yfkafxZ3wknPVRaBuHI/vH9Jg9DZqahxNL4LFMjRhlIUaB4grJLPBaRTBibqqUAKjq9ANCUSz1ukmIDBPTXkcA==";
           storage = npm "@screeps/storage" "5.1.4" "sha512-I4dYEC4kMid1wpQVlx0iQrY4dYxRU8GAEKfey2/KlSCBZwFDUpWgupp8ePXkABvdq3714rIt4NDwA0PusNEmrA==";
           lokijs = npm "lokijs" "1.5.12" "sha512-Q5ALD6JiS6xAUWCwX3taQmgwxyveCtIIuL08+ml0nHwT3k0S/GIFJN+Hd38b1qYIMaE5X++iqsqWVksz7SYW+Q==";
-          nan = npm "nan" "2.25.0" "sha512-0M90Ag7Xn5KMLLZ7zliPWP3rT90P6PN+IzVFS0VqmnPktBk3700xUVv8Ikm9EUaUE5SDWdp/BIxdENzVznpm1g==";
+          nan = npm "nan" "2.30.0" "sha512-P5mokDkSvCGBz6mZDD/2l+w9QoICRXdCyZ9ONGmTePr40oihJg3Kpn0YU3twKd6PJnwSlLBWNQeOT6yWEV2c4A==";
         in
         pkgs.stdenv.mkDerivation {
           name = "overtick-oracle-modules";
           dontUnpack = true;
           nativeBuildInputs = [
             nodejs
-            pkgs.node-gyp
+            # nixpkgs' node-gyp wrapper pins npm_config_nodedir to its own nodejs.
+            (pkgs.node-gyp.override { inherit nodejs; })
             pkgs.python3
           ];
           buildPhase = ''
@@ -50,7 +51,7 @@
             # lib/path-finder.js and the native pathfinder (no isolated-vm runtime).
             unpackTo ${driver} $m/@screeps/driver
             unpackTo ${nan} $m/@screeps/driver/node_modules/nan
-            (cd $m/@screeps/driver/native && node-gyp rebuild --nodedir=${nodejs})
+            (cd $m/@screeps/driver/native && node-gyp rebuild)
             rm -rf $m/@screeps/driver/native/build/Release/obj.target
           '';
           dontInstall = true;
