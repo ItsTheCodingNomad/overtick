@@ -1403,10 +1403,8 @@ fn execute_intents_in_user_order(
 ) {
     // Official `processor.js` iterates `intents.users` as a JS object: ES2015 integer-index keys
     // `"2"` (Invader/InvaderCore) and `"3"` (SourceKeeper) always run before player string IDs.
-    let npc_users = [UserId::INVADER, UserId::SOURCE_KEEPER];
-    let ordered_users = npc_users
-        .into_iter()
-        .chain(table.user_order.iter().copied().filter(|u| !npc_users.contains(u)));
+    let ordered_users =
+        UserId::NPCS.into_iter().chain(table.user_order.iter().copied().filter(|u| !u.is_npc()));
     for user in ordered_users {
         let Some(entries) = table.user_dispatch.get(&user) else {
             continue;
@@ -2023,7 +2021,7 @@ fn portal_exit_target(room: &RoomState, pos: Pos) -> Option<(RoomName, Pos)> {
 }
 
 fn edge_exit_target(room_name: RoomName, creep: &overtick_types::Creep) -> Option<(RoomName, Pos)> {
-    if creep.owner == UserId::INVADER || creep.owner == UserId::SOURCE_KEEPER {
+    if creep.owner.is_npc() {
         return None;
     }
     room_name.exit_transition(creep.pos)

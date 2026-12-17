@@ -1471,20 +1471,7 @@ fn diff_keeper_breaks_hits_ties_by_oldest_target() {
     );
     creep.age_time = Some(1500);
     room.creeps.push(creep);
-    room.power_creeps.push(PowerCreep {
-        id: ObjId::from_u64(10),
-        name: "old".into(),
-        owner: U1,
-        class: PowerClass::Operator,
-        pos: Pos::new(11, 14).unwrap(),
-        level: 0,
-        hits: 100,
-        hits_max: POWER_CREEP_HITS,
-        age_time: 5000,
-        store: Store::with_general_capacity(POWER_CREEP_CARRY),
-        powers: BTreeMap::new(),
-        say: None,
-    });
+    room.power_creeps.push(PowerCreep { hits: 100, ..operator(10, Pos::new(11, 14).unwrap()) });
     assert_parity(&room, 1000, &[vec![]]);
 }
 
@@ -1505,20 +1492,7 @@ fn diff_power_creep_dying_on_a_container_leaves_its_store_in_the_tombstone() {
     });
     let mut store = Store::with_general_capacity(POWER_CREEP_CARRY);
     store.add_unchecked(ResourceType::Ops, 70);
-    room.power_creeps.push(PowerCreep {
-        id: ObjId::from_u64(10),
-        name: "old".into(),
-        owner: U1,
-        class: PowerClass::Operator,
-        pos,
-        level: 0,
-        hits: POWER_CREEP_HITS,
-        hits_max: POWER_CREEP_HITS,
-        age_time: 1001,
-        store,
-        powers: BTreeMap::new(),
-        say: None,
-    });
+    room.power_creeps.push(PowerCreep { age_time: 1001, store, ..operator(10, pos) });
     assert_parity(&room, 1000, &[vec![]]);
 }
 
@@ -5943,7 +5917,7 @@ fn diff_ownerless_timed_walls_keep_hits_under_every_attack() {
 #[test]
 fn diff_power_creep_cross_room_targets_fail_range() {
     use overtick_engine::validate::{IntentValidationCtx, validate_visible_intent};
-    use overtick_types::{PowerClass, PowerCreep, PowerCreepAction, PowerId, PowerState};
+    use overtick_types::{PowerCreep, PowerCreepAction, PowerId, PowerState};
 
     let home: RoomName = "W1N1".parse().unwrap();
     let away: RoomName = "W2N1".parse().unwrap();
@@ -5954,18 +5928,12 @@ fn diff_power_creep_cross_room_targets_fail_range() {
     let mut store = Store::with_general_capacity(1000);
     store.add(ResourceType::Ops, 100);
     a.power_creeps.push(PowerCreep {
-        id: id(10),
-        name: "pc".into(),
-        owner: U1,
-        class: PowerClass::Operator,
-        pos: at(25, 25),
         level: 1,
         hits: 1000,
         hits_max: 1000,
-        age_time: 5000,
         store,
         powers: [(PowerId::OperateSpawn, PowerState { level: 1, cooldown_time: 0 })].into(),
-        say: None,
+        ..operator(10, at(25, 25))
     });
     b.structures.push(make_controller(20, at(25, 26), Some(U2), 8, None));
     b.structures.push(make_spawn(21, at(25, 25), U2, "Foe1", 300, false));
@@ -6160,15 +6128,7 @@ fn invader(id: u64, name: &str, pos: Pos, parts: &[BodyPartType]) -> Creep {
 }
 
 fn player_creep(id: u64, pos: Pos) -> Creep {
-    let mut c = Creep::new(
-        ObjId::from_u64(id),
-        format!("p{id}"),
-        U1,
-        pos,
-        &[BodyPartType::Work, BodyPartType::Move],
-    );
-    c.age_time = Some(1500);
-    c
+    hostile(id, (pos.x(), pos.y()), &[BodyPartType::Work, BodyPartType::Move])
 }
 
 #[test]
@@ -6264,24 +6224,29 @@ fn guard(id: u64, pos: (u8, u8), parts: &[BodyPartType]) -> Creep {
     c
 }
 
-fn operator(id: u64, pos: (u8, u8), hits: u32, disrupts_towers: bool) -> PowerCreep {
-    let mut powers = BTreeMap::new();
-    if disrupts_towers {
-        powers.insert(PowerId::DisruptTower, PowerState { level: 1, cooldown_time: 0 });
-    }
+fn operator(id: u64, pos: Pos) -> PowerCreep {
     PowerCreep {
         id: ObjId::from_u64(id),
         name: format!("op{id}").into(),
         owner: U1,
         class: PowerClass::Operator,
-        pos: Pos::new(pos.0, pos.1).unwrap(),
-        level: 1,
-        hits,
+        pos,
+        level: 0,
+        hits: POWER_CREEP_HITS,
         hits_max: POWER_CREEP_HITS,
         age_time: 5000,
         store: Store::with_general_capacity(POWER_CREEP_CARRY),
-        powers,
+        powers: BTreeMap::new(),
         say: None,
+    }
+}
+
+fn tower_disruptor(id: u64, pos: (u8, u8), hits: u32) -> PowerCreep {
+    PowerCreep {
+        level: 1,
+        hits,
+        powers: [(PowerId::DisruptTower, PowerState { level: 1, cooldown_time: 0 })].into(),
+        ..operator(id, Pos::new(pos.0, pos.1).unwrap())
     }
 }
 
@@ -6290,8 +6255,8 @@ fn diff_bunker4_ignores_harmless_hostiles_but_not_tower_disruptors() {
     let mut room = stronghold_room(4);
     room.structures.push(make_tower(3, Pos::new(25, 22).unwrap(), UserId::INVADER, 500));
     room.creeps.push(hostile(30, (27, 22), &[BodyPartType::Carry, BodyPartType::Move]));
-    room.power_creeps.push(operator(21, (23, 22), 500, true));
-    room.power_creeps.push(operator(22, (22, 22), 500, false));
+    room.power_creeps.push(tower_disruptor(21, (23, 22), 500));
+    room.power_creeps.push(PowerCreep { hits: 500, ..operator(22, Pos::new(22, 22).unwrap()) });
     assert_parity(&room, 1000, &[vec![]]);
 }
 
@@ -6300,7 +6265,7 @@ fn diff_bunker5_ignores_harmless_hostiles_and_a_power_creep_the_volley_cannot_ki
     let mut room = stronghold_room(5);
     room.structures.push(make_tower(3, Pos::new(25, 22).unwrap(), UserId::INVADER, 500));
     room.creeps.push(hostile(20, (27, 22), &[BodyPartType::Work, BodyPartType::Move]));
-    room.power_creeps.push(operator(21, (23, 22), 1000, true));
+    room.power_creeps.push(tower_disruptor(21, (23, 22), 1000));
     room.creeps.push(hostile(22, (26, 21), &[BodyPartType::Carry, BodyPartType::Move]));
     assert_parity(&room, 1000, &[vec![]]);
 }

@@ -225,7 +225,7 @@ fn load_users_map(obj: &Object, default_gcl: u64, world: &mut World, mapper: &mu
         let username = obj.get(raw_id.as_str()).and_then(Value::as_str).unwrap_or(raw_id);
         world.register_user(uid, username);
         if default_gcl > 0
-            && !matches!(uid, UserId::INVADER | UserId::SOURCE_KEEPER)
+            && !uid.is_npc()
             && let Some(u) = world.users.get_mut(&uid)
         {
             u.gcl = default_gcl;

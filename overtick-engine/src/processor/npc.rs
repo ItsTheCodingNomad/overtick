@@ -360,11 +360,7 @@ fn gather_npc_intents(room: &RoomState, moves: &mut NpcMoves, table: &mut RoomIn
     let npc_ids: Vec<(ObjId, UserId)> = room
         .creeps
         .iter()
-        .filter(|c| {
-            !c.spawning
-                && c.stronghold_id.is_none()
-                && matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-        })
+        .filter(|c| !c.spawning && c.stronghold_id.is_none() && c.owner.is_npc())
         .map(|c| (c.id, c.owner))
         .collect();
 
@@ -421,12 +417,12 @@ fn engage_keeper_hostiles(room: &RoomState, creep: &Creep, table: &mut RoomInten
     let hostiles: Vec<(ObjId, u32, u8)> = room
         .creeps
         .iter()
-        .filter(|o| !matches!(o.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
+        .filter(|o| !o.owner.is_npc())
         .map(|o| (o.id, o.hits, creep.pos.range_to(o.pos)))
         .chain(
             room.power_creeps
                 .iter()
-                .filter(|o| !matches!(o.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
+                .filter(|o| !o.owner.is_npc())
                 .map(|o| (o.id, o.hits, creep.pos.range_to(o.pos))),
         )
         .filter(|&(_, _, dist)| dist <= 3)
@@ -499,14 +495,9 @@ fn invader_hostiles(room: &RoomState) -> Vec<(ObjId, Pos)> {
     let mut hostiles: Vec<(ObjId, Pos)> = room
         .creeps
         .iter()
-        .filter(|c| !c.spawning && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
+        .filter(|c| !c.spawning && !c.owner.is_npc())
         .map(|c| (c.id, c.pos))
-        .chain(
-            room.power_creeps
-                .iter()
-                .filter(|c| !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
-                .map(|c| (c.id, c.pos)),
-        )
+        .chain(room.power_creeps.iter().filter(|c| !c.owner.is_npc()).map(|c| (c.id, c.pos)))
         .collect();
     // Official pretick walks `roomObjects` in creation (id) order, and ties pick the last match.
     hostiles.sort_unstable_by_key(|&(id, _)| id);
@@ -750,19 +741,12 @@ fn run_invader_shoot_at_will(room: &RoomState, creep: &Creep, table: &mut RoomIn
     let target = room
         .creeps
         .iter()
-        .filter(|c| {
-            !c.spawning
-                && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-                && creep.pos.range_to(c.pos) <= 3
-        })
+        .filter(|c| !c.spawning && !c.owner.is_npc() && creep.pos.range_to(c.pos) <= 3)
         .map(|c| (c.id, c.hits))
         .chain(
             room.power_creeps
                 .iter()
-                .filter(|c| {
-                    !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-                        && creep.pos.range_to(c.pos) <= 3
-                })
+                .filter(|c| !c.owner.is_npc() && creep.pos.range_to(c.pos) <= 3)
                 .map(|c| (c.id, c.hits)),
         )
         // Official `_.min` keeps the first of equal `hits` in creation (id) order.

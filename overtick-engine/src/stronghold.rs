@@ -1256,18 +1256,17 @@ pub(crate) fn run_stronghold_ai(
     else {
         return;
     };
-    let npc = |owner| matches!(owner, UserId::INVADER | UserId::SOURCE_KEEPER);
     // Official bunker4/5 ignore hostiles that can't hurt them, from targeting through positioning.
     let keep_harmless = level < 4;
     let mut hostiles: Vec<(ObjId, Pos)> = room
         .creeps
         .iter()
-        .filter(|c| !c.spawning && !npc(c.owner) && (keep_harmless || is_dangerous_creep(c)))
+        .filter(|c| !c.spawning && !c.owner.is_npc() && (keep_harmless || is_dangerous_creep(c)))
         .map(|c| (c.id, c.pos))
         .chain(
             room.power_creeps
                 .iter()
-                .filter(|pc| !npc(pc.owner) && (keep_harmless || is_dangerous_power_creep(pc)))
+                .filter(|pc| !pc.owner.is_npc() && (keep_harmless || is_dangerous_power_creep(pc)))
                 .map(|pc| (pc.id, pc.pos)),
         )
         .collect();
@@ -1375,14 +1374,8 @@ fn attack_with_defenders(
         }
     }
     for d in defenders {
-        let range = d.pos.range_to(target_pos);
-        if range <= 3 && has_part(d, BodyPartType::RangedAttack) {
-            let act = if range == 1 {
-                CreepAction::RangedMassAttack
-            } else {
-                CreepAction::RangedAttack(target_id)
-            };
-            out.creep(d.id, &act);
+        if d.pos.range_to(target_pos) <= 3 && has_part(d, BodyPartType::RangedAttack) {
+            out.creep(d.id, &ranged_action(d, (target_id, target_pos)));
         }
     }
 }
@@ -1460,13 +1453,38 @@ fn max_heal(room: &RoomState, hostiles: &[(ObjId, Pos)], pos: Pos) -> u32 {
         .sum()
 }
 
-fn ranged_attack(d: &Creep, (id, pos): (ObjId, Pos), out: &mut CoreIntents<'_>) {
-    let act = if d.pos.range_to(pos) <= 1 {
+fn ranged_action(d: &Creep, (id, pos): (ObjId, Pos)) -> CreepAction {
+    if d.pos.range_to(pos) <= 1 {
         CreepAction::RangedMassAttack
     } else {
         CreepAction::RangedAttack(id)
-    };
-    out.creep(d.id, &act);
+    }
+}
+
+/// Official `targeting.js` order: every tower, then each defender's melee and ranged shot.
+fn fire(
+    tower_target: ObjId,
+    towers: &[(ObjId, Pos)],
+    defenders: &[&Creep],
+    out: &mut CoreIntents<'_>,
+    melee: impl Fn(&Creep) -> Option<ObjId>,
+    ranged: impl Fn(&Creep) -> Option<CreepAction>,
+) {
+    for &(tid, _) in towers {
+        out.tower(tid, &TowerAction::Attack(tower_target));
+    }
+    for &d in defenders {
+        if has_part(d, BodyPartType::Attack)
+            && let Some(id) = melee(d)
+        {
+            out.creep(d.id, &CreepAction::Attack(id));
+        }
+        if has_part(d, BodyPartType::RangedAttack)
+            && let Some(act) = ranged(d)
+        {
+            out.creep(d.id, &act);
+        }
+    }
 }
 
 fn focus_target(
@@ -1476,10 +1494,7 @@ fn focus_target(
     hostiles: &[(ObjId, Pos)],
     out: &mut CoreIntents<'_>,
 ) {
-    for &(tid, _) in towers {
-        out.tower(tid, &TowerAction::Attack(target_id));
-    }
-    let within = |d: &Creep, r: u8| {
+    let reach = |d: &Creep, r: u8| {
         if d.pos.range_to(target_pos) <= r {
             Some((target_id, target_pos))
         } else {
@@ -1490,18 +1505,9 @@ fn focus_target(
                 .copied()
         }
     };
-    for &d in defenders {
-        if has_part(d, BodyPartType::Attack)
-            && let Some((id, _)) = within(d, 1)
-        {
-            out.creep(d.id, &CreepAction::Attack(id));
-        }
-        if has_part(d, BodyPartType::RangedAttack)
-            && let Some(t) = within(d, 3)
-        {
-            ranged_attack(d, t, out);
-        }
-    }
+    let melee = |d: &Creep| reach(d, 1).map(|(id, _)| id);
+    let ranged = |d: &Creep| reach(d, 3).map(|t| ranged_action(d, t));
+    fire(target_id, towers, defenders, out, melee, ranged);
 }
 
 fn spread_damage(
@@ -1513,27 +1519,19 @@ fn spread_damage(
     let Some((tower_target, _)) = pick(hostiles) else {
         return;
     };
-    for &(tid, _) in towers {
-        out.tower(tid, &TowerAction::Attack(tower_target));
-    }
     let within = |d: &Creep, r: u8| -> Vec<(ObjId, Pos)> {
         hostiles.iter().filter(|(_, p)| d.pos.range_to(*p) <= r).copied().collect()
     };
-    for &d in defenders {
-        if has_part(d, BodyPartType::Attack)
-            && let Some((id, _)) = pick(&within(d, 1))
-        {
-            out.creep(d.id, &CreepAction::Attack(id));
+    let melee = |d: &Creep| pick(&within(d, 1)).map(|(id, _)| id);
+    let ranged = |d: &Creep| {
+        let in_range = within(d, 3);
+        if in_range.len() >= MASS_ATTACK_TARGETS {
+            Some(CreepAction::RangedMassAttack)
+        } else {
+            pick(&in_range).map(|t| ranged_action(d, t))
         }
-        if has_part(d, BodyPartType::RangedAttack) {
-            let in_range = within(d, 3);
-            if in_range.len() >= MASS_ATTACK_TARGETS {
-                out.creep(d.id, &CreepAction::RangedMassAttack);
-            } else if let Some(t) = pick(&in_range) {
-                ranged_attack(d, t, out);
-            }
-        }
-    }
+    };
+    fire(tower_target, towers, defenders, out, melee, ranged);
 }
 
 /// Official `towersMaintenance`: the first tower (energy unchecked) heals a damaged defender on a

@@ -675,11 +675,7 @@ async fn api_shards_info(State(state): State<ServerState>) -> Json<Value> {
     let tick_ms = state.last_tick_duration_ms();
     let (rooms, users) = state
         .with_world(|w| {
-            let players = w
-                .users
-                .keys()
-                .filter(|&&id| id != UserId::INVADER && id != UserId::SOURCE_KEEPER)
-                .count();
+            let players = w.users.keys().filter(|id| !id.is_npc()).count();
             (w.rooms.len(), players)
         })
         .unwrap_or((0, 0));

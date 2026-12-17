@@ -100,6 +100,11 @@ impl UserId {
     pub const SOURCE_KEEPER: Self = Self(3);
 
     #[must_use]
+    pub const fn is_npc(self) -> bool {
+        matches!(self, Self::INVADER | Self::SOURCE_KEEPER)
+    }
+
+    #[must_use]
     pub const fn npc_username(self) -> Option<&'static str> {
         match self {
             Self::INVADER => Some(crate::constants::INVADER_USERNAME),

@@ -362,19 +362,13 @@ fn find_hostile_in_range(room: &RoomState, from: Pos, range: u8) -> Option<overt
     let creep_target = room
         .creeps
         .iter()
-        .filter(|c| {
-            !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-                && from.range_to(c.pos) <= range
-        })
+        .filter(|c| !c.owner.is_npc() && from.range_to(c.pos) <= range)
         .min_by_key(|c| c.hits)
         .map(|c| (c.hits, c.id));
     let pc_target = room
         .power_creeps
         .iter()
-        .filter(|p| {
-            !matches!(p.owner, UserId::INVADER | UserId::SOURCE_KEEPER)
-                && from.range_to(p.pos) <= range
-        })
+        .filter(|p| !p.owner.is_npc() && from.range_to(p.pos) <= range)
         .min_by_key(|p| p.hits)
         .map(|p| (p.hits, p.id));
     match (creep_target, pc_target) {
