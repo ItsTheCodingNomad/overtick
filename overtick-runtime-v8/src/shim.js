@@ -6,6 +6,9 @@ const lodash = globalThis._;
 // Official Screeps/Node alias: bots store isolate caches on `global.*`
 globalThis.global = globalThis;
 
+// Node 26's V8 (14.6) predates `Math.sumPrecise`: a bot that runs here must run on the official server.
+delete Math.sumPrecise;
+
 const RESOURCES_SET = new Set(globalThis.RESOURCES_ALL);
 
 // Official Screeps prototype class hierarchy (enables `instanceof` & `Creep.prototype.xxx` extensions)

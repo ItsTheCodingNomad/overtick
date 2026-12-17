@@ -2111,6 +2111,18 @@ fn run_js(world: &World, user: UserId, src: &str) -> overtick_runtime_v8::V8Tick
 }
 
 #[test]
+fn builtins_match_the_official_node_26_v8() {
+    let (world, user) = runtime_parity_world(1);
+    let src = r#"
+    module.exports.loop = function() {
+      console.log(typeof Math.sumPrecise, typeof Uint8Array.fromBase64, typeof Map.prototype.getOrInsert);
+    };
+    "#;
+    let res = run_js(&world, user, src);
+    assert_eq!(res.output.logs, vec!["undefined function function"]);
+}
+
+#[test]
 fn room_position_packs_like_official_for_prototype_built_positions() {
     // screeps-game-api builds positions as `Object.create(RoomPosition.prototype)` plus the
     // `__packedPos` setter, and reads them back through the getter.
