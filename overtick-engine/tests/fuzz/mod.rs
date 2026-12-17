@@ -3236,7 +3236,7 @@ mod pathfinding {
                     "ops": r.ops, "cost": r.cost, "incomplete": r.incomplete,
                 }),
                 Err(SearchAbort::MissingTerrain(_)) => {
-                    json!({ "error": "Could not load terrain data" })
+                    json!({ "error": SearchAbort::MISSING_TERRAIN })
                 }
                 Err(e) => json!({ "error": format!("{e:?}") }),
             };

@@ -93,6 +93,11 @@ pub enum SearchAbort {
     MissingTerrain(RoomName),
 }
 
+impl SearchAbort {
+    /// What official `PathFinder.search` throws, as `Error`, for [`Self::MissingTerrain`].
+    pub const MISSING_TERRAIN: &str = "Could not load terrain data";
+}
+
 pub trait TerrainProvider {
     fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>>;
 }

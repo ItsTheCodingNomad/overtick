@@ -645,7 +645,7 @@ fn run_pathfind_request(
         Ok(res) => res,
         Err(SearchAbort::CallbackAborted) => return None,
         Err(SearchAbort::MissingTerrain(_)) => {
-            if let Some(msg) = v8::String::new(scope, "Could not load terrain data") {
+            if let Some(msg) = v8::String::new(scope, SearchAbort::MISSING_TERRAIN) {
                 let err = v8::Exception::error(scope, msg);
                 scope.throw_exception(err);
             }
