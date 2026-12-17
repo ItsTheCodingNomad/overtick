@@ -62,6 +62,38 @@ To keep matrices you build yourself, keep them as `pathfinder::CostMatrix`
 - `convert` maps `Position`, `RoomName`, `LocalCostMatrix` and
   `LocalRoomTerrain` to overtick's types and back.
 
+## Beyond the game's PathFinder
+
+`DistanceField` floods once from any number of goals and then answers, for any
+tile it reached, what a search from there would cost and which way to go: one
+flood instead of a search per creep, for creeps sharing a destination, or
+remote mining routes from every tile of a room.
+
+```rust
+use overtick_screeps::pathfinder::{DistanceField, SearchGoal, SearchOptions};
+
+let field = DistanceField::new(
+    sources.iter().map(|s| SearchGoal::new(s.pos(), 1)),
+    Some(SearchOptions::new(|room| callback(room)).swamp_cost(10)),
+);
+let cost = field.cost(creep.pos()); // Option<u32>
+let path = field.path(creep.pos()); // Option<Vec<Position>>, as a search's path
+```
+
+It takes a search's options, but `flee`, `max_ops` and `heuristic_weight` do not
+apply, and `max_rooms` defaults to all 64 a search may open, nearest first. It
+moves as the official search does (border tiles included) and its cost is the
+cheapest such a path can have: equal to the search's on most origins, and
+cheaper where the search's jump points settle for a costlier path or miss a way
+off an exit tile.
+
+`distance_transform(room, matrix)` gives each tile its Chebyshev distance to the
+nearest wall, `255` in `matrix`, or the room's edge, as a `LocalCostMatrix`: a
+tile at `d` centres a clear square `2d - 1` wide, for placing a base or a
+stamp.
+
+## Runtime
+
 The Screeps runtime has no `TextDecoder` or `TextEncoder`, which wasm-bindgen's
 glue needs: load a polyfill first, as
 [`fixtures/pathfinder-bot/loader.js`](fixtures/pathfinder-bot/loader.js) does.

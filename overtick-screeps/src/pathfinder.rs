@@ -1,11 +1,12 @@
 //! `screeps::pathfinder`, searched inside wasm by `overtick-pathfinder`: swap the `use` and a
 //! search gives the official result without leaving wasm, save for terrain once per room.
+//! [`DistanceField`] and [`distance_transform`] go past what the game offers.
 
 use std::{borrow::Cow, cell::RefCell};
 
 pub use overtick_pathfinder::CostMatrix;
 use overtick_pathfinder::{
-    DriverOpts, Goal, RoomDecision, SearchAbort, TerrainProvider, goal_range,
+    DriverOpts, Goal, RoomDecision, SearchAbort, SearchOpts, TerrainProvider, goal_range,
 };
 use overtick_types::Terrain;
 use rustc_hash::FxHashMap;
@@ -241,33 +242,13 @@ impl<T: TerrainProvider> PathFinder<T> {
     where
         F: FnMut(RoomName) -> MultiRoomCostResult<'a>,
     {
-        let goals: Vec<Goal> = to
-            .into_iter()
-            .filter_map(|g| {
-                let range = goal_range(g.range.into());
-                convert::world_pos(g.pos).map(|pos| Goal { pos, range })
-            })
-            .collect();
+        let goals = goals(to);
         // `PathFinder.search` in `@screeps/engine` answers no goals before the driver sees them.
         let (Some(origin), false) = (convert::world_pos(from), goals.is_empty()) else {
             return Ok(SearchResults::default());
         };
-        let (opts, mut callback) = match options {
-            Some(o) => (o.opts.resolve(), Some(o.callback)),
-            None => (DriverOpts::default().resolve(), None),
-        };
-        let res = self.core.search_checked(origin, &goals, &opts, &self.terrain, |room| {
-            let decision = match (&mut callback, convert::screeps_room_name(room)) {
-                (Some(cb), Some(name)) => cb(name),
-                (None, Some(_)) => MultiRoomCostResult::Default,
-                (_, None) => MultiRoomCostResult::Impassable,
-            };
-            match decision {
-                MultiRoomCostResult::CostMatrix(m) => RoomDecision::Matrix(m),
-                MultiRoomCostResult::Impassable => RoomDecision::Blocked,
-                MultiRoomCostResult::Default => RoomDecision::Default,
-            }
-        })?;
+        let (opts, mut decide) = resolve(options, |_| {});
+        let res = self.core.search_checked(origin, &goals, &opts, &self.terrain, &mut decide)?;
         Ok(SearchResults {
             path: res.path.into_iter().filter_map(convert::position).collect(),
             ops: res.ops,
@@ -275,6 +256,45 @@ impl<T: TerrainProvider> PathFinder<T> {
             incomplete: res.incomplete,
         })
     }
+}
+
+fn goals(to: impl IntoIterator<Item = SearchGoal>) -> Vec<Goal> {
+    to.into_iter()
+        .filter_map(|g| {
+            let range = goal_range(g.range.into());
+            convert::world_pos(g.pos).map(|pos| Goal { pos, range })
+        })
+        .collect()
+}
+
+/// The options as the official driver reads them once `unset` fills in what the caller left
+/// out, and the room callback as the core asks it.
+fn resolve<'a, F>(
+    options: Option<SearchOptions<F>>,
+    unset: impl FnOnce(&mut DriverOpts),
+) -> (SearchOpts, impl FnMut(overtick_types::RoomName) -> RoomDecision<'a>)
+where
+    F: FnMut(RoomName) -> MultiRoomCostResult<'a>,
+{
+    let (mut opts, mut callback) = match options {
+        Some(o) => (o.opts, Some(o.callback)),
+        None => (DriverOpts::default(), None),
+    };
+    unset(&mut opts);
+    let opts = opts.resolve();
+    let decide = move |room| {
+        let decision = match (&mut callback, convert::screeps_room_name(room)) {
+            (Some(cb), Some(name)) => cb(name),
+            (None, Some(_)) => MultiRoomCostResult::Default,
+            (_, None) => MultiRoomCostResult::Impassable,
+        };
+        match decision {
+            MultiRoomCostResult::CostMatrix(m) => RoomDecision::Matrix(m),
+            MultiRoomCostResult::Impassable => RoomDecision::Blocked,
+            MultiRoomCostResult::Default => RoomDecision::Default,
+        }
+    };
+    (opts, decide)
 }
 
 /// Throws only once every borrow is released: a JS exception unwinds no Rust frame.
@@ -327,4 +347,68 @@ where
         // A search from inside a room callback gets memory of its own.
         Err(_) => PathFinder::new().checked(from, to, options),
     }))
+}
+
+/// The cost from every tile it reaches to the nearest of `goals`, under the options a search
+/// takes (save `flee`, `max_ops` and `heuristic_weight`): one flood answers what
+/// [`search_many`] would from any origin, as cheaply or cheaper. Rooms without terrain stay
+/// closed, as do those past `max_rooms` (as many as a search may open when unset), nearest first.
+#[derive(Debug)]
+pub struct DistanceField(overtick_pathfinder::DistanceField);
+
+impl DistanceField {
+    pub fn new<'a, F>(
+        goals: impl IntoIterator<Item = SearchGoal>,
+        options: Option<SearchOptions<F>>,
+    ) -> Self
+    where
+        F: FnMut(RoomName) -> MultiRoomCostResult<'a>,
+    {
+        Self::with_terrain(&GameTerrain, goals, options)
+    }
+
+    pub fn with_terrain<'a, T, F>(
+        terrain: &T,
+        goals: impl IntoIterator<Item = SearchGoal>,
+        options: Option<SearchOptions<F>>,
+    ) -> Self
+    where
+        T: TerrainProvider,
+        F: FnMut(RoomName) -> MultiRoomCostResult<'a>,
+    {
+        // A flood opens rooms on every side, so the search's default of 16 runs out early.
+        let (opts, decide) = resolve(options, |o| {
+            o.max_rooms.get_or_insert(f64::from(u8::MAX));
+        });
+        Self(overtick_pathfinder::DistanceField::new(&self::goals(goals), &opts, terrain, decide))
+    }
+
+    /// `None` where no goal is within reach.
+    #[must_use]
+    pub fn cost(&self, from: Position) -> Option<u32> {
+        self.0.cost(convert::world_pos(from)?)
+    }
+
+    /// A cheapest path to a goal, `from` left out as in a search's path.
+    #[must_use]
+    pub fn path(&self, from: Position) -> Option<Vec<Position>> {
+        let path = self.0.path(convert::world_pos(from)?)?;
+        path.into_iter().map(convert::position).collect()
+    }
+}
+
+/// Each tile's Chebyshev distance to the nearest wall, `255` in `matrix`, or tile outside
+/// `room`, where a non-zero `matrix` cost on a wall clears it as it does for a search:
+/// a tile at `d` centres a clear square `2d - 1` wide. `None` for a room with no terrain.
+#[must_use]
+pub fn distance_transform(
+    room: RoomName,
+    matrix: Option<&LocalCostMatrix>,
+) -> Option<LocalCostMatrix> {
+    let terrain = GameTerrain.terrain(convert::room_name(room))?;
+    let matrix = matrix.map(convert::cost_matrix);
+    Some(convert::local_cost_matrix(&overtick_pathfinder::distance_transform(
+        &terrain,
+        matrix.as_ref(),
+    )))
 }

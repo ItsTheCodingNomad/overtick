@@ -119,6 +119,8 @@ fn screeps_game_api_bot_gets_the_runtime_pathfinder_results() {
     assert_eq!(counts.len(), SCENARIOS);
     assert!(counts.values().all(|n| *n == TICKS), "every tick ran every scenario: {shown}");
     assert_eq!(report["nested"], TICKS, "{shown}");
+    assert_eq!(report["transforms"], TICKS, "{shown}");
+    assert!(report["fields"].as_u64().unwrap() >= u64::from(TICKS), "{shown}");
     assert_eq!(report["mismatches"].as_array().unwrap().len(), 0, "{shown}");
 }
 

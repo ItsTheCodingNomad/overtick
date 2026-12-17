@@ -39,6 +39,15 @@ pub fn cost_matrix(local: &LocalCostMatrix) -> CostMatrix {
 }
 
 #[must_use]
+pub fn local_cost_matrix(m: &CostMatrix) -> LocalCostMatrix {
+    let mut local = LocalCostMatrix::new();
+    for (i, &cost) in m.raw().iter().enumerate() {
+        local.as_mut().0[i % 50][i / 50] = cost;
+    }
+    local
+}
+
+#[must_use]
 pub fn terrain(local: &LocalRoomTerrain) -> Terrain {
     Terrain::from_tiles(local.get_bits())
 }

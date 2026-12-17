@@ -5,7 +5,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 use overtick_pathfinder::{CostMatrix, Goal, RoomDecision, SearchOpts, WorldPos};
 use overtick_screeps::{
     convert,
-    pathfinder::{MultiRoomCostResult, PathFinder, SearchGoal, SearchOptions},
+    pathfinder::{DistanceField, MultiRoomCostResult, PathFinder, SearchGoal, SearchOptions},
 };
 use overtick_types::{Pos, RoomName, Terrain, TileTerrain};
 use screeps::{LocalCostMatrix, Position, RoomCoordinate, RoomXY};
@@ -40,6 +40,7 @@ fn cost_matrix_keeps_each_tile() {
     assert_eq!(m.get(Pos::new(7, 3).unwrap()), 0);
     assert_eq!(m.get(Pos::new(49, 0).unwrap()), 255);
     assert_eq!(m.raw().iter().filter(|&&c| c != 0).count(), 2);
+    assert_eq!(convert::local_cost_matrix(&m), local);
 }
 
 const ROOMS: [&str; 4] = ["W0N0", "E0N0", "W0S0", "E0S0"];
@@ -155,4 +156,51 @@ fn no_goals_is_an_empty_complete_result() {
         Some(SearchOptions::default()),
     );
     assert_eq!((res.path(), res.ops(), res.cost(), res.incomplete()), (vec![], 0, 0, false));
+}
+
+#[test]
+fn distance_field_matches_the_core_with_the_same_options_and_matrix() {
+    let terrains = world();
+    let mut local = LocalCostMatrix::new();
+    let mut core_matrix = CostMatrix::new();
+    for y in (0..50).filter(|&y| y != GAP_Y) {
+        local.set(RoomXY::checked_new(25, y).unwrap(), 255);
+        core_matrix.set(Pos::new(25, y).unwrap(), 255);
+    }
+    let w0n0 = screeps::RoomName::new("W0N0").unwrap();
+    let options = SearchOptions::new(|room| {
+        if room == w0n0 { (&local).into() } else { MultiRoomCostResult::Default }
+    })
+    .swamp_cost(3)
+    .flee(true);
+    let goals = [SearchGoal::new(screeps_pos("W0N0", 45, 5), 2)];
+    let got = DistanceField::with_terrain(&terrains, goals, Some(options));
+
+    let opts = SearchOpts { swamp_cost: 3, ..SearchOpts::default() };
+    let want = overtick_pathfinder::DistanceField::new(
+        &[Goal { pos: ours("W0N0", 45, 5), range: 2 }],
+        &opts,
+        &terrains,
+        |room| match room.to_string().as_str() {
+            "W0N0" => RoomDecision::Matrix(Cow::Borrowed(&core_matrix)),
+            _ => RoomDecision::Default,
+        },
+    );
+    let mut reached = 0;
+    for room in ROOMS {
+        for (x, y) in [(5, 5), (24, 40), (30, 30), (0, 10), (49, 49)] {
+            let from = screeps_pos(room, x, y);
+            let path =
+                got.path(from).map(|p| p.into_iter().map(|q| convert::world_pos(q).unwrap()));
+            assert_eq!(got.cost(from), want.cost(ours(room, x, y)), "{room} {x},{y}");
+            assert_eq!(path.map(Iterator::collect), want.path(ours(room, x, y)), "{room} {x},{y}");
+            reached += usize::from(got.cost(from).is_some());
+        }
+    }
+    assert!(reached > 10, "{reached}");
+    let through = got.path(screeps_pos("W0N0", 5, 5)).unwrap();
+    assert_eq!(
+        through.iter().filter(|p| p.x().u8() == 25).map(|p| p.y().u8()).collect::<Vec<_>>(),
+        [GAP_Y]
+    );
 }

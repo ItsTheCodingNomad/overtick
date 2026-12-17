@@ -1,5 +1,6 @@
 //! Each tick, the same searches through the runtime's `PathFinder` (`screeps::pathfinder`) and
-//! through `overtick_screeps::pathfinder`; the tally goes to `RawMemory` as JSON.
+//! through `overtick_screeps::pathfinder`, a `DistanceField` held to the runtime's searches, and
+//! one room's `distance_transform` to brute force; the tally goes to `RawMemory` as JSON.
 
 use std::{cell::RefCell, collections::BTreeMap, fmt::Write};
 
@@ -37,6 +38,10 @@ struct State {
     n: [u32; SCENARIOS.len()],
     mismatches: Vec<String>,
     nested: u32,
+    /// Origins a field was held to a complete search from, and of those where it was cheaper.
+    fields: u32,
+    cheaper: u32,
+    transforms: u32,
     rng: u64,
 }
 
@@ -253,6 +258,101 @@ fn overtick(s: &State, c: &Case, nested: &mut u32) -> ot::SearchResults {
     ot::search_many(c.origin, goals, Some(o))
 }
 
+fn matrix(s: &State, r: RoomName) -> sc::MultiRoomCostResult {
+    match s.rooms.get(&r) {
+        None => sc::MultiRoomCostResult::Default,
+        Some(room) => sc::MultiRoomCostResult::CostMatrix(
+            room.js.unchecked_ref::<JsValue>().clone().unchecked_into(),
+        ),
+    }
+}
+
+fn official_to(s: &State, from: Position, to: Position, range: u32) -> sc::SearchResults {
+    let o = sc::SearchOptions::new(|r| matrix(s, r))
+        .plain_cost(2)
+        .swamp_cost(10)
+        .max_rooms(16)
+        .max_ops(1_000_000)
+        .heuristic_weight(1.0);
+    sc::search(from, to, range, Some(o))
+}
+
+/// What `path` costs from `from` if each tile is one step of the runtime's search.
+fn walk(s: &State, from: Position, path: &[Position]) -> Option<u32> {
+    let mut at = from;
+    let mut cost = 0;
+    for &step in path {
+        let one = official_to(s, at, step, 0);
+        if one.path() != [step] {
+            return None;
+        }
+        cost += one.cost();
+        at = step;
+    }
+    Some(cost)
+}
+
+/// A field toward one goal, against a complete search from each of a few origins: reached,
+/// along single steps that cost what it says, and no dearer than the search's path.
+fn field_check(s: &mut State) {
+    let (a, b) = s.apart(1, 3);
+    let goal = s.walkable(b);
+    let origins: Vec<Position> = (0..3).map(|_| s.walkable(a)).collect();
+    let options = ot::SearchOptions::new(|r| match s.rooms.get(&r) {
+        None => ot::MultiRoomCostResult::Default,
+        Some(room) => (&room.local).into(),
+    })
+    .plain_cost(2)
+    .swamp_cost(10);
+    let field = ot::DistanceField::new([ot::SearchGoal::new(goal, 1)], Some(options));
+    let mut bad = vec![];
+    let (mut fields, mut cheaper) = (0, 0);
+    for from in origins {
+        let theirs = official_to(s, from, goal, 1);
+        let Some(theirs) = (!theirs.incomplete()).then(|| walk(s, from, &theirs.path())).flatten()
+        else {
+            continue;
+        };
+        fields += 1;
+        let (cost, path) = (field.cost(from), field.path(from).unwrap_or_default());
+        match cost {
+            None => bad.push(format!("field: {from} to {goal} unreached, search {theirs}")),
+            Some(c) if c > theirs => bad.push(format!("field: {from} to {goal} {c} > {theirs}")),
+            Some(c) if walk(s, from, &path) != Some(c) => {
+                bad.push(format!("field: {from} to {goal} path is no {c} of single steps"));
+            }
+            Some(c) => cheaper += u32::from(c < theirs),
+        }
+    }
+    s.fields += fields;
+    s.cheaper += cheaper;
+    s.mismatches.extend(bad);
+}
+
+fn transform_check(s: &mut State) {
+    let name = s.pick();
+    let room = &s.rooms[&name];
+    let blocked = |xy: RoomXY| {
+        let m = room.local.get(xy);
+        m == 255 || (m == 0 && room.terrain.get_xy(xy) == Terrain::Wall)
+    };
+    let xys = || (0..2500u16).map(|i| RoomXY::checked_new((i / 50) as u8, (i % 50) as u8).unwrap());
+    let walls: Vec<RoomXY> = xys().filter(|&xy| blocked(xy)).collect();
+    let got = ot::distance_transform(name, Some(&room.local)).unwrap();
+    let wrong = xys().find(|&xy| {
+        let (x, y) = (i32::from(xy.x.u8()), i32::from(xy.y.u8()));
+        let edge = (x + 1).min(y + 1).min(50 - x).min(50 - y);
+        let want = walls.iter().fold(edge, |d, w| {
+            d.min((i32::from(w.x.u8()) - x).abs().max((i32::from(w.y.u8()) - y).abs()))
+        });
+        i32::from(got.get(xy)) != want
+    });
+    if let Some(xy) = wrong {
+        s.mismatches.push(format!("transform: {name} {xy}"));
+    }
+    s.transforms += 1;
+}
+
 #[wasm_bindgen(js_name = loop)]
 pub fn game_loop() {
     S.with_borrow_mut(|s| {
@@ -285,7 +385,16 @@ pub fn game_loop() {
                 ));
             }
         }
-        let mut out = format!("{{\"rooms\":{},\"nested\":{},\"n\":{{", s.names.len(), s.nested);
+        field_check(s);
+        transform_check(s);
+        let mut out = format!(
+            "{{\"rooms\":{},\"nested\":{},\"fields\":{},\"cheaper\":{},\"transforms\":{},\"n\":{{",
+            s.names.len(),
+            s.nested,
+            s.fields,
+            s.cheaper,
+            s.transforms
+        );
         for (k, name) in SCENARIOS.iter().enumerate() {
             let _ = write!(out, "{}\"{name}\":{}", if k > 0 { "," } else { "" }, s.n[k]);
         }
