@@ -22,6 +22,7 @@ use std::{
 };
 
 use compio::net::TcpListener;
+pub use overtick_runtime_v8::JsModule;
 
 pub use crate::{
     diff::{RoomDiffTracker, compute_object_diff, serialize_room_objects},

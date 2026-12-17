@@ -73,6 +73,9 @@ pub struct LoadedScreepsWorld {
     pub closed_rooms: BTreeSet<RoomName>,
     pub raw_memory: Option<String>,
     pub segments: BTreeMap<u8, String>,
+    /// Per-user `Memory` and segments, as an official `db.json` keeps them in `env`.
+    pub user_memory: BTreeMap<UserId, String>,
+    pub user_segments: BTreeMap<UserId, BTreeMap<u8, String>>,
 }
 
 #[derive(Debug, Error)]
@@ -105,6 +108,87 @@ pub fn load_screeps_world_str(json_text: &str) -> Result<LoadedScreepsWorld, Wor
 /// Supports both compact scenario worlds (e.g. `rooms: [{name, terrain, objects}]`,
 /// `users: {id: username}`, `marketOrders: [...]`) and full Screeps DB exports.
 pub fn load_screeps_world_json(root: &Value) -> Result<LoadedScreepsWorld, WorldLoadError> {
+    let Some(collections) = loki_collections(root) else {
+        return load_scenario(root);
+    };
+    let scenario = loki_to_scenario(&collections);
+    let mut loaded = load_scenario(&scenario)?;
+    let env = collections.get("env").and_then(|d| d.first()).and_then(|e| e.get("data"));
+    for (key, value) in env.and_then(Value::as_object).into_iter().flatten() {
+        let (kind, raw_user) = key.split_once(':').unwrap_or((key, ""));
+        let Some(&user) = loaded.user_ids.get(raw_user) else {
+            continue;
+        };
+        match (kind, value) {
+            ("memory", Value::String(text)) => {
+                loaded.user_memory.insert(user, text.to_string());
+            }
+            ("memorySegments", Value::Object(segments)) => {
+                let parsed = segments.iter().filter_map(|(id, text)| {
+                    Some((id.parse::<u8>().ok()?, text.as_str()?.to_owned()))
+                });
+                loaded.user_segments.insert(user, parsed.collect());
+            }
+            _ => {}
+        }
+    }
+    Ok(loaded)
+}
+
+/// The `name -> data` collections of an official `@screeps/storage` LokiJS `db.json`.
+fn loki_collections(root: &Value) -> Option<BTreeMap<&str, &Vec<Value>>> {
+    let list = root.get("collections")?.as_array()?;
+    Some(
+        list.iter()
+            .filter_map(|c| Some((c.get("name")?.as_str()?, c.get("data")?.as_array()?)))
+            .collect(),
+    )
+}
+
+/// Reshapes `db.json` collections into the scenario document `load_scenario` reads.
+fn loki_to_scenario(collections: &BTreeMap<&str, &Vec<Value>>) -> Value {
+    let data = |name: &str| collections.get(name).map_or(&[][..], |d| d.as_slice());
+    let mut terrain: BTreeMap<&str, &Value> = BTreeMap::new();
+    for doc in data("rooms.terrain") {
+        if let (Some(room), Some(t)) = (doc.get("room").and_then(Value::as_str), doc.get("terrain"))
+        {
+            terrain.insert(room, t);
+        }
+    }
+    let mut objects: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    for obj in data("rooms.objects") {
+        if let Some(room) = obj.get("room").and_then(Value::as_str) {
+            objects.entry(room).or_default().push(obj.clone());
+        }
+    }
+    let mut rooms = Vec::new();
+    let mut closed = Vec::new();
+    for doc in data("rooms") {
+        let Some(name) = doc.get("_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if doc.get("status").and_then(Value::as_str) == Some("out of borders") {
+            closed.push(Value::from(name));
+        }
+        rooms.push(simd_json::json!({
+            "name": name,
+            "terrain": terrain.get(name).map_or(Value::null(), |t| (*t).clone()),
+            "objects": objects.remove(name).unwrap_or_default(),
+        }));
+    }
+    let time = data("env").first().and_then(|e| e.get("data")?.get("gameTime")).cloned();
+    simd_json::json!({
+        "time": time.unwrap_or_else(Value::null),
+        "users": data("users").to_vec(),
+        "rooms": rooms,
+        "closed": closed,
+        "marketOrders": data("market.orders").to_vec(),
+        "userPowerCreeps": data("users.power_creeps").to_vec(),
+        "flags": data("rooms.flags").to_vec(),
+    })
+}
+
+fn load_scenario(root: &Value) -> Result<LoadedScreepsWorld, WorldLoadError> {
     let time = root.get("time").and_then(json_u64).unwrap_or(0) as u32;
     let ref_epoch_ms = root.get("timestamp").or_else(|| root.get("now")).and_then(json_u64);
     let mut world = World::new(time);
@@ -146,6 +230,8 @@ pub fn load_screeps_world_json(root: &Value) -> Result<LoadedScreepsWorld, World
         closed_rooms,
         raw_memory,
         segments,
+        user_memory: BTreeMap::new(),
+        user_segments: BTreeMap::new(),
     })
 }
 
@@ -1360,6 +1446,56 @@ mod tests {
     use simd_json::json;
 
     use super::*;
+
+    #[test]
+    fn loads_the_official_storage_db() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../oracle/node_modules/@screeps/storage/db.original.json"
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        let loaded = load_screeps_world_str(&text).unwrap();
+        let world = &loaded.world;
+        assert_eq!((world.time, world.rooms.len()), (1, 121));
+        let count = |f: fn(&RoomState) -> usize| world.rooms.values().map(f).sum::<usize>();
+        assert_eq!(count(|r| r.sources.len()), 141);
+        assert_eq!(count(|r| r.minerals.len()), 81);
+        let spawns = |r: &RoomState| {
+            r.structures.iter().filter(|s| s.structure_type() == StructureType::Spawn).count()
+        };
+        assert_eq!(count(spawns), 4);
+        let names: BTreeSet<&str> = world.users.values().map(|u| u.username.as_str()).collect();
+        assert!(names.is_superset(&BTreeSet::from(["Invader", "Source Keeper", "AliceBot"])));
+    }
+
+    #[test]
+    fn loads_loki_env_memory_segments_and_flags_per_user() {
+        let plain = "0".repeat(2500);
+        let doc = json!({ "collections": [
+            { "name": "env", "data": [{ "data": {
+                "gameTime": 777,
+                "memory:u1": "{\"v\":1}",
+                "memorySegments:u1": { "3": "seg3" },
+                "memory:ghost": "{}",
+            } }] },
+            { "name": "users", "data": [{ "_id": "u1", "username": "alice" }] },
+            { "name": "rooms", "data": [{ "_id": "W1N1", "status": "normal" }, { "_id": "W2N1", "status": "out of borders" }] },
+            { "name": "rooms.terrain", "data": [{ "room": "W1N1", "terrain": plain }, { "room": "W2N1", "terrain": plain }] },
+            { "name": "rooms.objects", "data": [
+                { "_id": "5a3f00c1e2d4b67", "type": "source", "room": "W1N1", "x": 10, "y": 10, "energy": 3000, "energyCapacity": 3000 }
+            ] },
+            { "name": "rooms.flags", "data": [{ "user": "u1", "room": "W1N1", "data": "Home~1~2~25~25" }] },
+        ] });
+        let loaded = load_screeps_world_json(&doc).unwrap();
+        let alice = loaded.user_ids["u1"];
+        assert_eq!(loaded.world.time, 777);
+        assert_eq!(loaded.user_memory.get(&alice).map(String::as_str), Some("{\"v\":1}"));
+        assert_eq!(loaded.user_memory.len(), 1);
+        assert_eq!(loaded.user_segments[&alice], BTreeMap::from([(3, "seg3".to_owned())]));
+        assert_eq!(loaded.closed_rooms, BTreeSet::from(["W2N1".parse::<RoomName>().unwrap()]));
+        assert_eq!(loaded.world.rooms[&"W1N1".parse::<RoomName>().unwrap()].sources.len(), 1);
+        assert_eq!(loaded.world.flags.len(), 1);
+    }
 
     #[test]
     fn loads_screeps_scenario_json_with_all_core_entity_types_and_terminal_nodes() {
