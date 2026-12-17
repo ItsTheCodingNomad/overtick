@@ -5,6 +5,6 @@
   "description": "Differential testing oracle running official @screeps/engine",
   "dependencies": {
     "@screeps/common": "^2.17.0",
-    "@screeps/engine": "^4.4.2"
+    "@screeps/engine": "^4.4.3"
   }
 }

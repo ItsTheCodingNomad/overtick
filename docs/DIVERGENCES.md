@@ -1,7 +1,7 @@
 # Intentional Divergences from Official Screeps
 
 `overtick` targets behavioral parity with official `@screeps/common` (`^2.17.0`),
-`@screeps/engine` (`^4.4.2`), `@screeps/driver` native `pf.cc`, and the official
+`@screeps/engine` (`^4.4.3`), `@screeps/driver` native `pf.cc`, and the official
 HTTP/SockJS client protocol. Every accidental discrepancy is treated as a bug and
 verified against `oracle/`.
 
