@@ -642,8 +642,6 @@ mod tests {
 
     use super::badge_svg;
 
-    const DEFAULT_BADGE_JS: &str = "/tmp/claude-1000/s/399187482690/scratchpad/official/screeps-backend-3.3.3/package/lib/game/api/badge.js";
-
     fn cases() -> Vec<(Value, bool)> {
         let mut cases = Vec::new();
         for kind in 1..=24 {
@@ -675,13 +673,8 @@ mod tests {
 
     #[test]
     fn badge_svg_matches_official_get_badge_svg() {
-        let badge_js =
-            std::env::var("OVERTICK_BADGE_JS").unwrap_or_else(|_| DEFAULT_BADGE_JS.to_owned());
-        if !Path::new(&badge_js).exists() {
-            eprintln!("skipping: official badge.js not found at {badge_js}; set OVERTICK_BADGE_JS");
-            return;
-        }
         let node_modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/node_modules");
+        let badge_js = node_modules.join("@screeps/backend/lib/game/api/badge.js");
         let cases = cases();
         let input: Vec<Value> =
             cases.iter().map(|(b, border)| json!([b.clone(), *border])).collect();

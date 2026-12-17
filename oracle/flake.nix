@@ -22,6 +22,7 @@
             inherit nodejs;
           };
           driver = npm "@screeps/driver" "5.3.0" "sha512-rDFIfQuP7djgKZssBrvfaEb1kooOzxJ5GySia7DDA/wpIes6qmlK2rDHmcysM3iC5w1ey3eTK1tCIaVpQ/J5Fg==";
+          backend = npm "@screeps/backend" "3.3.3" "sha512-yfkafxZ3wknPVRaBuHI/vH9Jg9DZqahxNL4LFMjRhlIUaB4grJLPBaRTBibqqUAKjq9ANCUSz1ukmIDBPTXkcA==";
           storage = npm "@screeps/storage" "5.1.4" "sha512-I4dYEC4kMid1wpQVlx0iQrY4dYxRU8GAEKfey2/KlSCBZwFDUpWgupp8ePXkABvdq3714rIt4NDwA0PusNEmrA==";
           lokijs = npm "lokijs" "1.5.12" "sha512-Q5ALD6JiS6xAUWCwX3taQmgwxyveCtIIuL08+ml0nHwT3k0S/GIFJN+Hd38b1qYIMaE5X++iqsqWVksz7SYW+Q==";
           nan = npm "nan" "2.25.0" "sha512-0M90Ag7Xn5KMLLZ7zliPWP3rT90P6PN+IzVFS0VqmnPktBk3700xUVv8Ikm9EUaUE5SDWdp/BIxdENzVznpm1g==";
@@ -42,6 +43,8 @@
             cp -r ${lockModules}/node_modules $m
             chmod -R u+w $m
             unpackTo ${storage} $m/@screeps/storage
+            # Only lib/game/api/badge.js is used (it needs just lodash 3, already present).
+            unpackTo ${backend} $m/@screeps/backend
             unpackTo ${lokijs} $m/lokijs
             # Only the processor-side pieces of the driver are used: lib/bulk.js,
             # lib/path-finder.js and the native pathfinder (no isolated-vm runtime).
