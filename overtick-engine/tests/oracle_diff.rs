@@ -4275,8 +4275,8 @@ fn diff_build_visibility_controller_downgrade_and_claim_attack() {
 }
 
 #[test]
-fn diff_spawnstomp_moving_hostile_dead_puller_and_room_intent_phases() {
-    // 1. Spawnstomp kills a moving hostile at its pre-move tile (before `tick_creeps` moves it).
+fn diff_safe_mode_birth_over_hostile_dead_puller_and_room_intent_phases() {
+    // 1. In safe mode the owner's creep is born onto a hostile's tile; without it the exit is shut.
     // 2. Puller suiciding after `pull` still allows 0-MOVE pulled creep to move and keep fatigue.
     // 3. Room intents run `createConstructionSite` before `removeConstructionSite`.
     let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
@@ -4291,7 +4291,7 @@ fn diff_spawnstomp_moving_hostile_dead_puller_and_room_intent_phases() {
         });
     }
     room.structures.push(sp);
-    // Wall off all other 7 directions around (10,10) so Right (11,10) must spawnstomp.
+    // Wall off all other 7 directions around (10,10), leaving only the hostile's tile (11,10).
     let mut next_id = 30u64;
     for dir in Direction::ALL {
         if dir == Direction::Right {
@@ -4392,6 +4392,10 @@ fn diff_spawnstomp_moving_hostile_dead_puller_and_room_intent_phases() {
     ];
 
     assert_parity(&room, 100, std::slice::from_ref(&tick0));
+
+    let mut unsafe_room = room;
+    unsafe_room.structures[0] = make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 2, None);
+    assert_parity(&unsafe_room, 100, &[vec![], vec![]]);
 }
 
 #[test]

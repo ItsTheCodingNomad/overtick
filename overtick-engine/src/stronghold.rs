@@ -20,7 +20,6 @@ use smallvec::SmallVec;
 
 use crate::{
     processor::{
-        combat::CombatLedger,
         intents::{CreepIntentSet, RoomIntentTable},
         movement::MovementPlanner,
         npc::{NpcMoves, closest_by_path, default_npc_matrix, flee_direction},
@@ -822,9 +821,7 @@ fn build_template_structure(
 /// `_born-creep` placement logic (`try_born_orphaned_creep`).
 pub(crate) fn tick_stronghold_birth(
     room: &mut RoomState,
-    id_gen: &mut RoomIdGen,
     planner: &MovementPlanner,
-    ledger: &CombatLedger,
     time: u32,
 ) {
     let ready = room.structures.iter().find_map(|s| match &s.data {
@@ -840,7 +837,7 @@ pub(crate) fn tick_stronghold_birth(
     };
     let standing = Standing { planner, moved: &[] };
     let born_ok =
-        try_born_orphaned_creep(room, id_gen, &standing, ledger, core_pos, core_owner, &name, time);
+        try_born_orphaned_creep(room, &standing, core_pos, core_owner, &name, time);
     if let Some(core) = room.structure_mut(core_id)
         && let StructureData::InvaderCore { spawning, .. } = &mut core.data
     {

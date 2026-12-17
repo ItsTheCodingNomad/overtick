@@ -933,7 +933,7 @@ fn process_room_with_context(
     tick_sources(room, time);
     tick_deposits(room, &exec.deposit_cooldowns, time);
     tick_minerals_and_extractors(room, &exec.extractor_cooldowns, time);
-    tick_structures_decay(room, &mut exec.id_gen, &exec.planner, &exec.ledger, time);
+    tick_structures_decay(room, &mut exec.id_gen, &exec.planner, time);
     tick_keeper_lairs(
         room,
         &mut exec.id_gen,
@@ -941,14 +941,7 @@ fn process_room_with_context(
         &mut exec.expired_keepers,
         time,
     );
-    tick_spawns(
-        room,
-        &mut exec.id_gen,
-        &exec.planner,
-        &exec.ledger,
-        energy_available_snapshot,
-        time,
-    );
+    tick_spawns(room, &exec.id_gen, &exec.planner, energy_available_snapshot, time);
     tick_nukes(room, &mut outbox, &exec.id_gen, time, limits.is_protected_area);
     tick_ruins(room, &mut exec.id_gen, time);
     tick_creeps(room, &mut exec, time);
@@ -1890,9 +1883,7 @@ fn tick_single_creep(
             {
                 try_born_orphaned_creep(
                     room,
-                    &mut exec.id_gen,
                     &Standing { planner: &exec.planner, moved: ticked },
-                    &exec.ledger,
                     pos,
                     spawner_owner,
                     &creep_name,

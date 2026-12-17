@@ -14,7 +14,7 @@ use smallvec::SmallVec;
 
 use crate::{
     processor::{
-        combat::CombatLedger, controller::ControllerTickState, harvest::create_dropped_resource,
+        controller::ControllerTickState, harvest::create_dropped_resource,
         movement::MovementPlanner, work::road_terrain_multiplier,
     },
     state::{RoomIdGen, RoomState},
@@ -108,7 +108,6 @@ pub(crate) fn tick_structures_decay(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
     planner: &MovementPlanner,
-    ledger: &CombatLedger,
     time: u32,
 ) {
     // Official loses every update to a structure built this tick (it has no `_id` yet), so those
@@ -124,7 +123,7 @@ pub(crate) fn tick_structures_decay(
     tick_containers(room, id_gen, time);
     tick_portals(room, time);
     tick_power_banks(room, time);
-    tick_invader_cores(room, id_gen, planner, ledger, time);
+    tick_invader_cores(room, planner, time);
     tick_effects(room, time);
     room.structures.extend(fresh);
 }
@@ -190,13 +189,7 @@ pub(crate) fn run_invader_core_intents(
     invader_core_controller_action(room, ctrl_state, core_id, core_owner, is_spawning, time);
 }
 
-fn tick_invader_cores(
-    room: &mut RoomState,
-    id_gen: &mut RoomIdGen,
-    planner: &MovementPlanner,
-    ledger: &CombatLedger,
-    time: u32,
-) {
+fn tick_invader_cores(room: &mut RoomState, planner: &MovementPlanner, time: u32) {
     let collapsed: Vec<(ObjId, bool)> = room
         .structures
         .iter()
@@ -217,7 +210,7 @@ fn tick_invader_cores(
         }
     }
 
-    crate::stronghold::tick_stronghold_birth(room, id_gen, planner, ledger, time);
+    crate::stronghold::tick_stronghold_birth(room, planner, time);
 }
 
 fn invader_core_controller_action(
