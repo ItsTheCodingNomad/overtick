@@ -17,8 +17,8 @@ cargo fmt --all -- --check
 echo "==> clippy (native, all targets)"
 cargo clippy --workspace --all-targets -- -D warnings
 
-echo "==> clippy (wasm32, overtick-types + overtick-rules + overtick-wire + overtick-pathfinder + overtick-sdk)"
-cargo clippy -p overtick-types -p overtick-rules -p overtick-wire -p overtick-pathfinder -p overtick-sdk --target wasm32-unknown-unknown -- -D warnings
+echo "==> clippy (wasm32, overtick-types + overtick-rules + overtick-wire + overtick-pathfinder + overtick-screeps + overtick-sdk)"
+cargo clippy -p overtick-types -p overtick-rules -p overtick-wire -p overtick-pathfinder -p overtick-screeps -p overtick-sdk --target wasm32-unknown-unknown -- -D warnings
 
 echo "==> rustqual (complexity + DRY gate)"
 node scripts/qual-gate.mjs

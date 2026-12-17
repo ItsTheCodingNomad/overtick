@@ -26,6 +26,7 @@ Intentional differences from official behavior are listed in
 | `overtick-rules` | Intent validation shared by the engine and the SDK (`local-validate`). `wasm32`-clean. |
 | `overtick-wire` | Compact linear-memory binary ABI between host and `.wasm` bot (`TickFrame`, cached channels, `TickBatch`, `IntentRefusal`, `host_ext`). `wasm32`-clean. |
 | `overtick-pathfinder` | Pure Rust multi-room `PathFinder` with official semantics. `wasm32`-clean. |
+| `overtick-screeps` | Drop-in `screeps::pathfinder` for `screeps-game-api` bots: searches inside their wasm, terrain cached once per room. |
 | `overtick-engine` | Deterministic kernel: parallel Room Phase, sorted-`Outbox` Global Phase, NPCs (Source Keeper, Invader, strongholds), sector world generation, `RuleMod`, `CpuMeter`, `SimRunner`. |
 | `overtick-sdk` | Bot SDK: `ScreepsBot`, `WorldView` / `TickOut`, `export_bot!`. Features `native` (zero-copy on `SimRunner`) and `local-validate` (default). |
 | `overtick-runtime-wasm` | Wasmtime host for `overtick-wire` bots. |

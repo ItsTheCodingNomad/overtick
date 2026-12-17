@@ -1,0 +1,23 @@
+[package]
+name = "overtick-screeps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+overtick-pathfinder.workspace = true
+overtick-types.workspace = true
+rustc-hash.workspace = true
+screeps-game-api.workspace = true
+wasm-bindgen.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+overtick-engine.workspace = true
+overtick-server.workspace = true
+simd-json.workspace = true
+wasm-bindgen-cli-support.workspace = true
+
+[lints]
+workspace = true

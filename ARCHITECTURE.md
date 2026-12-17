@@ -14,6 +14,8 @@ Screeps server via `overtick-bridge-js` (zero `wasm-bindgen`).
   `wasm32`-compatible.
 - `overtick-pathfinder` — Pure Rust `PathFinder` matching official semantics.
   `wasm32`-compatible.
+- `overtick-screeps` — `overtick-pathfinder` behind the `screeps::pathfinder`
+  API, for existing `screeps-game-api` bots. `wasm32`-compatible.
 - `overtick-rules` — Shared `wasm32`-clean synchronous intent validation rules
   used by both `overtick-engine` and `overtick-sdk` (`local-validate` feature).
 - `overtick-wire` — Compact linear-memory binary ABI (`TickFrame`, lazy
@@ -37,7 +39,8 @@ Screeps server via `overtick-bridge-js` (zero `wasm-bindgen`).
 
 Dependency direction flows strictly downward: `overtick-types` sits at the root
 with zero engine or runtime dependencies; `overtick-rules`, `overtick-wire`,
-and `overtick-pathfinder` depend only on `overtick-types`; `overtick-engine`
+and `overtick-pathfinder` depend only on `overtick-types`; `overtick-screeps`
+adds only `screeps-game-api` to `overtick-pathfinder`; `overtick-engine`
 depends only on those core crates; `overtick-sdk`, runtimes, and server depend
 downward, never the reverse.
 
