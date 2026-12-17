@@ -8,7 +8,7 @@ use crate::{
         MAX_ROOMS_HARD_CAP, OBSTACLE, TILE_COUNT, WALL, WPos, is_border_pos, room_name_from_plane,
         tile_cost,
     },
-    cost_matrix::{CostMatrix, RoomDecision},
+    cost_matrix::{CostMatrix, RoomDecision, quads, tile_costs},
     heap::{Heap, OpenClosed},
     jps::{
         ALL_OBSTACLE, JumpGoal, JumpRoom, border_neighbors, heuristic, is_blocked_edge_step,
@@ -63,6 +63,26 @@ pub struct SearchOpts {
     pub max_rooms: usize,
     pub max_cost: u32,
     pub heuristic_weight: f64,
+}
+
+impl SearchOpts {
+    /// Within the bounds the native search holds them to.
+    #[must_use]
+    pub fn clamped(&self) -> Self {
+        Self {
+            plain_cost: self.plain_cost.clamp(1, 254),
+            swamp_cost: self.swamp_cost.clamp(1, 254),
+            flee: self.flee,
+            max_ops: self.max_ops.max(1),
+            max_rooms: self.max_rooms.clamp(1, MAX_ROOMS_HARD_CAP),
+            max_cost: self.max_cost.max(1),
+            heuristic_weight: if self.heuristic_weight.is_nan() {
+                1.2
+            } else {
+                self.heuristic_weight.clamp(1.0, 9.0)
+            },
+        }
+    }
 }
 
 impl Default for SearchOpts {
@@ -346,20 +366,9 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> SearchState
 
     fn fill_room_costs(&mut self, idx: usize, terrain: &Terrain, matrix: Option<&CostMatrix>) {
         if self.buf.quads.0 != self.look_table {
-            let table = self.look_table;
-            self.buf.quads.0 = table;
-            self.buf.quads.1 =
-                (0..256).map(|b| std::array::from_fn(|k| table[(b >> (k * 2)) & 0b11])).collect();
+            self.buf.quads = (self.look_table, quads(self.look_table));
         }
-        let mut rows = [0u8; TILE_COUNT];
-        for (four, &byte) in rows.as_chunks_mut::<4>().0.iter_mut().zip(terrain.as_bytes()) {
-            *four = self.buf.quads.1[usize::from(byte)];
-        }
-        if let Some(m) = matrix {
-            for (r, &c) in rows.iter_mut().zip(m.raw()) {
-                *r = if c != 0 { c } else { *r };
-            }
-        }
+        let rows = tile_costs(terrain, matrix, &self.buf.quads.1);
         // `costs` is column-major: x outermost writes it in order.
         for (x, column) in self.buf.costs[idx].as_chunks_mut::<50>().0.iter_mut().enumerate() {
             for (y, c) in column.iter_mut().enumerate() {
@@ -647,20 +656,8 @@ where
     T: TerrainProvider,
     F: FnMut(RoomName) -> RoomDecision<'m>,
 {
-    let room_limit = opts.max_rooms.clamp(1, MAX_ROOMS_HARD_CAP);
-    let plain_cost = opts.plain_cost.clamp(1, 254);
-    let swamp_cost = opts.swamp_cost.clamp(1, 254);
-    let heuristic_weight =
-        if opts.heuristic_weight.is_nan() { 1.2 } else { opts.heuristic_weight.clamp(1.0, 9.0) };
-    let clamped_opts = SearchOpts {
-        plain_cost,
-        swamp_cost,
-        flee: opts.flee,
-        max_ops: opts.max_ops.max(1),
-        max_rooms: room_limit,
-        max_cost: opts.max_cost.max(1),
-        heuristic_weight,
-    };
+    let clamped_opts = opts.clamped();
+    let (plain_cost, swamp_cost) = (clamped_opts.plain_cost, clamped_opts.swamp_cost);
     let jump_goals =
         goals.iter().map(|g| JumpGoal { pos: WPos::from_world(g.pos), range: g.range }).collect();
     buf.room_map.clear();
