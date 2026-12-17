@@ -471,7 +471,7 @@ pub(crate) fn settle_creep_vitals(
     heal: u32,
 ) -> (bool, Vec<(ResourceType, u32)>) {
     let old_hits = creep.hits;
-    let effective_dmg = apply_tough_boost_reduction(creep, damage);
+    let effective_dmg = body_damage(creep, damage);
     let signed_hits = f64::from(creep.hits) - effective_dmg + f64::from(heal);
     if signed_hits <= 0.0 {
         creep.hits = 0;
@@ -487,9 +487,8 @@ pub(crate) fn settle_creep_vitals(
     (false, dropped)
 }
 
-/// Official `creeps/tick.js` `_applyDamage`: walks body front-to-back reducing
-/// damage by boosted `TOUGH` parts' damage ratio.
-fn apply_tough_boost_reduction(creep: &Creep, damage: f64) -> f64 {
+/// Official `utils.calcBodyDamage`: boosted `TOUGH` parts absorb their share in body order.
+pub(crate) fn body_damage(creep: &Creep, damage: f64) -> f64 {
     if damage <= 0.0 || !creep.body.iter().any(|p| p.boost.is_some()) {
         return damage;
     }

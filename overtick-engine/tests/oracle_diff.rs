@@ -6160,7 +6160,13 @@ fn invader(id: u64, name: &str, pos: Pos, parts: &[BodyPartType]) -> Creep {
 }
 
 fn player_creep(id: u64, pos: Pos) -> Creep {
-    let mut c = Creep::new(ObjId::from_u64(id), format!("p{id}"), U1, pos, &[BodyPartType::Move]);
+    let mut c = Creep::new(
+        ObjId::from_u64(id),
+        format!("p{id}"),
+        U1,
+        pos,
+        &[BodyPartType::Work, BodyPartType::Move],
+    );
     c.age_time = Some(1500);
     c
 }
@@ -6237,6 +6243,109 @@ fn diff_stronghold_ranger_walks_through_a_stuck_fortifier() {
         room.creeps.push(c);
     }
     room.creeps.push(player_creep(60, Pos::new(29, 18).unwrap()));
+    assert_parity(&room, 1000, &[vec![]]);
+}
+
+fn hostile(id: u64, pos: (u8, u8), parts: &[BodyPartType]) -> Creep {
+    let mut c = Creep::new(
+        ObjId::from_u64(id),
+        format!("p{id}"),
+        U1,
+        Pos::new(pos.0, pos.1).unwrap(),
+        parts,
+    );
+    c.age_time = Some(1500);
+    c
+}
+
+fn guard(id: u64, pos: (u8, u8), parts: &[BodyPartType]) -> Creep {
+    let mut c = invader(id, &format!("g{id}"), Pos::new(pos.0, pos.1).unwrap(), parts);
+    c.stronghold_id = Some(ObjId::from_u64(CORE_ID));
+    c
+}
+
+fn operator(id: u64, pos: (u8, u8), hits: u32, disrupts_towers: bool) -> PowerCreep {
+    let mut powers = BTreeMap::new();
+    if disrupts_towers {
+        powers.insert(PowerId::DisruptTower, PowerState { level: 1, cooldown_time: 0 });
+    }
+    PowerCreep {
+        id: ObjId::from_u64(id),
+        name: format!("op{id}").into(),
+        owner: U1,
+        class: PowerClass::Operator,
+        pos: Pos::new(pos.0, pos.1).unwrap(),
+        level: 1,
+        hits,
+        hits_max: POWER_CREEP_HITS,
+        age_time: 5000,
+        store: Store::with_general_capacity(POWER_CREEP_CARRY),
+        powers,
+        say: None,
+    }
+}
+
+#[test]
+fn diff_bunker4_ignores_harmless_hostiles_but_not_tower_disruptors() {
+    let mut room = stronghold_room(4);
+    room.structures.push(make_tower(3, Pos::new(25, 22).unwrap(), UserId::INVADER, 500));
+    room.creeps.push(hostile(30, (27, 22), &[BodyPartType::Carry, BodyPartType::Move]));
+    room.power_creeps.push(operator(21, (23, 22), 500, true));
+    room.power_creeps.push(operator(22, (22, 22), 500, false));
+    assert_parity(&room, 1000, &[vec![]]);
+}
+
+#[test]
+fn diff_bunker5_ignores_harmless_hostiles_and_a_power_creep_the_volley_cannot_kill() {
+    let mut room = stronghold_room(5);
+    room.structures.push(make_tower(3, Pos::new(25, 22).unwrap(), UserId::INVADER, 500));
+    room.creeps.push(hostile(20, (27, 22), &[BodyPartType::Work, BodyPartType::Move]));
+    room.power_creeps.push(operator(21, (23, 22), 1000, true));
+    room.creeps.push(hostile(22, (26, 21), &[BodyPartType::Carry, BodyPartType::Move]));
+    assert_parity(&room, 1000, &[vec![]]);
+}
+
+#[test]
+fn diff_bunker4_focuses_a_hostile_its_volley_kills_through_heal_and_tough() {
+    use BodyPartType::{Attack, Heal, Move, RangedAttack, Tough, Work};
+    let mut room = stronghold_room(4);
+    room.structures.push(make_tower(3, Pos::new(25, 22).unwrap(), UserId::INVADER, 500));
+    room.creeps.extend([
+        hostile(20, (25, 18), &[Work; 10]),
+        // Dies to the 600 volley only if its healer's 24 is ignored.
+        hostile(21, (28, 22), &[Work, Work, Work, Work, Work, Move]),
+        hostile(
+            22,
+            (28, 23),
+            &[Tough, Tough, Tough, Tough, Tough, Tough, Tough, Tough, Heal, Heal],
+        ),
+        hostile(23, (21, 22), &[Work, Move]),
+        hostile(25, (24, 20), &[Work]),
+        guard(30, (25, 15), &[RangedAttack, Move]),
+        guard(31, (25, 17), &[Attack, Move]),
+    ]);
+    // Boosted TOUGH soaks most of the volley off an otherwise killable 400 hits.
+    let mut tough = hostile(24, (22, 24), &[Tough, Tough, Work, Move]);
+    for part in &mut tough.body[..2] {
+        part.boost = Some(ResourceType::CatalyzedGhodiumAlkalide);
+    }
+    room.creeps.push(tough);
+    assert_parity(&room, 1000, &[vec![]]);
+}
+
+#[test]
+fn diff_bunker4_spreads_damage_when_no_hostile_dies() {
+    use BodyPartType::{Attack, Move, RangedAttack, Work};
+    let mut room = stronghold_room(4);
+    room.structures.push(make_tower(3, Pos::new(25, 22).unwrap(), UserId::INVADER, 500));
+    room.creeps.extend([
+        hostile(20, (30, 30), &[Work; 10]),
+        hostile(21, (31, 30), &[Work; 10]),
+        hostile(22, (32, 30), &[Work; 10]),
+        guard(30, (31, 27), &[RangedAttack, Move]),
+        guard(31, (31, 31), &[Attack, Move]),
+        guard(32, (34, 30), &[RangedAttack, Move]),
+    ]);
     assert_parity(&room, 1000, &[vec![]]);
 }
 

@@ -5,21 +5,22 @@ use overtick_pathfinder::{
 };
 use overtick_types::{
     BodyPart, BodyPartType, BoostAction, Creep, CreepAction, Effect, EffectId, EventKind,
-    NPC_REUSE_PATH, ObjId, Pos, PowerId, ResourceType, RoomEvent, RoomName, RoomStatusKind,
-    SpawningCreep, Store, Structure, StructureData, StructureType, Terrain, TileTerrain,
-    TowerAction, UserId,
+    NPC_REUSE_PATH, ObjId, Pos, PowerCreep, PowerId, ResourceType, RoomEvent, RoomName,
+    RoomStatusKind, SpawningCreep, Store, Structure, StructureData, StructureType, Terrain,
+    TileTerrain, TowerAction, UserId,
     constants::{
-        ATTACK_POWER, BODYPART_HITS, CARRY_CAPACITY, CONTAINER_HITS, INVADER_CORE_CREEP_SPAWN_TIME,
-        INVADER_CORE_EXPAND_TIME, INVADER_CORE_HITS, NUKE_DAMAGE_CENTER, NUKE_DAMAGE_SPLASH,
-        NUKE_LAND_TIME, RAMPART_HITS_MAX, RANGED_ATTACK_POWER, ROAD_HITS, STRONGHOLD_DECAY_TICKS,
-        STRONGHOLD_RAMPART_HITS, TOWER_CAPACITY, TOWER_ENERGY_COST, TOWER_HITS, TOWER_POWER_ATTACK,
-        tower_effectiveness,
+        ATTACK_POWER, BODYPART_HITS, CARRY_CAPACITY, CONTAINER_HITS, HEAL_POWER,
+        INVADER_CORE_CREEP_SPAWN_TIME, INVADER_CORE_EXPAND_TIME, INVADER_CORE_HITS,
+        NUKE_DAMAGE_CENTER, NUKE_DAMAGE_SPLASH, NUKE_LAND_TIME, RAMPART_HITS_MAX,
+        RANGED_ATTACK_POWER, ROAD_HITS, STRONGHOLD_DECAY_TICKS, STRONGHOLD_RAMPART_HITS,
+        TOWER_CAPACITY, TOWER_ENERGY_COST, TOWER_HITS, TOWER_POWER_ATTACK, tower_effectiveness,
     },
 };
 use smallvec::SmallVec;
 
 use crate::{
     processor::{
+        combat::body_damage,
         intents::{CreepIntentSet, RoomIntentTable},
         movement::MovementPlanner,
         npc::{NpcMoves, closest_by_path, default_npc_matrix, flee_direction},
@@ -819,11 +820,7 @@ fn build_template_structure(
 
 /// Official `invader-core/tick.js`: finishes spawning Stronghold defenders using the shared
 /// `_born-creep` placement logic (`try_born_orphaned_creep`).
-pub(crate) fn tick_stronghold_birth(
-    room: &mut RoomState,
-    planner: &MovementPlanner,
-    time: u32,
-) {
+pub(crate) fn tick_stronghold_birth(room: &mut RoomState, planner: &MovementPlanner, time: u32) {
     let ready = room.structures.iter().find_map(|s| match &s.data {
         StructureData::InvaderCore { deploy_time: None, spawning: Some(sp), .. }
             if time + 1 >= sp.spawn_time =>
@@ -836,8 +833,7 @@ pub(crate) fn tick_stronghold_birth(
         return;
     };
     let standing = Standing { planner, moved: &[] };
-    let born_ok =
-        try_born_orphaned_creep(room, &standing, core_pos, core_owner, &name, time);
+    let born_ok = try_born_orphaned_creep(room, &standing, core_pos, core_owner, &name, time);
     if let Some(core) = room.structure_mut(core_id)
         && let StructureData::InvaderCore { spawning, .. } = &mut core.data
     {
@@ -1260,15 +1256,18 @@ pub(crate) fn run_stronghold_ai(
     else {
         return;
     };
+    let npc = |owner| matches!(owner, UserId::INVADER | UserId::SOURCE_KEEPER);
+    // Official bunker4/5 ignore hostiles that can't hurt them, from targeting through positioning.
+    let keep_harmless = level < 4;
     let mut hostiles: Vec<(ObjId, Pos)> = room
         .creeps
         .iter()
-        .filter(|c| !c.spawning && !matches!(c.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
+        .filter(|c| !c.spawning && !npc(c.owner) && (keep_harmless || is_dangerous_creep(c)))
         .map(|c| (c.id, c.pos))
         .chain(
             room.power_creeps
                 .iter()
-                .filter(|pc| !matches!(pc.owner, UserId::INVADER | UserId::SOURCE_KEEPER))
+                .filter(|pc| !npc(pc.owner) && (keep_harmless || is_dangerous_power_creep(pc)))
                 .map(|pc| (pc.id, pc.pos)),
         )
         .collect();
@@ -1320,7 +1319,24 @@ pub(crate) fn run_stronghold_ai(
         return;
     }
     let busy_tower = run_towers_maintenance(&towers, &defenders, &ramparts, out);
-    focus_max(&hostiles, &defenders, &towers, busy_tower, out);
+    focus(&hostiles, &defenders, &towers, busy_tower, out);
+}
+
+fn is_dangerous_creep(creep: &Creep) -> bool {
+    creep.body.iter().any(|p| {
+        p.hits > 0
+            && matches!(
+                p.kind,
+                BodyPartType::Attack
+                    | BodyPartType::RangedAttack
+                    | BodyPartType::Work
+                    | BodyPartType::Heal
+            )
+    })
+}
+
+fn is_dangerous_power_creep(pc: &PowerCreep) -> bool {
+    pc.powers.get(&PowerId::DisruptTower).is_some_and(|p| p.level > 0)
 }
 
 fn has_part(creep: &Creep, kind: BodyPartType) -> bool {
@@ -1389,8 +1405,18 @@ fn focus_closest(
     attack_with_defenders(defenders, target_id, target_pos, out);
 }
 
-/// Official `focusMax`: the hostile taking the most potential damage is focused.
-fn focus_max(
+/// Official `targeting.js`: rangers in reach of this many spread targets mass-attack.
+const MASS_ATTACK_TARGETS: usize = 3;
+
+/// Official `targeting.js` `pickRandom`, at the oracle's pinned `Math.random() = 0.5` roll
+/// (docs/DIVERGENCES.md); the same roll zeroes `classify`'s estimate noise.
+fn pick<T: Copy>(list: &[T]) -> Option<T> {
+    list.get(list.len() / 2).copied()
+}
+
+/// Official `targeting.js` `focus`: focus a hostile the volley kills (through its healers
+/// first), else spread damage over them all.
+fn focus(
     hostiles: &[(ObjId, Pos)],
     defenders: &[&Creep],
     towers: &[&Structure],
@@ -1404,20 +1430,109 @@ fn focus_max(
         })
         .map(|t| (t.id, t.pos))
         .collect();
-    // Official `_.max` keeps the first element on equal-damage ties (unlike Rust `max_by_key`).
-    let mut best: Option<((ObjId, Pos), u32)> = None;
-    for &(hid, hpos) in hostiles {
-        let total = hostile_potential_damage(out.room, &active, defenders, hpos, out.time);
-        if best.is_none_or(|(_, cur)| total > cur) {
-            best = Some(((hid, hpos), total));
+    let room = out.room;
+    let (mut dies_through_heal, mut dies_unhealed) = (Vec::new(), Vec::new());
+    for &(id, pos) in hostiles {
+        let volley = f64::from(volley_damage(room, &active, defenders, pos, out.time));
+        let (damage, hits) = match room.creep(id) {
+            Some(c) => (body_damage(c, volley), c.hits),
+            None => (volley, room.power_creep(id).map_or(0, |pc| pc.hits)),
+        };
+        let hits = f64::from(hits);
+        if damage - f64::from(max_heal(room, hostiles, pos)) >= hits {
+            dies_through_heal.push((id, pos));
+        } else if damage >= hits {
+            dies_unhealed.push((id, pos));
         }
     }
-    let Some(((target_id, target_pos), _)) = best else {
+    match pick(&dies_through_heal).or_else(|| pick(&dies_unhealed)) {
+        Some(target) => focus_target(target, &active, defenders, hostiles, out),
+        None => spread_damage(&active, defenders, hostiles, out),
+    }
+}
+
+fn max_heal(room: &RoomState, hostiles: &[(ObjId, Pos)], pos: Pos) -> u32 {
+    hostiles
+        .iter()
+        .filter(|(_, p)| p.range_to(pos) <= 1)
+        .filter_map(|&(id, _)| room.creep(id))
+        .map(|c| c.part_effectiveness(BodyPartType::Heal, BoostAction::Heal, HEAL_POWER, false))
+        .sum()
+}
+
+fn ranged_attack(d: &Creep, (id, pos): (ObjId, Pos), out: &mut CoreIntents<'_>) {
+    let act = if d.pos.range_to(pos) <= 1 {
+        CreepAction::RangedMassAttack
+    } else {
+        CreepAction::RangedAttack(id)
+    };
+    out.creep(d.id, &act);
+}
+
+fn focus_target(
+    (target_id, target_pos): (ObjId, Pos),
+    towers: &[(ObjId, Pos)],
+    defenders: &[&Creep],
+    hostiles: &[(ObjId, Pos)],
+    out: &mut CoreIntents<'_>,
+) {
+    for &(tid, _) in towers {
+        out.tower(tid, &TowerAction::Attack(target_id));
+    }
+    let within = |d: &Creep, r: u8| {
+        if d.pos.range_to(target_pos) <= r {
+            Some((target_id, target_pos))
+        } else {
+            hostiles
+                .iter()
+                .filter(|(_, p)| d.pos.range_to(*p) <= r)
+                .min_by_key(|(_, p)| d.pos.range_to(*p))
+                .copied()
+        }
+    };
+    for &d in defenders {
+        if has_part(d, BodyPartType::Attack)
+            && let Some((id, _)) = within(d, 1)
+        {
+            out.creep(d.id, &CreepAction::Attack(id));
+        }
+        if has_part(d, BodyPartType::RangedAttack)
+            && let Some(t) = within(d, 3)
+        {
+            ranged_attack(d, t, out);
+        }
+    }
+}
+
+fn spread_damage(
+    towers: &[(ObjId, Pos)],
+    defenders: &[&Creep],
+    hostiles: &[(ObjId, Pos)],
+    out: &mut CoreIntents<'_>,
+) {
+    let Some((tower_target, _)) = pick(hostiles) else {
         return;
     };
-    attack_with_defenders(defenders, target_id, target_pos, out);
-    for (tid, _) in active {
-        out.tower(tid, &TowerAction::Attack(target_id));
+    for &(tid, _) in towers {
+        out.tower(tid, &TowerAction::Attack(tower_target));
+    }
+    let within = |d: &Creep, r: u8| -> Vec<(ObjId, Pos)> {
+        hostiles.iter().filter(|(_, p)| d.pos.range_to(*p) <= r).copied().collect()
+    };
+    for &d in defenders {
+        if has_part(d, BodyPartType::Attack)
+            && let Some((id, _)) = pick(&within(d, 1))
+        {
+            out.creep(d.id, &CreepAction::Attack(id));
+        }
+        if has_part(d, BodyPartType::RangedAttack) {
+            let in_range = within(d, 3);
+            if in_range.len() >= MASS_ATTACK_TARGETS {
+                out.creep(d.id, &CreepAction::RangedMassAttack);
+            } else if let Some(t) = pick(&in_range) {
+                ranged_attack(d, t, out);
+            }
+        }
     }
 }
 
@@ -1541,7 +1656,7 @@ fn run_coordinated(
     }
 }
 
-fn hostile_potential_damage(
+fn volley_damage(
     room: &RoomState,
     towers: &[(ObjId, Pos)],
     defenders: &[&Creep],

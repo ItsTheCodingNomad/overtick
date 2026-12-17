@@ -249,7 +249,7 @@ fn corridor_scene(ahead_last_move: Option<u32>) -> Scene {
         let hits = if x == 31 { 1 } else { STRONGHOLD_RAMPART_HITS[4] };
         s.rampart(100 + u64::from(x), p(x, 20), hits);
     }
-    s.creep(30, "hostile", HOSTILE, p(25, 23), &[BodyPartType::Move]);
+    s.creep(30, "hostile", HOSTILE, p(25, 23), &[BodyPartType::Work, BodyPartType::Move]);
     s
 }
 
