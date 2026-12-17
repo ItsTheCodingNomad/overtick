@@ -505,8 +505,9 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
         Request::builder()
             .method("POST")
             .uri("/api/game/map-stats")
+            .header("x-token", &token)
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "rooms": [room_str] }).encode()))
+            .body(Body::from(json!({ "rooms": [room_str], "statName": "owner0" }).encode()))
             .unwrap(),
     )
     .await;
@@ -714,14 +715,17 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     assert_eq!(sz["width"], 8);
     assert_eq!(sz["height"], 8);
 
+    let (uid, token) = state.register_or_signin("tester").unwrap();
+
     // 2. map-stats reports real novice/closed statuses
     let (st, ms) = http_call(
         app.clone(),
         Request::builder()
             .method("POST")
             .uri("/api/game/map-stats")
+            .header("x-token", &token)
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "rooms": ["E5N5", "E6N6"] }).encode()))
+            .body(Body::from(json!({ "rooms": ["E5N5", "E6N6"], "statName": "owner0" }).encode()))
             .unwrap(),
     )
     .await;
@@ -731,7 +735,6 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     assert_eq!(ms["stats"]["E6N6"]["status"], "out of borders");
 
     // 3. place-spawn rejects closed room and occupied tile (controller at 20,20)
-    let (uid, token) = state.register_or_signin("tester").unwrap();
     let (st_closed, body_closed) = http_call(
         app.clone(),
         Request::builder()
@@ -1580,8 +1583,9 @@ async fn audit_server_auth_endpoints_memory_null_atomic_reg_and_ui_intents() {
         Request::builder()
             .method("POST")
             .uri("/api/game/map-stats")
+            .header("x-token", &tok)
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "rooms": ["E0N0"] }).encode()))
+            .body(Body::from(json!({ "rooms": ["E0N0"], "statName": "owner0" }).encode()))
             .unwrap(),
     )
     .await;
@@ -1692,17 +1696,11 @@ async fn audit_server_auth_endpoints_memory_null_atomic_reg_and_ui_intents() {
         app.clone(),
         Request::builder()
             .method("POST")
-            .uri("/api/game/add-object-intent")
+            .uri("/api/game/create-construction")
             .header("x-token", &tok)
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({
-                    "room": "E0N0",
-                    "_id": "room",
-                    "name": "createConstructionSite",
-                    "intent": { "x": 26, "y": 25, "structureType": "road" }
-                })
-                .encode(),
+                json!({ "room": "E0N0", "x": 26, "y": 25, "structureType": "road" }).encode(),
             ))
             .unwrap(),
     )
@@ -1892,26 +1890,40 @@ async fn audit_place_spawn_safety_steam_auth_history_messages_and_room_ui_intent
     assert_eq!(msg_body["ok"], 1);
     assert_eq!(state.unread_message_count(bystander), 1);
 
-    // H30: add-object-intent with _id: "room" for removeConstructionSite
-    let _ = http_call(
-        app.clone(),
+    // H30: add-object-intent with _id: "room" for removeConstructionSite. Official 3.3.3 takes
+    // only the client's manual actions there, so the site comes from create-construction.
+    let post = |uri: &'static str, body: Value| {
         Request::builder()
             .method("POST")
-            .uri("/api/game/add-object-intent")
+            .uri(uri)
             .header("x-token", &tok)
             .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "room": "E0N0",
-                    "_id": "room",
-                    "name": "createConstructionSite",
-                    "intent": { "x": 26, "y": 25, "structureType": "road" }
-                })
-                .encode(),
-            ))
-            .unwrap(),
+            .body(Body::from(body.encode()))
+            .unwrap()
+    };
+    let (_, create_via_intent) = http_call(
+        app.clone(),
+        post(
+            "/api/game/add-object-intent",
+            json!({
+                "room": "E0N0",
+                "_id": "room",
+                "name": "createConstructionSite",
+                "intent": { "x": 26, "y": 25, "structureType": "road" }
+            }),
+        ),
     )
     .await;
+    assert_eq!(create_via_intent["error"], "invalid params");
+    let (_, created) = http_call(
+        app.clone(),
+        post(
+            "/api/game/create-construction",
+            json!({ "room": "E0N0", "x": 26, "y": 25, "structureType": "road" }),
+        ),
+    )
+    .await;
+    assert_eq!(created["ok"], 1);
     state.step_once();
     let site_id = state.world_clone().rooms[&r0].sites[0].id.to_string();
     let (st_rm, rm_body) = http_call(
@@ -2098,7 +2110,7 @@ async fn batch3_sharded_protocol_flag_helpers_power_creeps_and_place_spawn_safet
     assert_eq!(st_mp, StatusCode::OK);
     assert_eq!(mp["data"], "Incorrect memory path");
 
-    // Flag name helpers + null-tolerant create-flag + room-decorations + user-power-creeps
+    // Flag name helpers + create-flag + room-decorations + user-power-creeps
     let (st_gf, gf) = http_call(
         app.clone(),
         Request::builder()
@@ -2121,7 +2133,8 @@ async fn batch3_sharded_protocol_flag_helpers_power_creeps_and_place_spawn_safet
             .header("x-token", &tok1)
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({ "room": "E0N0", "x": 20, "y": 20, "name": null, "color": null }).encode(),
+                json!({ "room": "E0N0", "x": 20, "y": 20, "name": "Flag1", "color": 1, "secondaryColor": 1 })
+                    .encode(),
             ))
             .unwrap(),
     )
@@ -3126,4 +3139,103 @@ async fn http_backend_parity_user_prefs_console_messages_money_and_power_creeps(
     let order: Vec<&str> =
         index["messages"].as_array().unwrap().iter().filter_map(|m| m["_id"].as_str()).collect();
     assert_eq!(order, [format!("u{}", carol.0), "u11".to_owned()]);
+}
+
+#[compio::test]
+async fn backend_3_3_3_input_hardening() {
+    let alice = UserId(10);
+    let (world, ..) = make_server_world(alice);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let app = build_router(state.clone());
+    let (_, bob) = state.register_or_signin("bob").unwrap();
+    let (_, alice_tok) = state.register_or_signin("alice").unwrap();
+    let error = |v: Value| v["error"].as_str().unwrap_or("").to_owned();
+    let post = |uri: &'static str, body: Value| {
+        let (app, bob) = (app.clone(), bob.clone());
+        async move { post_json(&app, &bob, uri, &body).await }
+    };
+
+    // add-object-intent: only the client's manual actions, on `room` or a hex id, params first.
+    for body in [
+        json!({ "room": "E0N0", "_id": "room", "name": "createFlag", "intent": {} }),
+        json!({ "room": "E0N0", "_id": "room", "name": "cancelSpawning", "intent": {} }),
+        json!({ "room": "E0N0", "_id": "not-hex", "name": "suicide" }),
+        json!({ "room": "E0N0", "_id": 5, "name": "suicide" }),
+    ] {
+        assert_eq!(error(post("/api/game/add-object-intent", body).await), "invalid params");
+    }
+    let body = json!({ "room": "sim", "_id": "room", "name": "suicide" });
+    assert_eq!(error(post("/api/game/add-object-intent", body).await), "invalid room");
+
+    // Strict room names; only the advertised `shard0/` prefix is taken.
+    for room in ["sim", "x/E0N0", "e0n0"] {
+        let body = json!({ "room": room, "x": 25, "y": 25 });
+        assert_eq!(error(post("/api/game/place-spawn", body).await), "invalid params", "{room}");
+        let body = json!({ "room": room, "x": 25, "y": 25, "size": "small", "type": "Melee" });
+        assert_eq!(error(post("/api/game/create-invader", body).await), "invalid params", "{room}");
+    }
+
+    // create-construction and create-flag: params before the room, wrong types are params errors.
+    let site = |room: &str, x: Value, st: Value, name: Value| json!({ "room": room, "x": x, "y": 25, "structureType": st, "name": name });
+    for body in [
+        site("sim", json!(0), json!("road"), Value::null()),
+        site("E0N0", json!(25), json!(5), Value::null()),
+        site("E0N0", json!(25), json!("road"), json!(7)),
+        site("E0N0", json!("25.5"), json!("road"), Value::null()),
+    ] {
+        assert_eq!(error(post("/api/game/create-construction", body).await), "invalid params");
+    }
+    let body = site("sim", json!("25"), json!("road"), Value::null());
+    assert_eq!(error(post("/api/game/create-construction", body).await), "invalid room");
+    let flag = |room: &str, x: Value, name: Value| json!({ "room": room, "x": x, "y": 20, "name": name, "color": 1, "secondaryColor": 1 });
+    for body in [flag("E0N0", json!("20"), json!("F")), flag("E0N0", json!(20), Value::null())] {
+        assert_eq!(error(post("/api/game/create-flag", body).await), "invalid params");
+    }
+    assert_eq!(
+        error(post("/api/game/create-flag", flag("sim", json!(20), json!("F"))).await),
+        "invalid room"
+    );
+
+    // map-stats: authenticated, `statName` like `owner0` within 32 chars, `rooms` an array.
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/game/map-stats")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "rooms": [], "statName": "owner0" }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let long = format!("{}0", "a".repeat(32));
+    for body in [
+        json!({ "rooms": [], "statName": "owner" }),
+        json!({ "rooms": [], "statName": "0owner" }),
+        json!({ "rooms": [], "statName": long }),
+        json!({ "rooms": "W0N0", "statName": "owner0" }),
+    ] {
+        assert_eq!(error(post("/api/game/map-stats", body).await), "invalid params");
+    }
+    let stats = post("/api/game/map-stats", json!({ "rooms": ["W0N0"], "statName": "owner0" }));
+    assert_eq!(stats.await["stats"]["W0N0"]["own"]["level"], 1);
+
+    // Wrong-typed ids are coerced like `""+id`, not refused as bad JSON.
+    assert_eq!(error(post("/api/user/messages/mark-read", json!({ "id": 5 })).await), "invalid id");
+    let notify = |id: Value| json!({ "_id": id, "enabled": false });
+    assert_eq!(
+        error(post("/api/game/set-notify-when-attacked", notify(json!(5))).await),
+        "invalid id"
+    );
+
+    // An ownerless object answers to the room's controller owner.
+    let source = notify(json!(ObjId::from_u64(1).to_string()));
+    assert_eq!(
+        error(post("/api/game/set-notify-when-attacked", source.clone()).await),
+        "not controller owner"
+    );
+    let ok = post_json(&app, &alice_tok, "/api/game/set-notify-when-attacked", &source).await;
+    assert!(ok.get("error").is_none(), "{ok:?}");
+
+    assert_eq!(post("/api/user/set-steam-visible", json!({ "visible": true })).await["ok"], 1);
 }

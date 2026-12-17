@@ -140,6 +140,8 @@ fn escape(s: &str) -> String {
             '>' => out += "&gt;",
             '"' => out += "&quot;",
             '\'' => out += "&#39;",
+            // lodash 3 `_.escape`, which official backend uses, also escapes the backtick.
+            '`' => out += "&#96;",
             _ => out.push(c),
         }
     }
@@ -664,7 +666,7 @@ mod tests {
             true,
         ));
         cases.push((
-            json!({"type": {"path1": "M 0 0 <&\"'>", "path2": "M 1 1"}, "color1": 20, "color2": 60, "color3": 59, "flip": true}),
+            json!({"type": {"path1": "M 0 0 <&\"'`>", "path2": "M 1 1"}, "color1": 20, "color2": 60, "color3": 59, "flip": true}),
             true,
         ));
         cases.push((json!({"type": {"path1": 12.5, "path2": ""}, "color1": 21}), false));

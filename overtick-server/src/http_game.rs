@@ -14,7 +14,7 @@ use serde::Deserialize;
 use simd_json::{OwnedValue as Value, json, prelude::*};
 
 use crate::{
-    http::{Json, Query, extract_auth_user, parse_room_coordinate},
+    http::{Json, Query, extract_auth_user, js_truthy, parse_room_coordinate, parse_room_name},
     http_extra::api_user_power_creeps,
     runtime::{ServerError, ServerState},
 };
@@ -297,7 +297,7 @@ fn upgrade_steps(pc: &PowerCreepAccount, target: &[(PowerId, u8)]) -> Option<Vec
 #[derive(Deserialize)]
 struct NotifyReq {
     #[serde(rename = "_id")]
-    id: Option<String>,
+    id: Option<Value>,
 }
 
 async fn api_set_notify_when_attacked(
@@ -306,7 +306,8 @@ async fn api_set_notify_when_attacked(
     Json(req): Json<NotifyReq>,
 ) -> impl IntoResponse {
     authed(&state, &headers, |uid| {
-        let id = req.id.and_then(|s| s.parse::<ObjId>().ok()).ok_or(reject("invalid id"))?;
+        let id = crate::hub::js_display(req.id.as_ref());
+        let id = id.parse::<ObjId>().map_err(|_| reject("invalid id"))?;
         state.check_notify_target(uid, id)?;
         Ok(json!({}))
     })
@@ -420,12 +421,12 @@ fn parse_power_global(
 
 #[derive(Deserialize)]
 struct CreateInvaderReq {
-    room: Option<String>,
+    room: Option<Value>,
     x: Option<Value>,
     y: Option<Value>,
-    size: Option<String>,
+    size: Option<Value>,
     #[serde(rename = "type")]
-    kind: Option<String>,
+    kind: Option<Value>,
     boosted: Option<Value>,
 }
 
@@ -433,22 +434,22 @@ fn parse_invader_req(
     req: &CreateInvaderReq,
 ) -> Option<(RoomName, overtick_types::Pos, InvaderRole, InvaderSize, bool)> {
     let pos = overtick_types::Pos::new(
-        parse_room_coordinate(req.x.as_ref()?)?,
-        parse_room_coordinate(req.y.as_ref()?)?,
+        parse_room_coordinate(req.x.as_ref())?,
+        parse_room_coordinate(req.y.as_ref())?,
     )?;
-    let size = match req.size.as_deref()? {
+    let size = match req.size.as_ref()?.as_str()? {
         "small" => InvaderSize::Small,
         "big" => InvaderSize::Big,
         _ => return None,
     };
-    let role = match req.kind.as_deref()? {
+    let role = match req.kind.as_ref()?.as_str()? {
         "Healer" => InvaderRole::Healer,
         "Ranged" => InvaderRole::Ranged,
         "Melee" => InvaderRole::Melee,
         _ => return None,
     };
-    let room = req.room.as_deref()?.parse().ok()?;
-    let boosted = req.boosted.as_ref().is_some_and(|b| b.as_bool() != Some(false) && !b.is_null());
+    let room = parse_room_name(req.room.as_ref()?.as_str())?;
+    let boosted = js_truthy(req.boosted.as_ref());
     Some((room, pos, role, size, boosted))
 }
 

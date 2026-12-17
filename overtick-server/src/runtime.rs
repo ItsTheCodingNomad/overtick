@@ -1329,7 +1329,18 @@ impl ServerState {
                 .structure(id)
                 .map(|s| s.owner)
                 .or_else(|| r.creep(id).map(|c| Some(c.owner)))
-                .or_else(|| r.power_creeps.iter().find(|p| p.id == id).map(|p| Some(p.owner)))?;
+                .or_else(|| r.power_creeps.iter().find(|p| p.id == id).map(|p| Some(p.owner)))
+                .or_else(|| r.sites.iter().find(|s| s.id == id).map(|s| Some(s.owner)))
+                .or_else(|| {
+                    let ownerless = r.sources.iter().any(|o| o.id == id)
+                        || r.minerals.iter().any(|o| o.id == id)
+                        || r.deposits.iter().any(|o| o.id == id)
+                        || r.resources.iter().any(|o| o.id == id)
+                        || r.tombstones.iter().any(|o| o.id == id)
+                        || r.ruins.iter().any(|o| o.id == id)
+                        || r.nukes.iter().any(|o| o.id == id);
+                    ownerless.then_some(None)
+                })?;
             Some((owner, r.controller().and_then(|c| c.owner)))
         });
         match found {

@@ -217,6 +217,35 @@ pub(crate) fn parse_room_name(raw: Option<&str>) -> Option<RoomName> {
     s.parse().ok()
 }
 
+/// `parse_room_name` that also takes the advertised `shard0/` prefix (docs/DIVERGENCES.md).
+pub(crate) fn parse_shard_room(raw: &str) -> Option<RoomName> {
+    parse_room_name(Some(raw.strip_prefix("shard0/").unwrap_or(raw)))
+}
+
+/// JS truthiness of a request field.
+pub(crate) fn js_truthy(raw: Option<&Value>) -> bool {
+    match raw {
+        None => false,
+        Some(v) => match (v.as_bool(), v.as_str(), v.cast_f64()) {
+            (Some(b), ..) => b,
+            (_, Some(s), _) => !s.is_empty(),
+            (.., Some(n)) => n != 0.0 && !n.is_nan(),
+            _ => !v.is_null(),
+        },
+    }
+}
+
+/// Official `name && (!_.isString(name) || name.length > max)`: a falsy name is no name.
+pub(crate) fn optional_name(raw: Option<&Value>, max: usize) -> Result<Option<String>, ()> {
+    if !js_truthy(raw) {
+        return Ok(None);
+    }
+    match raw.and_then(Value::as_str) {
+        Some(n) if n.encode_utf16().count() <= max => Ok(Some(n.to_owned())),
+        _ => Err(()),
+    }
+}
+
 async fn api_room_terrain(
     State(state): State<ServerState>,
     Query(q): Query<RoomTerrainQuery>,
@@ -705,26 +734,45 @@ async fn api_room_overview(
 
 #[derive(Deserialize)]
 struct MapStatsRequest {
-    rooms: Vec<String>,
+    rooms: Option<Value>,
+    #[serde(rename = "statName")]
+    stat_name: Option<Value>,
+}
+
+/// Official `map-stats` `statName`: at most 32 chars matching `^[a-zA-Z]+\d+$`.
+fn valid_stat_name(name: &str) -> bool {
+    let letters = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    name.len() <= 32
+        && letters.len() < name.len()
+        && !letters.is_empty()
+        && letters.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 async fn api_map_stats(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Json(req): Json<MapStatsRequest>,
-) -> Json<Value> {
+) -> impl IntoResponse {
+    if extract_auth_user(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    }
+    let rooms = req.rooms.as_ref().and_then(Value::as_array);
+    let stat_name = crate::hub::js_display(req.stat_name.as_ref());
+    let Some(rooms) = rooms.filter(|_| valid_stat_name(&stat_name)) else {
+        return (StatusCode::OK, Json(json!({ "error": "invalid params" })));
+    };
     let tick_ms = state.last_tick_duration_ms();
     let body = state
         .with_world(|world| {
             let mut rooms_out = Map::new();
             let mut users_out = Map::new();
-            for rstr in req.rooms.iter().take(500) {
-                let raw_name = rstr.rsplit('/').next().unwrap_or(rstr);
-                if let Ok(rname) = raw_name.parse::<RoomName>()
+            for rstr in rooms.iter().take(500).filter_map(Value::as_str) {
+                if let Some(rname) = parse_shard_room(rstr)
                     && let Some(room) = world.rooms.get(&rname)
                 {
                     let info =
                         build_map_stat_entry(&state, world, rname, room, tick_ms, &mut users_out);
-                    rooms_out.insert(rstr.clone(), info);
+                    rooms_out.insert(rstr.to_owned(), info);
                 }
             }
             json!({
@@ -736,7 +784,7 @@ async fn api_map_stats(
             })
         })
         .unwrap_or_else(|| json!({ "ok": 1, "stats": {}, "users": {}, "gameTime": 0 }));
-    Json(body)
+    (StatusCode::OK, Json(body))
 }
 
 fn build_map_stat_entry(
@@ -823,14 +871,15 @@ fn insert_map_stat_user(
 
 #[derive(Deserialize)]
 struct PlaceSpawnRequest {
-    room: String,
-    name: Option<String>,
-    x: Value,
-    y: Value,
+    room: Option<Value>,
+    name: Option<Value>,
+    x: Option<Value>,
+    y: Option<Value>,
 }
 
 /// Official `parseRoomCoordinate`: an integer number or a decimal-digit string.
-pub(crate) fn parse_room_coordinate(raw: &Value) -> Option<u8> {
+pub(crate) fn parse_room_coordinate(raw: Option<&Value>) -> Option<u8> {
+    let raw = raw?;
     let n = match raw.as_str() {
         Some(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
         Some(_) => return None,
@@ -840,7 +889,7 @@ pub(crate) fn parse_room_coordinate(raw: &Value) -> Option<u8> {
 }
 
 /// Interior coordinates `1..=48` accepted by `place-spawn` / `create-construction`.
-pub(crate) fn parse_interior_pos(x: &Value, y: &Value) -> Option<Pos> {
+pub(crate) fn parse_interior_pos(x: Option<&Value>, y: Option<&Value>) -> Option<Pos> {
     let (x, y) = (parse_room_coordinate(x)?, parse_room_coordinate(y)?);
     ((1..=48).contains(&x) && (1..=48).contains(&y)).then(|| Pos::new(x, y)).flatten()
 }
@@ -853,15 +902,12 @@ async fn api_place_spawn(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let room_str = req.room.rsplit('/').next().unwrap_or(&req.room);
-    let name = req.name.filter(|n| !n.is_empty());
-    let (Ok(room), Some(pos)) = (room_str.parse::<RoomName>(), parse_interior_pos(&req.x, &req.y))
+    let room = req.room.as_ref().and_then(Value::as_str).and_then(parse_shard_room);
+    let pos = parse_interior_pos(req.x.as_ref(), req.y.as_ref());
+    let (Some(room), Some(pos), Ok(name)) = (room, pos, optional_name(req.name.as_ref(), 50))
     else {
         return (StatusCode::OK, Json(json!({ "error": "invalid params" })));
     };
-    if name.as_ref().is_some_and(|n| n.encode_utf16().count() > 50) {
-        return (StatusCode::OK, Json(json!({ "error": "invalid params" })));
-    }
     match state.place_spawn(uid, room, pos, name.as_deref()) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1, "newbie": true }))),
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
@@ -1277,8 +1323,7 @@ async fn send_ws_handshake(socket: &mut WebSocket, sockjs: bool) -> Result<(), a
 }
 
 fn parse_channel_room(channel_tail: &str) -> Option<RoomName> {
-    let room_part = channel_tail.rsplit('/').next().unwrap_or(channel_tail);
-    room_part.parse::<RoomName>().ok()
+    parse_shard_room(channel_tail)
 }
 
 fn handle_ws_command(
@@ -1335,7 +1380,8 @@ fn parse_authed_user_channel(ch: &str, authed_user: Option<UserId>) -> Option<(U
 fn parse_authed_map_visual(ch: &str, authed_user: Option<UserId>) -> Option<UserId> {
     let uid = authed_user?;
     let tail = ch.strip_prefix("mapVisual:")?;
-    let id_part = tail.rsplit('/').next().unwrap_or(tail);
+    // Official guard: the id is the segment right after `mapVisual:`.
+    let id_part = tail.split('/').next().unwrap_or(tail);
     (id_part == crate::diff::format_user_id(uid)).then_some(uid)
 }
 
@@ -1462,6 +1508,39 @@ fn handle_subscribe_user_topic(
             } else if let Some(respondent) = t.strip_prefix("message:").and_then(parse_user_id) {
                 state.subscribe_respondent(client_id, uid, respondent, tx.clone());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channels_take_official_room_names_and_the_shard0_prefix() {
+        assert!(parse_channel_room("W1N1").is_some());
+        assert!(parse_channel_room("shard0/W1N1").is_some());
+        for bad in ["sim", "x/W1N1", "shard1/W1N1", "w1n1"] {
+            assert!(parse_channel_room(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn map_visual_names_the_subscriber_right_after_the_prefix() {
+        let me = UserId(10);
+        let id = crate::diff::format_user_id(me);
+        assert_eq!(parse_authed_map_visual(&format!("mapVisual:{id}"), Some(me)), Some(me));
+        assert_eq!(parse_authed_map_visual(&format!("mapVisual:{id}/shard0"), Some(me)), Some(me));
+        assert_eq!(parse_authed_map_visual(&format!("mapVisual:x/{id}"), Some(me)), None);
+        assert_eq!(parse_authed_map_visual(&format!("mapVisual:{id}"), None), None);
+    }
+
+    #[test]
+    fn stat_names_are_letters_then_digits() {
+        assert!(valid_stat_name("owner0"));
+        assert!(valid_stat_name("energyHarvested8"));
+        for bad in ["owner", "0", "own3r0x", "owner-0", "", &format!("{}0", "a".repeat(32))] {
+            assert!(!valid_stat_name(bad), "{bad}");
         }
     }
 }
