@@ -509,14 +509,71 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const roomRemainsCache = new Map();
   const roomEmptyDeposits = new Map();
   const roomRoadsCache = new Map();
+  const roomStructsCache = new Map();
   const roadPatchIdx = new Uint16Array(2500);
   const roadPatchHits = new Uint32Array(2500);
+  let stPatchIdx = new Uint16Array(2500);
+  let stPatchFlags = new Uint8Array(2500);
+  let stPatchHits = new Uint32Array(2500);
+  let stPatchPub = new Uint8Array(2500);
+  let stPatchEnergy = new Uint32Array(2500);
+  function ensureStPatchCap(n) {
+    if (n <= stPatchIdx.length) return;
+    let cap = stPatchIdx.length;
+    while (cap < n) cap <<= 1;
+    stPatchIdx = new Uint16Array(cap);
+    stPatchFlags = new Uint8Array(cap);
+    stPatchHits = new Uint32Array(cap);
+    stPatchPub = new Uint8Array(cap);
+    stPatchEnergy = new Uint32Array(cap);
+  }
+  function isCacheableStatic(st, f, ctrlLevel, extAllActive) {
+    if (!st.id) return false;
+    const sid = f.stId;
+    return (
+      sid === ST_ROAD ||
+      (sid === ST_WALL && f.hitsMax > 0) ||
+      (sid === ST_RAMPART && f.owner === 1) ||
+      (sid === ST_TERMINAL_NODE && skipTerminalNodeActive) ||
+      (sid === ST_OBSERVER && ctrlLevel === 8 && f.owner === 1 && (effectStructureMask & (1 << ST_OBSERVER)) === 0) ||
+      (sid === ST_EXTENSION && f.owner === 1 && extAllActive)
+    );
+  }
+  function applyExtBulk(sc, eState, sEnergy, sCap) {
+    if (sc.extIdx.length === 0) return 0;
+    if (eState < 0) {
+      sc.extState = -1;
+      return 0;
+    }
+    if (sc.extState === eState) return 0;
+    const eIdx = sc.extIdx;
+    if (eState === 1) {
+      for (let k = 0; k < eIdx.length; k++) { const j = eIdx[k]; sEnergy[j] = sCap[j]; }
+    } else {
+      for (let k = 0; k < eIdx.length; k++) sEnergy[eIdx[k]] = 0;
+    }
+    sc.extState = eState;
+    return eState === 1 ? 1 : 2;
+  }
+  function writeMode4(w, extBulk, patchCount) {
+    w.u8(4);
+    w.u8(extBulk);
+    w.u32(patchCount);
+    for (let k = 0; k < patchCount; k++) {
+      const fl = stPatchFlags[k];
+      w.u16(stPatchIdx[k]);
+      w.u8(fl);
+      if ((fl & 1) !== 0) w.u32(stPatchHits[k]);
+      if ((fl & 2) !== 0) w.u8(stPatchPub[k]);
+      if ((fl & 4) !== 0) w.u32(stPatchEnergy[k]);
+    }
+  }
   const roomStatusCache = new Map();
   const terrainRawBuf = new Uint8Array(2500);
   const terrainPackBuf = new Uint8Array(625);
   const stCounts = new Int32Array(24);
   const roomFixed = [];
-  const ctrlCtx = { hasCtrl: false, oid: 0, resOid: 0, level: 0, table: null, extCap: -1, energyState: -1, nearCtrl: true, peaceful: false, uncrewed: false, pcsEmpty: true, ownXy: null };
+  const ctrlCtx = { hasCtrl: false, oid: 0, resOid: 0, level: 0, table: null, extCap: -1, energyState: -1, nearCtrl: true, peaceful: false, uncrewed: false, hasCore: false, pcsEmpty: true, ownXy: null };
   const eventMask = (typeof opts.eventMask === "number" ? opts.eventMask : ALL_EVENTS_MASK) & ALL_EVENTS_MASK;
   let eventCompactRe = null;
   let eventSpacedRe = null;
@@ -545,7 +602,13 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const roadHitsStride = Number.isInteger(opts.roadHitsStride) && opts.roadHitsStride > 0 ? opts.roadHitsStride : 0;
   const emptyRemainsStride = Number.isInteger(opts.emptyRemainsStride) && opts.emptyRemainsStride > 0 ? opts.emptyRemainsStride : 0;
   const marketOrdersStride = Number.isInteger(opts.marketOrdersStride) && opts.marketOrdersStride > 1 ? opts.marketOrdersStride : 1;
-  const roadCacheOn = skipDecayTimers && roadHitsStride > 0 && (effectStructureMask & (1 << ST_ROAD)) === 0;
+  const structureScanStride = Number.isInteger(opts.structureScanStride) && opts.structureScanStride > 1 ? opts.structureScanStride : 0;
+  const staticCacheOn =
+    structureScanStride > 1 &&
+    skipDecayTimers &&
+    roadHitsStride > 0 &&
+    (effectStructureMask & ((1 << ST_ROAD) | (1 << ST_WALL) | (1 << ST_RAMPART) | (1 << ST_EXTENSION))) === 0;
+  const roadCacheOn = !staticCacheOn && skipDecayTimers && roadHitsStride > 0 && (effectStructureMask & (1 << ST_ROAD)) === 0;
   const prevSegs = new Map();
   let segmentsRev = 1;
   let roomStatusRev = 1;
@@ -818,12 +881,29 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (fs !== undefined) fs.storeDirty = true;
   }
 
+  function markRoomStructDirty(rwx, rwy) {
+    const sc = roomStructsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
+    if (sc !== undefined) sc.dirty = true;
+  }
+
+  function markStaticDirty(rwx, rwy, id) {
+    if (!id) return;
+    const sc = roomStructsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
+    if (sc !== undefined) {
+      const idx = sc.idToIdx.get(id);
+      if (idx !== undefined) sc.dirtyIdx.push(idx);
+    }
+  }
+
   function markHits(obj, rwx, rwy, tomb) {
     if (obj && obj.id) {
       const fs = fixedStruct.get(obj.id);
       if (fs !== undefined) fs.hitsDirty = true;
     }
-    const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
+    const rk = ((rwx & 0xffff) << 16) | (rwy & 0xffff);
+    const sc = roomStructsCache.get(rk);
+    if (sc !== undefined) sc.dirty = true;
+    const rem = roomRemainsCache.get(rk);
     if (rem !== undefined) {
       rem.ruinDirty = true;
       if (tomb) rem.tombDirty = true;
@@ -1079,6 +1159,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       hitsCached: -1,
       hitsDirty: false,
       isPublic: -1,
+      energyCached: 0,
+      capCached: 0,
       noDecay,
       resTick: -1,
       resUser: 0,
@@ -1187,6 +1269,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
       if (cap >= 0) {
         const e = !isOff && oid === 1 && ctx.energyState >= 0 ? (ctx.energyState === 1 ? cap : 0) : (s.energy | 0);
+        f.energyCached = e;
+        f.capCached = cap;
         w.ensure(40);
         const b = w.buf;
         let a = w.at;
@@ -1453,7 +1537,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           w.u16(0); // safeModeAvailable
           w.u8(0); // safeModeCooldown
           w.u8(0); // upgradeBlocked
-          if (ctx.uncrewed && roadHitsStride > 1 && f.resTick === now - 1 && (((now + f.w2) >>> 0) % roadHitsStride) !== 0) {
+          if (ctx.peaceful && !ctx.hasCore && f.resUser !== 2 && !f.storeDirty && roadHitsStride > 1 && f.resTick === now - 1 && (((now + f.w2) >>> 0) % roadHitsStride) !== 0) {
             f.resTick = now;
             if (f.resUser > 0 && f.resEnd > now) {
               w.u8(1);
@@ -1467,6 +1551,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           } else {
             const res = s.reservation;
             f.resTick = now;
+            f.storeDirty = false;
             if (res) {
               const ru = internUser(res.username);
               const re = now + (res.ticksToEnd | 0);
@@ -1636,13 +1721,17 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
 
     // Structures (include r.controller if omitted from FIND_STRUCTURES)
-    const structs = r.find(FIND_STRUCTURES) || [];
+    const roomKey = ((wx & 0xffff) << 16) | (wy & 0xffff);
+    const roomHash = (((wx & 0xffff) * 31) + (wy & 0xffff)) >>> 0;
+    const hasGetById = typeof Game.getObjectById === "function";
+    const scPrev = staticCacheOn ? roomStructsCache.get(roomKey) : undefined;
     ctrlCtx.hasCtrl = Boolean(ctrl);
     ctrlCtx.oid = ctrlOid;
     ctrlCtx.resOid = 0;
     ctrlCtx.level = ctrlLevel;
     ctrlCtx.peaceful = peaceful;
     ctrlCtx.uncrewed = uncrewed;
+    ctrlCtx.hasCore = Boolean(scPrev && scPrev.hasVolatile);
     ctrlCtx.pcsEmpty = pcsEmpty;
     ctrlCtx.ownXy = ownXy;
     ctrlCtx.table =
@@ -1683,170 +1772,565 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       ctrlCtx.nearCtrl = true;
     }
     const needCounts = ctrlCtx.table !== null && ctrlLevel < 8;
-    const needPrepass = needCounts || (Boolean(ctrl) && (effectStructureMask & (1 << ST_ROAD)) !== 0);
-    let roomHasCore = false;
-    const nStructs = structs.length;
-    if (needPrepass) {
-      if (needCounts) stCounts.fill(0);
-      if (roomFixed.length < nStructs) roomFixed.length = nStructs;
-      for (let i = 0; i < nStructs; i++) {
-        const f = resolveFixedStruct(structs[i]);
-        roomFixed[i] = f;
-        if (f !== null) {
-          const sid = f.stId;
-          if (needCounts) stCounts[sid]++;
-          if (sid === ST_INVADER_CORE) roomHasCore = true;
+    let unknownObstacles = [];
+    let scDone = false;
+    if (
+      scPrev !== undefined &&
+      hasGetById &&
+      peaceful &&
+      pcsEmpty &&
+      !scPrev.dirty &&
+      !scPrev.hasVolatile &&
+      scPrev.seenTick === now - 1 &&
+      scPrev.ctrlLevel === ctrlLevel &&
+      scPrev.ctrlOid === ctrlOid &&
+      (((now + roomHash) >>> 0) % structureScanStride) !== 0
+    ) {
+      const dIds = scPrev.dIds, dFix = scPrev.dFix, dLen = dIds.length;
+      const dObjs = new Array(dLen);
+      let ok = true;
+      for (let i = 0; i < dLen; i++) {
+        const df = dFix[i];
+        df.pass = pass;
+        if (df.stId === ST_CONTROLLER) {
+          if (!ctrl) { ok = false; break; }
+          dObjs[i] = ctrl;
+        } else {
+          const o = Game.getObjectById(dIds[i]);
+          if (!o) { ok = false; break; }
+          dObjs[i] = o;
         }
       }
-    }
-    const stCountPos = w.at;
-    w.u32(0);
-    let stWritten = 0;
-    let sawController = false;
-    const unknownObstacles = [];
-    let nextLabs = null;
-    let nextSpawns = null;
-    const prevRoads = roadCacheOn ? roomRoadsCache.get(rname) : undefined;
-    let useDelta = prevRoads !== undefined && prevRoads.seenTick === now - 1;
-    const prevIds = useDelta ? prevRoads.ids : null;
-    const prevW2 = useDelta ? prevRoads.w2 : null;
-    const prevHits = useDelta ? prevRoads.hits : null;
-    const prevFix = useDelta ? prevRoads.fixed : null;
-    const prevLen = useDelta ? prevIds.length : 0;
-    let roadIdx = 0;
-    let patchCount = 0;
-    for (let i = 0; i < nStructs; i++) {
-      const st = structs[i];
-      if (useDelta && roadIdx < prevLen && st.id === prevIds[roadIdx]) {
-        const pf = prevFix[roadIdx];
-        if (roadHitsStride === 1 || pf.hitsDirty || (((now + prevW2[roadIdx]) >>> 0) % roadHitsStride) === 0) {
-          pf.hitsDirty = false;
-          const h = st.hits | 0;
-          if (h !== prevHits[roadIdx]) {
-            prevHits[roadIdx] = h;
-            roadPatchIdx[patchCount] = roadIdx;
-            roadPatchHits[patchCount] = h;
+      let extBulk = 0;
+      let patchCount = 0;
+      if (ok) {
+        const sIds = scPrev.sIds, sTypes = scPrev.sTypes, sW2 = scPrev.sW2;
+        const sHits = scPrev.sHits, sPub = scPrev.sPub, sEnergy = scPrev.sEnergy, sCap = scPrev.sCap;
+        const sFix = scPrev.sFix, sLen = sIds.length;
+        ensureStPatchCap(sLen);
+        const eState = ctrlCtx.energyState;
+        extBulk = applyExtBulk(scPrev, eState, sEnergy, sCap);
+        const pollStatic = (j, needHits, needPub, needExtE) => {
+          const pf = sFix[j];
+          pf.pass = pass;
+          const o = Game.getObjectById(sIds[j]);
+          if (!o) { ok = false; return false; }
+          if (!pf.skipReg) regTickObj(pf.w0, pf.w1, pf.w2, o);
+          let flags = 0;
+          if (needHits) {
+            pf.hitsDirty = false;
+            const h = o.hits | 0;
+            pf.hitsCached = h;
+            if (h !== sHits[j]) {
+              sHits[j] = h;
+              stPatchHits[patchCount] = h;
+              flags |= 1;
+            }
+          }
+          if (needPub) {
+            const pub = o.isPublic === true ? 1 : 0;
+            pf.isPublic = pub;
+            if (pub !== sPub[j]) {
+              sPub[j] = pub;
+              stPatchPub[patchCount] = pub;
+              flags |= 2;
+            }
+          }
+          if (needExtE) {
+            const e = o.energy | 0;
+            pf.energyCached = e;
+            if (e !== sEnergy[j]) {
+              sEnergy[j] = e;
+              stPatchEnergy[patchCount] = e;
+              flags |= 4;
+            }
+          }
+          if (flags !== 0) {
+            stPatchIdx[patchCount] = j;
+            stPatchFlags[patchCount] = flags;
             patchCount++;
           }
-        }
-        roadIdx++;
-        continue;
-      }
-      const f = needPrepass ? roomFixed[i] : resolveFixedStruct(st);
-      if (f !== null) {
-        const sid = f.stId;
-        if (roadCacheOn && sid === ST_ROAD) {
-          useDelta = false;
-          continue;
-        }
-        packStructure(w, st, f, now, ctrlCtx);
-        if (sid === ST_CONTROLLER) sawController = true;
-        else if (sid === ST_LAB) {
-          if (nextLabs === null) nextLabs = [];
-          nextLabs.push(f.x, f.y);
-        } else if (sid === ST_SPAWN) {
-          if (nextSpawns === null) nextSpawns = [];
-          nextSpawns.push(f.x, f.y);
-        }
-        stWritten++;
-        if (
-          !EFFECTLESS_ST[sid] &&
-          (effectStructureMask & (1 << sid)) !== 0 &&
-          (sid !== ST_ROAD || !ctrl || roomHasCore)
-        ) {
-          pushEffects(f.w0, f.w1, f.w2, st);
-        }
-      } else {
-        const p = st.pos;
-        if (p) unknownObstacles.push(p);
-      }
-    }
-    if (nextLabs !== null) roomLabCache.set(rname, nextLabs);
-    else if (labXy === undefined || labXy.length > 0) roomLabCache.set(rname, []);
-    if (nextSpawns !== null) roomSpawnCache.set(rname, nextSpawns);
-    else if (spawnXy === undefined || spawnXy.length > 0) roomSpawnCache.set(rname, []);
-    if (needPrepass) roomFixed.length = 0;
-    if (ctrl && !sawController) {
-      if (!ctrl.structureType) ctrl.structureType = "controller";
-      const cf = resolveFixedStruct(ctrl);
-      if (cf !== null) {
-        packStructure(w, ctrl, cf, now, ctrlCtx);
-        stWritten++;
-        if ((effectStructureMask & (1 << ST_CONTROLLER)) !== 0) {
-          pushEffects(cf.w0, cf.w1, cf.w2, ctrl);
-        }
-      }
-    }
-    w.dv.setUint32(stCountPos, stWritten, true);
-    if (!roadCacheOn) {
-      w.u8(0);
-    } else if (useDelta && roadIdx === prevLen) {
-      prevRoads.seenTick = now;
-      if (prevLen === 0) {
-        w.u8(0);
-      } else {
-        w.u8(2);
-        w.u32(patchCount);
-        if (patchCount > 0) {
-          w.ensure(patchCount * 6);
-          const b = w.buf;
-          let a = w.at;
-          for (let j = 0; j < patchCount; j++) {
-            const idx = roadPatchIdx[j], h = roadPatchHits[j];
-            b[a] = idx & 0xff; b[a + 1] = (idx >>> 8) & 0xff;
-            b[a + 2] = h & 0xff; b[a + 3] = (h >>> 8) & 0xff; b[a + 4] = (h >>> 16) & 0xff; b[a + 5] = (h >>> 24) & 0xff;
-            a += 6;
+          return true;
+        };
+        const lowIdx = scPrev.lowIdx;
+        if (roadHitsStride <= 1) {
+          scPrev.dirtyIdx.length = 0;
+          for (let j = 0; j < sLen; j++) {
+            const pf = sFix[j];
+            const sid = sTypes[j];
+            const decays = sid === ST_ROAD || sid === ST_RAMPART;
+            const needHits = pf.hitsDirty || decays;
+            const needPub = sid === ST_RAMPART && (pf.isPublic < 0 || needHits);
+            const needExtE = sid === ST_EXTENSION && eState < 0;
+            if (!(needHits || needPub || needExtE)) continue;
+            if (!pollStatic(j, needHits, needPub, needExtE)) break;
           }
-          w.at = a;
+        } else {
+          const dirtyIdx = scPrev.dirtyIdx;
+          if (dirtyIdx.length > 0) {
+            for (let k = 0; k < dirtyIdx.length; k++) {
+              const j = dirtyIdx[k];
+              const pf = sFix[j];
+              if (pf.pass === pass) continue;
+              const sid = sTypes[j];
+              const decays = sid === ST_ROAD || sid === ST_RAMPART;
+              const wasLow = decays && sHits[j] <= 500;
+              if (!pollStatic(j, true, sid === ST_RAMPART, sid === ST_EXTENSION && eState < 0)) break;
+              if (decays && !wasLow && sHits[j] <= 500) lowIdx.push(j);
+            }
+            dirtyIdx.length = 0;
+          }
+          if (ok) {
+            for (let k = lowIdx.length - 1; k >= 0; k--) {
+              const j = lowIdx[k];
+              if (sFix[j].pass === pass) {
+                if (sHits[j] > 500) { lowIdx[k] = lowIdx[lowIdx.length - 1]; lowIdx.pop(); }
+                continue;
+              }
+              if (sHits[j] > 500) {
+                lowIdx[k] = lowIdx[lowIdx.length - 1];
+                lowIdx.pop();
+                continue;
+              }
+              if (!pollStatic(j, true, sTypes[j] === ST_RAMPART, false)) break;
+              if (sHits[j] > 500) {
+                lowIdx[k] = lowIdx[lowIdx.length - 1];
+                lowIdx.pop();
+              }
+            }
+          }
+          if (ok) {
+            const bucket = scPrev.buckets[now % roadHitsStride];
+            for (let k = 0; k < bucket.length; k++) {
+              const j = bucket[k];
+              if (sFix[j].pass === pass || sHits[j] <= 500) continue;
+              if (!pollStatic(j, true, sTypes[j] === ST_RAMPART, false)) break;
+              if (sHits[j] <= 500) lowIdx.push(j);
+            }
+          }
+          if (ok && eState < 0) {
+            const eIdx = scPrev.extIdx;
+            for (let k = 0; k < eIdx.length; k++) {
+              const j = eIdx[k];
+              if (sFix[j].pass === pass) continue;
+              if (!pollStatic(j, false, false, true)) break;
+            }
+          }
         }
       }
-    } else {
-      const rIds = [], rObjs = [], rFix = [];
-      for (let i = 0; i < nStructs; i++) {
-        const st = structs[i];
-        const f = resolveFixedStruct(st);
-        if (f !== null && f.stId === ST_ROAD) {
-          rIds.push(st.id);
-          rObjs.push(st);
-          rFix.push(f);
+      if (ok) {
+        if (needCounts) stCounts.set(scPrev.stCounts);
+        w.u32(dLen);
+        for (let i = 0; i < dLen; i++) {
+          const df = dFix[i];
+          const dobj = dObjs[i];
+          packStructure(w, dobj, df, now, ctrlCtx);
+          if (!EFFECTLESS_ST[df.stId] && (effectStructureMask & (1 << df.stId)) !== 0) {
+            pushEffects(df.w0, df.w1, df.w2, dobj);
+          }
+        }
+        if (scPrev.sIds.length === 0) {
+          w.u8(0);
+        } else {
+          writeMode4(w, extBulk, patchCount);
+        }
+        scPrev.seenTick = now;
+        unknownObstacles = scPrev.unknownObstacles;
+        scDone = true;
+      }
+    }
+    if (!scDone) {
+      const structs = r.find(FIND_STRUCTURES) || [];
+      const needPrepass = needCounts || (Boolean(ctrl) && (effectStructureMask & (1 << ST_ROAD)) !== 0);
+      let roomHasCore = false;
+      const nStructs = structs.length;
+      if (needPrepass) {
+        if (needCounts) stCounts.fill(0);
+        if (roomFixed.length < nStructs) roomFixed.length = nStructs;
+        for (let i = 0; i < nStructs; i++) {
+          const f = resolveFixedStruct(structs[i]);
+          roomFixed[i] = f;
+          if (f !== null) {
+            const sid = f.stId;
+            if (needCounts) stCounts[sid]++;
+            if (sid === ST_INVADER_CORE) { roomHasCore = true; ctrlCtx.hasCore = true; }
+          }
         }
       }
-      const rc = rIds.length;
-      const rW2 = new Uint32Array(rc);
-      const rHits = new Uint32Array(rc);
-      if (rc === 0) {
-        w.u8(0);
+      const stCountPos = w.at;
+      w.u32(0);
+      let stWritten = 0;
+      let sawController = false;
+      let nextLabs = null;
+      let nextSpawns = null;
+      if (staticCacheOn) {
+        const extTable = ctrlCtx.table && ctrlCtx.table.extension;
+        const extAllActive =
+          Boolean(extTable) &&
+          ctrlCtx.oid === 1 &&
+          ctrlLevel > 0 &&
+          (!needCounts || stCounts[ST_EXTENSION] <= (extTable[ctrlLevel] | 0));
+        const dIds = [], dFix = [];
+        let hasVolatile = false;
+        let reuse =
+          scPrev !== undefined &&
+          scPrev.seenTick === now - 1 &&
+          scPrev.ctrlLevel === ctrlLevel &&
+          scPrev.ctrlOid === ctrlOid &&
+          scPrev.extAllActive === extAllActive &&
+          scPrev.sIds.length > 0;
+        const scanDirty = reuse && scPrev.dirty;
+        const prevSIds = reuse ? scPrev.sIds : null;
+        const prevSTypes = reuse ? scPrev.sTypes : null;
+        const prevSW2 = reuse ? scPrev.sW2 : null;
+        const prevSHits = reuse ? scPrev.sHits : null;
+        const prevSPub = reuse ? scPrev.sPub : null;
+        const prevSEnergy = reuse ? scPrev.sEnergy : null;
+        const prevSCap = reuse ? scPrev.sCap : null;
+        const prevSFix = reuse ? scPrev.sFix : null;
+        const prevSLen = reuse ? prevSIds.length : 0;
+        const eState = ctrlCtx.energyState;
+        let extBulk = 0;
+        if (reuse) {
+          ensureStPatchCap(prevSLen);
+          scPrev.lowIdx.length = 0;
+          extBulk = applyExtBulk(scPrev, eState, prevSEnergy, prevSCap);
+        }
+        let sIdx = 0;
+        let patchCount = 0;
+        for (let i = 0; i < nStructs; i++) {
+          const st = structs[i];
+          if (reuse && sIdx < prevSLen && st.id === prevSIds[sIdx]) {
+            const pf = prevSFix[sIdx];
+            pf.pass = pass;
+            if (!pf.skipReg) regTickObj(pf.w0, pf.w1, pf.w2, st);
+            const sid = prevSTypes[sIdx];
+            const decays = sid === ST_ROAD || sid === ST_RAMPART;
+            const lowDecay = decays && prevSHits[sIdx] <= 500;
+            const needHits = !peaceful || scanDirty || pf.hitsDirty || (decays && (lowDecay || roadHitsStride <= 1 || ((now + prevSW2[sIdx]) % roadHitsStride) === 0));
+            const needPub = sid === ST_RAMPART && (pf.isPublic < 0 || needHits);
+            const needExtE = sid === ST_EXTENSION && eState < 0;
+            let flags = 0;
+            if (needHits) {
+              pf.hitsDirty = false;
+              const h = st.hits | 0;
+              pf.hitsCached = h;
+              if (h !== prevSHits[sIdx]) {
+                prevSHits[sIdx] = h;
+                stPatchHits[patchCount] = h;
+                flags |= 1;
+              }
+            }
+            if (decays && prevSHits[sIdx] <= 500) scPrev.lowIdx.push(sIdx);
+            if (needPub) {
+              const pub = st.isPublic === true ? 1 : 0;
+              pf.isPublic = pub;
+              if (pub !== prevSPub[sIdx]) {
+                prevSPub[sIdx] = pub;
+                stPatchPub[patchCount] = pub;
+                flags |= 2;
+              }
+            }
+            if (needExtE) {
+              const e = st.energy | 0;
+              pf.energyCached = e;
+              if (e !== prevSEnergy[sIdx]) {
+                prevSEnergy[sIdx] = e;
+                stPatchEnergy[patchCount] = e;
+                flags |= 4;
+              }
+            }
+            if (flags !== 0) {
+              stPatchIdx[patchCount] = sIdx;
+              stPatchFlags[patchCount] = flags;
+              patchCount++;
+            }
+            sIdx++;
+            continue;
+          }
+          const f = needPrepass ? roomFixed[i] : resolveFixedStruct(st);
+          if (f !== null) {
+            const sid = f.stId;
+            if (isCacheableStatic(st, f, ctrlLevel, extAllActive)) {
+              reuse = false;
+              continue;
+            }
+            packStructure(w, st, f, now, ctrlCtx);
+            if (sid === ST_CONTROLLER) sawController = true;
+            else if (sid === ST_LAB) {
+              if (nextLabs === null) nextLabs = [];
+              nextLabs.push(f.x, f.y);
+            } else if (sid === ST_SPAWN) {
+              if (nextSpawns === null) nextSpawns = [];
+              nextSpawns.push(f.x, f.y);
+            } else if (sid === ST_INVADER_CORE) {
+              hasVolatile = true;
+              ctrlCtx.hasCore = true;
+            }
+            dIds.push(st.id);
+            dFix.push(f);
+            stWritten++;
+            if (
+              !EFFECTLESS_ST[sid] &&
+              (effectStructureMask & (1 << sid)) !== 0 &&
+              (sid !== ST_ROAD || !ctrl || roomHasCore)
+            ) {
+              pushEffects(f.w0, f.w1, f.w2, st);
+            }
+          } else {
+            const p = st.pos;
+            if (p) unknownObstacles.push(p);
+          }
+        }
+        if (nextLabs !== null) roomLabCache.set(rname, nextLabs);
+        else if (labXy === undefined || labXy.length > 0) roomLabCache.set(rname, []);
+        if (nextSpawns !== null) roomSpawnCache.set(rname, nextSpawns);
+        else if (spawnXy === undefined || spawnXy.length > 0) roomSpawnCache.set(rname, []);
+        if (needPrepass) roomFixed.length = 0;
+        if (ctrl && !sawController) {
+          if (!ctrl.structureType) ctrl.structureType = "controller";
+          const cf = resolveFixedStruct(ctrl);
+          if (cf !== null) {
+            packStructure(w, ctrl, cf, now, ctrlCtx);
+            dIds.push(ctrl.id);
+            dFix.push(cf);
+            stWritten++;
+            if ((effectStructureMask & (1 << ST_CONTROLLER)) !== 0) {
+              pushEffects(cf.w0, cf.w1, cf.w2, ctrl);
+            }
+          }
+        }
+        w.dv.setUint32(stCountPos, stWritten, true);
+        if (reuse && sIdx === prevSLen) {
+          writeMode4(w, extBulk, patchCount);
+          scPrev.seenTick = now;
+          scPrev.dirty = false;
+          scPrev.dirtyIdx.length = 0;
+          scPrev.hasVolatile = hasVolatile;
+          scPrev.dIds = dIds;
+          scPrev.dFix = dFix;
+          scPrev.unknownObstacles = unknownObstacles;
+          if (needCounts) {
+            if (scPrev.stCounts) scPrev.stCounts.set(stCounts);
+            else scPrev.stCounts = new Int32Array(stCounts);
+          }
+        } else {
+          const sObjs = [], sFix = [];
+          for (let i = 0; i < nStructs; i++) {
+            const st = structs[i];
+            const f = resolveFixedStruct(st);
+            if (f !== null && isCacheableStatic(st, f, ctrlLevel, extAllActive)) {
+              sObjs.push(st);
+              sFix.push(f);
+            }
+          }
+          const sLen = sObjs.length;
+          const sIds = new Array(sLen);
+          const sTypes = new Uint8Array(sLen);
+          const sW2 = new Uint32Array(sLen);
+          const sHits = new Uint32Array(sLen);
+          const sPub = new Uint8Array(sLen);
+          const sEnergy = new Int32Array(sLen);
+          const sCap = new Int32Array(sLen);
+          const extIdxArr = [];
+          const idToIdx = new Map();
+          const buckets = roadHitsStride > 1 ? Array.from({ length: roadHitsStride }, () => []) : null;
+          const lowIdx = [];
+          if (sLen === 0) {
+            w.u8(0);
+          } else {
+            w.u8(3);
+            w.u32(sLen);
+            for (let j = 0; j < sLen; j++) {
+              const st = sObjs[j], f = sFix[j];
+              packStructure(w, st, f, now, ctrlCtx);
+              sIds[j] = st.id;
+              idToIdx.set(st.id, j);
+              sTypes[j] = f.stId;
+              sW2[j] = f.w2;
+              sHits[j] = f.hitsCached >= 0 ? f.hitsCached : (st.hits | 0);
+              if (f.stId === ST_ROAD || f.stId === ST_RAMPART) {
+                if (buckets !== null) buckets[(roadHitsStride - (f.w2 % roadHitsStride)) % roadHitsStride].push(j);
+                if (sHits[j] <= 500) lowIdx.push(j);
+              }
+              if (f.stId === ST_RAMPART) sPub[j] = f.isPublic === 1 ? 1 : 0;
+              else if (f.stId === ST_EXTENSION) {
+                sEnergy[j] = f.energyCached;
+                sCap[j] = f.capCached;
+                extIdxArr.push(j);
+              }
+            }
+          }
+          roomStructsCache.set(roomKey, {
+            seenTick: now,
+            dirty: false,
+            dirtyIdx: [],
+            idToIdx,
+            hasVolatile,
+            ctrlLevel,
+            ctrlOid,
+            extAllActive,
+            stCounts: needCounts ? new Int32Array(stCounts) : null,
+            dIds,
+            dFix,
+            sIds,
+            sTypes,
+            sW2,
+            sHits,
+            sPub,
+            sEnergy,
+            sCap,
+            sFix,
+            buckets,
+            lowIdx,
+            extIdx: Uint16Array.from(extIdxArr),
+            extState: extIdxArr.length > 0 ? ctrlCtx.energyState : -1,
+            unknownObstacles,
+          });
+        }
       } else {
-        w.u8(1);
-        w.u32(rc);
-        w.ensure(rc * 22);
-        const b = w.buf;
-        let a = w.at;
-        for (let j = 0; j < rc; j++) {
-          const f = rFix[j];
-          const w0 = f.w0, w1 = f.w1, w2 = f.w2, posIdx = f.posIdx;
-          const hits = rObjs[j].hits | 0;
-          const hMax = f.hitsMax;
-          rW2[j] = w2;
-          rHits[j] = hits;
-          b[a] = w0 & 0xff; b[a + 1] = (w0 >>> 8) & 0xff; b[a + 2] = (w0 >>> 16) & 0xff; b[a + 3] = (w0 >>> 24) & 0xff;
-          b[a + 4] = w1 & 0xff; b[a + 5] = (w1 >>> 8) & 0xff; b[a + 6] = (w1 >>> 16) & 0xff; b[a + 7] = (w1 >>> 24) & 0xff;
-          b[a + 8] = w2 & 0xff; b[a + 9] = (w2 >>> 8) & 0xff; b[a + 10] = (w2 >>> 16) & 0xff; b[a + 11] = (w2 >>> 24) & 0xff;
-          b[a + 12] = posIdx & 0xff; b[a + 13] = (posIdx >>> 8) & 0xff;
-          b[a + 14] = hits & 0xff; b[a + 15] = (hits >>> 8) & 0xff; b[a + 16] = (hits >>> 16) & 0xff; b[a + 17] = (hits >>> 24) & 0xff;
-          b[a + 18] = hMax & 0xff; b[a + 19] = (hMax >>> 8) & 0xff; b[a + 20] = (hMax >>> 16) & 0xff; b[a + 21] = (hMax >>> 24) & 0xff;
-          a += 22;
+        const prevRoads = roadCacheOn ? roomRoadsCache.get(rname) : undefined;
+        let useDelta = prevRoads !== undefined && prevRoads.seenTick === now - 1;
+        const prevIds = useDelta ? prevRoads.ids : null;
+        const prevW2 = useDelta ? prevRoads.w2 : null;
+        const prevHits = useDelta ? prevRoads.hits : null;
+        const prevFix = useDelta ? prevRoads.fixed : null;
+        const prevLen = useDelta ? prevIds.length : 0;
+        let roadIdx = 0;
+        let patchCount = 0;
+        for (let i = 0; i < nStructs; i++) {
+          const st = structs[i];
+          if (useDelta && roadIdx < prevLen && st.id === prevIds[roadIdx]) {
+            const pf = prevFix[roadIdx];
+            if (roadHitsStride === 1 || pf.hitsDirty || (((now + prevW2[roadIdx]) >>> 0) % roadHitsStride) === 0) {
+              pf.hitsDirty = false;
+              const h = st.hits | 0;
+              if (h !== prevHits[roadIdx]) {
+                prevHits[roadIdx] = h;
+                roadPatchIdx[patchCount] = roadIdx;
+                roadPatchHits[patchCount] = h;
+                patchCount++;
+              }
+            }
+            roadIdx++;
+            continue;
+          }
+          const f = needPrepass ? roomFixed[i] : resolveFixedStruct(st);
+          if (f !== null) {
+            const sid = f.stId;
+            if (roadCacheOn && sid === ST_ROAD) {
+              useDelta = false;
+              continue;
+            }
+            packStructure(w, st, f, now, ctrlCtx);
+            if (sid === ST_CONTROLLER) sawController = true;
+            else if (sid === ST_LAB) {
+              if (nextLabs === null) nextLabs = [];
+              nextLabs.push(f.x, f.y);
+            } else if (sid === ST_SPAWN) {
+              if (nextSpawns === null) nextSpawns = [];
+              nextSpawns.push(f.x, f.y);
+            }
+            stWritten++;
+            if (
+              !EFFECTLESS_ST[sid] &&
+              (effectStructureMask & (1 << sid)) !== 0 &&
+              (sid !== ST_ROAD || !ctrl || roomHasCore)
+            ) {
+              pushEffects(f.w0, f.w1, f.w2, st);
+            }
+          } else {
+            const p = st.pos;
+            if (p) unknownObstacles.push(p);
+          }
         }
-        w.at = a;
+        if (nextLabs !== null) roomLabCache.set(rname, nextLabs);
+        else if (labXy === undefined || labXy.length > 0) roomLabCache.set(rname, []);
+        if (nextSpawns !== null) roomSpawnCache.set(rname, nextSpawns);
+        else if (spawnXy === undefined || spawnXy.length > 0) roomSpawnCache.set(rname, []);
+        if (needPrepass) roomFixed.length = 0;
+        if (ctrl && !sawController) {
+          if (!ctrl.structureType) ctrl.structureType = "controller";
+          const cf = resolveFixedStruct(ctrl);
+          if (cf !== null) {
+            packStructure(w, ctrl, cf, now, ctrlCtx);
+            stWritten++;
+            if ((effectStructureMask & (1 << ST_CONTROLLER)) !== 0) {
+              pushEffects(cf.w0, cf.w1, cf.w2, ctrl);
+            }
+          }
+        }
+        w.dv.setUint32(stCountPos, stWritten, true);
+        if (!roadCacheOn) {
+          w.u8(0);
+        } else if (useDelta && roadIdx === prevLen) {
+          prevRoads.seenTick = now;
+          if (prevLen === 0) {
+            w.u8(0);
+          } else {
+            w.u8(2);
+            w.u32(patchCount);
+            if (patchCount > 0) {
+              w.ensure(patchCount * 6);
+              const b = w.buf;
+              let a = w.at;
+              for (let j = 0; j < patchCount; j++) {
+                const idx = roadPatchIdx[j], h = roadPatchHits[j];
+                b[a] = idx & 0xff; b[a + 1] = (idx >>> 8) & 0xff;
+                b[a + 2] = h & 0xff; b[a + 3] = (h >>> 8) & 0xff; b[a + 4] = (h >>> 16) & 0xff; b[a + 5] = (h >>> 24) & 0xff;
+                a += 6;
+              }
+              w.at = a;
+            }
+          }
+        } else {
+          const rIds = [], rObjs = [], rFix = [];
+          for (let i = 0; i < nStructs; i++) {
+            const st = structs[i];
+            const f = resolveFixedStruct(st);
+            if (f !== null && f.stId === ST_ROAD) {
+              rIds.push(st.id);
+              rObjs.push(st);
+              rFix.push(f);
+            }
+          }
+          const rc = rIds.length;
+          const rW2 = new Uint32Array(rc);
+          const rHits = new Uint32Array(rc);
+          if (rc === 0) {
+            w.u8(0);
+          } else {
+            w.u8(1);
+            w.u32(rc);
+            w.ensure(rc * 22);
+            const b = w.buf;
+            let a = w.at;
+            for (let j = 0; j < rc; j++) {
+              const f = rFix[j];
+              const w0 = f.w0, w1 = f.w1, w2 = f.w2, posIdx = f.posIdx;
+              const hits = rObjs[j].hits | 0;
+              const hMax = f.hitsMax;
+              rW2[j] = w2;
+              rHits[j] = hits;
+              b[a] = w0 & 0xff; b[a + 1] = (w0 >>> 8) & 0xff; b[a + 2] = (w0 >>> 16) & 0xff; b[a + 3] = (w0 >>> 24) & 0xff;
+              b[a + 4] = w1 & 0xff; b[a + 5] = (w1 >>> 8) & 0xff; b[a + 6] = (w1 >>> 16) & 0xff; b[a + 7] = (w1 >>> 24) & 0xff;
+              b[a + 8] = w2 & 0xff; b[a + 9] = (w2 >>> 8) & 0xff; b[a + 10] = (w2 >>> 16) & 0xff; b[a + 11] = (w2 >>> 24) & 0xff;
+              b[a + 12] = posIdx & 0xff; b[a + 13] = (posIdx >>> 8) & 0xff;
+              b[a + 14] = hits & 0xff; b[a + 15] = (hits >>> 8) & 0xff; b[a + 16] = (hits >>> 16) & 0xff; b[a + 17] = (hits >>> 24) & 0xff;
+              b[a + 18] = hMax & 0xff; b[a + 19] = (hMax >>> 8) & 0xff; b[a + 20] = (hMax >>> 16) & 0xff; b[a + 21] = (hMax >>> 24) & 0xff;
+              a += 22;
+            }
+            w.at = a;
+          }
+          roomRoadsCache.set(rname, { ids: rIds, w2: rW2, hits: rHits, fixed: rFix, seenTick: now });
+        }
       }
-      roomRoadsCache.set(rname, { ids: rIds, w2: rW2, hits: rHits, fixed: rFix, seenTick: now });
     }
 
     // Sources & Minerals (cache immutable map-geometry IDs + coords per room; self-heal on miss)
     let geom = roomGeomCache.get(rname);
     let srcObjs = null;
     let minObjs = null;
-    const hasGetById = typeof Game.getObjectById === "function";
     if (geom !== undefined && hasGetById) {
       const geomConsec = geom.seenTick === now - 1;
       srcObjs = new Array(geom.sources.length);
@@ -1979,8 +2463,6 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       g.prevAmt = amt;
     }
 
-    const roomKey = ((wx & 0xffff) << 16) | (wy & 0xffff);
-    const roomHash = (((wx & 0xffff) * 31) + (wy & 0xffff)) >>> 0;
     const remainsStrideOff = emptyRemainsStride > 1 && (((now + roomHash) >>> 0) % emptyRemainsStride) !== 0;
 
     // Deposits (only exist in controllerless highway rooms)
@@ -2015,7 +2497,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
     let rem = emptyRemainsStride > 1 ? roomRemainsCache.get(roomKey) : undefined;
     if (emptyRemainsStride > 1 && rem === undefined) {
-      rem = { pilesEmpty: false, tombBytes: null, ruinBytes: null, siteBytes: null, ownCount: 0, ownHash: 0, tombDirty: true, ruinDirty: true, siteDirty: true, seenTick: -2 };
+      rem = { pilesEmpty: false, nukesEmpty: false, tombBytes: null, ruinBytes: null, siteBytes: null, ownCount: 0, ownHash: 0, tombDirty: true, ruinDirty: true, siteDirty: true, seenTick: -2 };
       roomRemainsCache.set(roomKey, rem);
     }
     const remConsec = rem !== undefined && rem.seenTick === now - 1;
@@ -2151,17 +2633,22 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
 
     // Nukes
-    const nukes = skipNukes ? [] : (r.find(FIND_NUKES) || []);
-    w.u32(nukes.length);
-    for (let i = 0; i < nukes.length; i++) {
-      const n = nukes[i];
-      const [w0, w1, w2] = parseHexId(n.id);
-      w.objIdWords(w0, w1, w2);
-      const np = n.pos;
-      w.pos(np.x, np.y);
-      const [lwx, lwy] = parseRoomName(n.launchRoomName);
-      w.roomCoords(lwx, lwy);
-      w.u32(now + (n.timeToLand | 0));
+    if (skipNukes || (peaceful && remConsec && rem.nukesEmpty && (((now + roomHash) >>> 0) % (emptyRemainsStride * 2)) !== 0)) {
+      w.u32(0);
+    } else {
+      const nukes = r.find(FIND_NUKES) || [];
+      if (rem !== undefined) rem.nukesEmpty = nukes.length === 0;
+      w.u32(nukes.length);
+      for (let i = 0; i < nukes.length; i++) {
+        const n = nukes[i];
+        const [w0, w1, w2] = parseHexId(n.id);
+        w.objIdWords(w0, w1, w2);
+        const np = n.pos;
+        w.pos(np.x, np.y);
+        const [lwx, lwy] = parseRoomName(n.launchRoomName);
+        w.roomCoords(lwx, lwy);
+        w.u32(now + (n.timeToLand | 0));
+      }
     }
 
     // Effects (flat 4-stride: [w0, w1, w2, list])
@@ -2203,6 +2690,15 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       if ((eventMask & (1 << (e.event | 0))) !== 0 && packEvent(w, e)) evWritten++;
     }
     w.dv.setUint32(evCountPos, evWritten, true);
+    if (staticCacheOn && events.length > 0) {
+      const curSc = roomStructsCache.get(roomKey);
+      if (curSc !== undefined) {
+        for (let i = 0; i < events.length; i++) {
+          const ek = events[i].event | 0;
+          if (ek === 1 || ek === 2 || ek === 4) { curSc.dirty = true; break; }
+        }
+      }
+    }
 
     w.u32(unknownObstacles.length);
     for (let i = 0; i < unknownObstacles.length; i++) {
@@ -2571,13 +3067,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       } else if (act === 9) {
         const t = resolveObjRd(rd);
         markDirty(actor);
+        markRoomStructDirty(rwx, rwy);
         const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
         if (rem !== undefined) rem.siteDirty = true;
         res = actor && t ? actor.build(t) : -5;
       } else if (act === 10) {
         const t = resolveObjRd(rd);
         markDirty(actor);
-        if (t && t.id) { const fs = fixedStruct.get(t.id); if (fs !== undefined) fs.hitsDirty = true; }
+        if (t && t.id) { const fs = fixedStruct.get(t.id); if (fs !== undefined) fs.hitsDirty = true; markStaticDirty(rwx, rwy, t.id); }
         res = actor && t ? actor.repair(t) : -5;
       } else if (act === 11) {
         const t = resolveObjRd(rd);
@@ -2590,12 +3087,15 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         res = actor && t ? actor.upgradeController(t) : -5;
       } else if (act === 13) {
         const t = resolveObjRd(rd);
+        markDirty(t);
         res = actor && t ? actor.claimController(t) : -5;
       } else if (act === 14) {
         const t = resolveObjRd(rd);
+        markDirty(t);
         res = actor && t ? actor.reserveController(t) : -5;
       } else if (act === 15) {
         const t = resolveObjRd(rd);
+        markDirty(t);
         res = actor && t ? actor.attackController(t) : -5;
       } else if (act === 16) {
         const t = resolveObjRd(rd);
@@ -2678,7 +3178,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (tag === 2) {
       const actor = resolveObjRd(rd), act = rd.u8(), t = resolveObjRd(rd);
       if (!actor || !t) return -5;
-      if (act === 2 && t.id) { const fs = fixedStruct.get(t.id); if (fs !== undefined) fs.hitsDirty = true; }
+      if (act === 0) markRoomStructDirty(rwx, rwy);
+      else if (act === 2 && t.id) { const fs = fixedStruct.get(t.id); if (fs !== undefined) fs.hitsDirty = true; markStaticDirty(rwx, rwy, t.id); }
       return (act === 0 ? actor.attack(t) : act === 1 ? actor.heal(t) : actor.repair(t)) | 0;
     }
     if (tag === 3) {
@@ -2704,6 +3205,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (tag === 4) {
       const actor = resolveObjRd(rd), act = rd.u8();
       if (!actor) return -5;
+      if (act === 0) markRoomStructDirty(rwx, rwy);
       return (act === 0 ? actor.unclaim() : actor.activateSafeMode()) | 0;
     }
     if (tag === 5) {
@@ -2737,7 +3239,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
     if (tag === 11) {
       const actor = resolveObjRd(rd), pub = rd.bool();
-      if (actor && actor.id) { const fs = fixedStruct.get(actor.id); if (fs !== undefined) fs.isPublic = -1; }
+      if (actor && actor.id) { const fs = fixedStruct.get(actor.id); if (fs !== undefined) fs.isPublic = -1; markStaticDirty(rwx, rwy, actor.id); }
       return actor ? actor.setPublic(pub) | 0 : -5;
     }
     if (tag === 12) {
@@ -2764,6 +3266,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
     if (tag === 13) {
       const act = rd.u8();
+      markRoomStructDirty(rwx, rwy);
       const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
       if (rem !== undefined) { rem.siteDirty = true; rem.ruinDirty = true; }
       if (act === 0) {
@@ -2974,6 +3477,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     roomRemainsCache.clear();
     roomEmptyDeposits.clear();
     roomRoadsCache.clear();
+    roomStructsCache.clear();
     prevSegs.clear();
     segmentsRev++;
     pcEmptyRev = 1;
@@ -2987,7 +3491,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     tickByLo.clear();
     if (tickDup.size > 0) tickDup.clear();
     if (++pass % 100 === 0) {
-      for (const [k, v] of fixedStruct) if (v.pass !== pass - 1) fixedStruct.delete(k);
+      const keepWin = Math.max(structureScanStride, 1) * 2 + 5;
+      for (const [k, v] of fixedStruct) if (pass - v.pass > keepWin) fixedStruct.delete(k);
       for (const [k, v] of fixedCreep) if (v.pass !== pass - 1) fixedCreep.delete(k);
     }
 
