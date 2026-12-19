@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
+
 use overtick_types::{
     AttackType, BodyPart, ConstructionSite, ControllerSign, Creep, Deposit, DestroyedObjectType,
-    DroppedResource, Effect, EffectId, EventKind, HealType, Mineral, Nuke, PowerCreep,
-    PowerCreepTombstone, Reservation, RoomEvent, RoomState, Ruin, Say, Source, SpawningCreep,
-    Structure, StructureData, TERRAIN_BYTES, Terrain, Tombstone,
+    DroppedResource, Effect, EffectId, EventKind, HealType, Mineral, Nuke, ObjId, Pos, PowerCreep,
+    PowerCreepTombstone, Reservation, ResourceType, RoomEvent, RoomName, RoomState, Ruin, Say,
+    Source, SpawningCreep, Store, StoreCapacity, Structure, StructureData, TERRAIN_BYTES, Terrain,
+    Tombstone, UserId,
 };
 use smallvec::SmallVec;
 
@@ -21,6 +24,7 @@ pub fn encode_room(w: &mut Writer<'_>, room: &RoomState, include_terrain: bool) 
     encode_slice(w, &room.creeps, encode_creep);
     encode_slice(w, &room.power_creeps, encode_power_creep);
     encode_slice(w, &room.structures, encode_structure);
+    w.u8(0); // road_delta_mode: none (all structures already encoded above)
     encode_slice(w, &room.sources, encode_source);
     encode_slice(w, &room.minerals, encode_mineral);
     encode_slice(w, &room.deposits, encode_deposit);
@@ -38,6 +42,14 @@ pub fn decode_room(
     r: &mut Reader<'_>,
     pool: &mut Vec<RoomState>,
 ) -> Result<(RoomState, bool), WireError> {
+    decode_room_cached(r, pool, None)
+}
+
+pub fn decode_room_cached(
+    r: &mut Reader<'_>,
+    pool: &mut Vec<RoomState>,
+    road_cache: Option<&mut BTreeMap<RoomName, Vec<Structure>>>,
+) -> Result<(RoomState, bool), WireError> {
     let name = r.room_name()?;
     let has_terrain = r.bool()?;
     let terrain = if has_terrain {
@@ -54,6 +66,36 @@ pub fn decode_room(
     r.fill_vec(&mut room.creeps, decode_creep)?;
     r.fill_vec(&mut room.power_creeps, decode_power_creep)?;
     r.fill_vec(&mut room.structures, decode_structure)?;
+    let road_mode = r.u8()?;
+    match road_mode {
+        0 => {}
+        1 => {
+            let n = r.u32()? as usize;
+            let mut roads = Vec::with_capacity(n.min(4096));
+            for _ in 0..n {
+                roads.push(decode_bare_road(r)?);
+            }
+            room.structures.extend_from_slice(&roads);
+            if let Some(cache) = road_cache {
+                cache.insert(name, roads);
+            }
+        }
+        2 => {
+            let patch_n = r.u32()? as usize;
+            let Some(roads) = road_cache.and_then(|c| c.get_mut(&name)) else {
+                return Err(WireError::InvalidTag("road_delta_cache", 2));
+            };
+            for _ in 0..patch_n {
+                let idx = r.u16()? as usize;
+                let hits = r.u32()?;
+                if let Some(st) = roads.get_mut(idx) {
+                    st.hits = hits;
+                }
+            }
+            room.structures.extend_from_slice(roads);
+        }
+        v => return Err(WireError::InvalidTag("road_delta_mode", u32::from(v))),
+    }
     r.fill_vec(&mut room.sources, decode_source)?;
     r.fill_vec(&mut room.minerals, decode_mineral)?;
     r.fill_vec(&mut room.deposits, decode_deposit)?;
@@ -197,7 +239,55 @@ fn decode_spawning(r: &mut Reader<'_>) -> Result<SpawningCreep, WireError> {
     Ok(SpawningCreep { name, need_time, spawn_time, directions })
 }
 
+const ST_HDR_FULL: u8 = 0x00;
+const ST_HDR_BARE_ROAD: u8 = 0x80;
+const ST_HDR_BARE_WALL: u8 = 0x81;
+const ST_HDR_EXT: u8 = 0x82;
+
+fn is_empty_general_zero(s: &Store) -> bool {
+    s.iter().next().is_none() && *s.capacity_mode() == StoreCapacity::General(0)
+}
+
 fn encode_structure(w: &mut Writer<'_>, s: &Structure) {
+    if s.owner.is_none() && !s.off && is_empty_general_zero(&s.store) {
+        match s.data {
+            StructureData::Road { next_decay_time: 0 } => {
+                w.u8(ST_HDR_BARE_ROAD);
+                w.obj_id(s.id);
+                w.pos(s.pos);
+                w.u32(s.hits);
+                w.u32(s.hits_max);
+                return;
+            }
+            StructureData::ConstructedWall { decay_time: None, newbie_wall: false } => {
+                w.u8(ST_HDR_BARE_WALL);
+                w.obj_id(s.id);
+                w.pos(s.pos);
+                w.u32(s.hits);
+                w.u32(s.hits_max);
+                return;
+            }
+            _ => {}
+        }
+    }
+    if let (Some(owner), StructureData::Extension) = (s.owner, &s.data)
+        && let StoreCapacity::PerResource(per) = s.store.capacity_mode()
+        && per.len() == 1
+        && per[0].0 == ResourceType::Energy
+        && s.store.iter().all(|(r, _)| r == ResourceType::Energy)
+    {
+        w.u8(ST_HDR_EXT);
+        w.obj_id(s.id);
+        w.pos(s.pos);
+        w.user_id(owner);
+        w.u32(s.hits);
+        w.u32(s.hits_max);
+        w.bool(s.off);
+        w.u32(s.store.amount(ResourceType::Energy));
+        w.u32(per[0].1);
+        return;
+    }
+    w.u8(ST_HDR_FULL);
     w.obj_id(s.id);
     w.pos(s.pos);
     w.opt_user_id(s.owner);
@@ -321,7 +411,80 @@ fn encode_structure_data_extra(w: &mut Writer<'_>, data: &StructureData) {
     }
 }
 
+#[inline]
+fn decode_id_pos(b: &[u8]) -> Result<(ObjId, Pos), WireError> {
+    let id = ObjId::from_u96_words([
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+    ]);
+    let idx = u16::from_le_bytes([b[12], b[13]]);
+    let pos = Pos::from_index(idx).ok_or(WireError::InvalidTag("pos", u32::from(idx)))?;
+    Ok((id, pos))
+}
+
+#[inline]
+fn decode_bare_structure(r: &mut Reader<'_>, data: StructureData) -> Result<Structure, WireError> {
+    let b = r.take(22)?;
+    let (id, pos) = decode_id_pos(b)?;
+    let hits = u32::from_le_bytes([b[14], b[15], b[16], b[17]]);
+    let hits_max = u32::from_le_bytes([b[18], b[19], b[20], b[21]]);
+    Ok(Structure {
+        id,
+        pos,
+        owner: None,
+        hits,
+        hits_max,
+        store: Store::with_general_capacity(0),
+        off: false,
+        data,
+    })
+}
+
+#[inline]
+fn decode_bare_road(r: &mut Reader<'_>) -> Result<Structure, WireError> {
+    decode_bare_structure(r, StructureData::Road { next_decay_time: 0 })
+}
+
 fn decode_structure(r: &mut Reader<'_>) -> Result<Structure, WireError> {
+    let hdr = r.u8()?;
+    if hdr == ST_HDR_BARE_ROAD || hdr == ST_HDR_BARE_WALL {
+        let data = if hdr == ST_HDR_BARE_ROAD {
+            StructureData::Road { next_decay_time: 0 }
+        } else {
+            StructureData::ConstructedWall { decay_time: None, newbie_wall: false }
+        };
+        return decode_bare_structure(r, data);
+    }
+    if hdr == ST_HDR_EXT {
+        let b = r.take(39)?;
+        let (id, pos) = decode_id_pos(b)?;
+        let owner = UserId(u64::from_le_bytes([
+            b[14], b[15], b[16], b[17], b[18], b[19], b[20], b[21],
+        ]));
+        let hits = u32::from_le_bytes([b[22], b[23], b[24], b[25]]);
+        let hits_max = u32::from_le_bytes([b[26], b[27], b[28], b[29]]);
+        let off = b[30] != 0;
+        let energy = u32::from_le_bytes([b[31], b[32], b[33], b[34]]);
+        let cap = u32::from_le_bytes([b[35], b[36], b[37], b[38]]);
+        let mut store = Store::with_resource_capacity(ResourceType::Energy, cap);
+        if energy > 0 {
+            store.add_unchecked(ResourceType::Energy, energy);
+        }
+        return Ok(Structure {
+            id,
+            pos,
+            owner: Some(owner),
+            hits,
+            hits_max,
+            store,
+            off,
+            data: StructureData::Extension,
+        });
+    }
+    if hdr != ST_HDR_FULL {
+        return Err(WireError::InvalidTag("structure_hdr", u32::from(hdr)));
+    }
     let id = r.obj_id()?;
     let pos = r.pos()?;
     let owner = r.opt_user_id()?;

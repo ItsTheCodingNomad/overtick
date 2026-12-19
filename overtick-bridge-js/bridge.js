@@ -1,7 +1,8 @@
 // overtick-bridge-js: zero-wasm-bindgen Official Screeps JS runtime for unified overtick-wire .wasm bots.
 "use strict";
 
-const WIRE_MAGIC = 0x4f545704;
+const WIRE_MAGIC = 0x4f545705;
+const ST_HDR_FULL = 0x00, ST_HDR_BARE_ROAD = 0x80, ST_HDR_BARE_WALL = 0x81, ST_HDR_EXT = 0x82;
 const CHANNEL_COUNT = 12;
 const HOST_EXT_ROOM_STATUS = 0x4f540001;
 const FLUSH_ERR_REFUSAL_CAP = -2;
@@ -503,12 +504,19 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const tickDup = new Map();
   const seenRoomTerrains = new Set();
   const roomGeomCache = new Map();
+  const roomLabCache = new Map();
+  const roomSpawnCache = new Map();
+  const roomRemainsCache = new Map();
+  const roomEmptyDeposits = new Map();
+  const roomRoadsCache = new Map();
+  const roadPatchIdx = new Uint16Array(2500);
+  const roadPatchHits = new Uint32Array(2500);
   const roomStatusCache = new Map();
   const terrainRawBuf = new Uint8Array(2500);
   const terrainPackBuf = new Uint8Array(625);
   const stCounts = new Int32Array(24);
   const roomFixed = [];
-  const ctrlCtx = { hasCtrl: false, oid: 0, level: 0, table: null };
+  const ctrlCtx = { hasCtrl: false, oid: 0, resOid: 0, level: 0, table: null, extCap: -1, energyState: -1, nearCtrl: true, peaceful: false, uncrewed: false, pcsEmpty: true, ownXy: null };
   const eventMask = (typeof opts.eventMask === "number" ? opts.eventMask : ALL_EVENTS_MASK) & ALL_EVENTS_MASK;
   let eventCompactRe = null;
   let eventSpacedRe = null;
@@ -532,10 +540,18 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const skipSaying = opts.skipSaying === true;
   const skipForeignTombBodies = opts.skipForeignTombBodies === true;
   const skipRuinStructures = opts.skipRuinStructures === true;
+  const skipTombMeta = opts.skipTombMeta === true;
+  const signOnlyNearOwnCreep = opts.signOnlyNearOwnCreep === true;
+  const roadHitsStride = Number.isInteger(opts.roadHitsStride) && opts.roadHitsStride > 0 ? opts.roadHitsStride : 0;
+  const emptyRemainsStride = Number.isInteger(opts.emptyRemainsStride) && opts.emptyRemainsStride > 0 ? opts.emptyRemainsStride : 0;
+  const marketOrdersStride = Number.isInteger(opts.marketOrdersStride) && opts.marketOrdersStride > 1 ? opts.marketOrdersStride : 1;
+  const roadCacheOn = skipDecayTimers && roadHitsStride > 0 && (effectStructureMask & (1 << ST_ROAD)) === 0;
   const prevSegs = new Map();
   let segmentsRev = 1;
   let roomStatusRev = 1;
   let rulesRev = 1;
+  let pcEmptyRev = 1;
+  let pcWasAny = false;
   let lastCtrlStructs;
   // The wire carries expiry ticks; official APIs report epoch ms, so convert with the observed tick rate.
   let msPerTick = 3000;
@@ -580,8 +596,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
   }
 
-  function resolveObj(words) {
-    const [w0, w1, w2] = words;
+  function resolveObj3(w0, w1, w2) {
     const dup = tickDup.get(w2);
     if (dup !== undefined) {
       for (let i = 0; i < dup.length; i += 3) {
@@ -601,12 +616,17 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
   }
 
-  function resolvePowerCreep(words) {
-    const live = resolveObj(words);
+  function resolveObjRd(rd) {
+    const w0 = rd.u32(), w1 = rd.u32(), w2 = rd.u32();
+    return resolveObj3(w0, w1, w2);
+  }
+
+  function resolvePowerCreepRd(rd) {
+    const w0 = rd.u32(), w1 = rd.u32(), w2 = rd.u32();
+    const live = resolveObj3(w0, w1, w2);
     if (live) return live;
     const pcs = Game.powerCreeps;
     if (!pcs) return undefined;
-    const [w0, w1, w2] = words;
     for (const k of Object.keys(pcs)) {
       const pc = pcs[k];
       if (!pc || !pc.id) continue;
@@ -638,11 +658,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     return stopAtMethods ? Object.getOwnPropertyNames(st) : Object.keys(st);
   }
 
-  function writeStore(w, st, energyFastObj, stId, f) {
+  function writeStore(w, st, energyFastObj, stId, f, capacityless, energyOverride, capOverride) {
     if (energyFastObj !== undefined) {
-      const cap = f !== undefined && f.fixedEnergyCap >= 0 ? f.fixedEnergyCap : energyFastObj.energyCapacity;
+      const cap = capOverride >= 0 ? capOverride : (f !== undefined && f.fixedEnergyCap >= 0 ? f.fixedEnergyCap : energyFastObj.energyCapacity);
       if (typeof cap === "number") {
-        const e = energyFastObj.energy | 0;
+        const e = energyOverride >= 0 ? energyOverride : (energyFastObj.energy | 0);
         if (e > 0) {
           w.u32(1);
           w.u8(0);
@@ -686,6 +706,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
     }
     w.dv.setUint32(countPos, heldCount, true);
+    if (capacityless) {
+      w.u8(0);
+      w.u32(0);
+      return;
+    }
     if (f !== undefined) {
       if (f.labCaps) {
         w.u8(1); // PerResource
@@ -784,7 +809,28 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
   }
 
-  function packCreep(w, c, now, px, py) {
+  function markDirty(obj) {
+    const id = obj && obj.id;
+    if (!id) return;
+    const fc = fixedCreep.get(id);
+    if (fc !== undefined) fc.storeDirty = true;
+    const fs = fixedStruct.get(id);
+    if (fs !== undefined) fs.storeDirty = true;
+  }
+
+  function markHits(obj, rwx, rwy, tomb) {
+    if (obj && obj.id) {
+      const fs = fixedStruct.get(obj.id);
+      if (fs !== undefined) fs.hitsDirty = true;
+    }
+    const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
+    if (rem !== undefined) {
+      rem.ruinDirty = true;
+      if (tomb) rem.tombDirty = true;
+    }
+  }
+
+  function packCreep(w, c, now, rname, px, py, labXy, spawnXy, safePeaceful, pcsEmpty) {
     const id = c.id;
     let f = id ? fixedCreep.get(id) : undefined;
     if (f === undefined) {
@@ -797,7 +843,13 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         types[i] = t;
         if (t === 2) carry++;
       }
-      f = { w0: words[0], w1: words[1], w2: words[2], nameBytes: utf8Bytes(c.name || ""), owner: ownerId(c), hitsMax: c.hitsMax | 0, types, carryCap: carry * 50, pass };
+      f = {
+        w0: words[0], w1: words[1], w2: words[2],
+        nameBytes: utf8Bytes(c.name || ""), owner: ownerId(c), hitsMax: c.hitsMax | 0,
+        hitsCached: -1, prevX: -1, prevY: -1, prevRoom: "", prevFatigue: -1, prevTick: -2,
+        ageTime: 0, nearSpawn: true, storeBytes: null, storeDirty: true,
+        types, carryCap: carry * 50, spawned: false, bodyBytes: null, boostedCarry: false, nearLab: true, pass,
+      };
       if (id) fixedCreep.set(id, f);
     } else f.pass = pass;
     if (id) regTickObj(f.w0, f.w1, f.w2, c);
@@ -805,69 +857,157 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     w.strBytes(f.nameBytes);
     w.u64(f.owner);
     w.pos(px, py);
-    const hits = c.hits | 0;
+    const spawning = f.spawned ? false : (c.spawning === true);
+    if (!spawning) f.spawned = true;
+    const consecutive = f.prevTick === now - 1;
+    const strideTick = roadHitsStride > 1 ? (((now + f.w2) >>> 0) % roadHitsStride) === 0 : true;
+    let hits;
+    if (spawning) {
+      hits = f.hitsMax;
+    } else if (safePeaceful && !strideTick && f.hitsCached === f.hitsMax) {
+      hits = f.hitsMax;
+    } else {
+      hits = c.hits | 0;
+      f.hitsCached = hits;
+    }
     w.u32(hits);
     w.u32(f.hitsMax);
-    w.u32(c.fatigue | 0);
-    const ttl = c.ticksToLive;
-    if (typeof ttl === "number") w.optU32(now + ttl);
-    else w.u8(0);
-    w.bool(c.spawning === true);
-    const body = c.body;
-    const len = f.types.length;
-    w.ensure(4 + len * 4);
-    const b = w.buf;
-    let a = w.at;
-    b[a] = len & 0xff; b[a + 1] = (len >>> 8) & 0xff; b[a + 2] = (len >>> 16) & 0xff; b[a + 3] = (len >>> 24) & 0xff;
-    a += 4;
-    const types = f.types;
-    const full = hits === f.hitsMax;
-    let boostedCarry = false;
-    for (let i = 0; i < len; i++) {
-      const p = body[i];
-      const t = types[i];
-      b[a++] = t;
-      b[a++] = full ? 100 : (p ? p.hits | 0 : 0);
-      if (p && p.boost) {
-        if (t === 2) boostedCarry = true;
-        b[a++] = 1;
-        b[a++] = RESOURCE_ID[p.boost] ?? 0;
-      } else b[a++] = 0;
+    let fatigue;
+    if (spawning) {
+      fatigue = 0;
+    } else if (consecutive && f.prevFatigue === 0 && px === f.prevX && py === f.prevY && f.prevRoom === rname) {
+      fatigue = 0;
+    } else {
+      fatigue = c.fatigue | 0;
     }
-    w.at = a;
+    f.prevFatigue = fatigue;
+    f.prevX = px;
+    f.prevY = py;
+    f.prevRoom = rname;
+    f.prevTick = now;
+    w.u32(fatigue);
+    let nowNearSpawn = spawnXy === undefined;
+    if (!nowNearSpawn && spawnXy.length > 0) {
+      for (let i = 0; i < spawnXy.length; i += 2) {
+        const dx = px - spawnXy[i], dy = py - spawnXy[i + 1];
+        if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1) {
+          nowNearSpawn = true;
+          break;
+        }
+      }
+    }
+    if (spawning) {
+      w.u8(0);
+    } else if (f.ageTime > 0 && !f.nearSpawn && !nowNearSpawn && !strideTick) {
+      w.optU32(f.ageTime);
+    } else {
+      const ttl = c.ticksToLive;
+      if (typeof ttl === "number") {
+        const age = now + ttl;
+        f.ageTime = age;
+        w.optU32(age);
+      } else {
+        f.ageTime = 0;
+        w.u8(0);
+      }
+    }
+    f.nearSpawn = nowNearSpawn;
+    w.bool(spawning);
+    const len = f.types.length;
+    const full = hits === f.hitsMax;
+    let nowNearLab = labXy === undefined;
+    if (!nowNearLab && labXy.length > 0) {
+      for (let i = 0; i < labXy.length; i += 2) {
+        const dx = px - labXy[i], dy = py - labXy[i + 1];
+        if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1) {
+          nowNearLab = true;
+          break;
+        }
+      }
+    }
+    let boostedCarry = false;
+    if (full && f.bodyBytes !== null && !f.nearLab && !nowNearLab) {
+      w.raw(f.bodyBytes);
+      boostedCarry = f.boostedCarry;
+    } else {
+      const body = spawning ? null : c.body;
+      w.ensure(4 + len * 4);
+      const b = w.buf;
+      const start = w.at;
+      let a = start;
+      b[a] = len & 0xff; b[a + 1] = (len >>> 8) & 0xff; b[a + 2] = (len >>> 16) & 0xff; b[a + 3] = (len >>> 24) & 0xff;
+      a += 4;
+      const types = f.types;
+      for (let i = 0; i < len; i++) {
+        const p = body ? body[i] : null;
+        const t = types[i];
+        b[a++] = t;
+        b[a++] = full ? 100 : (p ? p.hits | 0 : 0);
+        if (p && p.boost) {
+          if (t === 2) boostedCarry = true;
+          b[a++] = 1;
+          b[a++] = RESOURCE_ID[p.boost] ?? 0;
+        } else b[a++] = 0;
+      }
+      w.at = a;
+      if (full) {
+        f.bodyBytes = b.slice(start, a);
+        f.boostedCarry = boostedCarry;
+      } else if (nowNearLab || f.nearLab) {
+        f.bodyBytes = null;
+      }
+    }
+    f.nearLab = nowNearLab;
     if (f.carryCap === 0) {
       w.u32(0);
       w.u8(0);
       w.u32(0);
-    } else if (hits === f.hitsMax && !boostedCarry) {
-      const st = c.store;
-      if (!st) {
-        w.u32(0);
-        w.u8(0);
-        w.u32(f.carryCap);
+    } else if (spawning) {
+      w.u32(0);
+      w.u8(0);
+      w.u32(f.carryCap);
+    } else if (full && !boostedCarry) {
+      if (
+        f.owner === 1 && !f.storeDirty && f.storeBytes !== null &&
+        consecutive && safePeaceful && pcsEmpty && !strideTick
+      ) {
+        w.raw(f.storeBytes);
       } else {
-        const keys = storeKeys(st);
-        const cPos = w.at;
-        w.u32(0);
-        let n = 0;
-        for (let i = 0; i < keys.length; i++) {
-          const k = keys[i];
-          if (k === STORE_END) break;
-          const v = st[k];
-          if (v > 0) {
-            w.resource(k);
-            w.u32(v);
-            n++;
+        const stStart = w.at;
+        const st = c.store;
+        if (!st) {
+          w.u32(0);
+          w.u8(0);
+          w.u32(f.carryCap);
+        } else {
+          const keys = storeKeys(st);
+          const cPos = w.at;
+          w.u32(0);
+          let n = 0;
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (k === STORE_END) break;
+            const v = st[k];
+            if (v > 0) {
+              w.resource(k);
+              w.u32(v);
+              n++;
+            }
           }
+          w.dv.setUint32(cPos, n, true);
+          w.u8(0);
+          w.u32(f.carryCap);
         }
-        w.dv.setUint32(cPos, n, true);
-        w.u8(0);
-        w.u32(f.carryCap);
+        if (f.owner === 1) {
+          f.storeBytes = w.buf.slice(stStart, w.at);
+          f.storeDirty = false;
+        }
       }
     } else {
+      f.storeBytes = null;
       writeStore(w, c.store, undefined);
     }
-    const saying = skipSaying ? undefined : c.saying;
+    const saying = skipSaying || spawning ? undefined : c.saying;
     if (saying !== undefined && saying !== null) {
       w.u8(1);
       w.str(saying);
@@ -875,6 +1015,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     } else w.u8(0);
     w.u8(0); // stronghold_id
     w.u8(0); // user_summoned
+    return f.w2;
   }
 
   function resolveFixedStruct(s) {
@@ -893,7 +1034,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       stId === ST_KEEPER_LAIR || stId === ST_PORTAL || stId === ST_POWER_BANK;
     const skipReg =
       Boolean(id) &&
-      (stId === ST_ROAD || stId === ST_WALL || stId === ST_RAMPART) &&
+      (stId === ST_ROAD || stId === ST_WALL || stId === ST_RAMPART || stId === ST_KEEPER_LAIR || stId === ST_PORTAL) &&
       hex8(words[0]) + hex8(words[1]) + hex8(words[2]) === id;
     let fixedEnergyCap = -1;
     let fixedGenCap = -1;
@@ -902,7 +1043,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (stId === ST_SPAWN || stId === ST_TOWER || stId === ST_LINK) {
       const cap = s.energyCapacity;
       if (typeof cap === "number" && cap > 0) fixedEnergyCap = cap;
-    } else if (stId === ST_CONTAINER) {
+    } else if (stId === ST_CONTAINER || stId === ST_STORAGE || stId === ST_TERMINAL || stId === ST_FACTORY) {
       const st = s.store;
       const gen = st && st.getCapacity ? st.getCapacity() : null;
       if (typeof gen === "number" && gen > 0) fixedGenCap = gen;
@@ -924,16 +1065,33 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
     }
     const pos = s.pos;
+    const hitsMax = stId === ST_RAMPART ? -1 : s.hitsMax | 0;
+    const bareHdr = skipDecayTimers ? (stId === ST_ROAD ? ST_HDR_BARE_ROAD : (stId === ST_WALL && hitsMax > 0 ? ST_HDR_BARE_WALL : 0)) : 0;
+    const noDecay =
+      stId !== ST_ROAD && stId !== ST_RAMPART && stId !== ST_CONTAINER &&
+      stId !== ST_POWER_BANK && stId !== ST_CONTROLLER;
     f = {
       w0: words[0], w1: words[1], w2: words[2],
-      stName, stId, x: pos.x, y: pos.y,
+      stName, stId, x: pos.x, y: pos.y, posIdx: pos.y * 50 + pos.x,
       unowned,
       skipReg,
-      hitsMax: stId === ST_RAMPART ? -1 : s.hitsMax | 0,
+      hitsMax,
+      hitsCached: -1,
+      hitsDirty: false,
+      isPublic: -1,
+      noDecay,
+      resTick: -1,
+      resUser: 0,
+      resEnd: 0,
+      storeBytes: null,
+      storeDirty: true,
+      storeTick: -2,
+      bareHdr,
       owner: unowned ? 0 : stId === ST_CONTROLLER ? -1 : ownerId(s),
       energyFast: ENERGY_ONLY_ST.has(stName),
       hasStore: STORED_ST.has(stName),
       fixedEnergyCap,
+      capLevel: -1,
       fixedGenCap,
       fixedExtraCap,
       labCaps,
@@ -946,57 +1104,59 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
   function packStructure(w, s, f, now, ctx) {
     if (!f.skipReg) regTickObj(f.w0, f.w1, f.w2, s);
-    const stId = f.stId;
-    if (stId === ST_ROAD) {
-      w.ensure(38);
+    const bareHdr = f.bareHdr;
+    if (bareHdr !== 0) {
+      w.ensure(23);
       const b = w.buf;
       const a = w.at;
-      const w0 = f.w0, w1 = f.w1, w2 = f.w2;
-      b[a] = w0 & 0xff; b[a + 1] = (w0 >>> 8) & 0xff; b[a + 2] = (w0 >>> 16) & 0xff; b[a + 3] = (w0 >>> 24) & 0xff;
-      b[a + 4] = w1 & 0xff; b[a + 5] = (w1 >>> 8) & 0xff; b[a + 6] = (w1 >>> 16) & 0xff; b[a + 7] = (w1 >>> 24) & 0xff;
-      b[a + 8] = w2 & 0xff; b[a + 9] = (w2 >>> 8) & 0xff; b[a + 10] = (w2 >>> 16) & 0xff; b[a + 11] = (w2 >>> 24) & 0xff;
-      const posIdx = f.y * 50 + f.x;
-      b[a + 12] = posIdx & 0xff; b[a + 13] = (posIdx >>> 8) & 0xff;
-      b[a + 14] = 0; // owner = None
-      const hits = s.hits | 0;
+      b[a] = bareHdr;
+      const w0 = f.w0, w1 = f.w1, w2 = f.w2, posIdx = f.posIdx;
+      b[a + 1] = w0 & 0xff; b[a + 2] = (w0 >>> 8) & 0xff; b[a + 3] = (w0 >>> 16) & 0xff; b[a + 4] = (w0 >>> 24) & 0xff;
+      b[a + 5] = w1 & 0xff; b[a + 6] = (w1 >>> 8) & 0xff; b[a + 7] = (w1 >>> 16) & 0xff; b[a + 8] = (w1 >>> 24) & 0xff;
+      b[a + 9] = w2 & 0xff; b[a + 10] = (w2 >>> 8) & 0xff; b[a + 11] = (w2 >>> 16) & 0xff; b[a + 12] = (w2 >>> 24) & 0xff;
+      b[a + 13] = posIdx & 0xff; b[a + 14] = (posIdx >>> 8) & 0xff;
+      const hits =
+        ctx.peaceful && !f.hitsDirty && f.noDecay && roadHitsStride > 1 && f.hitsCached === f.hitsMax && (((now + w2) >>> 0) % roadHitsStride) !== 0
+          ? f.hitsMax
+          : (f.hitsDirty = false, f.hitsCached = s.hits | 0);
       const hMax = f.hitsMax;
       b[a + 15] = hits & 0xff; b[a + 16] = (hits >>> 8) & 0xff; b[a + 17] = (hits >>> 16) & 0xff; b[a + 18] = (hits >>> 24) & 0xff;
       b[a + 19] = hMax & 0xff; b[a + 20] = (hMax >>> 8) & 0xff; b[a + 21] = (hMax >>> 16) & 0xff; b[a + 22] = (hMax >>> 24) & 0xff;
-      b[a + 23] = 0; // off = false
-      b[a + 24] = 0; b[a + 25] = 0; b[a + 26] = 0; b[a + 27] = 0; // store held_n = 0
-      b[a + 28] = 0; // StoreCapacity::General
-      b[a + 29] = 0; b[a + 30] = 0; b[a + 31] = 0; b[a + 32] = 0; // cap = 0
-      b[a + 33] = ST_ROAD;
-      const dec = skipDecayTimers ? 0 : (now + (s.ticksToDecay | 0));
-      b[a + 34] = dec & 0xff; b[a + 35] = (dec >>> 8) & 0xff; b[a + 36] = (dec >>> 16) & 0xff; b[a + 37] = (dec >>> 24) & 0xff;
-      w.at = a + 38;
+      w.at = a + 23;
       return;
     }
-    w.ensure(48);
-    const b = w.buf;
-    let a = w.at;
-    const w0 = f.w0, w1 = f.w1, w2 = f.w2;
-    b[a] = w0 & 0xff; b[a + 1] = (w0 >>> 8) & 0xff; b[a + 2] = (w0 >>> 16) & 0xff; b[a + 3] = (w0 >>> 24) & 0xff;
-    b[a + 4] = w1 & 0xff; b[a + 5] = (w1 >>> 8) & 0xff; b[a + 6] = (w1 >>> 16) & 0xff; b[a + 7] = (w1 >>> 24) & 0xff;
-    b[a + 8] = w2 & 0xff; b[a + 9] = (w2 >>> 8) & 0xff; b[a + 10] = (w2 >>> 16) & 0xff; b[a + 11] = (w2 >>> 24) & 0xff;
-    const posIdx = f.y * 50 + f.x;
-    b[a + 12] = posIdx & 0xff; b[a + 13] = (posIdx >>> 8) & 0xff;
-    a += 14;
+    const stId = f.stId;
+    if (stId === ST_ROAD) {
+      w.ensure(39);
+      const b = w.buf;
+      const a = w.at;
+      b[a] = ST_HDR_FULL;
+      const w0 = f.w0, w1 = f.w1, w2 = f.w2;
+      b[a + 1] = w0 & 0xff; b[a + 2] = (w0 >>> 8) & 0xff; b[a + 3] = (w0 >>> 16) & 0xff; b[a + 4] = (w0 >>> 24) & 0xff;
+      b[a + 5] = w1 & 0xff; b[a + 6] = (w1 >>> 8) & 0xff; b[a + 7] = (w1 >>> 16) & 0xff; b[a + 8] = (w1 >>> 24) & 0xff;
+      b[a + 9] = w2 & 0xff; b[a + 10] = (w2 >>> 8) & 0xff; b[a + 11] = (w2 >>> 16) & 0xff; b[a + 12] = (w2 >>> 24) & 0xff;
+      const posIdx = f.y * 50 + f.x;
+      b[a + 13] = posIdx & 0xff; b[a + 14] = (posIdx >>> 8) & 0xff;
+      b[a + 15] = 0; // owner = None
+      const hits =
+        ctx.peaceful && !f.hitsDirty && f.noDecay && roadHitsStride > 1 && f.hitsCached === f.hitsMax && (((now + w2) >>> 0) % roadHitsStride) !== 0
+          ? f.hitsMax
+          : (f.hitsDirty = false, f.hitsCached = s.hits | 0);
+      const hMax = f.hitsMax;
+      b[a + 16] = hits & 0xff; b[a + 17] = (hits >>> 8) & 0xff; b[a + 18] = (hits >>> 16) & 0xff; b[a + 19] = (hits >>> 24) & 0xff;
+      b[a + 20] = hMax & 0xff; b[a + 21] = (hMax >>> 8) & 0xff; b[a + 22] = (hMax >>> 16) & 0xff; b[a + 23] = (hMax >>> 24) & 0xff;
+      b[a + 24] = 0; // off = false
+      b[a + 25] = 0; b[a + 26] = 0; b[a + 27] = 0; b[a + 28] = 0; // store held_n = 0
+      b[a + 29] = 0; // StoreCapacity::General
+      b[a + 30] = 0; b[a + 31] = 0; b[a + 32] = 0; b[a + 33] = 0; // cap = 0
+      b[a + 34] = ST_ROAD;
+      const dec = now + (s.ticksToDecay | 0);
+      b[a + 35] = dec & 0xff; b[a + 36] = (dec >>> 8) & 0xff; b[a + 37] = (dec >>> 16) & 0xff; b[a + 38] = (dec >>> 24) & 0xff;
+      w.at = a + 39;
+      return;
+    }
     const isCtrl = stId === ST_CONTROLLER;
     const oid = f.owner >= 0 ? f.owner : isCtrl ? ctx.oid : ownerId(s);
-    if (oid > 0) {
-      b[a++] = 1;
-      b[a] = oid & 0xff; b[a + 1] = (oid >>> 8) & 0xff; b[a + 2] = (oid >>> 16) & 0xff; b[a + 3] = (oid >>> 24) & 0xff;
-      b[a + 4] = 0; b[a + 5] = 0; b[a + 6] = 0; b[a + 7] = 0;
-      a += 8;
-    } else b[a++] = 0;
-    // The engine's controller has no hits; reading it re-runs an unmemoized getter every tick.
-    const hitsRaw = isCtrl ? undefined : s.hits;
-    const hits = hitsRaw | 0;
-    const hMax = f.hitsMax < 0 ? s.hitsMax | 0 : f.hitsMax;
-    b[a] = hits & 0xff; b[a + 1] = (hits >>> 8) & 0xff; b[a + 2] = (hits >>> 16) & 0xff; b[a + 3] = (hits >>> 24) & 0xff;
-    b[a + 4] = hMax & 0xff; b[a + 5] = (hMax >>> 8) & 0xff; b[a + 6] = (hMax >>> 16) & 0xff; b[a + 7] = (hMax >>> 24) & 0xff;
-    a += 8;
     let isOff = false;
     if (
       oid > 0 && !f.unowned &&
@@ -1009,12 +1169,96 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         if (row) {
           const cap = row[ctx.level] | 0;
           if (cap === 0) isOff = true;
-          else if (stCounts[stId] > cap) isOff = typeof s.isActive === "function" && !s.isActive();
+          else if (ctx.level < 8 && stCounts[stId] > cap) isOff = typeof s.isActive === "function" && !s.isActive();
         }
       } else {
         isOff = typeof s.isActive === "function" && !s.isActive();
       }
     }
+    if (stId === ST_EXTENSION && oid > 0) {
+      let cap = ctx.extCap >= 0 && oid === ctx.oid ? ctx.extCap : (f.capLevel === ctx.level ? f.fixedEnergyCap : -1);
+      if (cap < 0) {
+        const rawCap = s.energyCapacity;
+        if (typeof rawCap === "number") {
+          cap = rawCap;
+          f.fixedEnergyCap = rawCap;
+          f.capLevel = ctx.level;
+        }
+      }
+      if (cap >= 0) {
+        const e = !isOff && oid === 1 && ctx.energyState >= 0 ? (ctx.energyState === 1 ? cap : 0) : (s.energy | 0);
+        w.ensure(40);
+        const b = w.buf;
+        let a = w.at;
+        b[a] = ST_HDR_EXT;
+        const w0 = f.w0, w1 = f.w1, w2 = f.w2;
+        b[a + 1] = w0 & 0xff; b[a + 2] = (w0 >>> 8) & 0xff; b[a + 3] = (w0 >>> 16) & 0xff; b[a + 4] = (w0 >>> 24) & 0xff;
+        b[a + 5] = w1 & 0xff; b[a + 6] = (w1 >>> 8) & 0xff; b[a + 7] = (w1 >>> 16) & 0xff; b[a + 8] = (w1 >>> 24) & 0xff;
+        b[a + 9] = w2 & 0xff; b[a + 10] = (w2 >>> 8) & 0xff; b[a + 11] = (w2 >>> 16) & 0xff; b[a + 12] = (w2 >>> 24) & 0xff;
+        const posIdx = f.y * 50 + f.x;
+        b[a + 13] = posIdx & 0xff; b[a + 14] = (posIdx >>> 8) & 0xff;
+        b[a + 15] = oid & 0xff; b[a + 16] = (oid >>> 8) & 0xff; b[a + 17] = (oid >>> 16) & 0xff; b[a + 18] = (oid >>> 24) & 0xff;
+        b[a + 19] = 0; b[a + 20] = 0; b[a + 21] = 0; b[a + 22] = 0;
+        const hits =
+          ctx.peaceful && !f.hitsDirty && roadHitsStride > 1 && f.hitsCached === f.hitsMax && (((now + w2) >>> 0) % roadHitsStride) !== 0
+            ? f.hitsMax
+            : (f.hitsDirty = false, f.hitsCached = s.hits | 0);
+        const hMax = f.hitsMax;
+        b[a + 23] = hits & 0xff; b[a + 24] = (hits >>> 8) & 0xff; b[a + 25] = (hits >>> 16) & 0xff; b[a + 26] = (hits >>> 24) & 0xff;
+        b[a + 27] = hMax & 0xff; b[a + 28] = (hMax >>> 8) & 0xff; b[a + 29] = (hMax >>> 16) & 0xff; b[a + 30] = (hMax >>> 24) & 0xff;
+        b[a + 31] = isOff ? 1 : 0;
+        b[a + 32] = e & 0xff; b[a + 33] = (e >>> 8) & 0xff; b[a + 34] = (e >>> 16) & 0xff; b[a + 35] = (e >>> 24) & 0xff;
+        b[a + 36] = cap & 0xff; b[a + 37] = (cap >>> 8) & 0xff; b[a + 38] = (cap >>> 16) & 0xff; b[a + 39] = (cap >>> 24) & 0xff;
+        w.at = a + 40;
+        return;
+      }
+    }
+    w.ensure(49);
+    const b = w.buf;
+    let a = w.at;
+    b[a++] = ST_HDR_FULL;
+    const w0 = f.w0, w1 = f.w1, w2 = f.w2;
+    b[a] = w0 & 0xff; b[a + 1] = (w0 >>> 8) & 0xff; b[a + 2] = (w0 >>> 16) & 0xff; b[a + 3] = (w0 >>> 24) & 0xff;
+    b[a + 4] = w1 & 0xff; b[a + 5] = (w1 >>> 8) & 0xff; b[a + 6] = (w1 >>> 16) & 0xff; b[a + 7] = (w1 >>> 24) & 0xff;
+    b[a + 8] = w2 & 0xff; b[a + 9] = (w2 >>> 8) & 0xff; b[a + 10] = (w2 >>> 16) & 0xff; b[a + 11] = (w2 >>> 24) & 0xff;
+    const posIdx = f.y * 50 + f.x;
+    b[a + 12] = posIdx & 0xff; b[a + 13] = (posIdx >>> 8) & 0xff;
+    a += 14;
+    if (oid > 0) {
+      b[a++] = 1;
+      b[a] = oid & 0xff; b[a + 1] = (oid >>> 8) & 0xff; b[a + 2] = (oid >>> 16) & 0xff; b[a + 3] = (oid >>> 24) & 0xff;
+      b[a + 4] = 0; b[a + 5] = 0; b[a + 6] = 0; b[a + 7] = 0;
+      a += 8;
+    } else b[a++] = 0;
+    // The engine's controller has no hits; reading it re-runs an unmemoized getter every tick.
+    let hitsRaw;
+    if (isCtrl) {
+      hitsRaw = undefined;
+    } else if (
+      ctx.peaceful && roadHitsStride > 1 && (((now + w2) >>> 0) % roadHitsStride) !== 0 &&
+      (f.noDecay && f.hitsMax > 0 && f.hitsCached === f.hitsMax ||
+        stId === ST_RAMPART && !f.hitsDirty && f.hitsCached >= 0)
+    ) {
+      hitsRaw = f.hitsCached;
+    } else {
+      hitsRaw = s.hits;
+      f.hitsCached = hitsRaw | 0;
+      f.hitsDirty = false;
+    }
+    const hits = hitsRaw | 0;
+    let hMax = f.hitsMax;
+    if (stId === ST_RAMPART) {
+      if (f.capLevel !== ctx.level || hMax < 0) {
+        hMax = s.hitsMax | 0;
+        f.hitsMax = hMax;
+        f.capLevel = ctx.level;
+      }
+    } else if (hMax < 0) {
+      hMax = s.hitsMax | 0;
+    }
+    b[a] = hits & 0xff; b[a + 1] = (hits >>> 8) & 0xff; b[a + 2] = (hits >>> 16) & 0xff; b[a + 3] = (hits >>> 24) & 0xff;
+    b[a + 4] = hMax & 0xff; b[a + 5] = (hMax >>> 8) & 0xff; b[a + 6] = (hMax >>> 16) & 0xff; b[a + 7] = (hMax >>> 24) & 0xff;
+    a += 8;
     b[a++] = isOff ? 1 : 0;
     if (!f.hasStore && stId !== ST_POWER_BANK) {
       b[a] = 0; b[a + 1] = 0; b[a + 2] = 0; b[a + 3] = 0;
@@ -1033,11 +1277,97 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         } else w.u32(0);
         w.u8(0);
         w.u32(pwr);
-      } else if (f.energyFast) writeStore(w, undefined, s, stId, f);
-      else writeStore(w, s.store, undefined, stId, f);
+      } else if (f.energyFast) {
+        const capOv = stId === ST_EXTENSION && ctx.extCap >= 0 && oid === ctx.oid ? ctx.extCap : -1;
+        const eOv =
+          !isOff && oid === 1 && ctx.energyState >= 0 && (stId === ST_SPAWN || stId === ST_EXTENSION)
+            ? (ctx.energyState === 1 ? (capOv >= 0 ? capOv : f.fixedEnergyCap) : 0)
+            : -1;
+        writeStore(w, undefined, s, stId, f, false, eOv, capOv);
+      } else {
+        let canCache = false;
+        if (roadHitsStride > 1 && f.storeBytes !== null && f.storeTick === now - 1) {
+          if (stId === ST_CONTAINER) {
+            if (ctx.uncrewed) {
+              canCache = (((now + f.w2) >>> 0) % roadHitsStride) !== 0;
+            } else if (ctx.peaceful && ctx.pcsEmpty && !f.storeDirty && (((now + f.w2) >>> 0) % 5) !== 0) {
+              const oxy = ctx.ownXy;
+              let adj = false;
+              if (oxy !== null) {
+                const fx = f.x, fy = f.y;
+                for (let j = 0; j < oxy.length; j += 2) {
+                  const dx = oxy[j] - fx, dy = oxy[j + 1] - fy;
+                  if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1) {
+                    adj = true;
+                    break;
+                  }
+                }
+              }
+              canCache = !adj;
+            }
+          } else if (
+            (stId === ST_LAB || stId === ST_STORAGE || stId === ST_FACTORY || stId === ST_POWER_SPAWN || stId === ST_NUKER) &&
+            oid === 1 && ctx.peaceful && ctx.pcsEmpty && !f.storeDirty && (((now + f.w2) >>> 0) % roadHitsStride) !== 0
+          ) {
+            canCache = true;
+          }
+        }
+        if (canCache) {
+          w.raw(f.storeBytes);
+          f.storeTick = now;
+        } else {
+          const stStart = w.at;
+          if (
+            stId === ST_LAB && typeof s.mineralAmount === "number" &&
+            globalThis.LAB_ENERGY_CAPACITY > 0 && globalThis.LAB_MINERAL_CAPACITY > 0
+          ) {
+            const e = s.energy | 0;
+            const ma = s.mineralAmount | 0;
+            const mt = ma > 0 ? s.mineralType : null;
+            const hasM = ma > 0 && Boolean(mt);
+            w.u32((e > 0 ? 1 : 0) + (hasM ? 1 : 0));
+            if (e > 0) { w.u8(0); w.u32(e); }
+            if (hasM) { w.resource(mt); w.u32(ma); }
+            if (hasM) {
+              w.u8(1); // PerResource
+              w.u32(2);
+              w.u8(0); w.u32(globalThis.LAB_ENERGY_CAPACITY);
+              w.resource(mt); w.u32(globalThis.LAB_MINERAL_CAPACITY);
+            } else {
+              w.u8(2); // Hybrid (empty lab)
+              w.u32(globalThis.LAB_ENERGY_CAPACITY + globalThis.LAB_MINERAL_CAPACITY);
+              w.u32(1);
+              w.u8(0); w.u32(globalThis.LAB_ENERGY_CAPACITY);
+            }
+          } else if (stId === ST_POWER_SPAWN && f.fixedEnergyCap > 0 && f.fixedExtraCap > 0 && typeof s.power === "number") {
+            const e = s.energy | 0, p = s.power | 0;
+            w.u32((e > 0 ? 1 : 0) + (p > 0 ? 1 : 0));
+            if (e > 0) { w.u8(0); w.u32(e); }
+            if (p > 0) { w.u8(1); w.u32(p); }
+            w.u8(1); w.u32(2);
+            w.u8(0); w.u32(f.fixedEnergyCap);
+            w.u8(1); w.u32(f.fixedExtraCap);
+          } else if (stId === ST_NUKER && f.fixedEnergyCap > 0 && f.fixedExtraCap > 0 && typeof s.ghodium === "number") {
+            const e = s.energy | 0, g = s.ghodium | 0;
+            w.u32((e > 0 ? 1 : 0) + (g > 0 ? 1 : 0));
+            if (e > 0) { w.u8(0); w.u32(e); }
+            if (g > 0) { w.resource("G"); w.u32(g); }
+            w.u8(1); w.u32(2);
+            w.u8(0); w.u32(f.fixedEnergyCap);
+            w.resource("G"); w.u32(f.fixedExtraCap);
+          } else {
+            writeStore(w, s.store, undefined, stId, f);
+          }
+          if (stId !== ST_TERMINAL) {
+            f.storeBytes = w.buf.slice(stStart, w.at);
+            f.storeDirty = false;
+            f.storeTick = now;
+          }
+        }
+      }
       w.u8(stId);
     }
-    packStructureData(w, stId, s, now, f, hitsRaw);
+    packStructureData(w, stId, s, now, f, hitsRaw, ctx);
   }
 
   function packSpawning(w, sp, now) {
@@ -1049,7 +1379,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     for (let i = 0; i < dirs.length; i++) w.u8(dirs[i]);
   }
 
-  function packStructureData(w, stId, s, now, f, hitsRaw) {
+  function packStructureData(w, stId, s, now, f, hitsRaw, ctx) {
     switch (stId) {
       case ST_SPAWN: {
         w.strBytes(f.nameBytes);
@@ -1069,10 +1399,18 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.bool(hitsRaw == null);
         break;
       }
-      case ST_RAMPART:
-        w.bool(s.isPublic === true);
+      case ST_RAMPART: {
+        let pub;
+        if (f.isPublic >= 0 && roadHitsStride > 1 && (((now + f.w2) >>> 0) % roadHitsStride) !== 0) {
+          pub = f.isPublic === 1;
+        } else {
+          pub = s.isPublic === true;
+          f.isPublic = pub ? 1 : 0;
+        }
+        w.bool(pub);
         w.u32(skipDecayTimers ? 0 : now + (s.ticksToDecay | 0));
         break;
+      }
       case ST_KEEPER_LAIR: {
         const tts = s.ticksToSpawn;
         w.optU32(tts != null ? now + tts : undefined);
@@ -1094,24 +1432,59 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         break;
       }
       case ST_CONTROLLER: {
-        w.u8(s.level | 0);
-        w.u32(s.progress | 0);
-        const ttd = s.ticksToDowngrade;
-        w.optU32(ttd != null ? now + ttd : undefined);
-        const sm = s.safeMode;
-        w.optU32(sm ? now + sm : undefined);
-        w.u16(s.safeModeAvailable | 0);
-        const smc = s.safeModeCooldown;
-        w.optU32(smc ? now + smc : undefined);
-        const ub = s.upgradeBlocked;
-        w.optU32(ub ? now + ub : undefined);
-        const res = s.reservation;
-        if (res) {
-          w.u8(1);
-          w.u64(internUser(res.username));
-          w.u32(now + (res.ticksToEnd | 0));
-        } else w.u8(0);
-        const sign = s.sign;
+        const lvl = ctx.level;
+        w.u8(lvl);
+        if (lvl > 0) {
+          w.u32(s.progress | 0);
+          const ttd = s.ticksToDowngrade;
+          w.optU32(ttd != null ? now + ttd : undefined);
+          const sm = s.safeMode;
+          w.optU32(sm ? now + sm : undefined);
+          w.u16(s.safeModeAvailable | 0);
+          const smc = s.safeModeCooldown;
+          w.optU32(smc ? now + smc : undefined);
+          const ub = s.upgradeBlocked;
+          w.optU32(ub ? now + ub : undefined);
+          w.u8(0); // reservation (none when owned)
+        } else {
+          w.u32(0); // progress
+          w.u8(0); // downgrade
+          w.u8(0); // safeMode
+          w.u16(0); // safeModeAvailable
+          w.u8(0); // safeModeCooldown
+          w.u8(0); // upgradeBlocked
+          if (ctx.uncrewed && roadHitsStride > 1 && f.resTick === now - 1 && (((now + f.w2) >>> 0) % roadHitsStride) !== 0) {
+            f.resTick = now;
+            if (f.resUser > 0 && f.resEnd > now) {
+              w.u8(1);
+              w.u64(f.resUser);
+              w.u32(f.resEnd);
+              ctx.resOid = f.resUser;
+            } else {
+              w.u8(0);
+              ctx.resOid = 0;
+            }
+          } else {
+            const res = s.reservation;
+            f.resTick = now;
+            if (res) {
+              const ru = internUser(res.username);
+              const re = now + (res.ticksToEnd | 0);
+              f.resUser = ru;
+              f.resEnd = re;
+              ctx.resOid = ru;
+              w.u8(1);
+              w.u64(ru);
+              w.u32(re);
+            } else {
+              f.resUser = 0;
+              f.resEnd = 0;
+              ctx.resOid = 0;
+              w.u8(0);
+            }
+          }
+        }
+        const sign = !signOnlyNearOwnCreep || ctx.nearCtrl ? s.sign : undefined;
         if (sign) {
           w.u8(1);
           w.u64(internUser(sign.username));
@@ -1194,7 +1567,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       seenRoomTerrains.add(rname);
     }
     const ctrl = r.controller;
-    const isPowerEnabled = Boolean(ctrl && ctrl.isPowerEnabled);
+    const ctrlLevel = ctrl ? (ctrl.level | 0) : 0;
+    const ctrlOid = ctrlLevel > 0 ? ownerId(ctrl) : 0;
+    const isPowerEnabled = ctrlLevel > 0 && Boolean(ctrl.isPowerEnabled);
     w.bool(isPowerEnabled);
 
     const effects = [];
@@ -1207,17 +1582,24 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const ownEntry = myCreepsByRoom.get(rname);
     const own = ownEntry ? ownEntry.creeps : [];
     const ownXy = ownEntry ? ownEntry.xy : null;
+    const labXy = roomLabCache.get(rname);
+    const spawnXy = roomSpawnCache.get(rname);
     const hostile = r.find(FIND_HOSTILE_CREEPS) || [];
+    const peaceful = hostile.length === 0;
+    const uncrewed = peaceful && own.length === 0;
+    const safePeaceful = peaceful && (ctrlLevel === 0 || ctrlOid === 1);
+    const pcs = skipPowerCreeps ? [] : (r.find(FIND_POWER_CREEPS) || []);
+    const pcsEmpty = pcs.length === 0;
     w.u32(own.length + hostile.length);
-    for (let i = 0; i < own.length; i++) packCreep(w, own[i], now, ownXy[i * 2], ownXy[i * 2 + 1]);
+    let ownHash = 0;
+    for (let i = 0; i < own.length; i++) ownHash = (ownHash + packCreep(w, own[i], now, rname, ownXy[i * 2], ownXy[i * 2 + 1], labXy, spawnXy, safePeaceful, pcsEmpty)) | 0;
     for (let i = 0; i < hostile.length; i++) {
       const hc = hostile[i];
       const hp = hc.pos;
-      packCreep(w, hc, now, hp.x, hp.y);
+      packCreep(w, hc, now, rname, hp.x, hp.y, labXy, spawnXy, false, pcsEmpty);
     }
 
     // PowerCreeps
-    const pcs = skipPowerCreeps ? [] : (r.find(FIND_POWER_CREEPS) || []);
     w.u32(pcs.length);
     for (let i = 0; i < pcs.length; i++) {
       const pc = pcs[i];
@@ -1256,13 +1638,51 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     // Structures (include r.controller if omitted from FIND_STRUCTURES)
     const structs = r.find(FIND_STRUCTURES) || [];
     ctrlCtx.hasCtrl = Boolean(ctrl);
-    ctrlCtx.oid = ctrl ? ownerId(ctrl) : 0;
-    ctrlCtx.level = ctrl ? (ctrl.level | 0) : 0;
+    ctrlCtx.oid = ctrlOid;
+    ctrlCtx.resOid = 0;
+    ctrlCtx.level = ctrlLevel;
+    ctrlCtx.peaceful = peaceful;
+    ctrlCtx.uncrewed = uncrewed;
+    ctrlCtx.pcsEmpty = pcsEmpty;
+    ctrlCtx.ownXy = ownXy;
     ctrlCtx.table =
-      ctrlCtx.hasCtrl && ctrlCtx.oid > 0 && ctrlCtx.level > 0 && globalThis.CONTROLLER_STRUCTURES
+      ctrlCtx.hasCtrl && ctrlCtx.oid > 0 && ctrlLevel > 0 && globalThis.CONTROLLER_STRUCTURES
         ? globalThis.CONTROLLER_STRUCTURES
         : null;
-    const needCounts = ctrlCtx.table !== null;
+    ctrlCtx.extCap =
+      ctrlLevel > 0 && globalThis.EXTENSION_ENERGY_CAPACITY
+        ? (globalThis.EXTENSION_ENERGY_CAPACITY[ctrlLevel] | 0)
+        : -1;
+    ctrlCtx.energyState = -1;
+    if (ctrlCtx.oid === 1 && ctrlLevel > 0) {
+      const eAvail = r.energyAvailable;
+      const eCap = r.energyCapacityAvailable;
+      if (typeof eAvail === "number" && typeof eCap === "number" && eCap > 0) {
+        if (eAvail === eCap) ctrlCtx.energyState = 1;
+        else if (eAvail === 0) ctrlCtx.energyState = 0;
+      }
+    }
+    if (ctrl && signOnlyNearOwnCreep) {
+      let near = false;
+      if (own.length > 0) {
+        if (!ctrl.structureType) ctrl.structureType = "controller";
+        const cf0 = resolveFixedStruct(ctrl);
+        if (cf0 !== null) {
+          const cx = cf0.x, cy = cf0.y;
+          for (let i = 0; i < ownXy.length; i += 2) {
+            const dx = ownXy[i] - cx, dy = ownXy[i + 1] - cy;
+            if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1) {
+              near = true;
+              break;
+            }
+          }
+        }
+      }
+      ctrlCtx.nearCtrl = near;
+    } else {
+      ctrlCtx.nearCtrl = true;
+    }
+    const needCounts = ctrlCtx.table !== null && ctrlLevel < 8;
     const needPrepass = needCounts || (Boolean(ctrl) && (effectStructureMask & (1 << ST_ROAD)) !== 0);
     let roomHasCore = false;
     const nStructs = structs.length;
@@ -1284,13 +1704,50 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     let stWritten = 0;
     let sawController = false;
     const unknownObstacles = [];
+    let nextLabs = null;
+    let nextSpawns = null;
+    const prevRoads = roadCacheOn ? roomRoadsCache.get(rname) : undefined;
+    let useDelta = prevRoads !== undefined && prevRoads.seenTick === now - 1;
+    const prevIds = useDelta ? prevRoads.ids : null;
+    const prevW2 = useDelta ? prevRoads.w2 : null;
+    const prevHits = useDelta ? prevRoads.hits : null;
+    const prevFix = useDelta ? prevRoads.fixed : null;
+    const prevLen = useDelta ? prevIds.length : 0;
+    let roadIdx = 0;
+    let patchCount = 0;
     for (let i = 0; i < nStructs; i++) {
       const st = structs[i];
+      if (useDelta && roadIdx < prevLen && st.id === prevIds[roadIdx]) {
+        const pf = prevFix[roadIdx];
+        if (roadHitsStride === 1 || pf.hitsDirty || (((now + prevW2[roadIdx]) >>> 0) % roadHitsStride) === 0) {
+          pf.hitsDirty = false;
+          const h = st.hits | 0;
+          if (h !== prevHits[roadIdx]) {
+            prevHits[roadIdx] = h;
+            roadPatchIdx[patchCount] = roadIdx;
+            roadPatchHits[patchCount] = h;
+            patchCount++;
+          }
+        }
+        roadIdx++;
+        continue;
+      }
       const f = needPrepass ? roomFixed[i] : resolveFixedStruct(st);
       if (f !== null) {
-        packStructure(w, st, f, now, ctrlCtx);
         const sid = f.stId;
+        if (roadCacheOn && sid === ST_ROAD) {
+          useDelta = false;
+          continue;
+        }
+        packStructure(w, st, f, now, ctrlCtx);
         if (sid === ST_CONTROLLER) sawController = true;
+        else if (sid === ST_LAB) {
+          if (nextLabs === null) nextLabs = [];
+          nextLabs.push(f.x, f.y);
+        } else if (sid === ST_SPAWN) {
+          if (nextSpawns === null) nextSpawns = [];
+          nextSpawns.push(f.x, f.y);
+        }
         stWritten++;
         if (
           !EFFECTLESS_ST[sid] &&
@@ -1304,6 +1761,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         if (p) unknownObstacles.push(p);
       }
     }
+    if (nextLabs !== null) roomLabCache.set(rname, nextLabs);
+    else if (labXy === undefined || labXy.length > 0) roomLabCache.set(rname, []);
+    if (nextSpawns !== null) roomSpawnCache.set(rname, nextSpawns);
+    else if (spawnXy === undefined || spawnXy.length > 0) roomSpawnCache.set(rname, []);
     if (needPrepass) roomFixed.length = 0;
     if (ctrl && !sawController) {
       if (!ctrl.structureType) ctrl.structureType = "controller";
@@ -1317,6 +1778,69 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
     }
     w.dv.setUint32(stCountPos, stWritten, true);
+    if (!roadCacheOn) {
+      w.u8(0);
+    } else if (useDelta && roadIdx === prevLen) {
+      prevRoads.seenTick = now;
+      if (prevLen === 0) {
+        w.u8(0);
+      } else {
+        w.u8(2);
+        w.u32(patchCount);
+        if (patchCount > 0) {
+          w.ensure(patchCount * 6);
+          const b = w.buf;
+          let a = w.at;
+          for (let j = 0; j < patchCount; j++) {
+            const idx = roadPatchIdx[j], h = roadPatchHits[j];
+            b[a] = idx & 0xff; b[a + 1] = (idx >>> 8) & 0xff;
+            b[a + 2] = h & 0xff; b[a + 3] = (h >>> 8) & 0xff; b[a + 4] = (h >>> 16) & 0xff; b[a + 5] = (h >>> 24) & 0xff;
+            a += 6;
+          }
+          w.at = a;
+        }
+      }
+    } else {
+      const rIds = [], rObjs = [], rFix = [];
+      for (let i = 0; i < nStructs; i++) {
+        const st = structs[i];
+        const f = resolveFixedStruct(st);
+        if (f !== null && f.stId === ST_ROAD) {
+          rIds.push(st.id);
+          rObjs.push(st);
+          rFix.push(f);
+        }
+      }
+      const rc = rIds.length;
+      const rW2 = new Uint32Array(rc);
+      const rHits = new Uint32Array(rc);
+      if (rc === 0) {
+        w.u8(0);
+      } else {
+        w.u8(1);
+        w.u32(rc);
+        w.ensure(rc * 22);
+        const b = w.buf;
+        let a = w.at;
+        for (let j = 0; j < rc; j++) {
+          const f = rFix[j];
+          const w0 = f.w0, w1 = f.w1, w2 = f.w2, posIdx = f.posIdx;
+          const hits = rObjs[j].hits | 0;
+          const hMax = f.hitsMax;
+          rW2[j] = w2;
+          rHits[j] = hits;
+          b[a] = w0 & 0xff; b[a + 1] = (w0 >>> 8) & 0xff; b[a + 2] = (w0 >>> 16) & 0xff; b[a + 3] = (w0 >>> 24) & 0xff;
+          b[a + 4] = w1 & 0xff; b[a + 5] = (w1 >>> 8) & 0xff; b[a + 6] = (w1 >>> 16) & 0xff; b[a + 7] = (w1 >>> 24) & 0xff;
+          b[a + 8] = w2 & 0xff; b[a + 9] = (w2 >>> 8) & 0xff; b[a + 10] = (w2 >>> 16) & 0xff; b[a + 11] = (w2 >>> 24) & 0xff;
+          b[a + 12] = posIdx & 0xff; b[a + 13] = (posIdx >>> 8) & 0xff;
+          b[a + 14] = hits & 0xff; b[a + 15] = (hits >>> 8) & 0xff; b[a + 16] = (hits >>> 16) & 0xff; b[a + 17] = (hits >>> 24) & 0xff;
+          b[a + 18] = hMax & 0xff; b[a + 19] = (hMax >>> 8) & 0xff; b[a + 20] = (hMax >>> 16) & 0xff; b[a + 21] = (hMax >>> 24) & 0xff;
+          a += 22;
+        }
+        w.at = a;
+      }
+      roomRoadsCache.set(rname, { ids: rIds, w2: rW2, hits: rHits, fixed: rFix, seenTick: now });
+    }
 
     // Sources & Minerals (cache immutable map-geometry IDs + coords per room; self-heal on miss)
     let geom = roomGeomCache.get(rname);
@@ -1324,17 +1848,34 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     let minObjs = null;
     const hasGetById = typeof Game.getObjectById === "function";
     if (geom !== undefined && hasGetById) {
+      const geomConsec = geom.seenTick === now - 1;
       srcObjs = new Array(geom.sources.length);
       minObjs = new Array(geom.minerals.length);
       let ok = true;
       for (let i = 0; i < geom.sources.length; i++) {
-        const o = Game.getObjectById(geom.sources[i].id);
+        const g = geom.sources[i];
+        if (
+          geomConsec && uncrewed && skipNonStructEffects && roadHitsStride > 1 &&
+          g.prevCap > 0 && g.prevE === g.prevCap && (((now + g.w2) >>> 0) % roadHitsStride) !== 0
+        ) {
+          srcObjs[i] = null;
+          continue;
+        }
+        const o = Game.getObjectById(g.id);
         if (!o) { ok = false; break; }
         srcObjs[i] = o;
       }
       if (ok) {
         for (let i = 0; i < geom.minerals.length; i++) {
-          const o = Game.getObjectById(geom.minerals[i].id);
+          const g = geom.minerals[i];
+          if (
+            geomConsec && uncrewed && skipNonStructEffects && roadHitsStride > 1 &&
+            g.prevAmt > 0 && g.density >= 0 && (((now + g.w2) >>> 0) % roadHitsStride) !== 0
+          ) {
+            minObjs[i] = null;
+            continue;
+          }
+          const o = Game.getObjectById(g.id);
           if (!o) { ok = false; break; }
           minObjs[i] = o;
         }
@@ -1342,6 +1883,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       if (!ok) {
         roomGeomCache.delete(rname);
         geom = undefined;
+      } else {
+        geom.seenTick = now;
       }
     } else {
       geom = undefined;
@@ -1358,7 +1901,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         if (!id) cacheable = false;
         const [w0, w1, w2] = parseHexId(id);
         const p = s.pos;
-        gSrc[i] = { id, w0, w1, w2, x: p.x, y: p.y };
+        gSrc[i] = { id, w0, w1, w2, x: p.x, y: p.y, prevE: -1, prevCap: -1 };
       }
       for (let i = 0; i < minObjs.length; i++) {
         const m = minObjs[i];
@@ -1366,9 +1909,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         if (!id) cacheable = false;
         const [w0, w1, w2] = parseHexId(id);
         const p = m.pos;
-        gMin[i] = { id, w0, w1, w2, x: p.x, y: p.y, typeId: RESOURCE_ID[m.mineralType] ?? 0 };
+        gMin[i] = { id, w0, w1, w2, x: p.x, y: p.y, typeId: RESOURCE_ID[m.mineralType] ?? 0, density: -1, prevAmt: 0 };
       }
-      geom = { sources: gSrc, minerals: gMin };
+      geom = { sources: gSrc, minerals: gMin, seenTick: now };
       if (cacheable) roomGeomCache.set(rname, geom);
     }
 
@@ -1378,14 +1921,29 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     for (let i = 0; i < gSrc.length; i++) {
       const s = srcObjs[i];
       const g = gSrc[i];
-      regTickObj(g.w0, g.w1, g.w2, s);
-      if (!skipNonStructEffects) pushEffects(g.w0, g.w1, g.w2, s);
       w.objIdWords(g.w0, g.w1, g.w2);
       w.pos(g.x, g.y);
-      w.u32(s.energy | 0);
-      w.u32(s.energyCapacity | 0);
-      const regen = s.ticksToRegeneration;
-      w.optU32(regen != null ? now + regen : undefined);
+      if (s === null) {
+        w.u32(g.prevE);
+        w.u32(g.prevCap);
+        w.u8(0);
+        w.u32(0);
+        continue;
+      }
+      regTickObj(g.w0, g.w1, g.w2, s);
+      if (!skipNonStructEffects) pushEffects(g.w0, g.w1, g.w2, s);
+      const e = s.energy | 0;
+      const cap = s.energyCapacity | 0;
+      g.prevE = e;
+      g.prevCap = cap;
+      w.u32(e);
+      w.u32(cap);
+      if (e === cap) {
+        w.u8(0);
+      } else {
+        const regen = s.ticksToRegeneration;
+        w.optU32(regen != null ? now + regen : undefined);
+      }
       w.u32(0);
     }
 
@@ -1395,19 +1953,50 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     for (let i = 0; i < gMin.length; i++) {
       const m = minObjs[i];
       const g = gMin[i];
-      regTickObj(g.w0, g.w1, g.w2, m);
-      if (!skipNonStructEffects) pushEffects(g.w0, g.w1, g.w2, m);
       w.objIdWords(g.w0, g.w1, g.w2);
       w.pos(g.x, g.y);
       w.u8(g.typeId);
-      w.u32(m.mineralAmount | 0);
-      w.u8(m.density | 0);
-      const regen = m.ticksToRegeneration;
-      w.optU32(regen != null ? now + regen : undefined);
+      if (m === null) {
+        w.u32(g.prevAmt);
+        w.u8(g.density);
+        w.u8(0);
+        continue;
+      }
+      regTickObj(g.w0, g.w1, g.w2, m);
+      if (!skipNonStructEffects) pushEffects(g.w0, g.w1, g.w2, m);
+      const amt = m.mineralAmount | 0;
+      w.u32(amt);
+      if (amt > 0) {
+        if (g.density < 0 || g.prevAmt === 0) g.density = m.density | 0;
+        w.u8(g.density);
+        w.u8(0); // ticksToRegeneration is null while mineralAmount > 0
+      } else {
+        g.density = m.density | 0;
+        w.u8(g.density);
+        const regen = m.ticksToRegeneration;
+        w.optU32(regen != null ? now + regen : undefined);
+      }
+      g.prevAmt = amt;
     }
 
+    const roomKey = ((wx & 0xffff) << 16) | (wy & 0xffff);
+    const roomHash = (((wx & 0xffff) * 31) + (wy & 0xffff)) >>> 0;
+    const remainsStrideOff = emptyRemainsStride > 1 && (((now + roomHash) >>> 0) % emptyRemainsStride) !== 0;
+
     // Deposits (only exist in controllerless highway rooms)
-    const deposits = ctrl ? [] : (r.find(FIND_DEPOSITS) || []);
+    let deposits;
+    if (ctrl) {
+      deposits = [];
+    } else if (uncrewed && remainsStrideOff && roomEmptyDeposits.get(rname) === now - 1) {
+      deposits = [];
+      roomEmptyDeposits.set(rname, now);
+    } else {
+      deposits = r.find(FIND_DEPOSITS) || [];
+      if (emptyRemainsStride > 1) {
+        if (deposits.length === 0) roomEmptyDeposits.set(rname, now);
+        else roomEmptyDeposits.delete(rname);
+      }
+    }
     w.u32(deposits.length);
     for (let i = 0; i < deposits.length; i++) {
       const d = deposits[i];
@@ -1424,91 +2013,141 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.u32(now + (d.ticksToDecay | 0));
     }
 
+    let rem = emptyRemainsStride > 1 ? roomRemainsCache.get(roomKey) : undefined;
+    if (emptyRemainsStride > 1 && rem === undefined) {
+      rem = { pilesEmpty: false, tombBytes: null, ruinBytes: null, siteBytes: null, ownCount: 0, ownHash: 0, tombDirty: true, ruinDirty: true, siteDirty: true, seenTick: -2 };
+      roomRemainsCache.set(roomKey, rem);
+    }
+    const remConsec = rem !== undefined && rem.seenTick === now - 1;
+
     // Dropped resources
-    const piles = r.find(FIND_DROPPED_RESOURCES) || [];
-    w.u32(piles.length);
-    for (let i = 0; i < piles.length; i++) {
-      const p = piles[i];
-      const [w0, w1, w2] = parseHexId(p.id);
-      regTickObj(w0, w1, w2, p);
-      w.objIdWords(w0, w1, w2);
-      const pos = p.pos;
-      w.pos(pos.x, pos.y);
-      w.resource(p.resourceType);
-      w.u32(p.amount | 0);
+    if (uncrewed && ctrlOid !== 1 && remConsec && rem.pilesEmpty && remainsStrideOff) {
+      w.u32(0);
+    } else {
+      const piles = r.find(FIND_DROPPED_RESOURCES) || [];
+      if (rem !== undefined) rem.pilesEmpty = piles.length === 0;
+      w.u32(piles.length);
+      for (let i = 0; i < piles.length; i++) {
+        const p = piles[i];
+        const [w0, w1, w2] = parseHexId(p.id);
+        regTickObj(w0, w1, w2, p);
+        w.objIdWords(w0, w1, w2);
+        const pos = p.pos;
+        w.pos(pos.x, pos.y);
+        w.resource(p.resourceType);
+        w.u32(p.amount | 0);
+      }
     }
 
     // Tombstones
-    const tombs = r.find(FIND_TOMBSTONES) || [];
-    w.u32(tombs.length);
-    for (let i = 0; i < tombs.length; i++) {
-      const t = tombs[i];
-      const [w0, w1, w2] = parseHexId(t.id);
-      regTickObj(w0, w1, w2, t);
-      w.objIdWords(w0, w1, w2);
-      const tp = t.pos;
-      w.pos(tp.x, tp.y);
-      const c = t.creep || {};
-      const [cw0, cw1, cw2] = parseHexId(c.id || "");
-      w.objIdWords(cw0, cw1, cw2);
-      w.str(c.name || "");
-      const coid = ownerId(c);
-      w.u64(coid);
-      const body = (skipForeignTombBodies && coid !== 1) || !Array.isArray(c.body) ? [] : c.body;
-      w.u32(body.length);
-      for (let j = 0; j < body.length; j++) w.u8(BODY_PART_ID[body[j].type] ?? 5);
-      w.optI32(c.ticksToLive);
-      w.optStr(skipSaying ? undefined : c.saying);
-      if (c.className) {
-        w.u8(1);
-        w.u8(0);
-      } else w.u8(0);
-      w.u32(t.deathTime | 0);
-      w.u32(now + (t.ticksToDecay | 0));
-      writeStore(w, t.store, undefined);
+    if (
+      remConsec && peaceful && pcsEmpty && !rem.tombDirty && own.length === rem.ownCount &&
+      ownHash === rem.ownHash && rem.tombBytes !== null && remainsStrideOff
+    ) {
+      w.raw(rem.tombBytes);
+    } else {
+      const tStart = w.at;
+      const tombs = r.find(FIND_TOMBSTONES) || [];
+      w.u32(tombs.length);
+      for (let i = 0; i < tombs.length; i++) {
+        const t = tombs[i];
+        const [w0, w1, w2] = parseHexId(t.id);
+        regTickObj(w0, w1, w2, t);
+        w.objIdWords(w0, w1, w2);
+        const tp = t.pos;
+        w.pos(tp.x, tp.y);
+        const c = t.creep || {};
+        const [cw0, cw1, cw2] = parseHexId(c.id || "");
+        w.objIdWords(cw0, cw1, cw2);
+        w.str(skipTombMeta ? "" : (c.name || ""));
+        const coid = ownerId(c);
+        w.u64(coid);
+        const body = (skipForeignTombBodies && coid !== 1) || !Array.isArray(c.body) ? [] : c.body;
+        w.u32(body.length);
+        for (let j = 0; j < body.length; j++) w.u8(BODY_PART_ID[body[j].type] ?? 5);
+        w.optI32(skipTombMeta && coid !== 1 ? undefined : c.ticksToLive);
+        w.optStr(skipSaying ? undefined : c.saying);
+        if (c.className) {
+          w.u8(1);
+          w.u8(0);
+        } else w.u8(0);
+        w.u32(skipTombMeta && coid !== 1 ? 0 : (t.deathTime | 0));
+        w.u32(skipDecayTimers ? 0 : (now + (t.ticksToDecay | 0)));
+        writeStore(w, t.store, undefined, -1, undefined, true);
+      }
+      if (rem !== undefined) {
+        rem.tombBytes = w.buf.slice(tStart, w.at);
+        rem.tombDirty = false;
+      }
     }
 
     // Ruins
-    const ruins = r.find(FIND_RUINS) || [];
-    w.u32(ruins.length);
-    for (let i = 0; i < ruins.length; i++) {
-      const rn = ruins[i];
-      const [w0, w1, w2] = parseHexId(rn.id);
-      regTickObj(w0, w1, w2, rn);
-      if (!skipNonStructEffects) pushEffects(w0, w1, w2, rn);
-      w.objIdWords(w0, w1, w2);
-      const rp = rn.pos;
-      w.pos(rp.x, rp.y);
-      const st = (!skipRuinStructures && rn.structure) || {};
-      const [sw0, sw1, sw2] = parseHexId(st.id || "");
-      w.objIdWords(sw0, sw1, sw2);
-      w.u8(STRUCTURE_ID[st.structureType] ?? 0);
-      const soid = ownerId(st);
-      if (soid > 0) {
-        w.u8(1);
-        w.u64(soid);
-      } else w.u8(0);
-      w.u32(st.hitsMax | 0);
-      w.u32(rn.destroyTime | 0);
-      w.u32(now + (rn.ticksToDecay | 0));
-      writeStore(w, rn.store, undefined);
+    if (remConsec && peaceful && pcsEmpty && !rem.ruinDirty && rem.ruinBytes !== null && remainsStrideOff) {
+      w.raw(rem.ruinBytes);
+    } else {
+      const rStart = w.at;
+      const ruins = r.find(FIND_RUINS) || [];
+      w.u32(ruins.length);
+      for (let i = 0; i < ruins.length; i++) {
+        const rn = ruins[i];
+        const [w0, w1, w2] = parseHexId(rn.id);
+        regTickObj(w0, w1, w2, rn);
+        if (!skipNonStructEffects) pushEffects(w0, w1, w2, rn);
+        w.objIdWords(w0, w1, w2);
+        const rp = rn.pos;
+        w.pos(rp.x, rp.y);
+        const st = (!skipRuinStructures && rn.structure) || {};
+        const [sw0, sw1, sw2] = parseHexId(st.id || "");
+        w.objIdWords(sw0, sw1, sw2);
+        w.u8(STRUCTURE_ID[st.structureType] ?? 0);
+        const soid = ownerId(st);
+        if (soid > 0) {
+          w.u8(1);
+          w.u64(soid);
+        } else w.u8(0);
+        w.u32(st.hitsMax | 0);
+        w.u32(skipRuinStructures ? 0 : (rn.destroyTime | 0));
+        w.u32(skipDecayTimers ? 0 : (now + (rn.ticksToDecay | 0)));
+        writeStore(w, rn.store, undefined, -1, undefined, true);
+      }
+      if (rem !== undefined) {
+        rem.ruinBytes = w.buf.slice(rStart, w.at);
+        rem.ruinDirty = false;
+      }
     }
 
     // Construction sites
-    const sites = r.find(FIND_CONSTRUCTION_SITES) || [];
-    w.u32(sites.length);
-    for (let i = 0; i < sites.length; i++) {
-      const s = sites[i];
-      const [w0, w1, w2] = parseHexId(s.id);
-      regTickObj(w0, w1, w2, s);
-      w.objIdWords(w0, w1, w2);
-      const sp = s.pos;
-      w.pos(sp.x, sp.y);
-      w.u64(ownerId(s));
-      w.u8(STRUCTURE_ID[s.structureType] ?? 0);
-      w.u32(s.progress | 0);
-      w.u32(s.progressTotal | 0);
-      w.optStr(s.name);
+    if (
+      remConsec && peaceful && !rem.siteDirty && rem.siteBytes !== null &&
+      (((now + roomHash) >>> 0) % (emptyRemainsStride * 2)) !== 0
+    ) {
+      w.raw(rem.siteBytes);
+    } else {
+      const sStart = w.at;
+      const sites = r.find(FIND_CONSTRUCTION_SITES) || [];
+      w.u32(sites.length);
+      for (let i = 0; i < sites.length; i++) {
+        const s = sites[i];
+        const [w0, w1, w2] = parseHexId(s.id);
+        regTickObj(w0, w1, w2, s);
+        w.objIdWords(w0, w1, w2);
+        const sp = s.pos;
+        w.pos(sp.x, sp.y);
+        w.u64(ownerId(s));
+        w.u8(STRUCTURE_ID[s.structureType] ?? 0);
+        w.u32(s.progress | 0);
+        w.u32(s.progressTotal | 0);
+        w.optStr(s.name);
+      }
+      if (rem !== undefined) {
+        rem.siteBytes = w.buf.slice(sStart, w.at);
+        rem.siteDirty = false;
+      }
+    }
+    if (rem !== undefined) {
+      rem.ownCount = own.length;
+      rem.ownHash = ownHash;
+      rem.seenTick = now;
     }
 
     // Nukes
@@ -1541,7 +2180,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
     // Events (skip JSON.parse when raw log has no events matching eventMask)
     let events = [];
-    if (eventMask !== 0 && r.getEventLog && (!eventRoomFilter || eventRoomFilter(r, own, ctrl, myUsername))) {
+    if (eventMask !== 0 && r.getEventLog && (!eventRoomFilter || eventRoomFilter(r, own, ctrl, myUsername, ctrlOid, ctrlCtx.resOid))) {
       const rawLog = r.getEventLog(true);
       if (typeof rawLog === "string") {
         if (
@@ -1892,77 +2531,100 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   }
 
   function execRoomIntent(rd) {
-    const rname = rd.roomName();
+    const rwx = rd.i16(), rwy = rd.i16();
     const tag = rd.u8();
     if (tag === 0) {
       // Creep
-      const actor = resolveObj(rd.objId());
+      const actor = resolveObjRd(rd);
       const act = rd.u8();
       let res = -5;
       if (act === 0) {
         const dir = rd.u8();
         res = actor ? actor.move(dir) : -5;
       } else if (act === 1) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
         res = actor && t ? actor.move(t) : -5;
       } else if (act === 2) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
         res = actor && t ? actor.pull(t) : -5;
       } else if (act === 3) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
+        markDirty(actor);
         res = actor && t ? actor.harvest(t) : -5;
       } else if (act === 4) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
+        markHits(t, rwx, rwy, true);
         res = actor && t ? actor.attack(t) : -5;
       } else if (act === 5) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
+        markHits(t, rwx, rwy, true);
         res = actor && t ? actor.rangedAttack(t) : -5;
       } else if (act === 6) {
+        markHits(null, rwx, rwy, true);
         res = actor ? actor.rangedMassAttack() : -5;
       } else if (act === 7) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
         res = actor && t ? actor.heal(t) : -5;
       } else if (act === 8) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
         res = actor && t ? actor.rangedHeal(t) : -5;
       } else if (act === 9) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
+        markDirty(actor);
+        const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
+        if (rem !== undefined) rem.siteDirty = true;
         res = actor && t ? actor.build(t) : -5;
       } else if (act === 10) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
+        markDirty(actor);
+        if (t && t.id) { const fs = fixedStruct.get(t.id); if (fs !== undefined) fs.hitsDirty = true; }
         res = actor && t ? actor.repair(t) : -5;
       } else if (act === 11) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
+        markDirty(actor);
+        markHits(t, rwx, rwy, false);
         res = actor && t ? actor.dismantle(t) : -5;
       } else if (act === 12) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
+        markDirty(actor);
         res = actor && t ? actor.upgradeController(t) : -5;
       } else if (act === 13) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
         res = actor && t ? actor.claimController(t) : -5;
       } else if (act === 14) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
         res = actor && t ? actor.reserveController(t) : -5;
       } else if (act === 15) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
         res = actor && t ? actor.attackController(t) : -5;
       } else if (act === 16) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
+        markDirty(actor);
         res = actor && t ? actor.generateSafeMode(t) : -5;
       } else if (act === 17) {
-        const t = resolveObj(rd.objId()), text = rd.str();
+        const t = resolveObjRd(rd), text = rd.str();
         res = actor && t ? actor.signController(t, text) : -5;
       } else if (act === 18) {
         const r = rd.resource(), amt = rd.opt(() => rd.u32());
+        markDirty(actor);
         res = actor ? (amt !== undefined ? actor.drop(r, amt) : actor.drop(r)) : -5;
       } else if (act === 19) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
+        markDirty(actor);
         res = actor && t ? actor.pickup(t) : -5;
       } else if (act === 20) {
-        const t = resolveObj(rd.objId()), r = rd.resource(), amt = rd.opt(() => rd.u32());
+        const t = resolveObjRd(rd), r = rd.resource(), amt = rd.opt(() => rd.u32());
+        markDirty(actor);
+        markDirty(t);
         res = actor && t ? (amt !== undefined ? actor.transfer(t, r, amt) : actor.transfer(t, r)) : -5;
       } else if (act === 21) {
-        const t = resolveObj(rd.objId()), r = rd.resource(), amt = rd.opt(() => rd.u32());
+        const t = resolveObjRd(rd), r = rd.resource(), amt = rd.opt(() => rd.u32());
+        markDirty(actor);
+        markDirty(t);
+        if (t && !fixedStruct.has(t.id)) {
+          const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
+          if (rem !== undefined) { rem.tombDirty = true; rem.ruinDirty = true; }
+        }
         res = actor && t ? (amt !== undefined ? actor.withdraw(t, r, amt) : actor.withdraw(t, r)) : -5;
       } else if (act === 22) {
         const msg = rd.str(), pub = rd.bool();
@@ -1973,7 +2635,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       return res | 0;
     }
     if (tag === 1) {
-      const actor = resolveObj(rd.objId());
+      const actor = resolveObjRd(rd);
       const act = rd.u8();
       if (act === 0) {
         const name = rd.str();
@@ -1989,7 +2651,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         const es = rd.opt(() => {
           const n = rd.u32();
           const arr = new Array(n);
-          for (let i = 0; i < n; i++) arr[i] = resolveObj(rd.objId());
+          for (let i = 0; i < n; i++) arr[i] = resolveObjRd(rd);
           return arr;
         });
         const opts = {};
@@ -1998,11 +2660,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         return actor ? actor.spawnCreep(body, name, opts) | 0 : -5;
       }
       if (act === 1) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
         return actor && t ? actor.renewCreep(t) | 0 : -5;
       }
       if (act === 2) {
-        const t = resolveObj(rd.objId());
+        const t = resolveObjRd(rd);
         return actor && t ? actor.recycleCreep(t) | 0 : -5;
       }
       if (act === 3) return actor && actor.spawning ? actor.spawning.cancel() | 0 : -5;
@@ -2014,83 +2676,103 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       return -10;
     }
     if (tag === 2) {
-      const actor = resolveObj(rd.objId()), act = rd.u8(), t = resolveObj(rd.objId());
+      const actor = resolveObjRd(rd), act = rd.u8(), t = resolveObjRd(rd);
       if (!actor || !t) return -5;
+      if (act === 2 && t.id) { const fs = fixedStruct.get(t.id); if (fs !== undefined) fs.hitsDirty = true; }
       return (act === 0 ? actor.attack(t) : act === 1 ? actor.heal(t) : actor.repair(t)) | 0;
     }
     if (tag === 3) {
-      const actor = resolveObj(rd.objId()), act = rd.u8();
+      const actor = resolveObjRd(rd), act = rd.u8();
       if (act === 0 || act === 1) {
-        const l1 = resolveObj(rd.objId()), l2 = resolveObj(rd.objId());
+        const l1 = resolveObjRd(rd), l2 = resolveObjRd(rd);
         if (!actor || !l1 || !l2) return -5;
+        markDirty(actor); markDirty(l1); markDirty(l2);
         return (act === 0 ? actor.runReaction(l1, l2) : actor.reverseReaction(l1, l2)) | 0;
       }
       if (act === 2) {
-        const t = resolveObj(rd.objId()), cnt = rd.opt(() => rd.i8());
+        const t = resolveObjRd(rd), cnt = rd.opt(() => rd.i8());
         if (!actor || !t) return -5;
+        markDirty(actor); markDirty(t);
+        if (t.id) { const fc = fixedCreep.get(t.id); if (fc !== undefined) fc.bodyBytes = null; }
         return (cnt !== undefined ? actor.boostCreep(t, cnt) : actor.boostCreep(t)) | 0;
       }
-      const t = resolveObj(rd.objId());
+      const t = resolveObjRd(rd);
+      markDirty(actor); markDirty(t);
+      if (t && t.id) { const fc = fixedCreep.get(t.id); if (fc !== undefined) fc.bodyBytes = null; }
       return actor && t ? actor.unboostCreep(t) | 0 : -5;
     }
     if (tag === 4) {
-      const actor = resolveObj(rd.objId()), act = rd.u8();
+      const actor = resolveObjRd(rd), act = rd.u8();
       if (!actor) return -5;
       return (act === 0 ? actor.unclaim() : actor.activateSafeMode()) | 0;
     }
     if (tag === 5) {
-      const actor = resolveObj(rd.objId()), t = resolveObj(rd.objId()), amt = rd.opt(() => rd.u32());
+      const actor = resolveObjRd(rd), t = resolveObjRd(rd), amt = rd.opt(() => rd.u32());
       if (!actor || !t) return -5;
       return (amt !== undefined ? actor.transferEnergy(t, amt) : actor.transferEnergy(t)) | 0;
     }
     if (tag === 6) {
-      const actor = resolveObj(rd.objId()), r = rd.resource(), amt = rd.u32(), dst = rd.roomName(), desc = rd.opt(() => rd.str());
+      const actor = resolveObjRd(rd), r = rd.resource(), amt = rd.u32(), dst = rd.roomName(), desc = rd.opt(() => rd.str());
       if (!actor) return -5;
       return (desc !== undefined ? actor.send(r, amt, dst, desc) : actor.send(r, amt, dst)) | 0;
     }
     if (tag === 7) {
-      const actor = resolveObj(rd.objId()), dst = rd.roomName();
+      const actor = resolveObjRd(rd), dst = rd.roomName();
       return actor ? actor.observeRoom(dst) | 0 : -5;
     }
     if (tag === 8) {
-      const actor = resolveObj(rd.objId());
+      const actor = resolveObjRd(rd);
+      markDirty(actor);
       return actor ? actor.processPower() | 0 : -5;
     }
     if (tag === 9) {
-      const actor = resolveObj(rd.objId()), dst = rd.roomName(), [x, y] = rd.pos();
+      const actor = resolveObjRd(rd), dst = rd.roomName(), [x, y] = rd.pos();
+      markDirty(actor);
       return actor ? actor.launchNuke(new RoomPosition(x, y, dst)) | 0 : -5;
     }
     if (tag === 10) {
-      const actor = resolveObj(rd.objId()), r = rd.resource();
+      const actor = resolveObjRd(rd), r = rd.resource();
+      markDirty(actor);
       return actor ? actor.produce(r) | 0 : -5;
     }
     if (tag === 11) {
-      const actor = resolveObj(rd.objId()), pub = rd.bool();
+      const actor = resolveObjRd(rd), pub = rd.bool();
+      if (actor && actor.id) { const fs = fixedStruct.get(actor.id); if (fs !== undefined) fs.isPublic = -1; }
       return actor ? actor.setPublic(pub) | 0 : -5;
     }
     if (tag === 12) {
-      const actor = resolveObj(rd.objId()), act = rd.u8();
+      const actor = resolveObjRd(rd), act = rd.u8();
       if (act === 0) { const dir = rd.u8(); return actor ? actor.move(dir) | 0 : -5; }
-      if (act === 1) { const t = resolveObj(rd.objId()); return actor && t ? actor.move(t) | 0 : -5; }
-      if (act === 2) { const p = rd.u16(), t = rd.opt(() => resolveObj(rd.objId())); return actor ? (t ? actor.usePower(p, t) : actor.usePower(p)) | 0 : -5; }
-      if (act === 3) { const t = resolveObj(rd.objId()); return actor && t ? actor.enableRoom(t) | 0 : -5; }
-      if (act === 4) { const t = resolveObj(rd.objId()); return actor && t ? actor.renew(t) | 0 : -5; }
-      if (act === 5) { const t = resolveObj(rd.objId()), r = rd.resource(), a = rd.opt(() => rd.u32()); return actor && t ? actor.transfer(t, r, a) | 0 : -5; }
-      if (act === 6) { const t = resolveObj(rd.objId()), r = rd.resource(), a = rd.opt(() => rd.u32()); return actor && t ? actor.withdraw(t, r, a) | 0 : -5; }
-      if (act === 7) { const t = resolveObj(rd.objId()); return actor && t ? actor.pickup(t) | 0 : -5; }
+      if (act === 1) { const t = resolveObjRd(rd); return actor && t ? actor.move(t) | 0 : -5; }
+      if (act === 2) { const p = rd.u16(), t = rd.opt(() => resolveObjRd(rd)); markDirty(t); return actor ? (t ? actor.usePower(p, t) : actor.usePower(p)) | 0 : -5; }
+      if (act === 3) { const t = resolveObjRd(rd); return actor && t ? actor.enableRoom(t) | 0 : -5; }
+      if (act === 4) { const t = resolveObjRd(rd); return actor && t ? actor.renew(t) | 0 : -5; }
+      if (act === 5) { const t = resolveObjRd(rd), r = rd.resource(), a = rd.opt(() => rd.u32()); markDirty(t); return actor && t ? actor.transfer(t, r, a) | 0 : -5; }
+      if (act === 6) {
+        const t = resolveObjRd(rd), r = rd.resource(), a = rd.opt(() => rd.u32());
+        markDirty(t);
+        if (t && !fixedStruct.has(t.id)) {
+          const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
+          if (rem !== undefined) { rem.tombDirty = true; rem.ruinDirty = true; }
+        }
+        return actor && t ? actor.withdraw(t, r, a) | 0 : -5;
+      }
+      if (act === 7) { const t = resolveObjRd(rd); return actor && t ? actor.pickup(t) | 0 : -5; }
       if (act === 8) { const r = rd.resource(), a = rd.opt(() => rd.u32()); return actor ? actor.drop(r, a) | 0 : -5; }
       const msg = rd.str(), pub = rd.bool();
       return actor ? actor.say(msg, pub) | 0 : -5;
     }
     if (tag === 13) {
       const act = rd.u8();
+      const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
+      if (rem !== undefined) { rem.siteDirty = true; rem.ruinDirty = true; }
       if (act === 0) {
         const [x, y] = rd.pos(), st = STRUCTURES[rd.u8()], name = rd.opt(() => rd.str());
-        const room = Game.rooms[rname];
+        const room = Game.rooms[formatRoomName(rwx, rwy)];
         if (!room) return -5;
         return (name !== undefined ? room.createConstructionSite(x, y, st, name) : room.createConstructionSite(x, y, st)) | 0;
       }
-      const obj = resolveObj(rd.objId());
+      const obj = resolveObjRd(rd);
       if (!obj) return -5;
       return (act === 1 ? obj.remove() : obj.destroy()) | 0;
     }
@@ -2114,10 +2796,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (tag === 1) {
       const act = rd.u8();
       if (act === 0) { const name = rd.str(); rd.u8(); return PowerCreep.create(name, POWER_CLASS.OPERATOR) | 0; }
-      if (act === 1) { const pc = resolvePowerCreep(rd.objId()), p = rd.u16(); return pc ? pc.upgrade(p) | 0 : -5; }
-      if (act === 2) { const name = rd.str(), ps = resolveObj(rd.objId()); rd.roomName(); const pc = Game.powerCreeps && Game.powerCreeps[name]; return pc && ps ? pc.spawn(ps) | 0 : -5; }
-      if (act === 6) { const pc = resolvePowerCreep(rd.objId()), name = rd.str(); return pc ? pc.rename(name) | 0 : -5; }
-      const pc = resolvePowerCreep(rd.objId());
+      if (act === 1) { const pc = resolvePowerCreepRd(rd), p = rd.u16(); return pc ? pc.upgrade(p) | 0 : -5; }
+      if (act === 2) { const name = rd.str(), ps = resolveObjRd(rd); rd.roomName(); const pc = Game.powerCreeps && Game.powerCreeps[name]; return pc && ps ? pc.spawn(ps) | 0 : -5; }
+      if (act === 6) { const pc = resolvePowerCreepRd(rd), name = rd.str(); return pc ? pc.rename(name) | 0 : -5; }
+      const pc = resolvePowerCreepRd(rd);
       if (!pc) return -5;
       return (act === 3 ? pc.suicide() : act === 4 ? pc.delete() : pc.delete(true)) | 0;
     }
@@ -2141,6 +2823,18 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
   let wasm = null;
   let running = false;
+  let wasmBuf = null;
+  let wasmU8 = null;
+  let wasmDv = null;
+  function wasmMem() {
+    const buf = wasm.memory.buffer;
+    if (buf !== wasmBuf) {
+      wasmBuf = buf;
+      wasmU8 = new Uint8Array(buf);
+      wasmDv = new DataView(buf);
+    }
+    return wasmU8;
+  }
 
   const imports = {
     overtick: {
@@ -2156,11 +2850,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       fetch_channel(chId, outPtr, outCap) {
         const bytes = encodeChannel(chId);
         if (bytes.length > outCap) return -bytes.length;
-        new Uint8Array(wasm.memory.buffer, outPtr, bytes.length).set(bytes);
+        wasmMem().set(bytes, outPtr);
         return bytes.length;
       },
       flush_batch(inPtr, inLen, outPtr, outCap) {
-        const mem = new Uint8Array(wasm.memory.buffer);
+        const mem = wasmMem();
         const rd = new WireReader(mem, inPtr, inLen);
         const refusals = [];
         let idx = 0;
@@ -2216,10 +2910,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         for (let i = 0; i < nLogs; i++) console.log(rd.str());
 
         const needed = 4 + (refusals.length >> 1) * 5;
-        const dv = new DataView(wasm.memory.buffer, outPtr, needed);
-        const u8 = new Uint8Array(wasm.memory.buffer, outPtr, needed);
-        dv.setUint32(0, refusals.length >> 1, true);
-        let at = 4;
+        const u8 = wasmMem();
+        const dv = wasmDv;
+        dv.setUint32(outPtr, refusals.length >> 1, true);
+        let at = outPtr + 4;
         for (let i = 0; i < refusals.length; i += 2) {
           dv.setUint32(at, refusals[i], true);
           u8[at + 4] = refusals[i + 1] & 0xff;
@@ -2272,10 +2966,18 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   function instantiate() {
     const inst = new WebAssembly.Instance(wasmModule, imports);
     wasm = inst.exports;
+    wasmBuf = null;
     seenRoomTerrains.clear();
     roomGeomCache.clear();
+    roomLabCache.clear();
+    roomSpawnCache.clear();
+    roomRemainsCache.clear();
+    roomEmptyDeposits.clear();
+    roomRoadsCache.clear();
     prevSegs.clear();
     segmentsRev++;
+    pcEmptyRev = 1;
+    pcWasAny = false;
   }
   instantiate();
 
@@ -2358,11 +3060,15 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
     // Channel revisions: usernamesRev is patched after packRoom() interns any newly seen usernames.
     writer.u64(now + 1); // 1 RawMemory
-    writer.u64(now + 1); // 2 MarketOrders
+    writer.u64(marketOrdersStride > 1 ? Math.floor(now / marketOrdersStride) + 1 : now + 1); // 2 MarketOrders
     writer.u64(now + 1); // 3 MarketHistory
     writer.u64(now + 1); // 4 Transactions
     writer.u64(now + 1); // 5 Flags
-    writer.u64(now + 1); // 6 PowerCreeps
+    let pcHasAny = false;
+    if (Game.powerCreeps) { for (const _k in Game.powerCreeps) { pcHasAny = true; break; } }
+    if (pcHasAny) pcWasAny = true;
+    else if (pcWasAny) { pcWasAny = false; pcEmptyRev = now + 2; }
+    writer.u64(pcHasAny ? now + 2 : pcEmptyRev); // 6 PowerCreeps
     writer.u64(roomStatusRev); // 7 RoomStatus
     const usernamesRevPos = writer.at;
     writer.u64(usernamesRev);  // 8 Usernames (patched below)
@@ -2417,7 +3123,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
     const len = writer.at;
     const ptr = wasm.overtick_alloc(len);
-    new Uint8Array(wasm.memory.buffer, ptr, len).set(writer.buf.subarray(0, len));
+    wasmMem().set(writer.buf.subarray(0, len), ptr);
     const rc = wasm.overtick_tick(ptr, len);
     if (rc !== 0) console.log(`overtick_tick returned ${rc}`);
     running = false;

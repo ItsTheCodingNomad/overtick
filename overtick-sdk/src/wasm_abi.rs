@@ -21,7 +21,7 @@ mod guest {
     use overtick_types::{
         ConstructionSite, CpuInfo, ErrorCode, Flag, ForeignSegment, GlobalIntent, Intent,
         IntentRefusal, MarketHistoryEntry, MarketOrder, MarketTransaction, PowerCreepAccount,
-        RoomName, RoomState, RoomStatusInfo, RoomStatusKind, ServerRules, TERRAIN_BYTES,
+        RoomName, RoomState, RoomStatusInfo, RoomStatusKind, ServerRules, Structure, TERRAIN_BYTES,
         TerminalNetwork, Terrain, UserId, UserState,
         constants::{
             validate_active_segments, validate_raw_memory, validate_segment_id,
@@ -34,7 +34,8 @@ mod guest {
         frame::{
             decode_flags, decode_market_history, decode_market_orders, decode_my_sites,
             decode_power_creeps, decode_room_status, decode_rules, decode_segments,
-            decode_terminal_network, decode_tick_frame, decode_transactions, decode_usernames,
+            decode_terminal_network, decode_tick_frame_cached, decode_transactions,
+            decode_usernames,
         },
         intent::{decode_refusals, encode_tick_batch},
         refusals_capacity,
@@ -80,6 +81,7 @@ mod guest {
     struct GuestState {
         inbound_buf: Vec<u8>,
         room_pool: Vec<RoomState>,
+        road_cache: BTreeMap<RoomName, Vec<Structure>>,
         terrains: BTreeMap<RoomName, Option<Terrain>>,
         channels: ChannelCache,
         out_buf: Vec<u8>,
@@ -710,9 +712,11 @@ mod guest {
         }
         let Some((mut frame, missing_terrain, mut terrains, mut channels, out_buf, refusal_buf)) =
             GUEST.with(|cell| {
-                let mut st = cell.borrow_mut();
+                let st = &mut *cell.borrow_mut();
                 let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, byte_len) };
-                let (frame, missing) = decode_tick_frame(slice, &mut st.room_pool).ok()?;
+                let (frame, missing) =
+                    decode_tick_frame_cached(slice, &mut st.room_pool, Some(&mut st.road_cache))
+                        .ok()?;
                 Some((
                     frame,
                     missing,

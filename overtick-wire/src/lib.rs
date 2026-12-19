@@ -12,7 +12,7 @@ pub mod frame;
 pub mod intent;
 pub mod room;
 
-pub const WIRE_MAGIC: u32 = 0x4F54_5704;
+pub const WIRE_MAGIC: u32 = 0x4F54_5705;
 
 pub const ABI_MODULE: &str = "overtick";
 pub const EXPORT_MEMORY: &str = "memory";
