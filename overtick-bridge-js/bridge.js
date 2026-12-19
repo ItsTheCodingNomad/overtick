@@ -3,6 +3,8 @@
 
 const WIRE_MAGIC = 0x4f545705;
 const ST_HDR_FULL = 0x00, ST_HDR_BARE_ROAD = 0x80, ST_HDR_BARE_WALL = 0x81, ST_HDR_EXT = 0x82;
+const BODY_CACHED_TAG = 0xffffffff;
+const CONTAINER_LOW_HITS = 10000, CONTAINER_CREWED_STRIDE = 5;
 const CHANNEL_COUNT = 12;
 const HOST_EXT_ROOM_STATUS = 0x4f540001;
 const FLUSH_ERR_REFUSAL_CAP = -2;
@@ -72,6 +74,8 @@ const ST_SPAWN = 0, ST_EXTENSION = 1, ST_ROAD = 2, ST_WALL = 3, ST_RAMPART = 4, 
   ST_CONTAINER = 17, ST_NUKER = 18, ST_FACTORY = 19, ST_INVADER_CORE = 20, ST_TERMINAL_NODE = 21;
 const EFFECTLESS_ST = new Uint8Array(24);
 for (const k of [ST_EXTENSION, ST_KEEPER_LAIR, ST_PORTAL, ST_LINK, ST_TERMINAL_NODE]) EFFECTLESS_ST[k] = 1;
+const OWN_CACHEABLE_DYN = new Uint8Array(24);
+for (const k of [ST_LAB, ST_TOWER, ST_LINK, ST_STORAGE, ST_FACTORY, ST_POWER_SPAWN, ST_NUKER, ST_EXTRACTOR]) OWN_CACHEABLE_DYN[k] = 1;
 
 function utf8Decode(bytes, start, len) {
   if (len === 0) return "";
@@ -504,6 +508,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const tickDup = new Map();
   const seenRoomTerrains = new Set();
   const roomGeomCache = new Map();
+  const geomById = new Map();
   const roomLabCache = new Map();
   const roomSpawnCache = new Map();
   const roomRemainsCache = new Map();
@@ -547,13 +552,54 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
     if (sc.extState === eState) return 0;
     const eIdx = sc.extIdx;
+    let sum = 0;
     if (eState === 1) {
-      for (let k = 0; k < eIdx.length; k++) { const j = eIdx[k]; sEnergy[j] = sCap[j]; }
+      for (let k = 0; k < eIdx.length; k++) { const j = eIdx[k]; const c = sCap[j]; sEnergy[j] = c; sum += c; }
     } else {
       for (let k = 0; k < eIdx.length; k++) sEnergy[eIdx[k]] = 0;
     }
+    sc.extEnergySum = sum;
+    sc.extDirtyAll = false;
     sc.extState = eState;
     return eState === 1 ? 1 : 2;
+  }
+  function isCacheableDynamic(df) {
+    const sid = df.stId;
+    return sid === ST_CONTAINER || sid === ST_KEEPER_LAIR || (df.owner === 1 && OWN_CACHEABLE_DYN[sid] === 1);
+  }
+  function canReuseDynamic(df, now, uncrewed, ownXy) {
+    if (df.structBytes === null || df.structTick !== now - 1 || df.hitsDirty || df.storeDirty || df.hasEffects || df.lastOff) return false;
+    if (df.cooldownEnd > 0 && now >= df.cooldownEnd) return false;
+    const sid = df.stId;
+    const strideOff = (((now + df.w2) >>> 0) % roadHitsStride) !== 0;
+    if (sid === ST_CONTAINER) {
+      if (df.hitsCached <= CONTAINER_LOW_HITS) return false;
+      if (uncrewed) return strideOff;
+      if ((((now + df.w2) >>> 0) % CONTAINER_CREWED_STRIDE) === 0) return false;
+      if (ownXy !== null) {
+        const fx = df.x, fy = df.y;
+        for (let j = 0; j < ownXy.length; j += 2) {
+          const dx = ownXy[j] - fx, dy = ownXy[j + 1] - fy;
+          if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1) return false;
+        }
+      }
+      return true;
+    }
+    if (!strideOff) return false;
+    if (sid === ST_KEEPER_LAIR) return df.cooldownEnd > now;
+    if (df.owner !== 1 || OWN_CACHEABLE_DYN[sid] !== 1) return false;
+    if (sid === ST_LINK || sid === ST_EXTRACTOR) return df.cooldownEnd === 0;
+    return true;
+  }
+  function cacheDynamicBytes(w, df, stStart, now, peaceful) {
+    if (peaceful && isCacheableDynamic(df)) {
+      df.structBytes = w.buf.slice(stStart, w.at);
+      df.structTick = now;
+      df.storeDirty = false;
+      df.hitsDirty = false;
+    } else {
+      df.structBytes = null;
+    }
   }
   function writeMode4(w, extBulk, patchCount) {
     w.u8(4);
@@ -895,6 +941,28 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
   }
 
+  function markPileDirty(rwx, rwy) {
+    const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
+    if (rem !== undefined) rem.pileDirty = true;
+  }
+
+  function markExtDirtyAll(rwx, rwy) {
+    const sc = roomStructsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
+    if (sc !== undefined) sc.extDirtyAll = true;
+  }
+
+  function markTileContainerDirty(rwx, rwy, obj) {
+    const p = obj && obj.pos;
+    if (!p) return;
+    const sc = roomStructsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
+    if (sc === undefined) return;
+    const px = p.x, py = p.y, dFix = sc.dFix;
+    for (let k = 0; k < dFix.length; k++) {
+      const df = dFix[k];
+      if (df.stId === ST_CONTAINER && df.x === px && df.y === py) df.storeDirty = true;
+    }
+  }
+
   function markHits(obj, rwx, rwy, tomb) {
     if (obj && obj.id) {
       const fs = fixedStruct.get(obj.id);
@@ -906,6 +974,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const rem = roomRemainsCache.get(rk);
     if (rem !== undefined) {
       rem.ruinDirty = true;
+      rem.pileDirty = true;
       if (tomb) rem.tombDirty = true;
     }
   }
@@ -928,7 +997,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         nameBytes: utf8Bytes(c.name || ""), owner: ownerId(c), hitsMax: c.hitsMax | 0,
         hitsCached: -1, prevX: -1, prevY: -1, prevRoom: "", prevFatigue: -1, prevTick: -2,
         ageTime: 0, nearSpawn: true, storeBytes: null, storeDirty: true,
-        types, carryCap: carry * 50, spawned: false, bodyBytes: null, boostedCarry: false, nearLab: true, pass,
+        types, carryCap: carry * 50, spawned: false, bodyBytes: null, bodySentTick: -2, boostedCarry: false, nearLab: true, pass,
       };
       if (id) fixedCreep.set(id, f);
     } else f.pass = pass;
@@ -1006,7 +1075,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
     }
     let boostedCarry = false;
-    if (full && f.bodyBytes !== null && !f.nearLab && !nowNearLab) {
+    if (roadHitsStride > 0 && full && f.bodySentTick === now - 1 && !f.nearLab && !nowNearLab) {
+      w.u32(BODY_CACHED_TAG);
+      boostedCarry = f.boostedCarry;
+      f.bodySentTick = now;
+    } else if (full && f.bodyBytes !== null && !f.nearLab && !nowNearLab) {
       w.raw(f.bodyBytes);
       boostedCarry = f.boostedCarry;
     } else {
@@ -1031,10 +1104,12 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
       w.at = a;
       if (full) {
-        f.bodyBytes = b.slice(start, a);
+        if (roadHitsStride > 0) f.bodySentTick = now;
+        else f.bodyBytes = b.slice(start, a);
         f.boostedCarry = boostedCarry;
-      } else if (nowNearLab || f.nearLab) {
-        f.bodyBytes = null;
+      } else {
+        f.bodySentTick = -2;
+        if (nowNearLab || f.nearLab) f.bodyBytes = null;
       }
     }
     f.nearLab = nowNearLab;
@@ -1168,6 +1243,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       storeBytes: null,
       storeDirty: true,
       storeTick: -2,
+      structBytes: null,
+      structTick: -2,
+      cooldownEnd: 0,
+      hasEffects: false,
+      lastOff: false,
       bareHdr,
       owner: unowned ? 0 : stId === ST_CONTROLLER ? -1 : ownerId(s),
       energyFast: ENERGY_ONLY_ST.has(stName),
@@ -1344,6 +1424,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     b[a + 4] = hMax & 0xff; b[a + 5] = (hMax >>> 8) & 0xff; b[a + 6] = (hMax >>> 16) & 0xff; b[a + 7] = (hMax >>> 24) & 0xff;
     a += 8;
     b[a++] = isOff ? 1 : 0;
+    f.lastOff = isOff;
     if (!f.hasStore && stId !== ST_POWER_BANK) {
       b[a] = 0; b[a + 1] = 0; b[a + 2] = 0; b[a + 3] = 0;
       b[a + 4] = 0;
@@ -1497,7 +1578,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
       case ST_KEEPER_LAIR: {
         const tts = s.ticksToSpawn;
-        w.optU32(tts != null ? now + tts : undefined);
+        f.cooldownEnd = tts != null ? now + (tts | 0) : 0;
+        w.optU32(tts != null ? f.cooldownEnd : undefined);
         break;
       }
       case ST_PORTAL: {
@@ -1580,20 +1662,25 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         break;
       }
       case ST_LINK:
-      case ST_EXTRACTOR:
-        w.u16(s.cooldown | 0);
+      case ST_EXTRACTOR: {
+        const cd = s.cooldown | 0;
+        f.cooldownEnd = cd > 0 ? now + cd : 0;
+        w.u16(cd);
         break;
+      }
       case ST_LAB:
       case ST_TERMINAL:
       case ST_NUKER: {
-        const cd = s.cooldown;
-        w.u32(cd ? now + cd : 0);
+        const cd = s.cooldown | 0;
+        f.cooldownEnd = cd > 0 ? now + cd : 0;
+        w.u32(f.cooldownEnd);
         break;
       }
       case ST_FACTORY: {
         w.u8(s.level | 0);
-        const cd = s.cooldown;
-        w.u32(cd ? now + cd : 0);
+        const cd = s.cooldown | 0;
+        f.cooldownEnd = cd > 0 ? now + cd : 0;
+        w.u32(f.cooldownEnd);
         break;
       }
       case ST_INVADER_CORE: {
@@ -1641,9 +1728,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     return out;
   }
 
-  function packRoom(w, r, now, myCreepsByRoom) {
+  function packRoom(w, r, now, myCreepsByRoom, myPcsByRoom) {
     const rname = r.name;
     const [wx, wy] = parseRoomName(rname);
+    const roomKey = ((wx & 0xffff) << 16) | (wy & 0xffff);
+    const roomHash = (((wx & 0xffff) * 31) + (wy & 0xffff)) >>> 0;
     w.roomCoords(wx, wy);
     const embedTerrain = !seenRoomTerrains.has(rname);
     w.bool(embedTerrain);
@@ -1658,9 +1747,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     w.bool(isPowerEnabled);
 
     const effects = [];
-    const pushEffects = (w0, w1, w2, obj) => {
+    const pushEffects = (w0, w1, w2, obj, fix) => {
       const effs = obj.effects;
-      if (Array.isArray(effs) && effs.length > 0) effects.push(w0, w1, w2, effs);
+      const has = Array.isArray(effs) && effs.length > 0;
+      if (fix !== undefined) fix.hasEffects = has;
+      if (has) effects.push(w0, w1, w2, effs);
     };
 
     // Creeps: group Game.creeps by room + FIND_HOSTILE_CREEPS (avoids scanning own creeps twice).
@@ -1673,7 +1764,22 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const peaceful = hostile.length === 0;
     const uncrewed = peaceful && own.length === 0;
     const safePeaceful = peaceful && (ctrlLevel === 0 || ctrlOid === 1);
-    const pcs = skipPowerCreeps ? [] : (r.find(FIND_POWER_CREEPS) || []);
+    const remainsStrideOff = emptyRemainsStride > 1 && (((now + roomHash) >>> 0) % emptyRemainsStride) !== 0;
+    let rem = emptyRemainsStride > 1 ? roomRemainsCache.get(roomKey) : undefined;
+    if (emptyRemainsStride > 1 && rem === undefined) {
+      rem = { pilesEmpty: false, pileDirty: true, tombsEmpty: false, ruinsEmpty: false, nukesEmpty: false, pcsEmpty: false, prevPeaceful: false, tombBytes: null, ruinBytes: null, siteBytes: null, ownCount: 0, ownHash: 0, tombDirty: true, ruinDirty: true, siteDirty: true, seenTick: -2 };
+      roomRemainsCache.set(roomKey, rem);
+    }
+    const remConsec = rem !== undefined && rem.seenTick === now - 1 && rem.prevPeaceful;
+    let pcs;
+    if (skipPowerCreeps) {
+      pcs = [];
+    } else if (ctrlOid !== 1 && peaceful && !myPcsByRoom.has(rname) && remConsec && rem.pcsEmpty && remainsStrideOff) {
+      pcs = [];
+    } else {
+      pcs = r.find(FIND_POWER_CREEPS) || [];
+      if (rem !== undefined) rem.pcsEmpty = pcs.length === 0;
+    }
     const pcsEmpty = pcs.length === 0;
     w.u32(own.length + hostile.length);
     let ownHash = 0;
@@ -1721,8 +1827,6 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
 
     // Structures (include r.controller if omitted from FIND_STRUCTURES)
-    const roomKey = ((wx & 0xffff) << 16) | (wy & 0xffff);
-    const roomHash = (((wx & 0xffff) * 31) + (wy & 0xffff)) >>> 0;
     const hasGetById = typeof Game.getObjectById === "function";
     const scPrev = staticCacheOn ? roomStructsCache.get(roomKey) : undefined;
     ctrlCtx.hasCtrl = Boolean(ctrl);
@@ -1789,16 +1893,20 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const dIds = scPrev.dIds, dFix = scPrev.dFix, dLen = dIds.length;
       const dObjs = new Array(dLen);
       let ok = true;
+      let spawnEnergySum = 0;
       for (let i = 0; i < dLen; i++) {
         const df = dFix[i];
         df.pass = pass;
         if (df.stId === ST_CONTROLLER) {
           if (!ctrl) { ok = false; break; }
           dObjs[i] = ctrl;
+        } else if (roadHitsStride > 1 && canReuseDynamic(df, now, uncrewed, ownXy)) {
+          dObjs[i] = null;
         } else {
           const o = Game.getObjectById(dIds[i]);
           if (!o) { ok = false; break; }
           dObjs[i] = o;
+          if (df.stId === ST_SPAWN && df.owner === 1 && !df.lastOff) spawnEnergySum += o.energy | 0;
         }
       }
       let extBulk = 0;
@@ -1840,6 +1948,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
             const e = o.energy | 0;
             pf.energyCached = e;
             if (e !== sEnergy[j]) {
+              scPrev.extEnergySum += e - sEnergy[j];
               sEnergy[j] = e;
               stPatchEnergy[patchCount] = e;
               flags |= 4;
@@ -1908,12 +2017,16 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
               if (sHits[j] <= 500) lowIdx.push(j);
             }
           }
-          if (ok && eState < 0) {
-            const eIdx = scPrev.extIdx;
-            for (let k = 0; k < eIdx.length; k++) {
-              const j = eIdx[k];
-              if (sFix[j].pass === pass) continue;
-              if (!pollStatic(j, false, false, true)) break;
+          if (ok && eState < 0 && scPrev.extIdx.length > 0) {
+            const extSumOk = !scPrev.extDirtyAll && scPrev.extEnergySum + spawnEnergySum === (r.energyAvailable | 0);
+            if (!extSumOk) {
+              const eIdx = scPrev.extIdx;
+              for (let k = 0; k < eIdx.length; k++) {
+                const j = eIdx[k];
+                if (sFix[j].pass === pass) continue;
+                if (!pollStatic(j, false, false, true)) break;
+              }
+              if (ok) scPrev.extDirtyAll = false;
             }
           }
         }
@@ -1924,9 +2037,18 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         for (let i = 0; i < dLen; i++) {
           const df = dFix[i];
           const dobj = dObjs[i];
-          packStructure(w, dobj, df, now, ctrlCtx);
-          if (!EFFECTLESS_ST[df.stId] && (effectStructureMask & (1 << df.stId)) !== 0) {
-            pushEffects(df.w0, df.w1, df.w2, dobj);
+          if (dobj === null) {
+            w.raw(df.structBytes);
+            df.structTick = now;
+          } else {
+            const stStart = w.at;
+            packStructure(w, dobj, df, now, ctrlCtx);
+            if (!EFFECTLESS_ST[df.stId] && (effectStructureMask & (1 << df.stId)) !== 0) {
+              pushEffects(df.w0, df.w1, df.w2, dobj, df);
+            } else {
+              df.hasEffects = false;
+            }
+            cacheDynamicBytes(w, df, stStart, now, true);
           }
         }
         if (scPrev.sIds.length === 0) {
@@ -1937,6 +2059,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         scPrev.seenTick = now;
         unknownObstacles = scPrev.unknownObstacles;
         scDone = true;
+      } else if (rem !== undefined) {
+        rem.pileDirty = true;
+        rem.ruinDirty = true;
       }
     }
     if (!scDone) {
@@ -2035,6 +2160,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
               const e = st.energy | 0;
               pf.energyCached = e;
               if (e !== prevSEnergy[sIdx]) {
+                scPrev.extEnergySum += e - prevSEnergy[sIdx];
                 prevSEnergy[sIdx] = e;
                 stPatchEnergy[patchCount] = e;
                 flags |= 4;
@@ -2055,6 +2181,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
               reuse = false;
               continue;
             }
+            const stStart = w.at;
             packStructure(w, st, f, now, ctrlCtx);
             if (sid === ST_CONTROLLER) sawController = true;
             else if (sid === ST_LAB) {
@@ -2075,8 +2202,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
               (effectStructureMask & (1 << sid)) !== 0 &&
               (sid !== ST_ROAD || !ctrl || roomHasCore)
             ) {
-              pushEffects(f.w0, f.w1, f.w2, st);
+              pushEffects(f.w0, f.w1, f.w2, st, f);
+            } else {
+              f.hasEffects = false;
             }
+            cacheDynamicBytes(w, f, stStart, now, peaceful);
           } else {
             const p = st.pos;
             if (p) unknownObstacles.push(p);
@@ -2104,7 +2234,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         if (reuse && sIdx === prevSLen) {
           writeMode4(w, extBulk, patchCount);
           scPrev.seenTick = now;
-          scPrev.dirty = false;
+          scPrev.dirty = !peaceful;
+          scPrev.extDirtyAll = false;
           scPrev.dirtyIdx.length = 0;
           scPrev.hasVolatile = hasVolatile;
           scPrev.dIds = dIds;
@@ -2133,6 +2264,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           const sEnergy = new Int32Array(sLen);
           const sCap = new Int32Array(sLen);
           const extIdxArr = [];
+          let extEnergySum = 0;
           const idToIdx = new Map();
           const buckets = roadHitsStride > 1 ? Array.from({ length: roadHitsStride }, () => []) : null;
           const lowIdx = [];
@@ -2157,13 +2289,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
               else if (f.stId === ST_EXTENSION) {
                 sEnergy[j] = f.energyCached;
                 sCap[j] = f.capCached;
+                extEnergySum += f.energyCached;
                 extIdxArr.push(j);
               }
             }
           }
           roomStructsCache.set(roomKey, {
             seenTick: now,
-            dirty: false,
+            dirty: !peaceful,
             dirtyIdx: [],
             idToIdx,
             hasVolatile,
@@ -2184,6 +2317,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
             buckets,
             lowIdx,
             extIdx: Uint16Array.from(extIdxArr),
+            extEnergySum,
+            extDirtyAll: false,
             extState: extIdxArr.length > 0 ? ctrlCtx.energyState : -1,
             unknownObstacles,
           });
@@ -2332,43 +2467,55 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     let srcObjs = null;
     let minObjs = null;
     if (geom !== undefined && hasGetById) {
-      const geomConsec = geom.seenTick === now - 1;
+      const geomConsec =
+        geom.seenTick === now - 1 &&
+        geom.prevPeaceful &&
+        geom.ctrlOid === ctrlOid &&
+        geom.resOid === ctrlCtx.resOid;
       srcObjs = new Array(geom.sources.length);
       minObjs = new Array(geom.minerals.length);
       let ok = true;
       for (let i = 0; i < geom.sources.length; i++) {
         const g = geom.sources[i];
         if (
-          geomConsec && uncrewed && skipNonStructEffects && roadHitsStride > 1 &&
-          g.prevCap > 0 && g.prevE === g.prevCap && (((now + g.w2) >>> 0) % roadHitsStride) !== 0
+          geomConsec && peaceful && pcsEmpty && !g.hasEffects && skipNonStructEffects && roadHitsStride > 1 &&
+          (((now + g.w2) >>> 0) % roadHitsStride) !== 0 &&
+          ((g.prevE === 0 && g.regenAt > now) || (!g.dirty && g.prevCap > 0 && g.prevE === g.prevCap))
         ) {
           srcObjs[i] = null;
           continue;
         }
         const o = Game.getObjectById(g.id);
         if (!o) { ok = false; break; }
+        g.dirty = false;
         srcObjs[i] = o;
       }
       if (ok) {
         for (let i = 0; i < geom.minerals.length; i++) {
           const g = geom.minerals[i];
           if (
-            geomConsec && uncrewed && skipNonStructEffects && roadHitsStride > 1 &&
-            g.prevAmt > 0 && g.density >= 0 && (((now + g.w2) >>> 0) % roadHitsStride) !== 0
+            geomConsec && peaceful && pcsEmpty && !g.hasEffects && !g.dirty && skipNonStructEffects && roadHitsStride > 1 &&
+            g.density >= 0 && (g.prevAmt > 0 || g.regenAt > now) && (((now + g.w2) >>> 0) % roadHitsStride) !== 0
           ) {
             minObjs[i] = null;
             continue;
           }
           const o = Game.getObjectById(g.id);
           if (!o) { ok = false; break; }
+          g.dirty = false;
           minObjs[i] = o;
         }
       }
       if (!ok) {
+        for (let i = 0; i < geom.sources.length; i++) geomById.delete(geom.sources[i].id);
+        for (let i = 0; i < geom.minerals.length; i++) geomById.delete(geom.minerals[i].id);
         roomGeomCache.delete(rname);
         geom = undefined;
       } else {
         geom.seenTick = now;
+        geom.prevPeaceful = peaceful;
+        geom.ctrlOid = ctrlOid;
+        geom.resOid = ctrlCtx.resOid;
       }
     } else {
       geom = undefined;
@@ -2385,7 +2532,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         if (!id) cacheable = false;
         const [w0, w1, w2] = parseHexId(id);
         const p = s.pos;
-        gSrc[i] = { id, w0, w1, w2, x: p.x, y: p.y, prevE: -1, prevCap: -1 };
+        gSrc[i] = { id, w0, w1, w2, x: p.x, y: p.y, prevE: -1, prevCap: -1, regenAt: 0, dirty: false, hasEffects: false };
       }
       for (let i = 0; i < minObjs.length; i++) {
         const m = minObjs[i];
@@ -2393,10 +2540,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         if (!id) cacheable = false;
         const [w0, w1, w2] = parseHexId(id);
         const p = m.pos;
-        gMin[i] = { id, w0, w1, w2, x: p.x, y: p.y, typeId: RESOURCE_ID[m.mineralType] ?? 0, density: -1, prevAmt: 0 };
+        gMin[i] = { id, w0, w1, w2, x: p.x, y: p.y, typeId: RESOURCE_ID[m.mineralType] ?? 0, density: -1, prevAmt: 0, regenAt: 0, dirty: false, hasEffects: false, isMineral: true };
       }
-      geom = { sources: gSrc, minerals: gMin, seenTick: now };
-      if (cacheable) roomGeomCache.set(rname, geom);
+      geom = { sources: gSrc, minerals: gMin, seenTick: now, prevPeaceful: peaceful, ctrlOid, resOid: ctrlCtx.resOid };
+      if (cacheable) {
+        roomGeomCache.set(rname, geom);
+        for (let i = 0; i < gSrc.length; i++) geomById.set(gSrc[i].id, gSrc[i]);
+        for (let i = 0; i < gMin.length; i++) geomById.set(gMin[i].id, gMin[i]);
+      }
     }
 
     // Sources
@@ -2410,12 +2561,15 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       if (s === null) {
         w.u32(g.prevE);
         w.u32(g.prevCap);
-        w.u8(0);
+        if (g.prevE === 0 && g.regenAt > now) w.optU32(g.regenAt);
+        else w.u8(0);
         w.u32(0);
         continue;
       }
       regTickObj(g.w0, g.w1, g.w2, s);
       if (!skipNonStructEffects) pushEffects(g.w0, g.w1, g.w2, s);
+      const sef = s.effects;
+      g.hasEffects = Boolean(sef && sef.length > 0);
       const e = s.energy | 0;
       const cap = s.energyCapacity | 0;
       g.prevE = e;
@@ -2423,10 +2577,12 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.u32(e);
       w.u32(cap);
       if (e === cap) {
+        g.regenAt = 0;
         w.u8(0);
       } else {
         const regen = s.ticksToRegeneration;
-        w.optU32(regen != null ? now + regen : undefined);
+        g.regenAt = regen != null ? now + regen : 0;
+        w.optU32(regen != null ? g.regenAt : undefined);
       }
       w.u32(0);
     }
@@ -2443,27 +2599,30 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       if (m === null) {
         w.u32(g.prevAmt);
         w.u8(g.density);
-        w.u8(0);
+        if (g.prevAmt > 0) w.u8(0);
+        else w.optU32(g.regenAt > now ? g.regenAt : undefined);
         continue;
       }
       regTickObj(g.w0, g.w1, g.w2, m);
       if (!skipNonStructEffects) pushEffects(g.w0, g.w1, g.w2, m);
+      const mef = m.effects;
+      g.hasEffects = Boolean(mef && mef.length > 0);
       const amt = m.mineralAmount | 0;
       w.u32(amt);
       if (amt > 0) {
         if (g.density < 0 || g.prevAmt === 0) g.density = m.density | 0;
+        g.regenAt = 0;
         w.u8(g.density);
         w.u8(0); // ticksToRegeneration is null while mineralAmount > 0
       } else {
         g.density = m.density | 0;
         w.u8(g.density);
         const regen = m.ticksToRegeneration;
-        w.optU32(regen != null ? now + regen : undefined);
+        g.regenAt = regen != null ? now + regen : 0;
+        w.optU32(regen != null ? g.regenAt : undefined);
       }
       g.prevAmt = amt;
     }
-
-    const remainsStrideOff = emptyRemainsStride > 1 && (((now + roomHash) >>> 0) % emptyRemainsStride) !== 0;
 
     // Deposits (only exist in controllerless highway rooms)
     let deposits;
@@ -2495,19 +2654,17 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.u32(now + (d.ticksToDecay | 0));
     }
 
-    let rem = emptyRemainsStride > 1 ? roomRemainsCache.get(roomKey) : undefined;
-    if (emptyRemainsStride > 1 && rem === undefined) {
-      rem = { pilesEmpty: false, nukesEmpty: false, tombBytes: null, ruinBytes: null, siteBytes: null, ownCount: 0, ownHash: 0, tombDirty: true, ruinDirty: true, siteDirty: true, seenTick: -2 };
-      roomRemainsCache.set(roomKey, rem);
-    }
-    const remConsec = rem !== undefined && rem.seenTick === now - 1;
-
     // Dropped resources
-    if (uncrewed && ctrlOid !== 1 && remConsec && rem.pilesEmpty && remainsStrideOff) {
+    if (
+      remConsec && rem.pilesEmpty && remainsStrideOff &&
+      ((uncrewed && ctrlOid !== 1) ||
+        (peaceful && pcsEmpty && !rem.pileDirty && rem.tombsEmpty && rem.ruinsEmpty &&
+          own.length === rem.ownCount && ownHash === rem.ownHash))
+    ) {
       w.u32(0);
     } else {
       const piles = r.find(FIND_DROPPED_RESOURCES) || [];
-      if (rem !== undefined) rem.pilesEmpty = piles.length === 0;
+      if (rem !== undefined) { rem.pilesEmpty = piles.length === 0; rem.pileDirty = false; }
       w.u32(piles.length);
       for (let i = 0; i < piles.length; i++) {
         const p = piles[i];
@@ -2559,6 +2716,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
       if (rem !== undefined) {
         rem.tombBytes = w.buf.slice(tStart, w.at);
+        rem.tombsEmpty = tombs.length === 0;
         rem.tombDirty = false;
       }
     }
@@ -2594,6 +2752,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
       if (rem !== undefined) {
         rem.ruinBytes = w.buf.slice(rStart, w.at);
+        rem.ruinsEmpty = ruins.length === 0;
         rem.ruinDirty = false;
       }
     }
@@ -2629,6 +2788,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (rem !== undefined) {
       rem.ownCount = own.length;
       rem.ownHash = ownHash;
+      rem.prevPeaceful = peaceful;
       rem.seenTick = now;
     }
 
@@ -2690,12 +2850,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       if ((eventMask & (1 << (e.event | 0))) !== 0 && packEvent(w, e)) evWritten++;
     }
     w.dv.setUint32(evCountPos, evWritten, true);
-    if (staticCacheOn && events.length > 0) {
-      const curSc = roomStructsCache.get(roomKey);
-      if (curSc !== undefined) {
-        for (let i = 0; i < events.length; i++) {
-          const ek = events[i].event | 0;
-          if (ek === 1 || ek === 2 || ek === 4) { curSc.dirty = true; break; }
+    if (events.length > 0 && (staticCacheOn || rem !== undefined)) {
+      const curSc = staticCacheOn ? roomStructsCache.get(roomKey) : undefined;
+      for (let i = 0; i < events.length; i++) {
+        const ek = events[i].event | 0;
+        if (ek === 1 || ek === 2 || ek === 4) {
+          if (curSc !== undefined) curSc.dirty = true;
+          if (ek === 2 && rem !== undefined) rem.pileDirty = true;
+          if (ek === 2 || rem === undefined) break;
         }
       }
     }
@@ -3046,6 +3208,20 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       } else if (act === 3) {
         const t = resolveObjRd(rd);
         markDirty(actor);
+        if (t && t.id) {
+          const g = geomById.get(t.id);
+          if (g !== undefined) {
+            g.dirty = true;
+            if (g.isMineral) {
+              const sc = roomStructsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
+              if (sc !== undefined) {
+                for (let k = 0; k < sc.dFix.length; k++) if (sc.dFix[k].stId === ST_EXTRACTOR) sc.dFix[k].storeDirty = true;
+              }
+            }
+          }
+        }
+        markPileDirty(rwx, rwy);
+        markTileContainerDirty(rwx, rwy, actor);
         res = actor && t ? actor.harvest(t) : -5;
       } else if (act === 4) {
         const t = resolveObjRd(rd);
@@ -3080,6 +3256,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         const t = resolveObjRd(rd);
         markDirty(actor);
         markHits(t, rwx, rwy, false);
+        markPileDirty(rwx, rwy);
+        markTileContainerDirty(rwx, rwy, actor);
         res = actor && t ? actor.dismantle(t) : -5;
       } else if (act === 12) {
         const t = resolveObjRd(rd);
@@ -3107,6 +3285,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       } else if (act === 18) {
         const r = rd.resource(), amt = rd.opt(() => rd.u32());
         markDirty(actor);
+        markPileDirty(rwx, rwy);
         res = actor ? (amt !== undefined ? actor.drop(r, amt) : actor.drop(r)) : -5;
       } else if (act === 19) {
         const t = resolveObjRd(rd);
@@ -3116,11 +3295,13 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         const t = resolveObjRd(rd), r = rd.resource(), amt = rd.opt(() => rd.u32());
         markDirty(actor);
         markDirty(t);
+        if (t && t.id) markStaticDirty(rwx, rwy, t.id);
         res = actor && t ? (amt !== undefined ? actor.transfer(t, r, amt) : actor.transfer(t, r)) : -5;
       } else if (act === 21) {
         const t = resolveObjRd(rd), r = rd.resource(), amt = rd.opt(() => rd.u32());
         markDirty(actor);
         markDirty(t);
+        if (t && t.id) markStaticDirty(rwx, rwy, t.id);
         if (t && !fixedStruct.has(t.id)) {
           const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
           if (rem !== undefined) { rem.tombDirty = true; rem.ruinDirty = true; }
@@ -3130,6 +3311,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         const msg = rd.str(), pub = rd.bool();
         res = actor ? actor.say(msg, pub) : -5;
       } else if (act === 23) {
+        markPileDirty(rwx, rwy);
         res = actor ? actor.suicide() : -5;
       }
       return res | 0;
@@ -3157,14 +3339,18 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         const opts = {};
         if (dirs !== undefined) opts.directions = dirs;
         if (es !== undefined) opts.energyStructures = es;
+        markExtDirtyAll(rwx, rwy);
         return actor ? actor.spawnCreep(body, name, opts) | 0 : -5;
       }
       if (act === 1) {
         const t = resolveObjRd(rd);
+        markExtDirtyAll(rwx, rwy);
         return actor && t ? actor.renewCreep(t) | 0 : -5;
       }
       if (act === 2) {
         const t = resolveObjRd(rd);
+        markPileDirty(rwx, rwy);
+        markTileContainerDirty(rwx, rwy, t);
         return actor && t ? actor.recycleCreep(t) | 0 : -5;
       }
       if (act === 3) return actor && actor.spawning ? actor.spawning.cancel() | 0 : -5;
@@ -3178,6 +3364,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (tag === 2) {
       const actor = resolveObjRd(rd), act = rd.u8(), t = resolveObjRd(rd);
       if (!actor || !t) return -5;
+      markDirty(actor);
       if (act === 0) markRoomStructDirty(rwx, rwy);
       else if (act === 2 && t.id) { const fs = fixedStruct.get(t.id); if (fs !== undefined) fs.hitsDirty = true; markStaticDirty(rwx, rwy, t.id); }
       return (act === 0 ? actor.attack(t) : act === 1 ? actor.heal(t) : actor.repair(t)) | 0;
@@ -3194,12 +3381,13 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         const t = resolveObjRd(rd), cnt = rd.opt(() => rd.i8());
         if (!actor || !t) return -5;
         markDirty(actor); markDirty(t);
-        if (t.id) { const fc = fixedCreep.get(t.id); if (fc !== undefined) fc.bodyBytes = null; }
+        if (t.id) { const fc = fixedCreep.get(t.id); if (fc !== undefined) { fc.bodyBytes = null; fc.bodySentTick = -2; } }
         return (cnt !== undefined ? actor.boostCreep(t, cnt) : actor.boostCreep(t)) | 0;
       }
       const t = resolveObjRd(rd);
       markDirty(actor); markDirty(t);
-      if (t && t.id) { const fc = fixedCreep.get(t.id); if (fc !== undefined) fc.bodyBytes = null; }
+      markPileDirty(rwx, rwy);
+      if (t && t.id) { const fc = fixedCreep.get(t.id); if (fc !== undefined) { fc.bodyBytes = null; fc.bodySentTick = -2; } }
       return actor && t ? actor.unboostCreep(t) | 0 : -5;
     }
     if (tag === 4) {
@@ -3211,6 +3399,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (tag === 5) {
       const actor = resolveObjRd(rd), t = resolveObjRd(rd), amt = rd.opt(() => rd.u32());
       if (!actor || !t) return -5;
+      markDirty(actor); markDirty(t);
       return (amt !== undefined ? actor.transferEnergy(t, amt) : actor.transferEnergy(t)) | 0;
     }
     if (tag === 6) {
@@ -3246,13 +3435,19 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const actor = resolveObjRd(rd), act = rd.u8();
       if (act === 0) { const dir = rd.u8(); return actor ? actor.move(dir) | 0 : -5; }
       if (act === 1) { const t = resolveObjRd(rd); return actor && t ? actor.move(t) | 0 : -5; }
-      if (act === 2) { const p = rd.u16(), t = rd.opt(() => resolveObjRd(rd)); markDirty(t); return actor ? (t ? actor.usePower(p, t) : actor.usePower(p)) | 0 : -5; }
+      if (act === 2) {
+        const p = rd.u16(), t = rd.opt(() => resolveObjRd(rd));
+        markDirty(t);
+        if (t && t.id) { const g = geomById.get(t.id); if (g !== undefined) g.dirty = true; }
+        return actor ? (t ? actor.usePower(p, t) : actor.usePower(p)) | 0 : -5;
+      }
       if (act === 3) { const t = resolveObjRd(rd); return actor && t ? actor.enableRoom(t) | 0 : -5; }
       if (act === 4) { const t = resolveObjRd(rd); return actor && t ? actor.renew(t) | 0 : -5; }
-      if (act === 5) { const t = resolveObjRd(rd), r = rd.resource(), a = rd.opt(() => rd.u32()); markDirty(t); return actor && t ? actor.transfer(t, r, a) | 0 : -5; }
+      if (act === 5) { const t = resolveObjRd(rd), r = rd.resource(), a = rd.opt(() => rd.u32()); markDirty(t); if (t && t.id) markStaticDirty(rwx, rwy, t.id); return actor && t ? actor.transfer(t, r, a) | 0 : -5; }
       if (act === 6) {
         const t = resolveObjRd(rd), r = rd.resource(), a = rd.opt(() => rd.u32());
         markDirty(t);
+        if (t && t.id) markStaticDirty(rwx, rwy, t.id);
         if (t && !fixedStruct.has(t.id)) {
           const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
           if (rem !== undefined) { rem.tombDirty = true; rem.ruinDirty = true; }
@@ -3260,7 +3455,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         return actor && t ? actor.withdraw(t, r, a) | 0 : -5;
       }
       if (act === 7) { const t = resolveObjRd(rd); return actor && t ? actor.pickup(t) | 0 : -5; }
-      if (act === 8) { const r = rd.resource(), a = rd.opt(() => rd.u32()); return actor ? actor.drop(r, a) | 0 : -5; }
+      if (act === 8) { const r = rd.resource(), a = rd.opt(() => rd.u32()); markPileDirty(rwx, rwy); return actor ? actor.drop(r, a) | 0 : -5; }
       const msg = rd.str(), pub = rd.bool();
       return actor ? actor.say(msg, pub) | 0 : -5;
     }
@@ -3471,7 +3666,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     wasm = inst.exports;
     wasmBuf = null;
     seenRoomTerrains.clear();
+    fixedCreep.clear();
     roomGeomCache.clear();
+    geomById.clear();
     roomLabCache.clear();
     roomSpawnCache.clear();
     roomRemainsCache.clear();
@@ -3506,6 +3703,13 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (pass % 100 === 0) refreshRoomStatuses();
     const roomNames = Object.keys(Game.rooms).sort();
     const myCreepsByRoom = new Map();
+    const myPcsByRoom = new Map();
+    if (Game.powerCreeps) {
+      for (const k in Game.powerCreeps) {
+        const pc = Game.powerCreeps[k];
+        if (pc && pc.room) myPcsByRoom.set(pc.room.name, true);
+      }
+    }
     const allMyCreeps = Game.creeps ? Object.values(Game.creeps) : [];
     for (let i = 0; i < allMyCreeps.length; i++) {
       const c = allMyCreeps[i];
@@ -3622,7 +3826,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
     // Visible rooms
     writer.u32(roomNames.length);
-    for (let i = 0; i < roomNames.length; i++) packRoom(writer, Game.rooms[roomNames[i]], now, myCreepsByRoom);
+    for (let i = 0; i < roomNames.length; i++) packRoom(writer, Game.rooms[roomNames[i]], now, myCreepsByRoom, myPcsByRoom);
     writer.dv.setUint32(usernamesRevPos, usernamesRev >>> 0, true);
     writer.dv.setUint32(usernamesRevPos + 4, Math.floor(usernamesRev / 4294967296) >>> 0, true);
 

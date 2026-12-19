@@ -38,6 +38,14 @@ pub fn encode_room(w: &mut Writer<'_>, room: &RoomState, include_terrain: bool) 
     encode_slice(w, &room.unknown_obstacles, |w, p| w.pos(*p));
 }
 
+#[derive(Debug, Default)]
+pub struct FrameCache {
+    pub static_structures: BTreeMap<RoomName, Vec<Structure>>,
+    pub bodies: BTreeMap<ObjId, Vec<BodyPart>>,
+}
+
+const BODY_CACHED_TAG: u32 = u32::MAX;
+
 pub fn decode_room(
     r: &mut Reader<'_>,
     pool: &mut Vec<RoomState>,
@@ -48,7 +56,7 @@ pub fn decode_room(
 pub fn decode_room_cached(
     r: &mut Reader<'_>,
     pool: &mut Vec<RoomState>,
-    road_cache: Option<&mut BTreeMap<RoomName, Vec<Structure>>>,
+    mut cache: Option<&mut FrameCache>,
 ) -> Result<(RoomState, bool), WireError> {
     let name = r.room_name()?;
     let has_terrain = r.bool()?;
@@ -63,7 +71,11 @@ pub fn decode_room_cached(
     room.name = name;
     room.terrain = terrain;
     room.power_enabled = r.bool()?;
-    r.fill_vec(&mut room.creeps, decode_creep)?;
+    {
+        let mut body_cache = cache.as_deref_mut().map(|c| &mut c.bodies);
+        r.fill_vec(&mut room.creeps, |r| decode_creep(r, body_cache.as_deref_mut()))?;
+    }
+    let road_cache = cache.map(|c| &mut c.static_structures);
     r.fill_vec(&mut room.power_creeps, decode_power_creep)?;
     r.fill_vec(&mut room.structures, decode_structure)?;
     let road_mode = r.u8()?;
@@ -211,7 +223,10 @@ fn encode_creep(w: &mut Writer<'_>, c: &Creep) {
     w.opt_user_id(c.user_summoned);
 }
 
-fn decode_creep(r: &mut Reader<'_>) -> Result<Creep, WireError> {
+fn decode_creep(
+    r: &mut Reader<'_>,
+    body_cache: Option<&mut BTreeMap<ObjId, Vec<BodyPart>>>,
+) -> Result<Creep, WireError> {
     let id = r.obj_id()?;
     let name = r.smol_str()?;
     let owner = r.user_id()?;
@@ -221,9 +236,27 @@ fn decode_creep(r: &mut Reader<'_>) -> Result<Creep, WireError> {
     let fatigue = r.u32()?;
     let age_time = r.opt_u32()?;
     let spawning = r.bool()?;
-    let body = r.vec(|r| {
-        Ok(BodyPart { kind: r.body_part()?, hits: r.u8()?, boost: r.opt(Reader::resource)? })
-    })?;
+    let body_len = r.u32()?;
+    let body = if body_len == BODY_CACHED_TAG {
+        let Some(cached) = body_cache.and_then(|c| c.get(&id)) else {
+            return Err(WireError::InvalidTag("creep_body_cache", 0));
+        };
+        cached.clone()
+    } else {
+        let n = body_len as usize;
+        let mut parts = Vec::with_capacity(n.min(overtick_types::constants::MAX_CREEP_SIZE));
+        for _ in 0..n {
+            parts.push(BodyPart {
+                kind: r.body_part()?,
+                hits: r.u8()?,
+                boost: r.opt(Reader::resource)?,
+            });
+        }
+        if let Some(cache) = body_cache {
+            cache.insert(id, parts.clone());
+        }
+        parts
+    };
     let store = r.store()?;
     let say = r.opt(decode_say)?;
     let stronghold_id = r.opt_obj_id()?;
@@ -1052,7 +1085,7 @@ mod tests {
             },
         ];
 
-        let mut cache = BTreeMap::new();
+        let mut cache = FrameCache::default();
         let mut pool = Vec::new();
 
         let bad = write_room_with_tail(name, |w| {
@@ -1120,5 +1153,83 @@ mod tests {
         assert_eq!(r2.structures[2].hits, 900);
         assert_eq!(r2.structures[2].store.amount(ResourceType::Energy), 125);
         assert_eq!(r2.structures[3].store.amount(ResourceType::Energy), 10);
+    }
+
+    #[test]
+    fn creep_body_cache_reuses_and_rejects_missing_entry() {
+        let name: RoomName = "E2N2".parse().unwrap();
+        let creep = Creep {
+            id: ObjId::from_u64(42),
+            name: "m1".into(),
+            owner: UserId(1),
+            pos: Pos::new(10, 10).unwrap(),
+            body: vec![
+                BodyPart { kind: overtick_types::BodyPartType::Work, hits: 100, boost: None },
+                BodyPart {
+                    kind: overtick_types::BodyPartType::Move,
+                    hits: 100,
+                    boost: Some(ResourceType::ZynthiumOxide),
+                },
+            ],
+            hits: 200,
+            hits_max: 200,
+            fatigue: 0,
+            age_time: Some(1500),
+            spawning: false,
+            store: Store::with_general_capacity(0),
+            say: None,
+            stronghold_id: None,
+            user_summoned: None,
+        };
+        let write_room_with_creep = |cached_body: bool| {
+            let mut buf = Vec::new();
+            let mut w = Writer::new(&mut buf);
+            w.room_name(name);
+            w.bool(false);
+            w.bool(false);
+            w.u32(1);
+            if cached_body {
+                w.obj_id(creep.id);
+                w.str(&creep.name);
+                w.user_id(creep.owner);
+                w.pos(creep.pos);
+                w.u32(creep.hits);
+                w.u32(creep.hits_max);
+                w.u32(creep.fatigue);
+                w.opt_u32(creep.age_time);
+                w.bool(creep.spawning);
+                w.u32(BODY_CACHED_TAG);
+                w.store(&creep.store);
+                w.u8(0);
+                w.u8(0);
+                w.u8(0);
+            } else {
+                encode_creep(&mut w, &creep);
+            }
+            w.u32(0);
+            w.u32(0);
+            w.u8(0);
+            for _ in 0..11 {
+                w.u32(0);
+            }
+            buf
+        };
+
+        let mut cache = FrameCache::default();
+        let mut pool = Vec::new();
+        let cached_bytes = write_room_with_creep(true);
+        assert!(matches!(
+            decode_room_cached(&mut Reader::new(&cached_bytes), &mut pool, Some(&mut cache)),
+            Err(WireError::InvalidTag("creep_body_cache", 0))
+        ));
+
+        let full_bytes = write_room_with_creep(false);
+        let (r0, _) =
+            decode_room_cached(&mut Reader::new(&full_bytes), &mut pool, Some(&mut cache)).unwrap();
+        assert_eq!(r0.creeps[0].body, creep.body);
+
+        let (r1, _) =
+            decode_room_cached(&mut Reader::new(&cached_bytes), &mut pool, Some(&mut cache)).unwrap();
+        assert_eq!(r1.creeps[0].body, creep.body);
     }
 }

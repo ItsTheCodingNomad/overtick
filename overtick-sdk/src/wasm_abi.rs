@@ -21,7 +21,7 @@ mod guest {
     use overtick_types::{
         ConstructionSite, CpuInfo, ErrorCode, Flag, ForeignSegment, GlobalIntent, Intent,
         IntentRefusal, MarketHistoryEntry, MarketOrder, MarketTransaction, PowerCreepAccount,
-        RoomName, RoomState, RoomStatusInfo, RoomStatusKind, ServerRules, Structure, TERRAIN_BYTES,
+        RoomName, RoomState, RoomStatusInfo, RoomStatusKind, ServerRules, TERRAIN_BYTES,
         TerminalNetwork, Terrain, UserId, UserState,
         constants::{
             validate_active_segments, validate_raw_memory, validate_segment_id,
@@ -29,7 +29,7 @@ mod guest {
         },
     };
     use overtick_wire::{
-        CHANNEL_COUNT, ChannelId, HOST_EXT_ROOM_STATUS, TickBatch, TickFrame,
+        CHANNEL_COUNT, ChannelId, FrameCache, HOST_EXT_ROOM_STATUS, TickBatch, TickFrame,
         codec::Writer,
         frame::{
             decode_flags, decode_market_history, decode_market_orders, decode_my_sites,
@@ -81,7 +81,7 @@ mod guest {
     struct GuestState {
         inbound_buf: Vec<u8>,
         room_pool: Vec<RoomState>,
-        road_cache: BTreeMap<RoomName, Vec<Structure>>,
+        frame_cache: FrameCache,
         terrains: BTreeMap<RoomName, Option<Terrain>>,
         channels: ChannelCache,
         out_buf: Vec<u8>,
@@ -715,7 +715,7 @@ mod guest {
                 let st = &mut *cell.borrow_mut();
                 let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, byte_len) };
                 let (frame, missing) =
-                    decode_tick_frame_cached(slice, &mut st.room_pool, Some(&mut st.road_cache))
+                    decode_tick_frame_cached(slice, &mut st.room_pool, Some(&mut st.frame_cache))
                         .ok()?;
                 Some((
                     frame,

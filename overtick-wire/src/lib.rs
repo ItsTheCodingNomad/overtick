@@ -12,6 +12,8 @@ pub mod frame;
 pub mod intent;
 pub mod room;
 
+pub use room::FrameCache;
+
 pub const WIRE_MAGIC: u32 = 0x4F54_5705;
 
 pub const ABI_MODULE: &str = "overtick";

@@ -3,12 +3,12 @@ use std::collections::BTreeMap;
 use overtick_types::{
     ConstructionSite, CpuInfo, Flag, ForeignSegment, MarketHistoryEntry, MarketOrder,
     MarketTransaction, PowerCreepAccount, RoomName, RoomState, RoomStatusInfo, ServerRules,
-    Structure, TerminalNetwork, UserId, UserState,
+    TerminalNetwork, UserId, UserState,
 };
 use smol_str::SmolStr;
 
 use crate::{
-    CHANNEL_COUNT, TickFrame, TickHeader, WIRE_MAGIC, WireError,
+    CHANNEL_COUNT, FrameCache, TickFrame, TickHeader, WIRE_MAGIC, WireError,
     codec::{Reader, Writer},
     room::{decode_room_cached, encode_room},
 };
@@ -58,7 +58,7 @@ pub fn decode_tick_frame(
 pub fn decode_tick_frame_cached(
     bytes: &[u8],
     pool: &mut Vec<RoomState>,
-    mut road_cache: Option<&mut BTreeMap<RoomName, Vec<Structure>>>,
+    mut cache: Option<&mut FrameCache>,
 ) -> Result<(TickFrame, Vec<RoomName>), WireError> {
     let mut r = Reader::new(bytes);
     let magic = r.u32()?;
@@ -91,7 +91,7 @@ pub fn decode_tick_frame_cached(
     let mut rooms = BTreeMap::new();
     let mut missing_terrain = Vec::new();
     for _ in 0..room_n {
-        let (room, has_terrain) = decode_room_cached(&mut r, pool, road_cache.as_deref_mut())?;
+        let (room, has_terrain) = decode_room_cached(&mut r, pool, cache.as_deref_mut())?;
         let name = room.name;
         if rooms.insert(name, room).is_some() {
             missing_terrain.retain(|&n| n != name);
@@ -99,6 +99,11 @@ pub fn decode_tick_frame_cached(
         if !has_terrain {
             missing_terrain.push(name);
         }
+    }
+    if time % 64 == 0
+        && let Some(c) = cache
+    {
+        c.bodies.retain(|id, _| rooms.values().any(|rm| rm.creeps.iter().any(|cr| cr.id == *id)));
     }
     let header =
         TickHeader { time, user, user_state, cpu, season12_score, user_site_count, channel_revs };
