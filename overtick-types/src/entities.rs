@@ -358,16 +358,15 @@ impl Structure {
     }
 
     #[must_use]
-    pub const fn ticks_to_decay(&self, now: u32) -> Option<u32> {
+    /// Officially unclamped: an overdue decay timer reads negative.
+    pub const fn ticks_to_decay(&self, now: u32) -> Option<i64> {
         match self.data {
-            StructureData::Road { next_decay_time }
-            | StructureData::Rampart { next_decay_time, .. }
-            | StructureData::Container { next_decay_time } => {
-                Some(next_decay_time.saturating_sub(now))
-            }
-            StructureData::PowerBank { decay_time } => Some(decay_time.saturating_sub(now)),
-            StructureData::ConstructedWall { decay_time: Some(t), .. }
-            | StructureData::Portal { decay_time: Some(t), .. } => Some(t.saturating_sub(now)),
+            StructureData::Road { next_decay_time: t }
+            | StructureData::Rampart { next_decay_time: t, .. }
+            | StructureData::Container { next_decay_time: t }
+            | StructureData::PowerBank { decay_time: t }
+            | StructureData::ConstructedWall { decay_time: Some(t), .. }
+            | StructureData::Portal { decay_time: Some(t), .. } => Some(t as i64 - now as i64),
             _ => None,
         }
     }
@@ -440,8 +439,8 @@ impl Deposit {
     }
 
     #[must_use]
-    pub const fn ticks_to_decay(&self, now: u32) -> u32 {
-        self.decay_time.saturating_sub(now)
+    pub const fn ticks_to_decay(&self, now: u32) -> i64 {
+        self.decay_time as i64 - now as i64
     }
 }
 

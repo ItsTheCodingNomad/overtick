@@ -101,7 +101,7 @@ ordering:
 
 - **Terminal Nodes (`StructureTerminalNode`)**: Disabled by default (`World::terminal_nodes_enabled == false`) for classic MMO parity; opt-in via `World::enable_terminal_nodes()`.
 - **Season 12 (`Season12Mod`)**: Optional `RuleMod` (`--season12` / `ServerConfig::enable_season12`), keeping classic rules untouched when off.
-- **CPU Metering (`CpuMeter`)**: Native headless simulation uses `UnlimitedMeter`; Wasmtime uses a fixed deterministic `CalibratedFuel` budget per tick (`Game.cpu` reports bucket and `tickLimit`, but they do not change the budget); V8 follows the official bucket/`tickLimit`/intent-cost rules on wall-clock CPU, and its timeout also covers building the game snapshot.
+- **CPU Metering (`CpuMeter`)**: Native headless simulation uses `UnlimitedMeter`; Wasmtime meters deterministic `CalibratedFuel` and V8 wall-clock CPU, both under the official bucket/`tickLimit`/intent-cost rules; V8's timeout also covers building the game snapshot.
 - **Single-Shard Scope**: Single shard (`shard0`) only — inter-shard `Portal` destinations (`{ shard, room }`), system `Controller.hardSign`, `Game.cpu.generatePixel()`, and `Game.cpu.unlock()` are intentionally omitted.
 
 ---

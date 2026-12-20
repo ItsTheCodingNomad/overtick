@@ -5,8 +5,8 @@ use overtick_pathfinder::{
 };
 use overtick_types::{
     ConstructionSite, CpuInfo, Creep, Flag, ForeignSegment, MarketHistoryEntry, MarketOrder,
-    MarketTransaction, Pos, PowerCreepAccount, RoomName, RoomState, RoomStatusInfo, ServerRules,
-    Source, Structure, StructureType, TerminalNetwork, Terrain, UserId, UserState,
+    MarketTransaction, ObjId, Pos, PowerCreepAccount, RoomName, RoomState, RoomStatusInfo,
+    ServerRules, Source, Structure, StructureType, TerminalNetwork, Terrain, UserId, UserState,
     constants::gcl_level,
 };
 
@@ -99,6 +99,7 @@ pub trait ReadBackend {
     fn flags(&self) -> &[Flag];
     fn power_creeps(&self) -> &[PowerCreepAccount];
     fn my_construction_sites(&self) -> &[(RoomName, ConstructionSite)];
+    fn own_order(&self) -> &[ObjId];
     fn room_status(&self, room: RoomName) -> Option<RoomStatusInfo>;
     fn room_statuses(&self) -> &BTreeMap<RoomName, RoomStatusInfo>;
     fn username(&self, user: UserId) -> Option<&str>;
@@ -251,9 +252,28 @@ impl<'a> WorldView<'a> {
         self.backend.power_creeps()
     }
 
+    /// In official `Game.constructionSites` order.
     #[must_use]
     pub fn my_construction_sites(&self) -> &[(RoomName, ConstructionSite)] {
         self.backend.my_construction_sites()
+    }
+
+    /// The ids of the user's creeps, structures and construction sites, each kind in the order
+    /// official `Game.creeps`, `Game.structures` and `Game.constructionSites` enumerate them.
+    #[must_use]
+    pub fn own_order(&self) -> &[ObjId] {
+        self.backend.own_order()
+    }
+
+    /// Stable sort into [`Self::own_order`]; items it lacks follow in their given order.
+    fn in_own_order<T>(&self, mut items: Vec<T>, id: impl Fn(&T) -> ObjId) -> Vec<T> {
+        let order = self.backend.own_order();
+        if !order.is_empty() {
+            let rank: BTreeMap<ObjId, usize> =
+                order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+            items.sort_by_key(|t| rank.get(&id(t)).copied().unwrap_or(usize::MAX));
+        }
+        items
     }
 
     #[must_use]
@@ -296,29 +316,43 @@ impl<'a> WorldView<'a> {
         self.backend.host_ext_query(tag, input)
     }
 
+    /// In official `Game.creeps` order.
     pub fn my_creeps(&self) -> impl Iterator<Item = CreepView<'_>> + '_ {
         let user = self.user_id();
         let time = self.time();
-        self.backend.visible_rooms().iter().flat_map(move |(room, state)| {
-            state.creeps.iter().filter(move |c| c.owner == user).map(move |creep| CreepView {
-                room,
-                creep,
-                time,
+        let creeps = self
+            .backend
+            .visible_rooms()
+            .iter()
+            .flat_map(move |(room, state)| {
+                state.creeps.iter().filter(move |c| c.owner == user).map(move |creep| CreepView {
+                    room,
+                    creep,
+                    time,
+                })
             })
-        })
+            .collect();
+        self.in_own_order(creeps, |c| c.creep.id).into_iter()
     }
 
+    /// In official `Game.spawns` order.
     pub fn my_spawns(&self) -> impl Iterator<Item = (RoomName, &Structure)> + '_ {
         let user = self.user_id();
-        self.backend.visible_rooms().iter().flat_map(move |(room, state)| {
-            state
-                .structures
-                .iter()
-                .filter(move |s| {
-                    s.owner == Some(user) && s.structure_type() == StructureType::Spawn
-                })
-                .map(move |s| (room, s))
-        })
+        let spawns = self
+            .backend
+            .visible_rooms()
+            .iter()
+            .flat_map(move |(room, state)| {
+                state
+                    .structures
+                    .iter()
+                    .filter(move |s| {
+                        s.owner == Some(user) && s.structure_type() == StructureType::Spawn
+                    })
+                    .map(move |s| (room, s))
+            })
+            .collect();
+        self.in_own_order(spawns, |(_, s)| s.id).into_iter()
     }
 
     #[must_use]

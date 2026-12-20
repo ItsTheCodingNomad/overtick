@@ -1,11 +1,11 @@
 // overtick-bridge-js: zero-wasm-bindgen Official Screeps JS runtime for unified overtick-wire .wasm bots.
 "use strict";
 
-const WIRE_MAGIC = 0x4f545705;
+const WIRE_MAGIC = 0x4f545706;
 const ST_HDR_FULL = 0x00, ST_HDR_BARE_ROAD = 0x80, ST_HDR_BARE_WALL = 0x81, ST_HDR_EXT = 0x82;
 const BODY_CACHED_TAG = 0xffffffff;
 const CONTAINER_LOW_HITS = 10000, CONTAINER_CREWED_STRIDE = 5;
-const CHANNEL_COUNT = 12;
+const CHANNEL_COUNT = 13;
 const HOST_EXT_ROOM_STATUS = 0x4f540001;
 const FLUSH_ERR_REFUSAL_CAP = -2;
 
@@ -55,6 +55,19 @@ const RESOURCES = [
   "token", "cpuUnlock", "pixel", "accessKey",
 ];
 const RESOURCE_ID = Object.fromEntries(RESOURCES.map((k, i) => [k, i]));
+// A resource outside RESOURCES (a season's own) travels as `Custom(id)`, ids in first-seen order.
+const CUSTOM_TAG = 255;
+const customResourceId = new Map();
+const customResourceName = [];
+function customId(name) {
+  let id = customResourceId.get(name);
+  if (id === undefined) {
+    id = customResourceName.length;
+    customResourceId.set(name, id);
+    customResourceName.push(name);
+  }
+  return id;
+}
 
 const ENERGY_ONLY_ST = new Set(["spawn", "extension", "tower", "link"]);
 const STORED_ST = new Set([
@@ -318,7 +331,13 @@ class WireWriter {
     this.at = a + 2;
   }
   resource(name) {
-    this.u8(RESOURCE_ID[name] ?? 0);
+    const tag = RESOURCE_ID[name];
+    if (tag !== undefined) {
+      this.u8(tag);
+    } else {
+      this.u8(CUSTOM_TAG);
+      this.u16(customId(name));
+    }
   }
 }
 
@@ -388,11 +407,8 @@ class WireReader {
   }
   resource() {
     const tag = this.u8();
-    if (tag === 255) {
-      this.u16();
-      return "energy";
-    }
-    return RESOURCES[tag] ?? "energy";
+    if (tag === CUSTOM_TAG) return customResourceName[this.u16()];
+    return RESOURCES[tag];
   }
 }
 
@@ -425,6 +441,22 @@ function formatRoomName(wx, wy) {
 
 function hex8(u) {
   return (u >>> 0).toString(16).padStart(8, "0");
+}
+
+// Ids shorter than 24 hex digits (private servers use 15) are zero-padded on the wire, so a
+// leading zero is ambiguous: try the padded id, then each shorter suffix down to a nonzero digit.
+function findByWords(w0, w1, w2, lookup) {
+  const full = hex8(w0) + hex8(w1) + hex8(w2);
+  for (let i = 0; i < full.length; i++) {
+    const hit = lookup(full.slice(i));
+    if (hit) return hit;
+    if (full.charCodeAt(i) !== 48) break;
+  }
+  return undefined;
+}
+function orderIdRd(rd) {
+  const [w0, w1, w2] = rd.objId();
+  return findByWords(w0, w1, w2, (id) => (Game.market.getOrderById(id) ? id : undefined)) ?? hex8(w0) + hex8(w1) + hex8(w2);
 }
 
 const idWordsCache = new Map();
@@ -719,7 +751,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
     }
     try {
-      return Game.getObjectById(hex8(w0) + hex8(w1) + hex8(w2)) ?? undefined;
+      return findByWords(w0, w1, w2, (id) => Game.getObjectById(id));
     } catch {
       return undefined;
     }
@@ -765,6 +797,19 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
     }
     return stopAtMethods ? Object.getOwnPropertyNames(st) : Object.keys(st);
+  }
+
+  // Officially a just-built extension holds 0 energy capacity and a level change reaches it a
+  // tick late (processor extensions/tick.js), so the level's table value is trusted only once read.
+  function extensionCap(f, s, ctx) {
+    if (f.capLevel === ctx.level) return f.fixedEnergyCap;
+    const raw = s.energyCapacity;
+    if (typeof raw !== "number") return -1;
+    if (ctx.extCap < 0 || raw === ctx.extCap) {
+      f.fixedEnergyCap = raw;
+      f.capLevel = ctx.level;
+    }
+    return raw;
   }
 
   function writeStore(w, st, energyFastObj, stId, f, capacityless, energyOverride, capOverride) {
@@ -1084,7 +1129,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       boostedCarry = f.boostedCarry;
     } else {
       const body = spawning ? null : c.body;
-      w.ensure(4 + len * 4);
+      w.ensure(4 + len * 6);
       const b = w.buf;
       const start = w.at;
       let a = start;
@@ -1099,7 +1144,13 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         if (p && p.boost) {
           if (t === 2) boostedCarry = true;
           b[a++] = 1;
-          b[a++] = RESOURCE_ID[p.boost] ?? 0;
+          const tag = RESOURCE_ID[p.boost];
+          if (tag !== undefined) {
+            b[a++] = tag;
+          } else {
+            const id = customId(p.boost);
+            b[a++] = CUSTOM_TAG; b[a++] = id & 0xff; b[a++] = id >>> 8;
+          }
         } else b[a++] = 0;
       }
       w.at = a;
@@ -1338,15 +1389,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
     }
     if (stId === ST_EXTENSION && oid > 0) {
-      let cap = ctx.extCap >= 0 && oid === ctx.oid ? ctx.extCap : (f.capLevel === ctx.level ? f.fixedEnergyCap : -1);
-      if (cap < 0) {
-        const rawCap = s.energyCapacity;
-        if (typeof rawCap === "number") {
-          cap = rawCap;
-          f.fixedEnergyCap = rawCap;
-          f.capLevel = ctx.level;
-        }
-      }
+      const cap = extensionCap(f, s, ctx);
       if (cap >= 0) {
         const e = !isOff && oid === 1 && ctx.energyState >= 0 ? (ctx.energyState === 1 ? cap : 0) : (s.energy | 0);
         f.energyCached = e;
@@ -1443,7 +1486,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.u8(0);
         w.u32(pwr);
       } else if (f.energyFast) {
-        const capOv = stId === ST_EXTENSION && ctx.extCap >= 0 && oid === ctx.oid ? ctx.extCap : -1;
+        const capOv = stId === ST_EXTENSION ? extensionCap(f, s, ctx) : -1;
         const eOv =
           !isOff && oid === 1 && ctx.energyState >= 0 && (stId === ST_SPAWN || stId === ST_EXTENSION)
             ? (ctx.energyState === 1 ? (capOv >= 0 ? capOv : f.fixedEnergyCap) : 0)
@@ -2540,7 +2583,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         if (!id) cacheable = false;
         const [w0, w1, w2] = parseHexId(id);
         const p = m.pos;
-        gMin[i] = { id, w0, w1, w2, x: p.x, y: p.y, typeId: RESOURCE_ID[m.mineralType] ?? 0, density: -1, prevAmt: 0, regenAt: 0, dirty: false, hasEffects: false, isMineral: true };
+        gMin[i] = { id, w0, w1, w2, x: p.x, y: p.y, mineralType: m.mineralType, density: -1, prevAmt: 0, regenAt: 0, dirty: false, hasEffects: false, isMineral: true };
       }
       geom = { sources: gSrc, minerals: gMin, seenTick: now, prevPeaceful: peaceful, ctrlOid, resOid: ctrlCtx.resOid };
       if (cacheable) {
@@ -2595,7 +2638,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const g = gMin[i];
       w.objIdWords(g.w0, g.w1, g.w2);
       w.pos(g.x, g.y);
-      w.u8(g.typeId);
+      w.resource(g.mineralType);
       if (m === null) {
         w.u32(g.prevAmt);
         w.u8(g.density);
@@ -3182,6 +3225,19 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         chanWriter.u8(id);
         chanWriter.str(String(val));
       }
+    } else if (chId === 13) {
+      // Each kind in the order official Game.* enumerates it.
+      const creeps = Object.values(Game.creeps || {});
+      const structIds = Object.keys(Game.structures || {});
+      const siteIds = Object.keys(Game.constructionSites || {});
+      chanWriter.u32(creeps.length + structIds.length + siteIds.length);
+      const put = (id) => {
+        const [w0, w1, w2] = parseHexId(id);
+        chanWriter.objIdWords(w0, w1, w2);
+      };
+      for (let i = 0; i < creeps.length; i++) put(creeps[i].id);
+      for (let i = 0; i < structIds.length; i++) put(structIds[i]);
+      for (let i = 0; i < siteIds.length; i++) put(siteIds[i]);
     } else {
       chanWriter.u32(0);
     }
@@ -3485,11 +3541,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         const type = rd.u8() === 1 ? "sell" : "buy", r = rd.resource(), price = rd.u64() / 1000, totalAmount = rd.u32(), roomName = rd.opt(() => rd.roomName());
         return Game.market.createOrder({ type, resourceType: r, price, totalAmount, roomName }) | 0;
       }
-      if (act === 1) { const [w0, w1, w2] = rd.objId(); return Game.market.cancelOrder(hex8(w0) + hex8(w1) + hex8(w2)) | 0; }
-      if (act === 2) { const [w0, w1, w2] = rd.objId(), p = rd.u64() / 1000; return Game.market.changeOrderPrice(hex8(w0) + hex8(w1) + hex8(w2), p) | 0; }
-      if (act === 3) { const [w0, w1, w2] = rd.objId(), a = rd.u32(); return Game.market.extendOrder(hex8(w0) + hex8(w1) + hex8(w2), a) | 0; }
-      const [w0, w1, w2] = rd.objId(), amt = rd.u32(), roomName = rd.opt(() => rd.roomName());
-      return Game.market.deal(hex8(w0) + hex8(w1) + hex8(w2), amt, roomName) | 0;
+      if (act === 1) { const id = orderIdRd(rd); return Game.market.cancelOrder(id) | 0; }
+      if (act === 2) { const id = orderIdRd(rd), p = rd.u64() / 1000; return Game.market.changeOrderPrice(id, p) | 0; }
+      if (act === 3) { const id = orderIdRd(rd), a = rd.u32(); return Game.market.extendOrder(id, a) | 0; }
+      const id = orderIdRd(rd), amt = rd.u32(), roomName = rd.opt(() => rd.roomName());
+      return Game.market.deal(id, amt, roomName) | 0;
     }
     if (tag === 1) {
       const act = rd.u8();
@@ -3810,6 +3866,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     writer.u64(1);           // 10 TerminalNetwork
     writer.u64(rulesRev);    // 11 Rules
     writer.u64(segmentsRev); // 12 Segments
+    writer.u64(now + 1);     // 13 OwnOrder
 
     // Loaded segment IDs (payloads fetched lazily via channel 12)
     writer.u32(segKeys.length);

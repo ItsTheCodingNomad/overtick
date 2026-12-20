@@ -41,7 +41,12 @@ impl Default for SandboxConfig {
 impl SandboxConfig {
     #[must_use]
     pub fn total_fuel_budget(&self) -> u64 {
-        let clamped_cpu = self.cpu_limit.max(0.0);
+        self.cpu_to_fuel(self.cpu_limit)
+    }
+
+    #[must_use]
+    pub fn cpu_to_fuel(&self, cpu: f64) -> u64 {
+        let clamped_cpu = cpu.max(0.0);
         let raw = clamped_cpu * (self.fuel_per_cpu as f64);
         if !raw.is_finite() || raw <= 0.0 {
             return 0;
@@ -85,6 +90,8 @@ pub enum TickOutcome {
     AllocFailed,
     GuestError(i32),
     Trapped(String),
+    /// Skipped without running: a negative bucket (driver `make.js`).
+    BucketEmpty,
 }
 
 #[derive(Debug, Clone)]
@@ -96,4 +103,21 @@ pub struct WasmTickResult {
     pub intents: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     pub global_intents: Vec<(UserId, GlobalIntent)>,
     pub output: BotOutput,
+    pub cpu_bucket: f64,
+}
+
+impl WasmTickResult {
+    #[must_use]
+    pub fn empty(outcome: TickOutcome, cpu_bucket: f64) -> Self {
+        Self {
+            outcome,
+            cpu_used: 0.0,
+            fuel_consumed: 0,
+            accepted_intents: 0,
+            intents: BTreeMap::new(),
+            global_intents: Vec::new(),
+            output: BotOutput::default(),
+            cpu_bucket,
+        }
+    }
 }

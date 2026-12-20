@@ -2123,6 +2123,29 @@ fn builtins_match_the_official_node_26_v8() {
 }
 
 #[test]
+fn overdue_decay_timer_reads_negative_like_official() {
+    // Official `ticksToDecay` is `nextDecayTime - Game.time`, unclamped.
+    let (mut world, user) = runtime_parity_world(100);
+    world.rooms.get_mut(&"W0N0".parse().unwrap()).unwrap().structures.push(Structure {
+        id: ObjId::from_u64(720),
+        pos: Pos::new(14, 14).unwrap(),
+        owner: None,
+        hits: 5000,
+        hits_max: 5000,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Road { next_decay_time: 95 },
+    });
+    let src = r#"
+    module.exports.loop = function() {
+      console.log(Game.rooms['W0N0'].find(FIND_STRUCTURES, { filter: { structureType: STRUCTURE_ROAD } })[0].ticksToDecay);
+    };
+    "#;
+    let res = run_js(&world, user, src);
+    assert_eq!(res.output.logs, vec!["-5"]);
+}
+
+#[test]
 fn room_position_packs_like_official_for_prototype_built_positions() {
     // screeps-game-api builds positions as `Object.create(RoomPosition.prototype)` plus the
     // `__packedPos` setter, and reads them back through the getter.

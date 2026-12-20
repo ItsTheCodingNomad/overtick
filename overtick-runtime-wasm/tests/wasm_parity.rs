@@ -13,9 +13,9 @@ use std::{
 };
 
 use colony_bot::ColonyBot;
-use overtick_engine::{RoomState, SimRunner, World};
+use overtick_engine::{RoomState, SimRunner, World, WorldSnapshot};
 use overtick_runtime_wasm::{SandboxConfig, TickOutcome, WasmEngine};
-use overtick_sdk::NativeBotAdapter;
+use overtick_sdk::{NativeBotAdapter, NativeReadBackend, WorldView};
 use overtick_types::{
     BodyPart, BodyPartType, Creep, ErrorCode, Intent, ObjId, Pos, ResourceType, RoomName, Source,
     Store, Structure, StructureData, Terrain, TileTerrain, UserId,
@@ -415,15 +415,11 @@ fn vision_isolation_rejects_hidden_room_intent_and_allows_static_terrain() {
     assert_eq!(res.accepted_intents, 0);
 }
 
-#[test]
-fn intent_cpu_budget_returns_busy_when_exhausted() {
-    // Submit two valid say intents in one batch against a 0.3 CPU budget
-    // (0.2 CPU per intent -> first succeeds, second hits Busy = -4).
-    let (mut world, home, _hidden, user) = make_test_world();
-    world.rooms.get_mut(&home).unwrap().creeps.push(Creep {
-        id: ObjId::from_u64(50),
-        name: "talker".into(),
-        owner: user,
+fn test_creep(id: u64, name: &str, owner: UserId) -> Creep {
+    Creep {
+        id: ObjId::from_u64(id),
+        name: name.into(),
+        owner,
         pos: Pos::new(26, 20).unwrap(),
         body: vec![BodyPart::fresh(BodyPartType::Move)],
         hits: 100,
@@ -435,13 +431,37 @@ fn intent_cpu_budget_returns_busy_when_exhausted() {
         say: None,
         stronghold_id: None,
         user_summoned: None,
-    });
+    }
+}
+
+#[test]
+fn sdk_my_creeps_follow_creation_order_across_rooms() {
+    // Official `Game.creeps` lists creeps by creation, not by room.
+    let (mut world, home, other, user) = make_test_world();
+    let first_room = *world.rooms.keys().next().unwrap();
+    let second_room = if first_room == home { other } else { home };
+    world.rooms.get_mut(&first_room).unwrap().creeps.push(test_creep(91, "late", user));
+    world.rooms.get_mut(&second_room).unwrap().creeps.push(test_creep(90, "early", user));
+    let snapshot = WorldSnapshot::for_user(&world, user);
+    let backend = NativeReadBackend::new(&snapshot);
+    let view = WorldView::new(&backend);
+    assert_eq!(view.room_names().collect::<Vec<_>>(), [first_room, second_room]);
+    assert_eq!(view.my_creeps().map(|c| c.name()).collect::<Vec<_>>(), ["early", "late"]);
+    let order = view.own_order();
+    let pos = |id| order.iter().position(|&o| o == ObjId::from_u64(id)).unwrap();
+    assert!(pos(90) < pos(91));
+}
+
+/// A world whose home room holds the user's creep 50, and a guest body that flushes
+/// `says` say intents for it (the flush result dropped).
+fn say_flush_world_and_body(says: usize) -> (World, UserId, Vec<u8>) {
+    let (mut world, home, _hidden, user) = make_test_world();
+    world.rooms.get_mut(&home).unwrap().creeps.push(test_creep(50, "talker", user));
     let say = Intent::Creep {
         actor: ObjId::from_u64(50),
         action: overtick_types::CreepAction::Say { message: "hi".into(), is_public: true },
     };
-    let batch =
-        TickBatch { intents: vec![(home, say.clone()), (home, say)], ..TickBatch::default() };
+    let batch = TickBatch { intents: vec![(home, say); says], ..TickBatch::default() };
     let mut encoded = Vec::new();
     encode_tick_batch(&mut Writer::new(&mut encoded), &batch);
 
@@ -462,6 +482,14 @@ fn intent_cpu_budget_returns_busy_when_exhausted() {
     body.push(0x41);
     push_sleb(&mut body, 256);
     body.extend_from_slice(&[0x10, 0x00, 0x1a]); // call flush_batch; drop
+    (world, user, body)
+}
+
+#[test]
+fn intent_cpu_budget_returns_busy_when_exhausted() {
+    // Submit two valid say intents in one batch against a 0.3 CPU budget
+    // (0.2 CPU per intent -> first succeeds, second hits Busy = -4).
+    let (world, user, mut body) = say_flush_world_and_body(2);
     body.push(0x41);
     push_sleb(&mut body, 4008);
     body.extend_from_slice(&[0x2c, 0x00, 0x00]); // i32.load8_s (first refusal's code)
@@ -471,10 +499,58 @@ fn intent_cpu_budget_returns_busy_when_exhausted() {
     let module = engine.compile(&wasm).unwrap();
     let cfg = SandboxConfig { cpu_limit: 0.3, fuel_per_cpu: 1_000_000, ..SandboxConfig::default() };
     let mut bot = module.instantiate(cfg).unwrap();
+    bot.set_cpu_bucket(0.0);
 
     let res = bot.run_tick(&world, user).unwrap();
     assert_eq!(res.accepted_intents, 1);
     assert_eq!(res.outcome, TickOutcome::GuestError(i32::from(ErrorCode::Busy.as_i8())));
+}
+
+#[test]
+fn guest_trap_keeps_the_intents_it_flushed() {
+    // Officially an exception out of `loop()` still commits the intents already issued.
+    let (world, user, mut body) = say_flush_world_and_body(1);
+    body.push(0x00); // unreachable
+    let wasm = build_minimal_wasm(&body);
+    let engine = WasmEngine::new().unwrap();
+    let module = engine.compile(&wasm).unwrap();
+    let mut bot = module.instantiate(SandboxConfig::default()).unwrap();
+
+    let res = bot.run_tick(&world, user).unwrap();
+    assert!(matches!(res.outcome, TickOutcome::Trapped(_)));
+    assert_eq!(res.accepted_intents, 1);
+    assert_eq!(res.intents.values().map(Vec::len).sum::<usize>(), 1);
+}
+
+#[test]
+fn bucket_funds_tick_limit_and_follows_official_accounting() {
+    let engine = WasmEngine::new().unwrap();
+    let cfg = SandboxConfig { cpu_limit: 1.0, fuel_per_cpu: 50_000, ..SandboxConfig::default() };
+    let (world, _home, _hidden, user) = make_test_world();
+
+    // An idle tick banks `limit - ceil(used)`.
+    let idle = engine.compile(&build_minimal_wasm(&[0x41, 0x00])).unwrap();
+    let mut bot = idle.instantiate(cfg).unwrap();
+    bot.set_cpu_bucket(3.0);
+    let res = bot.run_tick(&world, user).unwrap();
+    assert_eq!(res.outcome, TickOutcome::Ok);
+    assert!((res.cpu_bucket - (3.0 + 1.0 - res.cpu_used.ceil())).abs() < 1e-9);
+
+    // A runaway tick may burn `min(bucket + limit, 500)` CPU; a timeout leaves the bucket alone.
+    let spin =
+        engine.compile(&build_minimal_wasm(&[0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00])).unwrap();
+    let mut bot = spin.instantiate(cfg).unwrap();
+    bot.set_cpu_bucket(3.0);
+    let res = bot.run_tick(&world, user).unwrap();
+    assert_eq!(res.outcome, TickOutcome::OutOfFuel);
+    assert!(res.fuel_consumed > 3 * 50_000, "the bucket funds fuel beyond `limit`");
+    assert!((res.cpu_bucket - 3.0).abs() < 1e-9);
+
+    // A negative bucket skips the tick and refills by `limit`.
+    bot.set_cpu_bucket(-0.5);
+    let res = bot.run_tick(&world, user).unwrap();
+    assert_eq!(res.outcome, TickOutcome::BucketEmpty);
+    assert!((res.cpu_bucket - 0.5).abs() < 1e-9);
 }
 
 #[test]
@@ -491,6 +567,7 @@ fn wasm_instance_recovers_after_trap_instead_of_bricking() {
     let tight =
         SandboxConfig { cpu_limit: 0.0001, fuel_per_cpu: 1_000_000, ..SandboxConfig::default() };
     let mut bot = module.instantiate(tight).unwrap();
+    bot.set_cpu_bucket(0.0);
     let r1 = bot.run_tick(&world, user).unwrap();
     assert_eq!(r1.outcome, TickOutcome::OutOfFuel);
 

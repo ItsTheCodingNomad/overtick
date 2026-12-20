@@ -448,7 +448,11 @@ async fn api_get_user_code(
         return (StatusCode::OK, Json(json!({ "error": "no code" })));
     };
     let (branch, modules) = state.user_js_branch_modules(uid, Some(&name));
-    (StatusCode::OK, Json(json!({ "ok": 1, "branch": branch, "modules": modules })))
+    let mut body = json!({ "ok": 1, "branch": branch, "modules": modules });
+    if let Some(wasm) = state.seated_wasm(uid) {
+        let _ = body.insert("wasm", json!({ "size": wasm.size, "sha256": wasm.sha256 }));
+    }
+    (StatusCode::OK, Json(body))
 }
 
 async fn api_user_branches(

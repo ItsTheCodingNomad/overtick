@@ -3,8 +3,8 @@ use std::{borrow::Cow, cell::OnceCell, collections::BTreeMap};
 use overtick_engine::runtime::{Bot, IntentSink, WorldSnapshot};
 use overtick_types::{
     ConstructionSite, CpuInfo, ErrorCode, Flag, ForeignSegment, GlobalIntent, Intent,
-    IntentRefusal, MarketHistoryEntry, MarketOrder, MarketTransaction, PowerCreepAccount, RoomName,
-    RoomStatusInfo, ServerRules, TerminalNetwork, Terrain, UserId, UserState,
+    IntentRefusal, MarketHistoryEntry, MarketOrder, MarketTransaction, ObjId, PowerCreepAccount,
+    RoomName, RoomStatusInfo, ServerRules, TerminalNetwork, Terrain, UserId, UserState,
 };
 
 use crate::{
@@ -21,6 +21,7 @@ pub struct NativeReadBackend<'a> {
     flags: OnceCell<Vec<Flag>>,
     power_creeps: OnceCell<Vec<PowerCreepAccount>>,
     my_sites: OnceCell<Vec<(RoomName, ConstructionSite)>>,
+    own_order: OnceCell<Vec<ObjId>>,
 }
 
 impl std::fmt::Debug for NativeReadBackend<'_> {
@@ -42,6 +43,7 @@ impl<'a> NativeReadBackend<'a> {
             flags: OnceCell::new(),
             power_creeps: OnceCell::new(),
             my_sites: OnceCell::new(),
+            own_order: OnceCell::new(),
         }
     }
 }
@@ -117,6 +119,10 @@ impl ReadBackend for NativeReadBackend<'_> {
 
     fn my_construction_sites(&self) -> &[(RoomName, ConstructionSite)] {
         self.my_sites.get_or_init(|| self.snapshot.my_construction_sites())
+    }
+
+    fn own_order(&self) -> &[ObjId] {
+        self.own_order.get_or_init(|| self.snapshot.own_order())
     }
 
     fn room_status(&self, room: RoomName) -> Option<RoomStatusInfo> {

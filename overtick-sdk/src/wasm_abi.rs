@@ -20,9 +20,9 @@ mod guest {
     };
     use overtick_types::{
         ConstructionSite, CpuInfo, ErrorCode, Flag, ForeignSegment, GlobalIntent, Intent,
-        IntentRefusal, MarketHistoryEntry, MarketOrder, MarketTransaction, PowerCreepAccount,
-        RoomName, RoomState, RoomStatusInfo, RoomStatusKind, ServerRules, TERRAIN_BYTES,
-        TerminalNetwork, Terrain, UserId, UserState,
+        IntentRefusal, MarketHistoryEntry, MarketOrder, MarketTransaction, ObjId,
+        PowerCreepAccount, RoomName, RoomState, RoomStatusInfo, RoomStatusKind, ServerRules,
+        TERRAIN_BYTES, TerminalNetwork, Terrain, UserId, UserState,
         constants::{
             validate_active_segments, validate_raw_memory, validate_segment_id,
             validate_segment_ids, validate_segment_write,
@@ -33,9 +33,9 @@ mod guest {
         codec::Writer,
         frame::{
             decode_flags, decode_market_history, decode_market_orders, decode_my_sites,
-            decode_power_creeps, decode_room_status, decode_rules, decode_segments,
-            decode_terminal_network, decode_tick_frame_cached, decode_transactions,
-            decode_usernames,
+            decode_own_order, decode_power_creeps, decode_room_status, decode_rules,
+            decode_segments, decode_terminal_network, decode_tick_frame_cached,
+            decode_transactions, decode_usernames,
         },
         intent::{decode_refusals, encode_tick_batch},
         refusals_capacity,
@@ -75,6 +75,7 @@ mod guest {
         terminal_network: Option<Option<TerminalNetwork>>,
         rules: Option<ServerRules>,
         segments: Option<BTreeMap<u8, String>>,
+        own_order: Option<Vec<ObjId>>,
     }
 
     #[derive(Default)]
@@ -191,6 +192,7 @@ mod guest {
         terminal_network: OnceCell<Option<TerminalNetwork>>,
         rules: OnceCell<ServerRules>,
         segments: OnceCell<BTreeMap<u8, String>>,
+        own_order: OnceCell<Vec<ObjId>>,
     }
 
     impl WasmReadBackend {
@@ -225,6 +227,8 @@ mod guest {
             let rules = seed_cell(&mut cache.rules, pr, cr);
             let (pr, cr) = r(ChannelId::Segments);
             let segments = seed_cell(&mut cache.segments, pr, cr);
+            let (pr, cr) = r(ChannelId::OwnOrder);
+            let own_order = seed_cell(&mut cache.own_order, pr, cr);
             Self {
                 frame,
                 terrains: RefCell::new(terrains),
@@ -241,6 +245,7 @@ mod guest {
                 terminal_network,
                 rules,
                 segments,
+                own_order,
             }
         }
 
@@ -259,6 +264,7 @@ mod guest {
             st.channels.terminal_network = self.terminal_network.into_inner();
             st.channels.rules = self.rules.into_inner();
             st.channels.segments = self.segments.into_inner();
+            st.channels.own_order = self.own_order.into_inner();
             st.terrains = self.terrains.into_inner();
             for (_, room) in self.frame.rooms {
                 st.room_pool.push(room);
@@ -375,6 +381,12 @@ mod guest {
         fn my_construction_sites(&self) -> &[(RoomName, ConstructionSite)] {
             self.my_sites.get_or_init(|| {
                 decode_my_sites(&fetch_channel_bytes(ChannelId::MySites)).unwrap_or_default()
+            })
+        }
+
+        fn own_order(&self) -> &[ObjId] {
+            self.own_order.get_or_init(|| {
+                decode_own_order(&fetch_channel_bytes(ChannelId::OwnOrder)).unwrap_or_default()
             })
         }
 

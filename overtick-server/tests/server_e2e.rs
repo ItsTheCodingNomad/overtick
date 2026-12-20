@@ -246,6 +246,19 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(upload["ok"], 1);
+    let (st, code) = http_call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/user/code")
+            .header("x-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let seated = overtick_server::WasmDigest::of(colony_wasm_bytes());
+    assert_eq!(code["wasm"]["size"], seated.size as u64);
+    assert_eq!(code["wasm"]["sha256"], seated.sha256.as_str());
 
     // 4. On-demand diff invariant: stepping with ZERO room subscribers tracks 0 rooms!
     state.step_once();
@@ -802,6 +815,29 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     assert_eq!(
         overtick_server::gzip::decode_gz_base64(sub["data"].as_str().unwrap()).unwrap(),
         b"99"
+    );
+
+    // 4a. A missing parent throws in the hidden expression, and the error reaches the console.
+    let (st, _) = http_call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/user/memory")
+            .header("x-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "path": "nope.x", "value": 1 }).encode()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    state.step_once();
+    assert!(
+        state
+            .recent_logs(uid)
+            .iter()
+            .any(|l| l.contains("TypeError: Cannot set properties of undefined (setting 'x')")),
+        "{:?}",
+        state.recent_logs(uid)
     );
 
     // 4b. POST gz:-compressed memory payload and read back with ?raw=1

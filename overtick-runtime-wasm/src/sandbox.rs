@@ -5,10 +5,11 @@ use overtick_engine::{
     validate_global_intent_snapshot, validate_visible_intent,
 };
 use overtick_types::{
-    BotOutput, ErrorCode, GlobalIntent, Intent, IntentRefusal, RoomName, RoomStatusKind,
+    BotOutput, CpuInfo, ErrorCode, GlobalIntent, Intent, IntentRefusal, RoomName, RoomStatusKind,
     TERRAIN_BYTES, Terrain, TickSnapshot, UserId,
     constants::{
-        MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH, append_visual, validate_active_segments,
+        CPU_BUCKET_SIZE, MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH, append_visual,
+        cpu_bucket_after_run, cpu_bucket_after_skip, cpu_tick_limit, validate_active_segments,
         validate_raw_memory, validate_segment_id, validate_segment_ids, validate_segment_write,
     },
 };
@@ -20,7 +21,7 @@ use overtick_wire::{
     codec::Writer,
     frame::{
         encode_flags, encode_market_history, encode_market_orders, encode_my_sites,
-        encode_power_creeps, encode_room_status, encode_rules, encode_segments,
+        encode_own_order, encode_power_creeps, encode_room_status, encode_rules, encode_segments,
         encode_terminal_network, encode_tick_frame, encode_transactions, encode_usernames,
     },
     intent::{decode_tick_batch, encode_refusals},
@@ -120,6 +121,7 @@ pub struct WasmBotInstance {
     last_revs: [u64; CHANNEL_COUNT],
     last_channel_hashes: [u64; CHANNEL_COUNT],
     last_result: Option<WasmTickResult>,
+    cpu_bucket: f64,
 }
 
 type InstantiatedGuest =
@@ -188,6 +190,7 @@ impl WasmBotInstance {
             last_revs: [0; CHANNEL_COUNT],
             last_channel_hashes: [0; CHANNEL_COUNT],
             last_result: None,
+            cpu_bucket: CPU_BUCKET_SIZE,
         })
     }
 
@@ -199,6 +202,15 @@ impl WasmBotInstance {
         self.alloc_fn = alloc_fn;
         self.tick_fn = tick_fn;
         Ok(())
+    }
+
+    pub fn set_cpu_bucket(&mut self, bucket: f64) {
+        self.cpu_bucket = bucket.min(CPU_BUCKET_SIZE);
+    }
+
+    #[must_use]
+    pub const fn cpu_bucket(&self) -> f64 {
+        self.cpu_bucket
     }
 
     #[must_use]
@@ -237,6 +249,9 @@ impl WasmBotInstance {
         for (&id, data) in &tick_snapshot.segments {
             seg_hash = fnv_mix(fnv_mix(seg_hash, u64::from(id)), hash_bytes(data.as_bytes()));
         }
+        let own_hash = tick_snapshot.own_order.iter().fold(FNV_OFFSET, |h, id| {
+            fnv_mix(fnv_mix(h, id.raw() as u64), (id.raw() >> 64) as u64)
+        });
         let hashes = [
             hash_bytes(snapshot.raw_memory()),
             tick_snapshot.orders.len() as u64,
@@ -250,6 +265,7 @@ impl WasmBotInstance {
             hash_bytes(&net_buf),
             hash_bytes(&rules_buf),
             seg_hash,
+            own_hash,
         ];
         // These channels are fingerprinted by length only, so a non-empty one is always resent.
         let length_only = ChannelId::MarketOrders.index()..=ChannelId::MySites.index();
@@ -267,18 +283,25 @@ impl WasmBotInstance {
         &mut self,
         snapshot: &WorldSnapshot<'_>,
     ) -> Result<WasmTickResult, WasmError> {
+        let config = self.store.data().config;
+        if let Some(next) = cpu_bucket_after_skip(self.cpu_bucket, config.cpu_limit) {
+            self.cpu_bucket = next;
+            let result = WasmTickResult::empty(TickOutcome::BucketEmpty, self.cpu_bucket);
+            self.last_result = Some(result.clone());
+            return Ok(result);
+        }
         self.tick_seq += 1;
         let tick_snapshot = snapshot.to_tick_snapshot();
         self.sync_missing_terrains(snapshot);
-        let config = self.store.data().config;
-        let fuel_budget = config.total_fuel_budget();
+        let tick_limit = cpu_tick_limit(self.cpu_bucket, config.cpu_limit);
+        let fuel_budget = config.cpu_to_fuel(tick_limit);
         let channel_revs = self.update_channel_revs(snapshot, &tick_snapshot);
 
         let header = TickHeader {
             time: tick_snapshot.time,
             user: tick_snapshot.user,
             user_state: tick_snapshot.user_state.clone(),
-            cpu: snapshot.cpu_info(),
+            cpu: CpuInfo { limit: config.cpu_limit, tick_limit, bucket: self.cpu_bucket.max(0.0) },
             season12_score: tick_snapshot.season12_score,
             user_site_count: tick_snapshot.user_site_count as u32,
             channel_revs,
@@ -336,34 +359,29 @@ impl WasmBotInstance {
         fuel_consumed: u64,
         config: SandboxConfig,
     ) -> Result<WasmTickResult, WasmError> {
-        let discarded = !matches!(outcome, TickOutcome::Ok | TickOutcome::GuestError(_));
+        // Officially an exception out of `loop()` still commits the tick; only a CPU timeout loses it.
+        let timed_out = matches!(outcome, TickOutcome::OutOfFuel | TickOutcome::EpochTimeout);
         let active = self.store.data_mut().active.take();
-        if discarded {
+        if !matches!(outcome, TickOutcome::Ok | TickOutcome::GuestError(_)) {
             self.reset_after_trap(config)?;
         }
-        Ok(match active {
-            Some(a) if !discarded => WasmTickResult {
-                outcome,
-                cpu_used,
-                fuel_consumed,
-                accepted_intents: a.accepted_count,
-                intents: a.accepted,
-                global_intents: a.global_accepted,
-                output: a.out,
-            },
-            other => WasmTickResult {
-                outcome,
-                cpu_used,
-                fuel_consumed,
-                accepted_intents: 0,
-                intents: BTreeMap::new(),
-                global_intents: Vec::new(),
-                output: BotOutput {
-                    logs: other.map_or_else(Vec::new, |a| a.out.logs),
-                    ..BotOutput::default()
-                },
-            },
-        })
+        if !timed_out {
+            self.cpu_bucket = cpu_bucket_after_run(self.cpu_bucket, config.cpu_limit, cpu_used);
+        }
+        let mut result = WasmTickResult::empty(outcome, self.cpu_bucket);
+        result.cpu_used = cpu_used;
+        result.fuel_consumed = fuel_consumed;
+        if let Some(a) = active {
+            if timed_out {
+                result.output.logs = a.out.logs;
+            } else {
+                result.accepted_intents = a.accepted_count;
+                result.intents = a.accepted;
+                result.global_intents = a.global_accepted;
+                result.output = a.out;
+            }
+        }
+        Ok(result)
     }
 
     fn invoke_guest(&mut self) -> TickOutcome {
@@ -503,6 +521,7 @@ fn encode_channel_into(active: &mut ActiveTick, ch: ChannelId) {
         ChannelId::TerminalNetwork => encode_terminal_network(&mut w, s.terminal_network.as_ref()),
         ChannelId::Rules => encode_rules(&mut w, &s.rules),
         ChannelId::Segments => encode_segments(&mut w, &s.segments),
+        ChannelId::OwnOrder => encode_own_order(&mut w, &s.own_order),
         ChannelId::RawMemory => {}
     }
 }

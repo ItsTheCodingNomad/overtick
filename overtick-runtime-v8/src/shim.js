@@ -1354,11 +1354,11 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
     s.cooldown = raw.data.Link.cooldown;
   } else if (raw.data && raw.data.Rampart) {
     s.isPublic = raw.data.Rampart.is_public;
-    s.ticksToDecay = Math.max(0, raw.data.Rampart.next_decay_time - now);
+    s.ticksToDecay = raw.data.Rampart.next_decay_time - now;
   } else if (raw.data && raw.data.Road) {
-    s.ticksToDecay = Math.max(0, raw.data.Road.next_decay_time - now);
+    s.ticksToDecay = raw.data.Road.next_decay_time - now;
   } else if (raw.data && raw.data.Container) {
-    s.ticksToDecay = Math.max(0, raw.data.Container.next_decay_time - now);
+    s.ticksToDecay = raw.data.Container.next_decay_time - now;
     s.storeCapacity = store.getCapacity() || 0;
   } else if (stype === 'storage') {
     s.storeCapacity = store.getCapacity() || 0;
@@ -1396,10 +1396,10 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
     s.my = false;
     s.owner = { username: 'Power Bank' };
     s.power = store[RESOURCE_POWER] || 0;
-    s.ticksToDecay = Math.max(0, raw.data.PowerBank.decay_time - now);
+    s.ticksToDecay = raw.data.PowerBank.decay_time - now;
   } else if (raw.data && raw.data.Portal) {
     s.destination = posFromPacked(raw.data.Portal.destination_pos, raw.data.Portal.destination_room);
-    s.ticksToDecay = raw.data.Portal.decay_time != null ? Math.max(0, raw.data.Portal.decay_time - now) : undefined;
+    s.ticksToDecay = raw.data.Portal.decay_time != null ? raw.data.Portal.decay_time - now : undefined;
   } else if (raw.data && raw.data.KeeperLair) {
     s.my = false;
     s.owner = { username: 'Source Keeper' };
@@ -1658,7 +1658,7 @@ function hydrateRoom(roomName, raw, myUserId, objById) {
       pos: tPos,
       room,
       deathTime: t.death_time,
-      ticksToDecay: Math.max(0, t.decay_time - now),
+      ticksToDecay: t.decay_time - now,
       creep: deadCreep,
       store: makeStore(t.store, false),
     });
@@ -1685,7 +1685,7 @@ function hydrateRoom(roomName, raw, myUserId, objById) {
       pos: rPos,
       room,
       destroyTime: r.destroy_time,
-      ticksToDecay: Math.max(0, r.decay_time - now),
+      ticksToDecay: r.decay_time - now,
       structure: deadStruct,
       store: makeStore(r.store, false),
     });
@@ -1715,7 +1715,7 @@ function hydrateRoom(roomName, raw, myUserId, objById) {
       depositType: d.deposit_type,
       cooldown: Math.max(0, d.cooldown_time - now),
       lastCooldown: Math.ceil(0.001 * Math.pow(d.harvested || 0, 1.2)),
-      ticksToDecay: Math.max(0, d.decay_time - now),
+      ticksToDecay: d.decay_time - now,
     });
     objById[o.id] = o;
     return o;

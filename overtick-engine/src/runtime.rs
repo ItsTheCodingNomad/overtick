@@ -220,14 +220,39 @@ impl<'a> WorldSnapshot<'a> {
     }
 
     #[must_use]
+    /// In creation order, as official `Game.constructionSites`.
     pub fn my_construction_sites(&self) -> Vec<(RoomName, overtick_types::ConstructionSite)> {
-        self.world
+        let mut sites: Vec<_> = self
+            .world
             .rooms
             .iter()
             .flat_map(|(&rname, r)| {
                 r.sites.iter().filter(|s| s.owner == self.user).map(move |s| (rname, s.clone()))
             })
-            .collect()
+            .collect();
+        sites.sort_by_key(|(_, s)| creation_order(s.id));
+        sites
+    }
+
+    /// The ids of the user's creeps, structures and construction sites in creation order, the
+    /// order official `Game.creeps`, `Game.structures`, `Game.spawns` and
+    /// `Game.constructionSites` keep across rooms.
+    #[must_use]
+    pub fn own_order(&self) -> Vec<ObjId> {
+        let user = self.user;
+        let mut ids: Vec<ObjId> = self
+            .world
+            .rooms
+            .values()
+            .flat_map(|r| {
+                let creeps = r.creeps.iter().filter(|c| c.owner == user).map(|c| c.id);
+                let structures = r.structures.iter().filter(|s| s.owner == Some(user));
+                let sites = r.sites.iter().filter(|s| s.owner == user).map(|s| s.id);
+                creeps.chain(structures.map(|s| s.id)).chain(sites)
+            })
+            .collect();
+        ids.sort_unstable_by_key(|&id| creation_order(id));
+        ids
     }
 
     #[must_use]
@@ -283,27 +308,9 @@ impl<'a> WorldSnapshot<'a> {
         for (&uid, u) in &self.world.users {
             usernames.insert(uid, u.username.clone());
         }
-        let my_construction_sites: Vec<(RoomName, overtick_types::ConstructionSite)> = self
-            .world
-            .rooms
-            .iter()
-            .flat_map(|(&rname, r)| {
-                r.sites.iter().filter(|s| s.owner == self.user).map(move |s| (rname, s.clone()))
-            })
-            .collect();
+        let my_construction_sites = self.my_construction_sites();
         let user_site_count = my_construction_sites.len();
-        let mut own_order: Vec<ObjId> = self
-            .world
-            .rooms
-            .values()
-            .flat_map(|r| {
-                let creeps = r.creeps.iter().filter(|c| c.owner == user).map(|c| c.id);
-                let structures = r.structures.iter().filter(|s| s.owner == Some(user));
-                creeps.chain(structures.map(|s| s.id))
-            })
-            .chain(my_construction_sites.iter().map(|(_, s)| s.id))
-            .collect();
-        own_order.sort_unstable_by_key(|&id| creation_order(id));
+        let own_order = self.own_order();
         TickSnapshot {
             time: self.world.time,
             user: self.user,

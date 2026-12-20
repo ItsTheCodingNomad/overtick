@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use overtick_types::{
     ConstructionSite, CpuInfo, Flag, ForeignSegment, MarketHistoryEntry, MarketOrder,
-    MarketTransaction, PowerCreepAccount, RoomName, RoomState, RoomStatusInfo, ServerRules,
+    MarketTransaction, ObjId, PowerCreepAccount, RoomName, RoomState, RoomStatusInfo, ServerRules,
     TerminalNetwork, UserId, UserState,
 };
 use smol_str::SmolStr;
@@ -358,6 +358,17 @@ pub fn encode_my_sites(w: &mut Writer<'_>, sites: &[(RoomName, ConstructionSite)
         w.u32(s.progress_total);
         w.opt_str(s.name.as_deref());
     }
+}
+
+pub fn encode_own_order(w: &mut Writer<'_>, ids: &[ObjId]) {
+    w.u32(ids.len() as u32);
+    for &id in ids {
+        w.obj_id(id);
+    }
+}
+
+pub fn decode_own_order(bytes: &[u8]) -> Result<Vec<ObjId>, WireError> {
+    Reader::new(bytes).vec(Reader::obj_id)
 }
 
 pub fn decode_my_sites(bytes: &[u8]) -> Result<Vec<(RoomName, ConstructionSite)>, WireError> {

@@ -24,6 +24,7 @@ overtick-types.workspace = true
 postcard.workspace = true
 redb.workspace = true
 serde.workspace = true
+sha2.workspace = true
 simd-json.workspace = true
 subtle.workspace = true
 thiserror.workspace = true

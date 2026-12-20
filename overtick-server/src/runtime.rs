@@ -158,6 +158,21 @@ pub enum SeatedBot {
     Native(Box<dyn overtick_engine::Bot + Send>),
 }
 
+/// Identifies a seated raw `.wasm` upload, so a deploy can verify what runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmDigest {
+    pub size: usize,
+    pub sha256: String,
+}
+
+impl WasmDigest {
+    #[must_use]
+    pub fn of(bytes: &[u8]) -> Self {
+        use sha2::Digest as _;
+        Self { size: bytes.len(), sha256: hex::encode(sha2::Sha256::digest(bytes)) }
+    }
+}
+
 impl std::fmt::Debug for SeatedBot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -229,21 +244,26 @@ pub enum MemoryEdit {
     Raw(Vec<u8>),
 }
 
-fn apply_memory_edits(raw: Vec<u8>, edits: Vec<MemoryEdit>) -> Vec<u8> {
+/// The edited memory, and the console errors of edits whose hidden expression threw.
+fn apply_memory_edits(raw: Vec<u8>, edits: Vec<MemoryEdit>) -> (Vec<u8>, Vec<String>) {
     let mut raw = raw;
+    let mut errors = Vec::new();
     for edit in edits {
         let root = match edit {
             MemoryEdit::Raw(bytes) => {
                 raw = bytes;
                 continue;
             }
-            MemoryEdit::Replace(value) => lodash_extend_source(value),
+            MemoryEdit::Replace(value) => Ok(lodash_extend_source(value)),
             MemoryEdit::Set(path, value) => edit_memory_path(&raw, &path, Some(value)),
             MemoryEdit::Delete(path) => edit_memory_path(&raw, &path, None),
         };
-        raw = root.encode().into_bytes();
+        match root {
+            Ok(root) => raw = root.encode().into_bytes(),
+            Err(e) => errors.push(e),
+        }
     }
-    raw
+    (raw, errors)
 }
 
 /// lodash 3 `_.extend({}, source)`: object entries, array/string indices, nothing otherwise.
@@ -266,9 +286,9 @@ fn lodash_extend_source(value: Option<Value>) -> Value {
     Value::from(out)
 }
 
-/// JS `Memory['a']['b'] = value` / `delete Memory['a']['b']`: a missing or primitive parent
-/// makes the hidden expression fail, leaving memory unchanged.
-fn edit_memory_path(raw: &[u8], path: &str, value: Option<Value>) -> Value {
+/// JS `Memory['a']['b'] = value` / `delete Memory['a']['b']`: a primitive parent ignores
+/// the write, and a missing one throws the `TypeError` V8 reports (memory unchanged).
+fn edit_memory_path(raw: &[u8], path: &str, value: Option<Value>) -> Result<Value, String> {
     let mut buf = raw.to_vec();
     let mut root = simd_json::to_owned_value(&mut buf)
         .ok()
@@ -276,6 +296,9 @@ fn edit_memory_path(raw: &[u8], path: &str, value: Option<Value>) -> Value {
         .unwrap_or_else(Value::object);
     let segs: Vec<&str> = path.split('.').collect();
     let (leaf, parents) = segs.split_last().unwrap_or((&"", &[]));
+    if let Some(e) = memory_path_type_error(&root, parents, leaf, value.is_some()) {
+        return Err(e);
+    }
     let mut cur = Some(&mut root);
     for seg in parents {
         cur = cur.and_then(|v| memory_child(v, seg));
@@ -283,7 +306,32 @@ fn edit_memory_path(raw: &[u8], path: &str, value: Option<Value>) -> Value {
     if let Some(parent) = cur {
         set_memory_child(parent, leaf, value);
     }
-    root
+    Ok(root)
+}
+
+fn memory_path_type_error(root: &Value, parents: &[&str], leaf: &str, set: bool) -> Option<String> {
+    let nullish = |v: Option<&Value>| match v {
+        None => Some("undefined"),
+        Some(Value::Static(simd_json::StaticNode::Null)) => Some("null"),
+        Some(_) => None,
+    };
+    let mut cur = Some(root);
+    for seg in parents {
+        if let Some(kind) = nullish(cur) {
+            return Some(format!("TypeError: Cannot read properties of {kind} (reading '{seg}')"));
+        }
+        cur = match cur {
+            Some(Value::Object(obj)) => obj.get(*seg),
+            Some(Value::Array(items)) => seg.parse::<usize>().ok().and_then(|i| items.get(i)),
+            _ => None,
+        };
+    }
+    let kind = nullish(cur)?;
+    Some(if set {
+        format!("TypeError: Cannot set properties of {kind} (setting '{leaf}')")
+    } else {
+        "TypeError: Cannot convert undefined or null to object".to_owned()
+    })
 }
 
 fn memory_child<'a>(v: &'a mut Value, seg: &str) -> Option<&'a mut Value> {
@@ -330,6 +378,7 @@ struct ServerInner {
     wasm_engine: WasmEngine,
     world: RwLock<World>,
     bots: Mutex<BTreeMap<UserId, SeatedBot>>,
+    seated_wasm: RwLock<BTreeMap<UserId, WasmDigest>>,
     user_branches: RwLock<BTreeMap<UserId, UserCodeBranches>>,
     user_memories: RwLock<BTreeMap<UserId, Vec<u8>>>,
     user_segments: RwLock<BTreeMap<UserId, BTreeMap<u8, String>>>,
@@ -382,6 +431,7 @@ impl ServerState {
         let mut passwords = BTreeMap::new();
         let mut emails = BTreeMap::new();
         let mut bots = BTreeMap::new();
+        let mut seated_wasm = BTreeMap::new();
         let mut user_branches = BTreeMap::new();
         let mut user_memories = BTreeMap::new();
         let mut user_segments = BTreeMap::new();
@@ -424,6 +474,7 @@ impl ServerState {
                 &config,
                 &world,
                 &mut bots,
+                &mut seated_wasm,
                 &mut user_branches,
             )?;
             seed_all_v8_segments(&bots, &user_segments, &user_active_segments);
@@ -435,6 +486,7 @@ impl ServerState {
                 wasm_engine,
                 world: RwLock::new(world),
                 bots: Mutex::new(bots),
+                seated_wasm: RwLock::new(seated_wasm),
                 user_branches: RwLock::new(user_branches),
                 user_memories: RwLock::new(user_memories),
                 user_segments: RwLock::new(user_segments),
@@ -543,6 +595,7 @@ impl ServerState {
         if let Ok(mut bots) = self.inner.bots.lock() {
             bots.insert(user, SeatedBot::Native(bot));
         }
+        self.set_seated_wasm(user, None);
     }
 
     pub fn upload_user_wasm(&self, user: UserId, wasm_bytes: &[u8]) -> Result<(), ServerError> {
@@ -551,6 +604,7 @@ impl ServerState {
         if let Ok(mut bots) = self.inner.bots.lock() {
             bots.insert(user, SeatedBot::Wasm(Box::new(inst)));
         }
+        self.set_seated_wasm(user, Some(WasmDigest::of(wasm_bytes)));
         if let Ok(mut map) = self.inner.user_branches.write() {
             map.remove(&user);
         }
@@ -642,6 +696,7 @@ impl ServerState {
         } else if let Ok(mut bots) = self.inner.bots.lock() {
             bots.remove(&user);
         }
+        self.set_seated_wasm(user, None);
         Ok(())
     }
 
@@ -733,7 +788,21 @@ impl ServerState {
         )
     }
 
+    /// Read apart from `bots`, which stays locked while the bots run.
     #[must_use]
+    pub fn seated_wasm(&self, user: UserId) -> Option<WasmDigest> {
+        self.inner.seated_wasm.read().ok()?.get(&user).cloned()
+    }
+
+    fn set_seated_wasm(&self, user: UserId, digest: Option<WasmDigest>) {
+        if let Ok(mut map) = self.inner.seated_wasm.write() {
+            match digest {
+                Some(d) => map.insert(user, d),
+                None => map.remove(&user),
+            };
+        }
+    }
+
     pub fn user_js_branch_modules(
         &self,
         user: UserId,
@@ -835,6 +904,7 @@ impl ServerState {
             if let Ok(mut bots) = self.inner.bots.lock() {
                 bots.insert(user, SeatedBot::V8(inst));
             }
+            self.set_seated_wasm(user, None);
         }
         self.persist_branches(user, &snapshot, (!sim).then_some(&modules))?;
         if let Ok(mut hub) = self.inner.hub.lock() {
@@ -1182,14 +1252,21 @@ impl ServerState {
         Ok(())
     }
 
-    fn apply_pending_memory_edits(&self) {
+    /// Returns each user's console errors from edits that threw.
+    fn apply_pending_memory_edits(&self) -> BTreeMap<UserId, Vec<String>> {
         let pending =
             self.inner.pending_memory_edits.lock().map_or_default(|mut p| std::mem::take(&mut *p));
-        let updates = pending
-            .into_iter()
-            .map(|(user, edits)| (user, apply_memory_edits(self.raw_memory(user), edits)))
-            .collect();
+        let mut updates = BTreeMap::new();
+        let mut errors = BTreeMap::new();
+        for (user, edits) in pending {
+            let (raw, errs) = apply_memory_edits(self.raw_memory(user), edits);
+            updates.insert(user, raw);
+            if !errs.is_empty() {
+                errors.insert(user, errs);
+            }
+        }
         self.apply_updated_memories(updates);
+        errors
     }
 
     #[must_use]
@@ -2009,10 +2086,13 @@ impl ServerState {
     /// observed rooms, and persists periodic snapshots. Returns the new `world.time`.
     pub fn step_once(&self) -> u32 {
         self.record_tick_interval();
-        self.apply_pending_memory_edits();
+        let edit_errors = self.apply_pending_memory_edits();
         drop(take_set(&self.inner.http_segment_writes));
 
         let mut batch = self.run_all_bots();
+        for (user, errors) in edit_errors {
+            batch.logs_by_user.entry(user).or_default().errors.extend(errors);
+        }
         if let Ok(mut ui_q) = self.inner.pending_ui_intents.lock() {
             for (rname, list) in std::mem::take(&mut *ui_q) {
                 batch.room_intents.entry(rname).or_default().extend(list);
@@ -2311,6 +2391,9 @@ impl ServerState {
                     .with_foreign_segment(foreign.as_ref())
                     .with_cpu(cpu_info)
                     .with_rules(&rules);
+                if let SeatedBot::Wasm(inst) = seated {
+                    inst.set_cpu_bucket(bucket);
+                }
                 let mut outcome = run_non_v8_bot(&snapshot, seated);
                 if !cmds.is_empty() {
                     outcome
@@ -2318,7 +2401,11 @@ impl ServerState {
                         .push("Console evaluation is only available for JS/V8 bots".to_owned());
                 }
                 let mem_len = outcome.output.raw_memory.as_ref().map_or(mem.len(), Vec::len);
-                batch.cpu_by_user.insert(user, (Some(outcome.cpu_used), mem_len));
+                let cpu = (!outcome.cpu_limit_hit).then_some(outcome.cpu_used);
+                batch.cpu_by_user.insert(user, (cpu, mem_len));
+                if let Some(bucket) = outcome.cpu_bucket {
+                    batch.bucket_by_user.insert(user, bucket);
+                }
                 record_bot_outcome(batch, user, outcome);
             }
         }
@@ -3183,6 +3270,7 @@ fn reload_persisted_bots(
     config: &ServerConfig,
     world: &World,
     bots: &mut BTreeMap<UserId, SeatedBot>,
+    seated_wasm: &mut BTreeMap<UserId, WasmDigest>,
     user_branches: &mut BTreeMap<UserId, UserCodeBranches>,
 ) -> Result<(), ServerError> {
     let seed_bucket = |uid: UserId, worker: &V8BotWorker| {
@@ -3194,6 +3282,7 @@ fn reload_persisted_bots(
         if let Ok(module) = wasm_engine.compile(&wasm)
             && let Ok(inst) = module.instantiate(config.sandbox)
         {
+            seated_wasm.insert(uid, WasmDigest::of(&wasm));
             bots.insert(uid, SeatedBot::Wasm(Box::new(inst)));
         }
     }
@@ -3473,8 +3562,16 @@ fn run_non_v8_bot(snapshot: &WorldSnapshot<'_>, seated: &mut SeatedBot) -> BotRu
 
 fn wasm_result_to_outcome(res: overtick_runtime_wasm::WasmTickResult) -> BotRunOutcome {
     let mut errors = Vec::new();
+    let cpu_limit_hit = matches!(
+        res.outcome,
+        overtick_runtime_wasm::TickOutcome::OutOfFuel
+            | overtick_runtime_wasm::TickOutcome::EpochTimeout
+    );
     match res.outcome {
         overtick_runtime_wasm::TickOutcome::Ok => {}
+        overtick_runtime_wasm::TickOutcome::BucketEmpty => {
+            errors.push("Script execution has been terminated: CPU bucket is empty".to_owned());
+        }
         overtick_runtime_wasm::TickOutcome::OutOfFuel => {
             errors.push("CPU/fuel limit exceeded".to_owned());
         }
@@ -3495,6 +3592,8 @@ fn wasm_result_to_outcome(res: overtick_runtime_wasm::WasmTickResult) -> BotRunO
         output: res.output,
         errors,
         cpu_used: res.cpu_used,
+        cpu_bucket: Some(res.cpu_bucket),
+        cpu_limit_hit,
         ..BotRunOutcome::default()
     }
 }
