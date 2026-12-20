@@ -217,45 +217,8 @@ pub const REACTIONS: &[(ResourceType, ResourceType, ResourceType)] = {
 
 /// Official `REACTIONS` input reagents `[a, b]` that produce `product`.
 #[must_use]
-pub const fn reaction_components(product: ResourceType) -> Option<[ResourceType; 2]> {
-    use ResourceType::*;
-    Some(match product {
-        Hydroxide => [Hydrogen, Oxygen],
-        LemergiumHydride => [Hydrogen, Lemergium],
-        KeaniumHydride => [Hydrogen, Keanium],
-        UtriumHydride => [Hydrogen, Utrium],
-        ZynthiumHydride => [Hydrogen, Zynthium],
-        GhodiumHydride => [Hydrogen, Ghodium],
-        LemergiumOxide => [Oxygen, Lemergium],
-        KeaniumOxide => [Oxygen, Keanium],
-        UtriumOxide => [Oxygen, Utrium],
-        ZynthiumOxide => [Oxygen, Zynthium],
-        GhodiumOxide => [Oxygen, Ghodium],
-        ZynthiumKeanite => [Zynthium, Keanium],
-        UtriumLemergite => [Lemergium, Utrium],
-        UtriumAcid => [Hydroxide, UtriumHydride],
-        UtriumAlkalide => [Hydroxide, UtriumOxide],
-        ZynthiumAcid => [Hydroxide, ZynthiumHydride],
-        ZynthiumAlkalide => [Hydroxide, ZynthiumOxide],
-        KeaniumAcid => [Hydroxide, KeaniumHydride],
-        KeaniumAlkalide => [Hydroxide, KeaniumOxide],
-        LemergiumAcid => [Hydroxide, LemergiumHydride],
-        LemergiumAlkalide => [Hydroxide, LemergiumOxide],
-        GhodiumAcid => [Hydroxide, GhodiumHydride],
-        GhodiumAlkalide => [Hydroxide, GhodiumOxide],
-        CatalyzedUtriumAcid => [Catalyst, UtriumAcid],
-        CatalyzedUtriumAlkalide => [Catalyst, UtriumAlkalide],
-        CatalyzedLemergiumAcid => [Catalyst, LemergiumAcid],
-        CatalyzedLemergiumAlkalide => [Catalyst, LemergiumAlkalide],
-        CatalyzedKeaniumAcid => [Catalyst, KeaniumAcid],
-        CatalyzedKeaniumAlkalide => [Catalyst, KeaniumAlkalide],
-        CatalyzedZynthiumAcid => [Catalyst, ZynthiumAcid],
-        CatalyzedZynthiumAlkalide => [Catalyst, ZynthiumAlkalide],
-        CatalyzedGhodiumAcid => [Catalyst, GhodiumAcid],
-        CatalyzedGhodiumAlkalide => [Catalyst, GhodiumAlkalide],
-        Ghodium => [ZynthiumKeanite, UtriumLemergite],
-        _ => return None,
-    })
+pub fn reaction_components(product: ResourceType) -> Option<[ResourceType; 2]> {
+    REACTIONS.iter().find(|r| r.2 == product).map(|&(a, b, _)| [a, b])
 }
 
 /// Official `REACTIONS[a][b]` commutative reaction product table.

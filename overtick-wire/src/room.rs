@@ -75,100 +75,10 @@ pub fn decode_room_cached(
         let mut body_cache = cache.as_deref_mut().map(|c| &mut c.bodies);
         r.fill_vec(&mut room.creeps, |r| decode_creep(r, body_cache.as_deref_mut()))?;
     }
-    let road_cache = cache.map(|c| &mut c.static_structures);
     r.fill_vec(&mut room.power_creeps, decode_power_creep)?;
     r.fill_vec(&mut room.structures, decode_structure)?;
-    let road_mode = r.u8()?;
-    match road_mode {
-        0 => {}
-        1 => {
-            let n = r.u32()? as usize;
-            let mut roads = Vec::with_capacity(n.min(4096));
-            for _ in 0..n {
-                roads.push(decode_bare_road(r)?);
-            }
-            room.structures.extend_from_slice(&roads);
-            if let Some(cache) = road_cache {
-                cache.insert(name, roads);
-            }
-        }
-        2 => {
-            let patch_n = r.u32()? as usize;
-            let Some(roads) = road_cache.and_then(|c| c.get_mut(&name)) else {
-                return Err(WireError::InvalidTag("road_delta_cache", 2));
-            };
-            for _ in 0..patch_n {
-                let idx = r.u16()? as usize;
-                let hits = r.u32()?;
-                if let Some(st) = roads.get_mut(idx) {
-                    st.hits = hits;
-                }
-            }
-            room.structures.extend_from_slice(roads);
-        }
-        3 => {
-            let n = r.u32()? as usize;
-            let mut statics = Vec::with_capacity(n.min(4096));
-            for _ in 0..n {
-                statics.push(decode_structure(r)?);
-            }
-            room.structures.extend_from_slice(&statics);
-            if let Some(cache) = road_cache {
-                cache.insert(name, statics);
-            }
-        }
-        4 => {
-            let ext_bulk = r.u8()?;
-            let patch_n = r.u32()? as usize;
-            let Some(statics) = road_cache.and_then(|c| c.get_mut(&name)) else {
-                return Err(WireError::InvalidTag("road_delta_cache", 4));
-            };
-            match ext_bulk {
-                0 => {}
-                1 | 2 => {
-                    let full = ext_bulk == 1;
-                    for st in statics.iter_mut() {
-                        if matches!(st.data, StructureData::Extension) && !st.off {
-                            let cap = st.store.capacity_for(ResourceType::Energy).unwrap_or(0);
-                            let mut store = Store::with_resource_capacity(ResourceType::Energy, cap);
-                            if full && cap > 0 {
-                                store.add_unchecked(ResourceType::Energy, cap);
-                            }
-                            st.store = store;
-                        }
-                    }
-                }
-                v => return Err(WireError::InvalidTag("ext_bulk", u32::from(v))),
-            }
-            for _ in 0..patch_n {
-                let idx = r.u16()? as usize;
-                let flags = r.u8()?;
-                let hits = if flags & 1 != 0 { Some(r.u32()?) } else { None };
-                let pub_flag = if flags & 2 != 0 { Some(r.u8()? != 0) } else { None };
-                let energy = if flags & 4 != 0 { Some(r.u32()?) } else { None };
-                if let Some(st) = statics.get_mut(idx) {
-                    if let Some(h) = hits {
-                        st.hits = h;
-                    }
-                    if let Some(p) = pub_flag
-                        && let StructureData::Rampart { is_public, .. } = &mut st.data
-                    {
-                        *is_public = p;
-                    }
-                    if let Some(e) = energy {
-                        let cap = st.store.capacity_for(ResourceType::Energy).unwrap_or(0);
-                        let mut store = Store::with_resource_capacity(ResourceType::Energy, cap);
-                        if e > 0 {
-                            store.add_unchecked(ResourceType::Energy, e);
-                        }
-                        st.store = store;
-                    }
-                }
-            }
-            room.structures.extend_from_slice(statics);
-        }
-        v => return Err(WireError::InvalidTag("road_delta_mode", u32::from(v))),
-    }
+    let static_cache = cache.map(|c| &mut c.static_structures);
+    decode_static_structures(r, name, static_cache, &mut room.structures)?;
     r.fill_vec(&mut room.sources, decode_source)?;
     r.fill_vec(&mut room.minerals, decode_mineral)?;
     r.fill_vec(&mut room.deposits, decode_deposit)?;
@@ -183,6 +93,119 @@ pub fn decode_room_cached(
     room.actions.clear();
     room.npc_move.clear();
     Ok((room, has_terrain))
+}
+
+type StaticCache = BTreeMap<RoomName, Vec<Structure>>;
+
+/// Roads and other rarely changing structures arrive whole (modes 1 and 3) or as patches to what
+/// the cache kept from a frame before (modes 2 and 4).
+fn decode_static_structures(
+    r: &mut Reader<'_>,
+    name: RoomName,
+    cache: Option<&mut StaticCache>,
+    out: &mut Vec<Structure>,
+) -> Result<(), WireError> {
+    match r.u8()? {
+        0 => {}
+        1 => decode_fresh_statics(r, name, cache, out, decode_bare_road)?,
+        2 => {
+            let patch_n = r.u32()?;
+            let roads = cached_statics(cache, name, 2)?;
+            for _ in 0..patch_n {
+                let idx = r.u16()? as usize;
+                let hits = r.u32()?;
+                if let Some(st) = roads.get_mut(idx) {
+                    st.hits = hits;
+                }
+            }
+            out.extend_from_slice(roads);
+        }
+        3 => decode_fresh_statics(r, name, cache, out, decode_structure)?,
+        4 => {
+            let ext_bulk = r.u8()?;
+            let patch_n = r.u32()?;
+            let statics = cached_statics(cache, name, 4)?;
+            fill_extensions(statics, ext_bulk)?;
+            for _ in 0..patch_n {
+                patch_static(r, statics)?;
+            }
+            out.extend_from_slice(statics);
+        }
+        v => return Err(WireError::InvalidTag("road_delta_mode", u32::from(v))),
+    }
+    Ok(())
+}
+
+fn decode_fresh_statics(
+    r: &mut Reader<'_>,
+    name: RoomName,
+    cache: Option<&mut StaticCache>,
+    out: &mut Vec<Structure>,
+    decode: fn(&mut Reader<'_>) -> Result<Structure, WireError>,
+) -> Result<(), WireError> {
+    let n = r.u32()? as usize;
+    let mut statics = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        statics.push(decode(r)?);
+    }
+    out.extend_from_slice(&statics);
+    if let Some(cache) = cache {
+        cache.insert(name, statics);
+    }
+    Ok(())
+}
+
+fn cached_statics(
+    cache: Option<&mut StaticCache>,
+    name: RoomName,
+    mode: u32,
+) -> Result<&mut Vec<Structure>, WireError> {
+    cache.and_then(|c| c.get_mut(&name)).ok_or(WireError::InvalidTag("road_delta_cache", mode))
+}
+
+fn energy_store(capacity: u32, energy: u32) -> Store {
+    let mut store = Store::with_resource_capacity(ResourceType::Energy, capacity);
+    if energy > 0 {
+        store.add_unchecked(ResourceType::Energy, energy);
+    }
+    store
+}
+
+/// `ext_bulk` 1 fills every powered extension, 2 empties them all.
+fn fill_extensions(statics: &mut [Structure], ext_bulk: u8) -> Result<(), WireError> {
+    let full = match ext_bulk {
+        0 => return Ok(()),
+        1 => true,
+        2 => false,
+        v => return Err(WireError::InvalidTag("ext_bulk", u32::from(v))),
+    };
+    for st in statics.iter_mut().filter(|st| matches!(st.data, StructureData::Extension) && !st.off)
+    {
+        let cap = st.store.capacity_for(ResourceType::Energy).unwrap_or(0);
+        st.store = energy_store(cap, if full { cap } else { 0 });
+    }
+    Ok(())
+}
+
+fn patch_static(r: &mut Reader<'_>, statics: &mut [Structure]) -> Result<(), WireError> {
+    let idx = r.u16()? as usize;
+    let flags = r.u8()?;
+    let hits = if flags & 1 != 0 { Some(r.u32()?) } else { None };
+    let is_public = if flags & 2 != 0 { Some(r.u8()? != 0) } else { None };
+    let energy = if flags & 4 != 0 { Some(r.u32()?) } else { None };
+    let Some(st) = statics.get_mut(idx) else {
+        return Ok(());
+    };
+    if let Some(h) = hits {
+        st.hits = h;
+    }
+    if let (Some(p), StructureData::Rampart { is_public, .. }) = (is_public, &mut st.data) {
+        *is_public = p;
+    }
+    if let Some(e) = energy {
+        st.store = energy_store(st.store.capacity_for(ResourceType::Energy).unwrap_or(0), e);
+    }
+    Ok(())
 }
 
 fn encode_slice<T>(w: &mut Writer<'_>, xs: &[T], mut f: impl FnMut(&mut Writer<'_>, &T)) {
@@ -553,9 +576,8 @@ fn decode_structure(r: &mut Reader<'_>) -> Result<Structure, WireError> {
     if hdr == ST_HDR_EXT {
         let b = r.take(39)?;
         let (id, pos) = decode_id_pos(b)?;
-        let owner = UserId(u64::from_le_bytes([
-            b[14], b[15], b[16], b[17], b[18], b[19], b[20], b[21],
-        ]));
+        let owner =
+            UserId(u64::from_le_bytes([b[14], b[15], b[16], b[17], b[18], b[19], b[20], b[21]]));
         let hits = u32::from_le_bytes([b[22], b[23], b[24], b[25]]);
         let hits_max = u32::from_le_bytes([b[26], b[27], b[28], b[29]]);
         let off = b[30] != 0;
@@ -1229,7 +1251,8 @@ mod tests {
         assert_eq!(r0.creeps[0].body, creep.body);
 
         let (r1, _) =
-            decode_room_cached(&mut Reader::new(&cached_bytes), &mut pool, Some(&mut cache)).unwrap();
+            decode_room_cached(&mut Reader::new(&cached_bytes), &mut pool, Some(&mut cache))
+                .unwrap();
         assert_eq!(r1.creeps[0].body, creep.body);
     }
 }
