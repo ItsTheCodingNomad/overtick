@@ -17,14 +17,15 @@ async function main(input) {
   const { roomName, terrain, userId, users } = input;
   await driver._oracle.open({ rooms: [{ room: roomName, terrain }], objects: [], users: [] });
   // `@screeps/driver` runtime/data.js: a user sees the rooms its objects (but flags and sites)
-  // stand in or observe, and its own objects anywhere.
+  // stand in or observe, and its own objects anywhere, listed after the others.
   const visible = new Set();
   for (const o of input.objects) {
     if (o.user !== userId || o.type === 'flag' || o.type === 'constructionSite') continue;
     visible.add(o.room);
     if (o.type === 'observer') visible.add(o.observeRoom);
   }
-  const seen = input.objects.filter((o) => visible.has(o.room) || o.user === userId);
+  const [own, others] = _.partition(input.objects, (o) => o.user === userId);
+  const seen = [...others.filter((o) => visible.has(o.room)), ...own];
   const runtimeData = {
     time: input.time,
     user: users[userId],

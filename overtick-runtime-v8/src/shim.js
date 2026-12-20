@@ -1530,7 +1530,12 @@ function hydrateEventLog(rawEvents) {
   return out;
 }
 
-function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, structsMap, sitesMap) {
+// driver data.js hands game.js a room's other objects before the player's own.
+function othersFirst(list, isMine) {
+  return list.filter((o) => !isMine(o)).concat(list.filter(isMine));
+}
+
+function hydrateRoom(roomName, raw, myUserId, objById) {
   const room = Object.create(Room.prototype);
   const now = globalThis.Game.time;
   const rawEffects = raw.effects || {};
@@ -1559,11 +1564,9 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
   const structures = (raw.structures || []).map((st) => {
     const o = wrapStructure(st, room, myUserId, rawEffects, raw.power_enabled);
     objById[o.id] = o;
-    if (o.my) structsMap[o.id] = o;
     if (o.structureType === 'controller') room.controller = o;
     if (o.structureType === 'storage') room.storage = o;
     if (o.structureType === 'terminal') room.terminal = o;
-    if (o.my && o.structureType === 'spawn') spawnsMap[o.name] = o;
     if (o.my && !st.off && (o.structureType === 'spawn' || o.structureType === 'extension')) {
       room.energyAvailable += o.store.getUsedCapacity(RESOURCE_ENERGY) || 0;
       room.energyCapacityAvailable += o.store.getCapacity(RESOURCE_ENERGY) || 0;
@@ -1573,7 +1576,6 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
   const creeps = (raw.creeps || []).map((cr) => {
     const o = wrapCreep(cr, room, myUserId, rawEffects);
     objById[o.id] = o;
-    if (o.my) creepsMap[o.name] = o;
     return o;
   });
   const sites = (raw.sites || []).map((si) => {
@@ -1589,7 +1591,6 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
       name: si.name || undefined,
     });
     objById[o.id] = o;
-    if (o.my && sitesMap) sitesMap[o.id] = o;
     return o;
   });
   const resources = (raw.resources || []).map((r) => {
@@ -1741,13 +1742,13 @@ function hydrateRoom(roomName, raw, myUserId, objById, creepsMap, spawnsMap, str
     configurable: true,
     value: {
       sources,
-      structures,
-      creeps,
-      powerCreeps,
-      sites,
+      structures: othersFirst(structures, (o) => o.my),
+      creeps: othersFirst(creeps, (o) => o.my),
+      powerCreeps: othersFirst(powerCreeps, (o) => o.my),
+      sites: othersFirst(sites, (o) => o.my),
       resources,
-      tombstones,
-      ruins,
+      tombstones: othersFirst(tombstones, (o) => o.creep.my),
+      ruins: othersFirst(ruins, (o) => o.structure.my),
       minerals,
       deposits,
       nukes,
@@ -3007,19 +3008,10 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
   };
 
   for (const [roomName, rawRoom] of Object.entries(snap.rooms || {})) {
-    rooms[roomName] = hydrateRoom(
-      roomName,
-      rawRoom,
-      snap.user,
-      objById,
-      creeps,
-      spawns,
-      structures,
-      constructionSites,
-    );
+    rooms[roomName] = hydrateRoom(roomName, rawRoom, snap.user, objById);
   }
   for (const [roomName, si] of snap.my_construction_sites || []) {
-    if (!constructionSites[si.id]) {
+    if (!objById[si.id]) {
       const o = Object.assign(Object.create(ConstructionSite.prototype), {
         id: si.id,
         pos: posFromPacked(si.pos, roomName),
@@ -3032,7 +3024,17 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
         name: si.name || undefined,
       });
       objById[o.id] = o;
-      constructionSites[o.id] = o;
+    }
+  }
+  for (const id of snap.own_order || []) {
+    const o = objById[id];
+    if (o instanceof ConstructionSite) {
+      constructionSites[id] = o;
+    } else if (o instanceof Creep) {
+      if (!(o.name in creeps)) creeps[o.name] = o;
+    } else if (o) {
+      structures[id] = o;
+      if (o.structureType === 'spawn') spawns[o.name] = o;
     }
   }
   for (const f of snap.flags || []) {

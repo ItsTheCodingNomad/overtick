@@ -34,6 +34,13 @@ function runGetDiff(req) {
   return normalizeUndefinedToNull(raw);
 }
 
+// driver data.js `_.extend(mapById(others), userObjects)`: the rooms' other objects, then the
+// player's own, each in MMO storage (`_id`, creation) order.
+function driverRoomObjects(objects, userId) {
+  const [own, others] = _.partition(_.sortBy(_.cloneDeep(_.values(objects)), '_id'), (o) => o.user == userId);
+  return Object.fromEntries([...others, ...own].map((o) => [o._id, o]));
+}
+
 async function runGameApi(req) {
   const roomName = req.roomName;
   const userId = req.userId;
@@ -45,7 +52,7 @@ async function runGameApi(req) {
     user: req.users[userId],
     users: req.users,
     rooms: byRoom((r) => ({ _id: r.name, status: 'normal' })),
-    roomObjects: _.cloneDeep(req.roomObjects),
+    roomObjects: driverRoomObjects(req.roomObjects, userId),
     roomTerrain: byRoom((r) => r.terrain),
     staticTerrainData: byRoom((r) => terrainStringToUint8(r.terrain)),
     flags: req.flags || [],

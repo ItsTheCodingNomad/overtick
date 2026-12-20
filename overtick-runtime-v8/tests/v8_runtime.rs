@@ -2638,6 +2638,132 @@ fn js_arguments_look_flags_exits_and_constants_match_official_engine_oracle() {
     assert_eq!(v8_report, oracle_report, "V8 shim.js diverged from official @screeps/engine");
 }
 
+/// `Game` maps follow the player's objects in creation order across rooms, and a room lists
+/// other players' and unowned objects before the player's own, as driver `data.js` hands them.
+#[test]
+fn game_maps_and_room_lists_follow_driver_object_order() {
+    use simd_json::{json, prelude::*};
+
+    let id = |n: u32| format!("{n:024x}");
+    let creep = |n, name: &str, user: &str, x: u32| {
+        json!({
+            "_id": id(n), "type": "creep", "x": x, "y": 10, "user": user, "name": name,
+            "hits": 100, "hitsMax": 100, "fatigue": 0, "spawning": false, "ageTime": 1500,
+            "store": {}, "storeCapacity": 0, "body": [{ "type": "move", "hits": 100 }]
+        })
+    };
+    let controller = |n| {
+        json!({
+            "_id": id(n), "type": "controller", "x": 29, "y": 25, "user": "u1", "level": 8,
+            "progress": 0, "downgradeTime": 200000, "safeModeAvailable": 0
+        })
+    };
+    let structure = |n, kind: &str, user: Option<&str>, x: u32, name: Option<&str>| {
+        let mut s = json!({
+            "_id": id(n), "type": kind, "x": x, "y": 10, "hits": 1000, "hitsMax": 1000,
+            "store": { "energy": 0 }, "storeCapacityResource": { "energy": 300 }
+        });
+        if let Some(user) = user {
+            s.insert("user", user).unwrap();
+        }
+        if let Some(name) = name {
+            s.insert("name", name).unwrap();
+        }
+        s
+    };
+    let site = |n, user: &str, x: u32| {
+        json!({
+            "_id": id(n), "type": "constructionSite", "x": x, "y": 30, "user": user,
+            "structureType": "road", "progress": 0, "progressTotal": 300
+        })
+    };
+    let tombstone = |n, user: &str, x: u32| {
+        json!({
+            "_id": id(n), "type": "tombstone", "x": x, "y": 40, "user": user,
+            "creepId": id(n + 0x100), "creepName": "dead", "creepTicksToLive": 1,
+            "creepBody": ["move"], "deathTime": 99, "decayTime": 200, "store": {}
+        })
+    };
+    let ruin = |n, user: Option<&str>, x: u32| {
+        let mut r = json!({
+            "_id": id(n), "type": "ruin", "x": x, "y": 41, "destroyTime": 99, "decayTime": 200,
+            "store": {},
+            "structure": { "id": id(n + 0x100), "type": "extension", "hits": 0, "hitsMax": 1000 }
+        });
+        if let Some(user) = user {
+            r.insert("user", user).unwrap();
+            r.get_mut("structure").unwrap().insert("user", user).unwrap();
+        }
+        r
+    };
+    let terrain = "0".repeat(2500);
+    // Ids count up in creation order, which interleaves the rooms and puts the enemy's and
+    // unowned objects after the player's own.
+    let scenario = json!({
+        "time": 100,
+        "users": [
+            { "_id": "u1", "username": "p1", "gcl": 2_500_000, "power": 0 },
+            { "_id": "u2", "username": "enemy", "gcl": 0, "power": 0 }
+        ],
+        "rooms": [{
+            "name": "W0N0",
+            "terrain": terrain,
+            "objects": [
+                controller(0x202),
+                creep(0x203, "zeta", "u1", 10),
+                creep(0x205, "foe", "u2", 10),
+                structure(0x206, "rampart", Some("u1"), 10, None),
+                structure(0x207, "spawn", Some("u1"), 20, Some("Spawn9")),
+                site(0x20a, "u1", 5),
+                site(0x20b, "u2", 6),
+                tombstone(0x20c, "u1", 5),
+                tombstone(0x20d, "u2", 6),
+                ruin(0x20e, Some("u1"), 5),
+                ruin(0x20f, None, 6),
+                structure(0x210, "road", None, 10, None),
+                structure(0x212, "extension", Some("u2"), 30, None)
+            ]
+        }, {
+            "name": "W0N1",
+            "terrain": terrain,
+            "objects": [
+                controller(0x201),
+                creep(0x204, "alpha", "u1", 10),
+                structure(0x208, "spawn", Some("u1"), 20, Some("Spawn1")),
+                creep(0x211, "mid", "u1", 11)
+            ]
+        }, {
+            "name": "W1N1",
+            "terrain": terrain,
+            "objects": [site(0x209, "u1", 7)]
+        }],
+        "flags": []
+    });
+    let probe_fn = r#"function() {
+      const ids = (list) => list.map((o) => o.id);
+      const out = {
+        creeps: Object.keys(Game.creeps),
+        structures: Object.keys(Game.structures),
+        spawns: Object.keys(Game.spawns),
+        sites: Object.keys(Game.constructionSites),
+      };
+      for (const name of ['W0N0', 'W0N1']) {
+        const r = Game.rooms[name];
+        out[name] = {
+          creeps: ids(r.find(FIND_CREEPS)),
+          structures: ids(r.find(FIND_STRUCTURES)),
+          sites: ids(r.find(FIND_CONSTRUCTION_SITES)),
+          tombstones: ids(r.find(FIND_TOMBSTONES)),
+          ruins: ids(r.find(FIND_RUINS)),
+          look: r.lookAt(10, 10).map((l) => l.type + ':' + l[l.type].id),
+        };
+      }
+      return out;
+    }"#;
+    let (v8_report, oracle_report) = v8_and_oracle_reports(&scenario, "u1", probe_fn);
+    assert_eq!(v8_report, oracle_report, "V8 shim.js diverged from official @screeps/engine");
+}
+
 /// Official `setPosition` queues `removeFlag` then a `createFlag` that fails its range check.
 #[test]
 fn flag_set_position_off_the_room_removes_the_flag() {

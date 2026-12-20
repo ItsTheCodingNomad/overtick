@@ -89,8 +89,9 @@ impl RoomIdGen {
 pub(crate) type CreationKey = (u32, u32, u128);
 
 /// Sorts objects as official `_id`s do, by creation: ids from [`RoomIdGen`] and
-/// [`World::alloc_global_id`] by their tick and sequence; imported official ids, whose high bits
-/// are a timestamp no room coordinate reaches, come first in their own order.
+/// [`World::alloc_global_id`] by their tick and sequence; imported ids, whose high bits are a
+/// timestamp or an [`imported_id`] rank that no room coordinate reaches, come first in their own
+/// order.
 pub(crate) fn creation_order(id: ObjId) -> CreationKey {
     let raw = id.raw();
     let high = (raw >> 64) as u32;
@@ -105,6 +106,13 @@ pub(crate) fn creation_order(id: ObjId) -> CreationKey {
 }
 
 const GLOBAL_ID_TAG: u32 = 0x4D4B;
+
+/// An id for a loaded object whose stored id holds no creation order (private-server storage ids
+/// are random): `rank`, its place in the save, sorts it; `low` keeps the stored id readable.
+pub(crate) fn imported_id(rank: u32, low: u64) -> ObjId {
+    let high = ((GLOBAL_ID_TAG + 1) << 16).wrapping_add(rank);
+    ObjId::from_u128((u128::from(high) << 64) | u128::from(low))
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TickReport {
@@ -391,7 +399,9 @@ mod tests {
         let second = early.alloc();
         let global = world.alloc_global_id(8);
         let later = RoomIdGen::new("W5N5".parse().unwrap(), 9).alloc();
-        let ids = [imported, ObjId::from_u64(3), first, second, global, later];
+        let ranked = [imported_id(0, u64::MAX), imported_id(1, 0)];
+        let ids =
+            [ranked[0], ranked[1], imported, ObjId::from_u64(3), first, second, global, later];
         assert!(ids.windows(2).all(|w| creation_order(w[0]) < creation_order(w[1])));
     }
 

@@ -4,14 +4,14 @@ use overtick_pathfinder::{
     Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
 };
 use overtick_types::{
-    BotOutput, CpuInfo, Creep, ErrorCode, ForeignSegment, GlobalIntent, Intent, MarketOrder,
+    BotOutput, CpuInfo, Creep, ErrorCode, ForeignSegment, GlobalIntent, Intent, MarketOrder, ObjId,
     RoomName, ServerRules, Structure, StructureType, Terrain, TickSnapshot, UserId,
     constants::{MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH, append_visual, gcl_level},
 };
 
 use crate::{
     meter::{CpuMeter, NoopMod, RuleMod, UnlimitedMeter},
-    state::{RoomState, TickReport, UserState, World},
+    state::{RoomState, TickReport, UserState, World, creation_order},
     validate::{
         GlobalValidationCtx, IntentValidationCtx, validate_global_intent, validate_visible_intent,
         validation_ctx_for_world,
@@ -292,6 +292,18 @@ impl<'a> WorldSnapshot<'a> {
             })
             .collect();
         let user_site_count = my_construction_sites.len();
+        let mut own_order: Vec<ObjId> = self
+            .world
+            .rooms
+            .values()
+            .flat_map(|r| {
+                let creeps = r.creeps.iter().filter(|c| c.owner == user).map(|c| c.id);
+                let structures = r.structures.iter().filter(|s| s.owner == Some(user));
+                creeps.chain(structures.map(|s| s.id))
+            })
+            .chain(my_construction_sites.iter().map(|(_, s)| s.id))
+            .collect();
+        own_order.sort_unstable_by_key(|&id| creation_order(id));
         TickSnapshot {
             time: self.world.time,
             user: self.user,
@@ -307,6 +319,7 @@ impl<'a> WorldSnapshot<'a> {
             usernames,
             user_site_count,
             my_construction_sites,
+            own_order,
             market_history: self.world.market_history.clone(),
             segments: self.segments.clone(),
             foreign_segment: self.foreign_segment.cloned(),

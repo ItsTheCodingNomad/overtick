@@ -24,7 +24,7 @@ use smallvec::SmallVec;
 use thiserror::Error;
 
 use crate::{
-    state::{RoomState, World},
+    state::{RoomState, World, imported_id},
     worldgen::mix64,
 };
 
@@ -109,10 +109,13 @@ pub fn load_screeps_world_str(json_text: &str) -> Result<LoadedScreepsWorld, Wor
 /// `users: {id: username}`, `marketOrders: [...]`) and full Screeps DB exports.
 pub fn load_screeps_world_json(root: &Value) -> Result<LoadedScreepsWorld, WorldLoadError> {
     let Some(collections) = loki_collections(root) else {
-        return load_scenario(root);
+        let rooms = root.get("rooms").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        let objects = rooms.iter().filter_map(|r| r.get("objects")?.as_array()).flatten();
+        return load_scenario(root, storage_ranks(objects));
     };
+    let objects = collections.get("rooms.objects").map_or(&[][..], |d| d.as_slice());
     let scenario = loki_to_scenario(&collections);
-    let mut loaded = load_scenario(&scenario)?;
+    let mut loaded = load_scenario(&scenario, storage_ranks(objects.iter()))?;
     let env = collections.get("env").and_then(|d| d.first()).and_then(|e| e.get("data"));
     for (key, value) in env.and_then(Value::as_object).into_iter().flatten() {
         let (kind, raw_user) = key.split_once(':').unwrap_or((key, ""));
@@ -133,6 +136,12 @@ pub fn load_screeps_world_json(root: &Value) -> Result<LoadedScreepsWorld, World
         }
     }
     Ok(loaded)
+}
+
+/// Each stored object's place in storage: the creation order of ids that do not carry one.
+fn storage_ranks<'a>(objects: impl Iterator<Item = &'a Value>) -> BTreeMap<String, u32> {
+    let ids = objects.filter_map(|o| o.get("_id")?.as_str());
+    ids.zip(0..).map(|(id, rank)| (id.to_owned(), rank)).collect()
 }
 
 /// The `name -> data` collections of an official `@screeps/storage` LokiJS `db.json`.
@@ -188,11 +197,14 @@ fn loki_to_scenario(collections: &BTreeMap<&str, &Vec<Value>>) -> Value {
     })
 }
 
-fn load_scenario(root: &Value) -> Result<LoadedScreepsWorld, WorldLoadError> {
+fn load_scenario(
+    root: &Value,
+    ranks: BTreeMap<String, u32>,
+) -> Result<LoadedScreepsWorld, WorldLoadError> {
     let time = root.get("time").and_then(json_u64).unwrap_or(0) as u32;
     let ref_epoch_ms = root.get("timestamp").or_else(|| root.get("now")).and_then(json_u64);
     let mut world = World::new(time);
-    let mut mapper = UserMapper::new();
+    let mut mapper = UserMapper::new(ranks);
     load_users(root, &mut world, &mut mapper);
 
     let mut closed_rooms = load_closed_rooms(root);
@@ -240,14 +252,30 @@ struct UserMapper {
     next_id: u64,
     obj_ids: BTreeMap<String, ObjId>,
     used_obj_ids: BTreeSet<ObjId>,
+    ranks: BTreeMap<String, u32>,
 }
 
 impl UserMapper {
-    fn new() -> Self {
+    fn new(ranks: BTreeMap<String, u32>) -> Self {
         let mut map = BTreeMap::new();
         map.insert("2".to_owned(), UserId::INVADER);
         map.insert("3".to_owned(), UserId::SOURCE_KEEPER);
-        Self { map, next_id: 10, obj_ids: BTreeMap::new(), used_obj_ids: BTreeSet::new() }
+        Self { map, next_id: 10, obj_ids: BTreeMap::new(), used_obj_ids: BTreeSet::new(), ranks }
+    }
+
+    /// A 24-digit id is a MongoDB `ObjectId`, which sorts by creation as it stands; any other
+    /// (private-server storage ids are random) sorts by its place in storage.
+    fn import_obj_id(&mut self, raw: &str) -> ObjId {
+        if raw.len() == 24
+            && let Ok(id) = raw.parse()
+        {
+            return id;
+        }
+        let next = u32::try_from(self.ranks.len()).unwrap_or(u32::MAX);
+        let rank = *self.ranks.entry(raw.to_owned()).or_insert(next);
+        let low =
+            u64::from_str_radix(raw, 16).unwrap_or_else(|_| hash_str_obj_id(raw).raw() as u64);
+        imported_id(rank, low)
     }
 
     fn map_obj_id(&mut self, val: Option<&Value>, world: &mut World, time: u32) -> ObjId {
@@ -255,7 +283,7 @@ impl UserMapper {
             if let Some(&id) = self.obj_ids.get(raw) {
                 return id;
             }
-            let mut candidate = raw.parse::<ObjId>().unwrap_or_else(|_| hash_str_obj_id(raw));
+            let mut candidate = self.import_obj_id(raw);
             let mut salt = 0u64;
             while !self.used_obj_ids.insert(candidate) {
                 salt += 1;
@@ -1466,6 +1494,35 @@ mod tests {
         assert_eq!(count(spawns), 4);
         let names: BTreeSet<&str> = world.users.values().map(|u| u.username.as_str()).collect();
         assert!(names.is_superset(&BTreeSet::from(["Invader", "Source Keeper", "AliceBot"])));
+    }
+
+    #[test]
+    fn private_server_ids_sort_by_their_place_in_storage() {
+        let plain = "0".repeat(2500);
+        let creep = |id: &str, room: &str| {
+            json!({ "_id": id, "type": "creep", "room": room, "x": 5, "y": 5, "user": "u1",
+                    "name": id, "body": [{ "type": "move", "hits": 100 }] })
+        };
+        let stored = ["f00000000000001", "100000000000002", "a00000000000003", "000000000000004"];
+        let doc = json!({ "collections": [
+            { "name": "users", "data": [{ "_id": "u1", "username": "alice" }] },
+            { "name": "rooms", "data": [{ "_id": "W1N1" }, { "_id": "W2N1" }] },
+            { "name": "rooms.terrain", "data": [
+                { "room": "W1N1", "terrain": plain }, { "room": "W2N1", "terrain": plain }
+            ] },
+            { "name": "rooms.objects", "data": [
+                creep(stored[0], "W2N1"), creep(stored[1], "W1N1"),
+                creep(stored[2], "W2N1"), creep(stored[3], "W1N1")
+            ] },
+        ] });
+        let loaded = load_screeps_world_json(&doc).unwrap();
+        let mut ids: Vec<ObjId> =
+            loaded.world.rooms.values().flat_map(|r| &r.creeps).map(|c| c.id).collect();
+        ids.push(crate::state::RoomIdGen::new("W1N1".parse().unwrap(), 1).alloc());
+        ids.sort_by_key(|&id| crate::state::creation_order(id));
+        let names: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        assert!(names.iter().zip(stored).all(|(id, raw)| id.ends_with(raw)), "{names:?}");
+        assert_eq!(ids[4], crate::state::RoomIdGen::new("W1N1".parse().unwrap(), 1).alloc());
     }
 
     #[test]

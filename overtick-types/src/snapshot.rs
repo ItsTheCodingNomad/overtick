@@ -470,6 +470,10 @@ pub struct TickSnapshot {
     /// All construction sites owned by `user` across the world (including non-visible rooms).
     #[serde(default)]
     pub my_construction_sites: Vec<(RoomName, ConstructionSite)>,
+    /// The ids of `user`'s creeps, structures and construction sites in creation order, the order
+    /// official `Game.creeps`, `Game.structures`, `Game.spawns` and `Game.constructionSites` keep.
+    #[serde(default)]
+    pub own_order: Vec<ObjId>,
     /// Rolling market history entries for `Game.market.getHistory`.
     #[serde(default)]
     pub market_history: Vec<crate::MarketHistoryEntry>,
