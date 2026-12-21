@@ -50,6 +50,8 @@ pub const HOST_EXT_ROOM_STATUS: i32 = 0x4F54_0001;
 pub const HOST_EXT_RECORD_EMIT: i32 = 0x4F54_0002;
 /// Built-in `host_ext` tag: query `[is_keyframe, is_cold_start]` flags for the current tick.
 pub const HOST_EXT_KEYFRAME_FLAG: i32 = 0x4F54_0003;
+/// Recorded `host_ext` tag: `has_terminal_connection(from, to)` lookup for deterministic replay.
+pub const HOST_EXT_TERMINAL_CONN: i32 = 0x4F54_0004;
 
 pub const CHANNEL_COUNT: usize = 14;
 

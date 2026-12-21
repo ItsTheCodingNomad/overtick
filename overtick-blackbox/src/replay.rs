@@ -8,7 +8,7 @@ use overtick_types::{RoomName, Terrain};
 use overtick_wire::{
     ABI_MODULE, ChannelId, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED, FN_FETCH_CHANNEL,
     FN_FLUSH_BATCH, FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG,
-    HOST_EXT_KEYFRAME_FLAG, HOST_EXT_RECORD_EMIT,
+    HOST_EXT_KEYFRAME_FLAG, HOST_EXT_RECORD_EMIT, HOST_EXT_TERMINAL_CONN,
     codec::Writer,
     frame::decode_segments,
     record::{
@@ -70,7 +70,7 @@ impl ReplayHost {
                 .unwrap_or_default();
             for (id, data) in &pkt.extra_segments {
                 if let Ok(text) = std::str::from_utf8(data) {
-                    merged.entry(*id).or_insert_with(|| text.to_owned());
+                    merged.insert(*id, text.to_owned());
                 }
             }
             let mut seg_bytes = Vec::new();
@@ -243,16 +243,32 @@ fn build_linker(engine: &Engine) -> Result<Linker<ReplayHost>, BlackboxError> {
         .func_wrap(ABI_MODULE, FN_LOG, host_log)
         .map_err(|e| BlackboxError::Msg(e.to_string()))?;
     linker
-        .func_wrap(
-            ABI_MODULE,
-            FN_HAS_TERMINAL_CONN,
-            |_: Caller<'_, ReplayHost>, _: i32, _: i32, _: i32, _: i32| 1_i32,
-        )
+        .func_wrap(ABI_MODULE, FN_HAS_TERMINAL_CONN, host_has_terminal_conn)
         .map_err(|e| BlackboxError::Msg(e.to_string()))?;
     linker
         .func_wrap(ABI_MODULE, FN_HOST_EXT, host_ext_call)
         .map_err(|e| BlackboxError::Msg(e.to_string()))?;
     Ok(linker)
+}
+
+fn host_has_terminal_conn(
+    caller: Caller<'_, ReplayHost>,
+    fx: i32,
+    fy: i32,
+    tx: i32,
+    ty: i32,
+) -> i32 {
+    let mut inp = [0u8; 8];
+    inp[0..2].copy_from_slice(&(fx as i16).to_le_bytes());
+    inp[2..4].copy_from_slice(&(fy as i16).to_le_bytes());
+    inp[4..6].copy_from_slice(&(tx as i16).to_le_bytes());
+    inp[6..8].copy_from_slice(&(ty as i16).to_le_bytes());
+    caller
+        .data()
+        .host_exts
+        .get(&(HOST_EXT_TERMINAL_CONN, inp.to_vec()))
+        .and_then(|b| b.first().copied())
+        .map_or(1, i32::from)
 }
 
 fn host_get_terrain(mut caller: Caller<'_, ReplayHost>, wx: i32, wy: i32, out_ptr: i32) -> i32 {

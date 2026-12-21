@@ -12,7 +12,6 @@ use crate::{
 
 pub fn encode_batch_decisions(w: &mut Writer<'_>, batch: &TickBatch) {
     encode_intents_only(w, batch);
-    encode_segment_controls(w, batch);
 }
 
 fn encode_intents_only(w: &mut Writer<'_>, batch: &TickBatch) {

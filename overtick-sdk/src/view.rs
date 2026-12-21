@@ -117,6 +117,9 @@ pub trait ReadBackend {
     fn is_keyframe(&self) -> bool {
         false
     }
+    fn is_cold_start(&self) -> bool {
+        false
+    }
 }
 
 /// Zero-copy read-only view of the current tick, completely decoupled from [`crate::TickOut`].
@@ -164,6 +167,11 @@ impl<'a> WorldView<'a> {
     #[must_use]
     pub fn is_keyframe(&self) -> bool {
         self.backend.is_keyframe()
+    }
+
+    #[must_use]
+    pub fn is_cold_start(&self) -> bool {
+        self.backend.is_cold_start()
     }
 
     #[must_use]

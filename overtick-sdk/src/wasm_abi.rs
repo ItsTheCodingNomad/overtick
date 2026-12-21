@@ -1,8 +1,8 @@
 pub use overtick_wire::{
     ABI_MODULE, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED, FN_FETCH_CHANNEL,
     FN_FLUSH_BATCH, FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG,
-    HOST_EXT_KEYFRAME_FLAG, HOST_EXT_RECORD_EMIT, HOST_EXT_ROOM_STATUS, TICK_ERR_DECODE,
-    TICK_ERR_INVALID_PTR, TICK_OK,
+    HOST_EXT_KEYFRAME_FLAG, HOST_EXT_RECORD_EMIT, HOST_EXT_ROOM_STATUS, HOST_EXT_TERMINAL_CONN,
+    TICK_ERR_DECODE, TICK_ERR_INVALID_PTR, TICK_OK,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -30,8 +30,6 @@ mod guest {
         },
     };
     #[cfg(feature = "blackbox")]
-    use overtick_wire::HOST_EXT_RECORD_EMIT;
-    #[cfg(feature = "blackbox")]
     use overtick_wire::record::HostExtRecord;
     use overtick_wire::{
         CHANNEL_COUNT, ChannelId, FrameCache, HOST_EXT_KEYFRAME_FLAG, HOST_EXT_ROOM_STATUS,
@@ -47,6 +45,8 @@ mod guest {
         record::KeyframeFlags,
         refusals_capacity,
     };
+    #[cfg(feature = "blackbox")]
+    use overtick_wire::{HOST_EXT_RECORD_EMIT, HOST_EXT_TERMINAL_CONN};
     use smol_str::SmolStr;
 
     use super::{TICK_ERR_DECODE, TICK_ERR_INVALID_PTR, TICK_OK};
@@ -189,6 +189,7 @@ mod guest {
     struct WasmReadBackend {
         frame: TickFrame,
         is_keyframe: bool,
+        is_cold_start: bool,
         #[cfg(feature = "blackbox")]
         capturing: bool,
         #[cfg(feature = "blackbox")]
@@ -218,7 +219,7 @@ mod guest {
             frame: TickFrame,
             terrains: BTreeMap<RoomName, Option<Terrain>>,
             cache: &mut ChannelCache,
-            is_keyframe: bool,
+            kf_flags: KeyframeFlags,
             #[cfg(feature = "blackbox")] capturing: bool,
         ) -> Self {
             let revs = frame.header.channel_revs;
@@ -253,7 +254,8 @@ mod guest {
             let custom_resources = seed_cell(&mut cache.custom_resources, pr, cr);
             Self {
                 frame,
-                is_keyframe,
+                is_keyframe: kf_flags.keyframe,
+                is_cold_start: kf_flags.cold_start,
                 #[cfg(feature = "blackbox")]
                 capturing,
                 #[cfg(feature = "blackbox")]
@@ -365,14 +367,28 @@ mod guest {
         }
 
         fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
-            unsafe {
+            let ans = unsafe {
                 has_terminal_connection(
                     i32::from(from.wx),
                     i32::from(from.wy),
                     i32::from(to.wx),
                     i32::from(to.wy),
                 ) != 0
+            };
+            #[cfg(feature = "blackbox")]
+            if self.capturing {
+                let mut inp = [0u8; 8];
+                inp[0..2].copy_from_slice(&from.wx.to_le_bytes());
+                inp[2..4].copy_from_slice(&from.wy.to_le_bytes());
+                inp[4..6].copy_from_slice(&to.wx.to_le_bytes());
+                inp[6..8].copy_from_slice(&to.wy.to_le_bytes());
+                self.fetched_exts.borrow_mut().push((
+                    HOST_EXT_TERMINAL_CONN,
+                    inp.to_vec(),
+                    vec![u8::from(ans)],
+                ));
             }
+            ans
         }
 
         fn terminal_network(&self) -> Option<&TerminalNetwork> {
@@ -475,7 +491,7 @@ mod guest {
 
         fn segments(&self) -> &BTreeMap<u8, String> {
             self.segments.get_or_init(|| {
-                if self.frame.loaded_segment_ids.is_empty() {
+                if self.frame.loaded_segment_ids.is_empty() && !self.is_keyframe {
                     return BTreeMap::new();
                 }
                 decode_segments(&self.fetch_channel(ChannelId::Segments)).unwrap_or_default()
@@ -483,7 +499,7 @@ mod guest {
         }
 
         fn segment(&self, id: u8) -> Option<&str> {
-            if !self.frame.loaded_segment_ids.contains(&id) {
+            if !self.is_keyframe && !self.frame.loaded_segment_ids.contains(&id) {
                 return None;
             }
             self.segments().get(&id).map(String::as_str)
@@ -530,6 +546,10 @@ mod guest {
 
         fn is_keyframe(&self) -> bool {
             self.is_keyframe
+        }
+
+        fn is_cold_start(&self) -> bool {
+            self.is_cold_start
         }
     }
 
@@ -816,6 +836,10 @@ mod guest {
         };
         st.blackbox.active = true;
         let payload = if capturing {
+            if kf_flags.keyframe && !cap.channels.iter().any(|(c, _)| *c == ChannelId::RoomStatus) {
+                cap.channels
+                    .push((ChannelId::RoomStatus, fetch_channel_bytes(ChannelId::RoomStatus)));
+            }
             let (out, next_mem) = encode_emit_payload(
                 cfg,
                 tick,
@@ -906,7 +930,7 @@ mod guest {
             frame,
             terrains,
             &mut channels,
-            kf_flags.keyframe,
+            kf_flags,
             #[cfg(feature = "blackbox")]
             capturing,
         );

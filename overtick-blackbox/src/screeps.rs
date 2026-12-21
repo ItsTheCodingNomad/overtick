@@ -1,5 +1,6 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
     pin::pin,
     rc::Rc,
     time::{Duration, Instant},
@@ -11,7 +12,11 @@ use futures_util::{
     Stream, StreamExt,
     future::{Either, select},
 };
-use overtick_wire::{frame::decode_tick_frame_cached, record::decode_record_packet};
+use overtick_wire::{
+    ChannelId,
+    frame::{decode_room_status, decode_tick_frame_cached},
+    record::decode_record_packet,
+};
 use serde_json::Value;
 
 use crate::{
@@ -37,6 +42,7 @@ pub struct CollectorConfig {
 struct SessionState {
     last_trigger: Option<Instant>,
     last_tick: Option<u32>,
+    in_flight_terrains: Rc<RefCell<BTreeSet<String>>>,
 }
 
 pub async fn run_collector(
@@ -46,7 +52,11 @@ pub async fn run_collector(
 ) -> Result<(), BlackboxError> {
     let client = Client::new()?;
     let mut backoff = Duration::from_secs(2);
-    let mut session = SessionState { last_trigger: None, last_tick: None };
+    let mut session = SessionState {
+        last_trigger: None,
+        last_tick: None,
+        in_flight_terrains: Rc::new(RefCell::new(BTreeSet::new())),
+    };
 
     while !stop.get() {
         match run_once(&client, &cfg, &store, &mut session, &stop).await {
@@ -195,7 +205,8 @@ async fn handle_room_event(
             maybe_trigger_keyframe(client, cfg, session).await;
         }
         if row.meta.is_keyframe {
-            cache_missing_terrains(client, cfg, store, &row.packet).await;
+            cache_missing_terrains(client, cfg, store, &row.packet, &session.in_flight_terrains)
+                .await;
         }
         store.push_tick(row).await?;
     }
@@ -257,23 +268,50 @@ async fn cache_missing_terrains(
     cfg: &CollectorConfig,
     store: &Store,
     raw_packet: &[u8],
+    in_flight: &Rc<RefCell<BTreeSet<String>>>,
 ) {
-    let Ok(pkt) = decode_record_packet(raw_packet) else {
-        return;
-    };
-    let mut pool = Vec::new();
-    let Ok((frame, _)) = decode_tick_frame_cached(&pkt.tick_frame, &mut pool, None) else {
-        return;
-    };
-    for &room in frame.rooms.keys() {
-        let name = room.to_string();
-        if store.has_terrain(&name).await {
+    let rooms = extract_packet_rooms(raw_packet);
+    let mut missing = Vec::new();
+    for name in rooms {
+        if in_flight.borrow().contains(&name) || store.has_terrain(&name).await {
             continue;
         }
-        if let Ok(Some(encoded)) = fetch_terrain(client, cfg, &name).await {
-            let _ = store.save_terrain(&name, &encoded).await;
+        in_flight.borrow_mut().insert(name.clone());
+        missing.push(name);
+    }
+    if missing.is_empty() {
+        return;
+    }
+    let (client, cfg, store, in_flight) =
+        (client.clone(), cfg.clone(), store.clone(), Rc::clone(in_flight));
+    compio::runtime::spawn(async move {
+        for name in missing {
+            if let Ok(Some(encoded)) = fetch_terrain(&client, &cfg, &name).await {
+                let _ = store.save_terrain(&name, &encoded).await;
+            }
+            in_flight.borrow_mut().remove(&name);
+        }
+    })
+    .detach();
+}
+
+fn extract_packet_rooms(raw_packet: &[u8]) -> BTreeSet<String> {
+    let mut rooms = BTreeSet::new();
+    let Ok(pkt) = decode_record_packet(raw_packet) else {
+        return rooms;
+    };
+    let mut pool = Vec::new();
+    if let Ok((frame, _)) = decode_tick_frame_cached(&pkt.tick_frame, &mut pool, None) {
+        rooms.extend(frame.rooms.keys().map(ToString::to_string));
+    }
+    for (ch, bytes) in &pkt.channels {
+        if *ch == ChannelId::RoomStatus
+            && let Ok(statuses) = decode_room_status(bytes)
+        {
+            rooms.extend(statuses.keys().map(ToString::to_string));
         }
     }
+    rooms
 }
 
 async fn wait_for_auth(
@@ -362,5 +400,46 @@ async fn sleep_or_stop(dur: Duration, stop: &Rc<Cell<bool>>) {
         let d = left.min(step);
         compio::time::sleep(d).await;
         left = left.saturating_sub(d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use overtick_types::{RoomName, RoomStatusInfo, RoomStatusKind};
+    use overtick_wire::{
+        ChannelId,
+        codec::Writer,
+        frame::encode_room_status,
+        record::{RECORD_FLAG_KEYFRAME, RecordPacket, encode_record_packet},
+    };
+
+    use super::extract_packet_rooms;
+
+    #[test]
+    fn extract_packet_rooms_includes_room_status_channel() {
+        let mut status_bytes = Vec::new();
+        let mut statuses = std::collections::BTreeMap::new();
+        let r1: RoomName = "E14N14".parse().unwrap();
+        let r2: RoomName = "E12N25".parse().unwrap();
+        statuses.insert(r1, RoomStatusInfo { status: RoomStatusKind::Normal, end_time: None });
+        statuses.insert(r2, RoomStatusInfo { status: RoomStatusKind::Closed, end_time: None });
+        encode_room_status(&mut Writer::new(&mut status_bytes), &statuses);
+        let pkt = RecordPacket {
+            tick: 100,
+            flags: RECORD_FLAG_KEYFRAME,
+            tick_frame: Vec::new(),
+            channels: vec![(ChannelId::RoomStatus, status_bytes)],
+            host_exts: Vec::new(),
+            extra_segments: Vec::new(),
+            out_hash: 0,
+            mem_hash: 0,
+            refusals: Vec::new(),
+            obs_json: String::new(),
+        };
+        let mut raw = Vec::new();
+        encode_record_packet(&pkt, &mut raw);
+        let rooms = extract_packet_rooms(&raw);
+        assert!(rooms.contains("E14N14"));
+        assert!(rooms.contains("E12N25"));
     }
 }
