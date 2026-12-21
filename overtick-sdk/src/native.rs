@@ -6,6 +6,7 @@ use overtick_types::{
     IntentRefusal, MarketHistoryEntry, MarketOrder, MarketTransaction, ObjId, PowerCreepAccount,
     RoomName, RoomStatusInfo, ServerRules, TerminalNetwork, Terrain, UserId, UserState,
 };
+use smol_str::SmolStr;
 
 use crate::{
     ScreepsBot, TickOut, WorldView,
@@ -123,6 +124,10 @@ impl ReadBackend for NativeReadBackend<'_> {
 
     fn own_order(&self) -> &[ObjId] {
         self.own_order.get_or_init(|| self.snapshot.own_order())
+    }
+
+    fn custom_resource_names(&self) -> &[SmolStr] {
+        &[]
     }
 
     fn room_status(&self, room: RoomName) -> Option<RoomStatusInfo> {

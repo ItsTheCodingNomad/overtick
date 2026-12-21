@@ -452,6 +452,19 @@ fn sdk_my_creeps_follow_creation_order_across_rooms() {
     assert!(pos(90) < pos(91));
 }
 
+#[test]
+fn sdk_resource_names_are_official_and_never_invent_a_custom_one() {
+    let (world, _home, _other, user) = make_test_world();
+    let snapshot = WorldSnapshot::for_user(&world, user);
+    let backend = NativeReadBackend::new(&snapshot);
+    let view = WorldView::new(&backend);
+    assert_eq!(view.resource_name(ResourceType::CatalyzedGhodiumAcid), Some("XGH2O"));
+    assert_eq!(view.resource_name(ResourceType::Custom(0)), None);
+    assert_eq!(view.resource_type("XGH2O"), Some(ResourceType::CatalyzedGhodiumAcid));
+    assert_eq!(view.resource_type("thorium"), None);
+    assert_eq!(view.resource_type("custom_0"), None);
+}
+
 /// A world whose home room holds the user's creep 50, and a guest body that flushes
 /// `says` say intents for it (the flush result dropped).
 fn say_flush_world_and_body(says: usize) -> (World, UserId, Vec<u8>) {

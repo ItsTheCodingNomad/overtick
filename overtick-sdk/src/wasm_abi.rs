@@ -32,9 +32,9 @@ mod guest {
         CHANNEL_COUNT, ChannelId, FrameCache, HOST_EXT_ROOM_STATUS, TickBatch, TickFrame,
         codec::Writer,
         frame::{
-            decode_flags, decode_market_history, decode_market_orders, decode_my_sites,
-            decode_own_order, decode_power_creeps, decode_room_status, decode_rules,
-            decode_segments, decode_terminal_network, decode_tick_frame_cached,
+            decode_custom_resources, decode_flags, decode_market_history, decode_market_orders,
+            decode_my_sites, decode_own_order, decode_power_creeps, decode_room_status,
+            decode_rules, decode_segments, decode_terminal_network, decode_tick_frame_cached,
             decode_transactions, decode_usernames,
         },
         intent::{decode_refusals, encode_tick_batch},
@@ -76,6 +76,7 @@ mod guest {
         rules: Option<ServerRules>,
         segments: Option<BTreeMap<u8, String>>,
         own_order: Option<Vec<ObjId>>,
+        custom_resources: Option<Vec<SmolStr>>,
     }
 
     #[derive(Default)]
@@ -193,6 +194,7 @@ mod guest {
         rules: OnceCell<ServerRules>,
         segments: OnceCell<BTreeMap<u8, String>>,
         own_order: OnceCell<Vec<ObjId>>,
+        custom_resources: OnceCell<Vec<SmolStr>>,
     }
 
     impl WasmReadBackend {
@@ -229,6 +231,8 @@ mod guest {
             let segments = seed_cell(&mut cache.segments, pr, cr);
             let (pr, cr) = r(ChannelId::OwnOrder);
             let own_order = seed_cell(&mut cache.own_order, pr, cr);
+            let (pr, cr) = r(ChannelId::CustomResources);
+            let custom_resources = seed_cell(&mut cache.custom_resources, pr, cr);
             Self {
                 frame,
                 terrains: RefCell::new(terrains),
@@ -246,6 +250,7 @@ mod guest {
                 rules,
                 segments,
                 own_order,
+                custom_resources,
             }
         }
 
@@ -265,6 +270,7 @@ mod guest {
             st.channels.rules = self.rules.into_inner();
             st.channels.segments = self.segments.into_inner();
             st.channels.own_order = self.own_order.into_inner();
+            st.channels.custom_resources = self.custom_resources.into_inner();
             st.terrains = self.terrains.into_inner();
             for (_, room) in self.frame.rooms {
                 st.room_pool.push(room);
@@ -387,6 +393,13 @@ mod guest {
         fn own_order(&self) -> &[ObjId] {
             self.own_order.get_or_init(|| {
                 decode_own_order(&fetch_channel_bytes(ChannelId::OwnOrder)).unwrap_or_default()
+            })
+        }
+
+        fn custom_resource_names(&self) -> &[SmolStr] {
+            self.custom_resources.get_or_init(|| {
+                decode_custom_resources(&fetch_channel_bytes(ChannelId::CustomResources))
+                    .unwrap_or_default()
             })
         }
 
@@ -702,15 +715,19 @@ mod guest {
         }
 
         fn log(&mut self, message: &str) {
-            if let Ok(len) = i32::try_from(message.len()) {
-                unsafe { log(message.as_ptr() as usize as i32, len) };
-            }
+            log_str(message);
         }
 
         fn host_ext_notify(&mut self, tag: i32, payload: &[u8]) {
             unsafe {
                 let _ = host_ext(tag, payload.as_ptr() as usize as i32, payload.len() as i32, 0, 0);
             }
+        }
+    }
+
+    fn log_str(message: &str) {
+        if let Ok(len) = i32::try_from(message.len()) {
+            unsafe { log(message.as_ptr() as usize as i32, len) };
         }
     }
 
@@ -726,9 +743,11 @@ mod guest {
             GUEST.with(|cell| {
                 let st = &mut *cell.borrow_mut();
                 let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, byte_len) };
-                let (frame, missing) =
-                    decode_tick_frame_cached(slice, &mut st.room_pool, Some(&mut st.frame_cache))
-                        .ok()?;
+                let decoded =
+                    decode_tick_frame_cached(slice, &mut st.room_pool, Some(&mut st.frame_cache));
+                let (frame, missing) = decoded
+                    .map_err(|e| log_str(&format!("overtick: tick frame decode failed: {e}")))
+                    .ok()?;
                 Some((
                     frame,
                     missing,

@@ -1,11 +1,11 @@
 // overtick-bridge-js: zero-wasm-bindgen Official Screeps JS runtime for unified overtick-wire .wasm bots.
 "use strict";
 
-const WIRE_MAGIC = 0x4f545706;
+const WIRE_MAGIC = 0x4f545707;
 const ST_HDR_FULL = 0x00, ST_HDR_BARE_ROAD = 0x80, ST_HDR_BARE_WALL = 0x81, ST_HDR_EXT = 0x82;
 const BODY_CACHED_TAG = 0xffffffff;
 const CONTAINER_LOW_HITS = 10000, CONTAINER_CREWED_STRIDE = 5;
-const CHANNEL_COUNT = 13;
+const CHANNEL_COUNT = 14;
 const HOST_EXT_ROOM_STATUS = 0x4f540001;
 const FLUSH_ERR_REFUSAL_CAP = -2;
 
@@ -3252,6 +3252,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           chanWriter.objIdWords(w0, w1, w2);
         }
       }
+    } else if (chId === 14) {
+      chanWriter.u32(customResourceName.length);
+      for (let i = 0; i < customResourceName.length; i++) chanWriter.str(customResourceName[i]);
     } else {
       chanWriter.u32(0);
     }
@@ -3888,6 +3891,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       ownOrder = cur;
     }
     writer.u64(ownOrderRev); // 13 OwnOrder
+    const customNamesRevPos = writer.at;
+    writer.u64(0);           // 14 CustomResources, set once the rooms have named their resources
 
     // Loaded segment IDs (payloads fetched lazily via channel 12)
     writer.u32(segKeys.length);
@@ -3907,6 +3912,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     for (let i = 0; i < roomNames.length; i++) packRoom(writer, Game.rooms[roomNames[i]], now, myCreepsByRoom, myPcsByRoom);
     writer.dv.setUint32(usernamesRevPos, usernamesRev >>> 0, true);
     writer.dv.setUint32(usernamesRevPos + 4, Math.floor(usernamesRev / 4294967296) >>> 0, true);
+    // The name table only grows, so its length is a revision that moves with every new name.
+    writer.dv.setUint32(customNamesRevPos, customResourceName.length + 1, true);
 
     const len = writer.at;
     const ptr = wasm.overtick_alloc(len);

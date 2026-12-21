@@ -371,6 +371,17 @@ pub fn decode_own_order(bytes: &[u8]) -> Result<Vec<ObjId>, WireError> {
     Reader::new(bytes).vec(Reader::obj_id)
 }
 
+pub fn encode_custom_resources(w: &mut Writer<'_>, names: &[SmolStr]) {
+    w.u32(names.len() as u32);
+    for name in names {
+        w.str(name);
+    }
+}
+
+pub fn decode_custom_resources(bytes: &[u8]) -> Result<Vec<SmolStr>, WireError> {
+    Reader::new(bytes).vec(Reader::smol_str)
+}
+
 pub fn decode_my_sites(bytes: &[u8]) -> Result<Vec<(RoomName, ConstructionSite)>, WireError> {
     let mut r = Reader::new(bytes);
     r.vec(|r| {

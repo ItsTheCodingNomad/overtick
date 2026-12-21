@@ -14,7 +14,7 @@ pub mod room;
 
 pub use room::FrameCache;
 
-pub const WIRE_MAGIC: u32 = 0x4F54_5706;
+pub const WIRE_MAGIC: u32 = 0x4F54_5707;
 
 pub const ABI_MODULE: &str = "overtick";
 pub const EXPORT_MEMORY: &str = "memory";
@@ -46,7 +46,7 @@ pub const fn refusals_capacity(intents: usize) -> usize {
 /// Built-in `host_ext` tag: query `RoomStatusInfo` for a `(wx: i16, wy: i16)` room coordinate.
 pub const HOST_EXT_ROOM_STATUS: i32 = 0x4F54_0001;
 
-pub const CHANNEL_COUNT: usize = 13;
+pub const CHANNEL_COUNT: usize = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -65,6 +65,8 @@ pub enum ChannelId {
     Segments = 12,
     /// The user's object ids in official `Game.*` enumeration order.
     OwnOrder = 13,
+    /// Names of the `ResourceType::Custom` ids, indexed by id.
+    CustomResources = 14,
 }
 
 impl ChannelId {
@@ -82,6 +84,7 @@ impl ChannelId {
         Self::Rules,
         Self::Segments,
         Self::OwnOrder,
+        Self::CustomResources,
     ];
 
     #[must_use]

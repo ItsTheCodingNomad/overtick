@@ -13,11 +13,12 @@ use overtick_wire::{
     CHANNEL_COUNT, TickBatch, TickHeader,
     codec::{Reader, Writer},
     frame::{
-        decode_flags, decode_market_orders, decode_my_sites, decode_own_order, decode_room_status,
-        decode_rules, decode_segments, decode_terminal_network, decode_tick_frame,
-        decode_usernames, encode_flags, encode_market_orders, encode_my_sites, encode_own_order,
-        encode_room_status, encode_rules, encode_segments, encode_terminal_network,
-        encode_tick_frame, encode_usernames,
+        decode_custom_resources, decode_flags, decode_market_orders, decode_my_sites,
+        decode_own_order, decode_room_status, decode_rules, decode_segments,
+        decode_terminal_network, decode_tick_frame, decode_usernames, encode_custom_resources,
+        encode_flags, encode_market_orders, encode_my_sites, encode_own_order, encode_room_status,
+        encode_rules, encode_segments, encode_terminal_network, encode_tick_frame,
+        encode_usernames,
     },
     intent::{
         decode_global_intent, decode_intent, decode_refusals, decode_tick_batch,
@@ -25,6 +26,7 @@ use overtick_wire::{
     },
 };
 use smallvec::smallvec;
+use smol_str::SmolStr;
 
 #[test]
 fn tick_frame_and_room_round_trip() {
@@ -331,6 +333,11 @@ fn tick_batch_refusals_and_channels_round_trip() {
     buf.clear();
     encode_own_order(&mut Writer::new(&mut buf), &order);
     assert_eq!(decode_own_order(&buf).unwrap(), order);
+
+    let names = vec![SmolStr::new("thorium"), SmolStr::new("score")];
+    buf.clear();
+    encode_custom_resources(&mut Writer::new(&mut buf), &names);
+    assert_eq!(decode_custom_resources(&buf).unwrap(), names);
 
     let net = TerminalNetwork::build([r], [r]);
     buf.clear();

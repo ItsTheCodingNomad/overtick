@@ -8,6 +8,10 @@ use overtick_runtime_wasm::{SandboxConfig, WasmEngine};
 use overtick_sdk::{
     BodyPartType, ErrorCode, NativeBotAdapter, ObjId, Pos, ResourceType, RoomName, ScreepsBot,
     StructureData, TickOut, WorldView,
+    wire::{
+        ChannelId, TickFrame,
+        frame::{decode_custom_resources, decode_own_order, decode_tick_frame},
+    },
 };
 use overtick_types::{
     Creep, MarketOrder, OrderType, Source, Store, Structure, Terrain, TileTerrain, UserId,
@@ -405,38 +409,50 @@ fn tri_target_same_wasm_runs_on_native_wasmtime_and_official_js_bridge() {
     }
 }
 
-/// Logs each frame bridge.js hands the guest and the `OwnOrder` payload it serves that tick, as
-/// a bot ignoring the revision would see it (fetched after the tick: the guest's input buffer is reused).
-const BRIDGE_CAPTURE_MAIN: &str = r"
+/// Logs each frame bridge.js hands the guest and the payload it serves on `channel` that tick,
+/// as a bot ignoring the revision would see it (fetched after the tick: the guest's input buffer
+/// is reused). `prelude` runs in `loop` before the bridge.
+fn bridge_capture_main(channel: ChannelId, prelude: &str) -> String {
+    let ch = channel.as_i32();
+    format!(
+        r"
 const Instance = WebAssembly.Instance;
 const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-WebAssembly.Instance = function (module, imports) {
+WebAssembly.Instance = function (module, imports) {{
   const ex = new Instance(module, imports).exports;
-  const overtick_tick = (ptr, len) => {
+  const overtick_tick = (ptr, len) => {{
     console.log('frame ' + hex(new Uint8Array(ex.memory.buffer, ptr, len)));
     const rc = ex.overtick_tick(ptr, len);
     const out = ex.overtick_alloc(4096);
-    const n = imports.overtick.fetch_channel(13, out, 4096);
-    console.log('own_order ' + hex(new Uint8Array(ex.memory.buffer, out, n)));
+    const n = imports.overtick.fetch_channel({ch}, out, 4096);
+    console.log('channel ' + hex(new Uint8Array(ex.memory.buffer, out, n)));
     return rc;
-  };
-  return { exports: { ...ex, overtick_tick } };
-};
-const { createBridge } = require('bridge');
-module.exports.loop = createBridge(require('bot'));
-";
+  }};
+  return {{ exports: {{ ...ex, overtick_tick }} }};
+}};
+const {{ createBridge }} = require('bridge');
+const bridged = createBridge(require('bot'));
+module.exports.loop = () => {{ {prelude}; bridged(); }};
+"
+    )
+}
+
+/// The captured frame and channel payload of one `bridge_capture_main` tick.
+fn captured_frame_and_channel(logs: &[String]) -> (TickFrame, Vec<u8>) {
+    let bytes = |tag: &str| -> Vec<u8> {
+        let hex = logs.iter().find_map(|l| l.strip_prefix(tag)).expect(tag);
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+    };
+    let (frame, _) = decode_tick_frame(&bytes("frame "), &mut Vec::new()).unwrap();
+    (frame, bytes("channel "))
+}
 
 #[test]
 fn bridge_js_own_order_revision_moves_only_with_the_order() {
-    use overtick_sdk::wire::{
-        ChannelId,
-        frame::{decode_own_order, decode_tick_frame},
-    };
-
     let (mut world, user) = runtime_parity_world(100);
     let home: RoomName = "W0N0".parse().unwrap();
     let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
-    let mut bot = bridge_bot(BRIDGE_CAPTURE_MAIN, config);
+    let mut bot = bridge_bot(&bridge_capture_main(ChannelId::OwnOrder, ""), config);
     let creep = |id, name| {
         Creep::new(
             ObjId::from_u64(id),
@@ -459,15 +475,8 @@ fn bridge_js_own_order_revision_moves_only_with_the_order() {
             _ => {}
         }
         let logs = bot.run_tick(&world, user).unwrap().output.logs;
-        let bytes = |tag: &str| -> Vec<u8> {
-            let hex = logs.iter().find_map(|l| l.strip_prefix(tag)).expect(tag);
-            (0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-                .collect()
-        };
-        let (frame, _) = decode_tick_frame(&bytes("frame "), &mut Vec::new()).unwrap();
-        let order = decode_own_order(&bytes("own_order ")).unwrap();
+        let (frame, payload) = captured_frame_and_channel(&logs);
+        let order = decode_own_order(&payload).unwrap();
         ticks.push((frame.header.channel_revs[ChannelId::OwnOrder.index()], order));
         world.time += 1;
     }
@@ -486,6 +495,49 @@ fn bridge_js_own_order_revision_moves_only_with_the_order() {
         }
     }
     assert_eq!(changed, [3, 5]);
+}
+
+#[test]
+fn bridge_js_names_custom_resources_on_their_channel() {
+    // Season resources reach a store under names official `RESOURCES` lacks.
+    let prelude = "const store = Game.creeps.hauler.store; \
+                   if (Game.time >= 102) store.thorium = 5; \
+                   if (Game.time >= 104) store.score = 7";
+    let (mut world, user) = runtime_parity_world(100);
+    let home: RoomName = "W0N0".parse().unwrap();
+    world.rooms.get_mut(&home).unwrap().creeps.push(Creep::new(
+        ObjId::from_u64(801),
+        "hauler",
+        user,
+        Pos::new(20, 20).unwrap(),
+        &[BodyPartType::Carry, BodyPartType::Move],
+    ));
+    let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
+    let mut bot = bridge_bot(&bridge_capture_main(ChannelId::CustomResources, prelude), config);
+    let mut ticks = Vec::new();
+    for _ in 0..6 {
+        let logs = bot.run_tick(&world, user).unwrap().output.logs;
+        let (frame, payload) = captured_frame_and_channel(&logs);
+        let names = decode_custom_resources(&payload).unwrap();
+        let hauler = frame.rooms[&home].creeps.iter().find(|c| c.name == "hauler").unwrap();
+        let held: Vec<(String, u32)> = hauler
+            .store
+            .iter()
+            .filter_map(|(r, amount)| match r {
+                ResourceType::Custom(id) => Some((names[usize::from(id)].to_string(), amount)),
+                _ => None,
+            })
+            .collect();
+        ticks.push((frame.header.channel_revs[ChannelId::CustomResources.index()], held));
+        world.time += 1;
+    }
+    let revs: Vec<u64> = ticks.iter().map(|(rev, _)| *rev).collect();
+    assert_eq!(revs, [1, 1, 2, 2, 3, 3]);
+    assert_eq!(ticks[1].1, []);
+    assert_eq!(ticks[3].1, [("thorium".to_owned(), 5)]);
+    let mut last = ticks[5].1.clone();
+    last.sort_unstable();
+    assert_eq!(last, [("score".to_owned(), 7), ("thorium".to_owned(), 5)]);
 }
 
 #[test]

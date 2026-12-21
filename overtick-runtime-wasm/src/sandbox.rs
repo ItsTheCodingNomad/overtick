@@ -20,9 +20,10 @@ use overtick_wire::{
     TickBatch, TickHeader,
     codec::Writer,
     frame::{
-        encode_flags, encode_market_history, encode_market_orders, encode_my_sites,
-        encode_own_order, encode_power_creeps, encode_room_status, encode_rules, encode_segments,
-        encode_terminal_network, encode_tick_frame, encode_transactions, encode_usernames,
+        encode_custom_resources, encode_flags, encode_market_history, encode_market_orders,
+        encode_my_sites, encode_own_order, encode_power_creeps, encode_room_status, encode_rules,
+        encode_segments, encode_terminal_network, encode_tick_frame, encode_transactions,
+        encode_usernames,
     },
     intent::{decode_tick_batch, encode_refusals},
     refusals_capacity,
@@ -266,6 +267,7 @@ impl WasmBotInstance {
             hash_bytes(&rules_buf),
             seg_hash,
             own_hash,
+            0,
         ];
         // These channels are fingerprinted by length only, so a non-empty one is always resent.
         let length_only = ChannelId::MarketOrders.index()..=ChannelId::MySites.index();
@@ -522,6 +524,8 @@ fn encode_channel_into(active: &mut ActiveTick, ch: ChannelId) {
         ChannelId::Rules => encode_rules(&mut w, &s.rules),
         ChannelId::Segments => encode_segments(&mut w, &s.segments),
         ChannelId::OwnOrder => encode_own_order(&mut w, &s.own_order),
+        // The engine knows only official resources, so it never assigns a custom id.
+        ChannelId::CustomResources => encode_custom_resources(&mut w, &[]),
         ChannelId::RawMemory => {}
     }
 }

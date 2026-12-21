@@ -5,10 +5,11 @@ use overtick_pathfinder::{
 };
 use overtick_types::{
     ConstructionSite, CpuInfo, Creep, Flag, ForeignSegment, MarketHistoryEntry, MarketOrder,
-    MarketTransaction, ObjId, Pos, PowerCreepAccount, RoomName, RoomState, RoomStatusInfo,
-    ServerRules, Source, Structure, StructureType, TerminalNetwork, Terrain, UserId, UserState,
-    constants::gcl_level,
+    MarketTransaction, ObjId, Pos, PowerCreepAccount, ResourceType, RoomName, RoomState,
+    RoomStatusInfo, ServerRules, Source, Structure, StructureType, TerminalNetwork, Terrain,
+    UserId, UserState, constants::gcl_level,
 };
+use smol_str::SmolStr;
 
 /// Zero-copy view over either a Native borrowed map or a Wasm owned map of visible rooms.
 #[derive(Debug, Clone, Copy)]
@@ -100,6 +101,7 @@ pub trait ReadBackend {
     fn power_creeps(&self) -> &[PowerCreepAccount];
     fn my_construction_sites(&self) -> &[(RoomName, ConstructionSite)];
     fn own_order(&self) -> &[ObjId];
+    fn custom_resource_names(&self) -> &[SmolStr];
     fn room_status(&self, room: RoomName) -> Option<RoomStatusInfo>;
     fn room_statuses(&self) -> &BTreeMap<RoomName, RoomStatusInfo>;
     fn username(&self, user: UserId) -> Option<&str>;
@@ -284,6 +286,27 @@ impl<'a> WorldView<'a> {
     #[must_use]
     pub fn room_statuses(&self) -> &BTreeMap<RoomName, RoomStatusInfo> {
         self.backend.room_statuses()
+    }
+
+    /// The official name of `resource`; a `Custom` id is named by the server it came from.
+    #[must_use]
+    pub fn resource_name(&self, resource: ResourceType) -> Option<&str> {
+        match resource {
+            ResourceType::Custom(id) => {
+                self.backend.custom_resource_names().get(usize::from(id)).map(SmolStr::as_str)
+            }
+            known => known.screeps_name(),
+        }
+    }
+
+    /// The resource an official name denotes, including the server's custom ones.
+    #[must_use]
+    pub fn resource_type(&self, name: &str) -> Option<ResourceType> {
+        let custom = self.backend.custom_resource_names().iter().position(|n| n == name);
+        match custom.and_then(|i| u16::try_from(i).ok()) {
+            Some(id) => Some(ResourceType::Custom(id)),
+            None => name.parse().ok().filter(|r| !matches!(r, ResourceType::Custom(_))),
+        }
     }
 
     #[must_use]
