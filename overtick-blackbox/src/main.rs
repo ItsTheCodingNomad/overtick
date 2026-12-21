@@ -1,0 +1,214 @@
+#![forbid(unsafe_code)]
+
+use std::{cell::Cell, net::SocketAddr, path::PathBuf, rc::Rc};
+
+use clap::{ArgAction, Parser, Subcommand};
+use overtick_blackbox::{
+    BlackboxError, http,
+    schema::QueryFilter,
+    screeps::{CollectorConfig, run_collector},
+    store::{Store, StoreConfig},
+};
+
+#[derive(Debug, Parser)]
+#[command(name = "overtick-blackbox", about = "24/7 compio + Parquet Screeps wire blackbox")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum Cmd {
+    Collect {
+        #[arg(long, env = "SCREEPS_API_URL", default_value = "https://screeps.com/season")]
+        api_url: String,
+        #[arg(long, env = "SCREEPS_SHARD", default_value = "shardSeason")]
+        shard: String,
+        #[arg(long, env = "OVERTICK_SINK_ROOM")]
+        sink_room: String,
+        #[arg(long, env = "SCREEPS_TOKEN")]
+        token: Option<String>,
+        #[arg(long, env = "OVERTICK_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
+        #[arg(long, env = "OVERTICK_DATA_DIR", default_value = "./blackbox-data")]
+        data_dir: PathBuf,
+        #[arg(long, default_value_t = 1000)]
+        flush_ticks: usize,
+        #[arg(long, default_value_t = 7)]
+        max_days: u64,
+        #[arg(long, default_value_t = 2_147_483_648)]
+        max_bytes: u64,
+        #[arg(long, env = "OVERTICK_HTTP_LISTEN")]
+        http_listen: Option<SocketAddr>,
+        #[arg(long, default_value_t = true, action = ArgAction::Set)]
+        trigger_keyframe: bool,
+    },
+    Query {
+        #[arg(long, default_value = "./blackbox-data")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "shardSeason")]
+        shard: String,
+        #[arg(long)]
+        from: Option<u32>,
+        #[arg(long)]
+        to: Option<u32>,
+        #[arg(long)]
+        min_cpu: Option<f64>,
+        #[arg(long)]
+        faults_only: bool,
+        #[arg(long)]
+        keyframes_only: bool,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    #[cfg(feature = "replay")]
+    Replay {
+        #[arg(long)]
+        wasm: PathBuf,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        terrain_dir: Option<PathBuf>,
+        #[arg(long)]
+        from: Option<u32>,
+        #[arg(long)]
+        to: Option<u32>,
+    },
+}
+
+#[compio::main]
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("overtick-blackbox: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), BlackboxError> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Collect {
+            api_url,
+            shard,
+            sink_room,
+            token,
+            token_file,
+            data_dir,
+            flush_ticks,
+            max_days,
+            max_bytes,
+            http_listen,
+            trigger_keyframe,
+        } => {
+            let token = resolve_token(token, token_file)?;
+            let store = Store::open(StoreConfig {
+                dir: data_dir,
+                shard: shard.clone(),
+                flush_ticks,
+                max_days,
+                max_bytes,
+            })
+            .await?;
+            let stop = Rc::new(Cell::new(false));
+            spawn_signal_watcher(Rc::clone(&stop));
+            if let Some(addr) = http_listen {
+                let http_store = store.clone();
+                let http_stop = Rc::clone(&stop);
+                compio::runtime::spawn(async move {
+                    if let Err(e) = http::serve(http_store, addr, wait_stop(http_stop)).await {
+                        eprintln!("blackbox http error: {e}");
+                    }
+                })
+                .detach();
+            }
+            run_collector(
+                CollectorConfig {
+                    api_url,
+                    shard,
+                    sink_room,
+                    token,
+                    trigger_keyframe_on_connect: trigger_keyframe,
+                },
+                store,
+                stop,
+            )
+            .await
+        }
+        Cmd::Query { data_dir, shard, from, to, min_cpu, faults_only, keyframes_only, limit } => {
+            let store = Store::open_readonly(data_dir, shard)?;
+            let rows = store.query_index_sync(&QueryFilter {
+                from,
+                to,
+                min_cpu,
+                faults_only,
+                keyframes_only,
+                limit: Some(limit),
+            })?;
+            for r in rows {
+                println!(
+                    "t{} {} cpu={:.2} bucket={} faults={} refusals={} out={:016x}",
+                    r.tick,
+                    if r.is_keyframe { "KF" } else { "  " },
+                    r.cpu.unwrap_or(0.0),
+                    r.bucket.unwrap_or(0),
+                    r.fault_count,
+                    r.refusal_count,
+                    r.out_hash,
+                );
+            }
+            Ok(())
+        }
+        #[cfg(feature = "replay")]
+        Cmd::Replay { wasm, input, terrain_dir, from, to } => {
+            let report = overtick_blackbox::replay::replay_parquet(
+                &wasm,
+                &input,
+                terrain_dir.as_deref(),
+                from,
+                to,
+            )?;
+            println!("replayed {} ticks: {} mismatches", report.ticks, report.mismatches.len());
+            for m in report.mismatches.iter().take(10) {
+                println!(
+                    "  DIFFER t{}: out {:016x} != {:016x}, mem {:016x} != {:016x}",
+                    m.tick, m.expected_out, m.actual_out, m.expected_mem, m.actual_mem
+                );
+            }
+            if !report.mismatches.is_empty() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn resolve_token(
+    token: Option<String>,
+    token_file: Option<PathBuf>,
+) -> Result<String, BlackboxError> {
+    if let Some(t) = token.filter(|s| !s.trim().is_empty()) {
+        return Ok(t.trim().to_owned());
+    }
+    if let Some(path) = token_file {
+        let content = std::fs::read_to_string(path)?;
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    Err(BlackboxError::Msg("set SCREEPS_TOKEN or --token-file".into()))
+}
+
+fn spawn_signal_watcher(stop: Rc<Cell<bool>>) {
+    compio::runtime::spawn(async move {
+        let _ = compio::signal::ctrl_c().await;
+        stop.set(true);
+    })
+    .detach();
+}
+
+async fn wait_stop(stop: Rc<Cell<bool>>) {
+    while !stop.get() {
+        compio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}

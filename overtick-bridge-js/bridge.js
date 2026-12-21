@@ -7,6 +7,8 @@ const BODY_CACHED_TAG = 0xffffffff;
 const CONTAINER_LOW_HITS = 10000, CONTAINER_CREWED_STRIDE = 5;
 const CHANNEL_COUNT = 14;
 const HOST_EXT_ROOM_STATUS = 0x4f540001;
+const HOST_EXT_RECORD_EMIT = 0x4f540002;
+const HOST_EXT_KEYFRAME_FLAG = 0x4f540003;
 const FLUSH_ERR_REFUSAL_CAP = -2;
 
 const FIND_HOSTILE_CREEPS = 103;
@@ -707,6 +709,12 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   let msPerTick = 3000;
   let lastLoopMs = 0;
   let lastLoopTick = -1;
+  let coldStartTick = true;
+  let keyframeEvery = (opts.keyframeEvery | 0);
+  let requestNextKeyframe = false;
+  let tickIsKeyframe = false;
+  let tickIsColdStart = false;
+  let keyframeRevBump = 0;
 
   function epochMsToTick(ms) {
     if (ms == null) return undefined;
@@ -3728,6 +3736,21 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           out[1] = 0;
           return 2;
         }
+        if (tag === HOST_EXT_KEYFRAME_FLAG && outCap >= 2) {
+          const out = new Uint8Array(wasm.memory.buffer, outPtr, 2);
+          out[0] = tickIsKeyframe ? 1 : 0;
+          out[1] = tickIsColdStart ? 1 : 0;
+          return 2;
+        }
+        if (tag === HOST_EXT_RECORD_EMIT && len >= 9) {
+          const rd = new WireReader(new Uint8Array(wasm.memory.buffer), ptr, len);
+          keyframeEvery = rd.u32();
+          if (rd.u8() !== 0) requestNextKeyframe = true;
+          const sinkRoom = rd.str();
+          const visualText = rd.str();
+          if (console.addVisual && sinkRoom && visualText) console.addVisual(sinkRoom, visualText);
+          return 0;
+        }
         if (typeof opts.hostExt === "function") return opts.hostExt(wasm, tag, ptr, len, outPtr, outCap);
         return -1;
       },
@@ -3752,6 +3775,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     segmentsRev++;
     pcEmptyRev = 1;
     pcWasAny = false;
+    coldStartTick = true;
   }
   instantiate();
 
@@ -3773,6 +3797,26 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
     lastLoopMs = nowMs;
     lastLoopTick = now;
+    const forcedKf = globalThis.__otKeyframe === true || requestNextKeyframe;
+    if (globalThis.__otKeyframe === true) globalThis.__otKeyframe = false;
+    requestNextKeyframe = false;
+    tickIsColdStart = coldStartTick;
+    tickIsKeyframe =
+      coldStartTick || forcedKf || (keyframeEvery > 0 && now % keyframeEvery === 0);
+    if (tickIsKeyframe && !coldStartTick) {
+      fixedCreep.clear();
+      roomRoadsCache.clear();
+      roomStructsCache.clear();
+      roomRemainsCache.clear();
+      roomEmptyDeposits.clear();
+      usernamesRev++;
+      roomStatusRev++;
+      rulesRev++;
+      segmentsRev++;
+      ownOrderRev++;
+      pcEmptyRev = now + 2;
+      keyframeRevBump++;
+    }
     if (pass % 100 === 0) refreshRoomStatuses();
     const roomNames = Object.keys(Game.rooms).sort();
     const myCreepsByRoom = new Map();
@@ -3842,7 +3886,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
     // Channel revisions: usernamesRev is patched after packRoom() interns any newly seen usernames.
     writer.u64(now + 1); // 1 RawMemory
-    writer.u64(marketOrdersStride > 1 ? Math.floor(now / marketOrdersStride) + 1 : now + 1); // 2 MarketOrders
+    const baseMarketRev = marketOrdersStride > 1 ? Math.floor(now / marketOrdersStride) + 1 : now + 1;
+    writer.u64(baseMarketRev + keyframeRevBump * 1000000); // 2 MarketOrders
     writer.u64(now + 1); // 3 MarketHistory
     writer.u64(now + 1); // 4 Transactions
     writer.u64(now + 1); // 5 Flags
@@ -3880,7 +3925,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
       segmentsRev++;
     }
-    writer.u64(1);           // 10 TerminalNetwork
+    writer.u64(1 + keyframeRevBump); // 10 TerminalNetwork
     writer.u64(rulesRev);    // 11 Rules
     writer.u64(segmentsRev); // 12 Segments
     // Bumps when any id list differs in content or order, so a cached revision never serves a stale order.
@@ -3913,13 +3958,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     writer.dv.setUint32(usernamesRevPos, usernamesRev >>> 0, true);
     writer.dv.setUint32(usernamesRevPos + 4, Math.floor(usernamesRev / 4294967296) >>> 0, true);
     // The name table only grows, so its length is a revision that moves with every new name.
-    writer.dv.setUint32(customNamesRevPos, customResourceName.length + 1, true);
+    writer.dv.setUint32(customNamesRevPos, customResourceName.length + 1 + keyframeRevBump * 65536, true);
 
     const len = writer.at;
     const ptr = wasm.overtick_alloc(len);
     wasmMem().set(writer.buf.subarray(0, len), ptr);
     const rc = wasm.overtick_tick(ptr, len);
     if (rc !== 0) console.log(`overtick_tick returned ${rc}`);
+    coldStartTick = false;
     running = false;
   };
 }

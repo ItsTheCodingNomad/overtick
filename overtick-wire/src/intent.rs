@@ -10,8 +10,12 @@ use crate::{
     codec::{Reader, Writer},
 };
 
-/// Both intent counts lead, so a host can size the refusal buffer before applying any intent.
-pub fn encode_tick_batch(w: &mut Writer<'_>, batch: &TickBatch) {
+pub fn encode_batch_decisions(w: &mut Writer<'_>, batch: &TickBatch) {
+    encode_intents_only(w, batch);
+    encode_segment_controls(w, batch);
+}
+
+fn encode_intents_only(w: &mut Writer<'_>, batch: &TickBatch) {
     w.u32(batch.intents.len() as u32);
     w.u32(batch.global_intents.len() as u32);
     for (room, intent) in &batch.intents {
@@ -21,12 +25,9 @@ pub fn encode_tick_batch(w: &mut Writer<'_>, batch: &TickBatch) {
     for g in &batch.global_intents {
         encode_global_intent(w, g);
     }
-    w.opt(batch.updated_raw_memory.as_ref(), |w, b| w.bytes(b));
-    w.u32(batch.updated_segments.len() as u32);
-    for (id, data) in &batch.updated_segments {
-        w.u8(*id);
-        w.str(data);
-    }
+}
+
+fn encode_segment_controls(w: &mut Writer<'_>, batch: &TickBatch) {
     w.opt(batch.active_segments.as_ref(), |w, ids| w.bytes(ids));
     w.opt(batch.public_segments.as_ref(), |w, ids| w.bytes(ids));
     w.opt(batch.default_public_segment.as_ref(), |w, &id| {
@@ -36,6 +37,18 @@ pub fn encode_tick_batch(w: &mut Writer<'_>, batch: &TickBatch) {
         w.str(u);
         w.opt(id.as_ref(), |w, &v| w.u8(v));
     });
+}
+
+/// Both intent counts lead, so a host can size the refusal buffer before applying any intent.
+pub fn encode_tick_batch(w: &mut Writer<'_>, batch: &TickBatch) {
+    encode_intents_only(w, batch);
+    w.opt(batch.updated_raw_memory.as_ref(), |w, b| w.bytes(b));
+    w.u32(batch.updated_segments.len() as u32);
+    for (id, data) in &batch.updated_segments {
+        w.u8(*id);
+        w.str(data);
+    }
+    encode_segment_controls(w, batch);
     w.u32(batch.visuals.len() as u32);
     for (room, data) in &batch.visuals {
         w.str(room);

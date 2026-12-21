@@ -1,11 +1,13 @@
 #![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]
 
+pub mod blackbox;
 #[cfg(feature = "native")]
 pub mod native;
 pub mod out;
 pub mod view;
 pub mod wasm_abi;
 
+pub use blackbox::BlackboxConfig;
 #[cfg(feature = "native")]
 pub use native::{NativeBotAdapter, NativeReadBackend, NativeWriteBackend};
 pub use out::{CreepCmd, MarketCmd, RoomCmd, SpawnCmd, TickOut, TowerCmd, WriteBackend};

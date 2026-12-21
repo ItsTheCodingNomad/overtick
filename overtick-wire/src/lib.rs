@@ -10,6 +10,7 @@ use thiserror::Error;
 pub mod codec;
 pub mod frame;
 pub mod intent;
+pub mod record;
 pub mod room;
 
 pub use room::FrameCache;
@@ -45,10 +46,14 @@ pub const fn refusals_capacity(intents: usize) -> usize {
 
 /// Built-in `host_ext` tag: query `RoomStatusInfo` for a `(wx: i16, wy: i16)` room coordinate.
 pub const HOST_EXT_ROOM_STATUS: i32 = 0x4F54_0001;
+/// Built-in `host_ext` tag: emit compressed blackbox RoomVisual chunk(s) and keyframe cadence.
+pub const HOST_EXT_RECORD_EMIT: i32 = 0x4F54_0002;
+/// Built-in `host_ext` tag: query `[is_keyframe, is_cold_start]` flags for the current tick.
+pub const HOST_EXT_KEYFRAME_FLAG: i32 = 0x4F54_0003;
 
 pub const CHANNEL_COUNT: usize = 14;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum ChannelId {
     RawMemory = 1,

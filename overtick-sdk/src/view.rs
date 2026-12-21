@@ -114,6 +114,9 @@ pub trait ReadBackend {
     fn host_ext_query(&self, _tag: i32, _input: &[u8]) -> Option<Vec<u8>> {
         None
     }
+    fn is_keyframe(&self) -> bool {
+        false
+    }
 }
 
 /// Zero-copy read-only view of the current tick, completely decoupled from [`crate::TickOut`].
@@ -156,6 +159,11 @@ impl<'a> WorldView<'a> {
     #[must_use]
     pub fn gcl_level(&self) -> u32 {
         self.backend.user().map_or(1, |u| gcl_level(u.gcl))
+    }
+
+    #[must_use]
+    pub fn is_keyframe(&self) -> bool {
+        self.backend.is_keyframe()
     }
 
     #[must_use]

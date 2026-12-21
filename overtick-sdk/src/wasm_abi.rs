@@ -1,7 +1,8 @@
 pub use overtick_wire::{
     ABI_MODULE, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED, FN_FETCH_CHANNEL,
     FN_FLUSH_BATCH, FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG,
-    HOST_EXT_ROOM_STATUS, TICK_ERR_DECODE, TICK_ERR_INVALID_PTR, TICK_OK,
+    HOST_EXT_KEYFRAME_FLAG, HOST_EXT_RECORD_EMIT, HOST_EXT_ROOM_STATUS, TICK_ERR_DECODE,
+    TICK_ERR_INVALID_PTR, TICK_OK,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -28,8 +29,13 @@ mod guest {
             validate_segment_ids, validate_segment_write,
         },
     };
+    #[cfg(feature = "blackbox")]
+    use overtick_wire::HOST_EXT_RECORD_EMIT;
+    #[cfg(feature = "blackbox")]
+    use overtick_wire::record::HostExtRecord;
     use overtick_wire::{
-        CHANNEL_COUNT, ChannelId, FrameCache, HOST_EXT_ROOM_STATUS, TickBatch, TickFrame,
+        CHANNEL_COUNT, ChannelId, FrameCache, HOST_EXT_KEYFRAME_FLAG, HOST_EXT_ROOM_STATUS,
+        TickBatch, TickFrame,
         codec::Writer,
         frame::{
             decode_custom_resources, decode_flags, decode_market_history, decode_market_orders,
@@ -38,13 +44,18 @@ mod guest {
             decode_transactions, decode_usernames,
         },
         intent::{decode_refusals, encode_tick_batch},
+        record::KeyframeFlags,
         refusals_capacity,
     };
     use smol_str::SmolStr;
 
     use super::{TICK_ERR_DECODE, TICK_ERR_INVALID_PTR, TICK_OK};
+    #[cfg(feature = "blackbox")]
+    use crate::blackbox::capture::{
+        CaptureState, TickCapture, encode_control_payload, encode_emit_payload,
+    };
     use crate::{
-        ScreepsBot, TickOut, WorldView,
+        BlackboxConfig, ScreepsBot, TickOut, WorldView,
         out::WriteBackend,
         view::{ReadBackend, VisibleRoomsRef},
     };
@@ -88,6 +99,8 @@ mod guest {
         channels: ChannelCache,
         out_buf: Vec<u8>,
         refusal_buf: Vec<u8>,
+        #[cfg(feature = "blackbox")]
+        blackbox: CaptureState,
     }
 
     thread_local! {
@@ -145,31 +158,16 @@ mod guest {
         cell
     }
 
-    fn query_room_status_ext(room: RoomName) -> Option<RoomStatusInfo> {
-        let mut inp = [0u8; 4];
-        inp[0..2].copy_from_slice(&room.wx.to_le_bytes());
-        inp[2..4].copy_from_slice(&room.wy.to_le_bytes());
-        let mut out = [0u8; 6];
-        let n = unsafe {
-            host_ext(
-                HOST_EXT_ROOM_STATUS,
-                inp.as_ptr() as usize as i32,
-                4,
-                out.as_mut_ptr() as usize as i32,
-                6,
-            )
-        };
-        if n < 1 {
-            return None;
-        }
-        let status = match out[0] {
+    fn parse_room_status_bytes(out: &[u8]) -> Option<RoomStatusInfo> {
+        let &tag = out.first()?;
+        let status = match tag {
             0 => RoomStatusKind::Normal,
             1 => RoomStatusKind::Closed,
             2 => RoomStatusKind::Novice,
             3 => RoomStatusKind::Respawn,
             _ => return None,
         };
-        let end_time = if n >= 6 && out[1] != 0 {
+        let end_time = if out.len() >= 6 && out[1] != 0 {
             Some(u32::from_le_bytes([out[2], out[3], out[4], out[5]]))
         } else {
             None
@@ -177,8 +175,26 @@ mod guest {
         Some(RoomStatusInfo { status, end_time })
     }
 
+    fn query_keyframe_flags() -> KeyframeFlags {
+        let mut out = [0u8; 2];
+        let n =
+            unsafe { host_ext(HOST_EXT_KEYFRAME_FLAG, 0, 0, out.as_mut_ptr() as usize as i32, 2) };
+        if n >= 2 {
+            KeyframeFlags { keyframe: out[0] != 0, cold_start: out[1] != 0 }
+        } else {
+            KeyframeFlags::default()
+        }
+    }
+
     struct WasmReadBackend {
         frame: TickFrame,
+        is_keyframe: bool,
+        #[cfg(feature = "blackbox")]
+        capturing: bool,
+        #[cfg(feature = "blackbox")]
+        fetched_channels: RefCell<Vec<(ChannelId, Vec<u8>)>>,
+        #[cfg(feature = "blackbox")]
+        fetched_exts: RefCell<Vec<HostExtRecord>>,
         terrains: RefCell<BTreeMap<RoomName, Option<Terrain>>>,
         queried_status: RefCell<BTreeMap<RoomName, Option<RoomStatusInfo>>>,
         raw_memory: OnceCell<Vec<u8>>,
@@ -202,6 +218,8 @@ mod guest {
             frame: TickFrame,
             terrains: BTreeMap<RoomName, Option<Terrain>>,
             cache: &mut ChannelCache,
+            is_keyframe: bool,
+            #[cfg(feature = "blackbox")] capturing: bool,
         ) -> Self {
             let revs = frame.header.channel_revs;
             let r = |ch: ChannelId| (cache.revs[ch.index()], revs[ch.index()]);
@@ -235,6 +253,13 @@ mod guest {
             let custom_resources = seed_cell(&mut cache.custom_resources, pr, cr);
             Self {
                 frame,
+                is_keyframe,
+                #[cfg(feature = "blackbox")]
+                capturing,
+                #[cfg(feature = "blackbox")]
+                fetched_channels: RefCell::new(Vec::new()),
+                #[cfg(feature = "blackbox")]
+                fetched_exts: RefCell::new(Vec::new()),
                 terrains: RefCell::new(terrains),
                 queried_status: RefCell::new(BTreeMap::new()),
                 raw_memory,
@@ -252,6 +277,15 @@ mod guest {
                 own_order,
                 custom_resources,
             }
+        }
+
+        fn fetch_channel(&self, ch: ChannelId) -> Vec<u8> {
+            let bytes = fetch_channel_bytes(ch);
+            #[cfg(feature = "blackbox")]
+            if self.capturing {
+                self.fetched_channels.borrow_mut().push((ch, bytes.clone()));
+            }
+            bytes
         }
 
         fn save_back(self, st: &mut GuestState) {
@@ -301,7 +335,7 @@ mod guest {
 
         fn rules(&self) -> &ServerRules {
             self.rules.get_or_init(|| {
-                decode_rules(&fetch_channel_bytes(ChannelId::Rules)).unwrap_or_default()
+                decode_rules(&self.fetch_channel(ChannelId::Rules)).unwrap_or_default()
             })
         }
 
@@ -344,7 +378,7 @@ mod guest {
         fn terminal_network(&self) -> Option<&TerminalNetwork> {
             self.terminal_network
                 .get_or_init(|| {
-                    decode_terminal_network(&fetch_channel_bytes(ChannelId::TerminalNetwork))
+                    decode_terminal_network(&self.fetch_channel(ChannelId::TerminalNetwork))
                         .unwrap_or(None)
                 })
                 .as_ref()
@@ -352,53 +386,52 @@ mod guest {
 
         fn orders(&self) -> &[MarketOrder] {
             self.orders.get_or_init(|| {
-                decode_market_orders(&fetch_channel_bytes(ChannelId::MarketOrders))
+                decode_market_orders(&self.fetch_channel(ChannelId::MarketOrders))
                     .unwrap_or_default()
             })
         }
 
         fn market_history(&self) -> &[MarketHistoryEntry] {
             self.market_history.get_or_init(|| {
-                decode_market_history(&fetch_channel_bytes(ChannelId::MarketHistory))
+                decode_market_history(&self.fetch_channel(ChannelId::MarketHistory))
                     .unwrap_or_default()
             })
         }
 
         fn transactions(&self) -> &[MarketTransaction] {
             self.transactions.get_or_init(|| {
-                decode_transactions(&fetch_channel_bytes(ChannelId::Transactions))
+                decode_transactions(&self.fetch_channel(ChannelId::Transactions))
                     .unwrap_or_default()
             })
         }
 
         fn flags(&self) -> &[Flag] {
             self.flags.get_or_init(|| {
-                decode_flags(&fetch_channel_bytes(ChannelId::Flags)).unwrap_or_default()
+                decode_flags(&self.fetch_channel(ChannelId::Flags)).unwrap_or_default()
             })
         }
 
         fn power_creeps(&self) -> &[PowerCreepAccount] {
             self.power_creeps.get_or_init(|| {
-                decode_power_creeps(&fetch_channel_bytes(ChannelId::PowerCreeps))
-                    .unwrap_or_default()
+                decode_power_creeps(&self.fetch_channel(ChannelId::PowerCreeps)).unwrap_or_default()
             })
         }
 
         fn my_construction_sites(&self) -> &[(RoomName, ConstructionSite)] {
             self.my_sites.get_or_init(|| {
-                decode_my_sites(&fetch_channel_bytes(ChannelId::MySites)).unwrap_or_default()
+                decode_my_sites(&self.fetch_channel(ChannelId::MySites)).unwrap_or_default()
             })
         }
 
         fn own_order(&self) -> &[ObjId] {
             self.own_order.get_or_init(|| {
-                decode_own_order(&fetch_channel_bytes(ChannelId::OwnOrder)).unwrap_or_default()
+                decode_own_order(&self.fetch_channel(ChannelId::OwnOrder)).unwrap_or_default()
             })
         }
 
         fn custom_resource_names(&self) -> &[SmolStr] {
             self.custom_resources.get_or_init(|| {
-                decode_custom_resources(&fetch_channel_bytes(ChannelId::CustomResources))
+                decode_custom_resources(&self.fetch_channel(ChannelId::CustomResources))
                     .unwrap_or_default()
             })
         }
@@ -411,28 +444,33 @@ mod guest {
             if let Some(&cached) = cache.get(&room) {
                 return cached;
             }
-            let queried = query_room_status_ext(room);
+            let mut inp = [0u8; 4];
+            inp[0..2].copy_from_slice(&room.wx.to_le_bytes());
+            inp[2..4].copy_from_slice(&room.wy.to_le_bytes());
+            let queried = self
+                .host_ext_query(HOST_EXT_ROOM_STATUS, &inp)
+                .and_then(|b| parse_room_status_bytes(&b));
             cache.insert(room, queried);
             queried
         }
 
         fn room_statuses(&self) -> &BTreeMap<RoomName, RoomStatusInfo> {
             self.room_status.get_or_init(|| {
-                decode_room_status(&fetch_channel_bytes(ChannelId::RoomStatus)).unwrap_or_default()
+                decode_room_status(&self.fetch_channel(ChannelId::RoomStatus)).unwrap_or_default()
             })
         }
 
         fn username(&self, user: UserId) -> Option<&str> {
             self.usernames
                 .get_or_init(|| {
-                    decode_usernames(&fetch_channel_bytes(ChannelId::Usernames)).unwrap_or_default()
+                    decode_usernames(&self.fetch_channel(ChannelId::Usernames)).unwrap_or_default()
                 })
                 .get(&user)
                 .map(SmolStr::as_str)
         }
 
         fn raw_memory(&self) -> &[u8] {
-            self.raw_memory.get_or_init(|| fetch_channel_bytes(ChannelId::RawMemory))
+            self.raw_memory.get_or_init(|| self.fetch_channel(ChannelId::RawMemory))
         }
 
         fn segments(&self) -> &BTreeMap<u8, String> {
@@ -440,7 +478,7 @@ mod guest {
                 if self.frame.loaded_segment_ids.is_empty() {
                     return BTreeMap::new();
                 }
-                decode_segments(&fetch_channel_bytes(ChannelId::Segments)).unwrap_or_default()
+                decode_segments(&self.fetch_channel(ChannelId::Segments)).unwrap_or_default()
             })
         }
 
@@ -483,7 +521,15 @@ mod guest {
                 return None;
             }
             out.truncate(n as usize);
+            #[cfg(feature = "blackbox")]
+            if self.capturing {
+                self.fetched_exts.borrow_mut().push((tag, input.to_vec(), out.clone()));
+            }
             Some(out)
+        }
+
+        fn is_keyframe(&self) -> bool {
+            self.is_keyframe
         }
     }
 
@@ -499,6 +545,9 @@ mod guest {
         global_ctx: GlobalValidationCtx,
         out_buf: Vec<u8>,
         refusal_buf: Vec<u8>,
+        blackbox_cfg: Option<BlackboxConfig>,
+        #[cfg(feature = "blackbox")]
+        capture: TickCapture,
     }
 
     impl<'a> WasmWriteBackend<'a> {
@@ -515,6 +564,9 @@ mod guest {
                 global_ctx: GlobalValidationCtx::default(),
                 out_buf,
                 refusal_buf,
+                blackbox_cfg: None,
+                #[cfg(feature = "blackbox")]
+                capture: TickCapture::default(),
             }
         }
 
@@ -559,11 +611,13 @@ mod guest {
             let room_slots = std::mem::take(&mut self.room_slots);
             let global_slots = std::mem::take(&mut self.global_slots);
             self.pushed_count = 0;
+            let refusal_slice = usize::try_from(n).ok().and_then(|n| self.refusal_buf.get(..n));
+            #[cfg(feature = "blackbox")]
+            if self.read.capturing {
+                self.capture.record_flush(&self.batch, refusal_slice.unwrap_or(&[]));
+            }
             self.batch.clear();
-            let decoded = usize::try_from(n)
-                .ok()
-                .and_then(|n| self.refusal_buf.get(..n))
-                .and_then(|bytes| decode_refusals(bytes).ok());
+            let decoded = refusal_slice.and_then(|bytes| decode_refusals(bytes).ok());
             let Some(mut refusals) = decoded else {
                 return (0..total_intents as u32)
                     .map(|index| IntentRefusal { index, code: ErrorCode::InvalidArgs })
@@ -648,6 +702,10 @@ mod guest {
 
         fn set_raw_memory(&mut self, bytes: &[u8]) -> Result<(), ErrorCode> {
             validate_raw_memory(bytes)?;
+            #[cfg(feature = "blackbox")]
+            if self.read.capturing {
+                self.capture.written_mem = Some(bytes.to_vec());
+            }
             self.batch.updated_raw_memory = Some(bytes.to_vec());
             Ok(())
         }
@@ -723,6 +781,66 @@ mod guest {
                 let _ = host_ext(tag, payload.as_ptr() as usize as i32, payload.len() as i32, 0, 0);
             }
         }
+
+        fn set_blackbox(&mut self, cfg: BlackboxConfig) {
+            self.blackbox_cfg = Some(cfg);
+        }
+    }
+
+    #[cfg(feature = "blackbox")]
+    fn emit_blackbox(
+        st: &mut GuestState,
+        cfg: Option<BlackboxConfig>,
+        tick: u32,
+        kf_flags: KeyframeFlags,
+        capturing: bool,
+        mut cap: TickCapture,
+        raw_mem: &[u8],
+    ) {
+        let Some(cfg) = cfg else {
+            if st.blackbox.active {
+                st.blackbox.active = false;
+                st.blackbox.last_written_memory = None;
+                let payload = encode_control_payload(0, false);
+                unsafe {
+                    let _ = host_ext(
+                        HOST_EXT_RECORD_EMIT,
+                        payload.as_ptr() as usize as i32,
+                        payload.len() as i32,
+                        0,
+                        0,
+                    );
+                }
+            }
+            return;
+        };
+        st.blackbox.active = true;
+        let payload = if capturing {
+            let (out, next_mem) = encode_emit_payload(
+                cfg,
+                tick,
+                kf_flags,
+                &st.inbound_buf,
+                std::mem::take(&mut cap),
+                raw_mem,
+                st.blackbox.last_written_memory.as_deref(),
+            );
+            if let Some(m) = next_mem {
+                st.blackbox.last_written_memory = Some(m);
+            }
+            out
+        } else {
+            encode_control_payload(cfg.keyframe_every, true)
+        };
+        unsafe {
+            let _ = host_ext(
+                HOST_EXT_RECORD_EMIT,
+                payload.as_ptr() as usize as i32,
+                payload.len() as i32,
+                0,
+                0,
+            );
+        }
     }
 
     fn log_str(message: &str) {
@@ -777,8 +895,22 @@ mod guest {
             }
         }
 
-        let read_be = WasmReadBackend::new(frame, terrains, &mut channels);
-        let (out_buf, refusal_buf) = {
+        let kf_flags = query_keyframe_flags();
+        #[cfg(feature = "blackbox")]
+        let capturing = GUEST.with(|cell| {
+            let st = cell.borrow();
+            st.blackbox.active || kf_flags.cold_start
+        });
+        let tick = frame.header.time;
+        let read_be = WasmReadBackend::new(
+            frame,
+            terrains,
+            &mut channels,
+            kf_flags.keyframe,
+            #[cfg(feature = "blackbox")]
+            capturing,
+        );
+        let (out_buf, refusal_buf, bb_cfg, _bb_cap) = {
             let mut write_be = WasmWriteBackend::new(&read_be, out_buf, refusal_buf);
             {
                 let world = WorldView::new(&read_be);
@@ -786,14 +918,30 @@ mod guest {
                 bot.tick(&world, &mut out);
             }
             let _ = write_be.flush_now();
-            (write_be.out_buf, write_be.refusal_buf)
+            #[cfg(feature = "blackbox")]
+            let cap = write_be.capture;
+            #[cfg(not(feature = "blackbox"))]
+            let cap = ();
+            (write_be.out_buf, write_be.refusal_buf, write_be.blackbox_cfg, cap)
         };
+        #[cfg(feature = "blackbox")]
+        let (bb_raw_mem, bb_cap) = {
+            let mut cap = _bb_cap;
+            cap.channels = read_be.fetched_channels.take();
+            cap.host_exts = read_be.fetched_exts.take();
+            let raw_mem = read_be.raw_memory.get().cloned().unwrap_or_default();
+            (raw_mem, cap)
+        };
+        #[cfg(not(feature = "blackbox"))]
+        let _ = (tick, bb_cfg);
         GUEST.with(|cell| {
             let mut st = cell.borrow_mut();
             st.channels = channels;
             read_be.save_back(&mut st);
             st.out_buf = out_buf;
             st.refusal_buf = refusal_buf;
+            #[cfg(feature = "blackbox")]
+            emit_blackbox(&mut st, bb_cfg, tick, kf_flags, capturing, bb_cap, &bb_raw_mem);
         });
         TICK_OK
     }

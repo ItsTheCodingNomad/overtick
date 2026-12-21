@@ -11,6 +11,7 @@ members = [
   "overtick-runtime-wasm",
   "overtick-runtime-v8",
   "overtick-server",
+  "overtick-blackbox",
   "overtick",
 ]
 exclude = [
@@ -37,10 +38,15 @@ overtick-runtime-wasm = { path = "overtick-runtime-wasm" }
 overtick-runtime-v8 = { path = "overtick-runtime-v8" }
 overtick-server = { path = "overtick-server" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+arrow-array = { version = "60", default-features = false }
+arrow-schema = { version = "60", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "matched-path", "original-uri", "query"] }
 base64 = "0.23"
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 compio = { version = "0.19", features = ["io", "macros", "net", "runtime", "signal", "time"] }
+compio-ws = { version = "0.4", features = ["rustls", "webpki-roots", "ring"] }
+cyper = { version = "0.9", default-features = false, features = ["rustls", "json"] }
 cyper-axum = { version = "0.9", features = ["ws"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-channel = "0.3"
@@ -49,12 +55,14 @@ getrandom = "0.4"
 hex = "0.4"
 libc = "0.2"
 mimalloc = "0.1"
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 rayon = "1"
 redb = "5"
 rustc-hash = "2"
 screeps-game-api = "0.25"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.11"
 simd-json = "0.19"
 smallvec = { version = "1", features = ["const_generics", "serde", "union"] }

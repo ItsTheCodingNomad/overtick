@@ -1,0 +1,366 @@
+use std::{
+    cell::Cell,
+    pin::pin,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use compio_ws::{connect_async, tungstenite::Message};
+use cyper::Client;
+use futures_util::{
+    Stream, StreamExt,
+    future::{Either, select},
+};
+use overtick_wire::{frame::decode_tick_frame_cached, record::decode_record_packet};
+use serde_json::Value;
+
+use crate::{
+    BlackboxError,
+    reassemble::Reassembler,
+    schema::ConsoleRow,
+    store::{Store, now_ms},
+};
+
+const KEYFRAME_TRIGGER_COOLDOWN: Duration = Duration::from_secs(300);
+const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub struct CollectorConfig {
+    pub api_url: String,
+    pub shard: String,
+    pub sink_room: String,
+    pub token: String,
+    pub trigger_keyframe_on_connect: bool,
+}
+
+#[derive(Debug)]
+struct SessionState {
+    last_trigger: Option<Instant>,
+    last_tick: Option<u32>,
+}
+
+pub async fn run_collector(
+    cfg: CollectorConfig,
+    store: Store,
+    stop: Rc<Cell<bool>>,
+) -> Result<(), BlackboxError> {
+    let client = Client::new()?;
+    let mut backoff = Duration::from_secs(2);
+    let mut session = SessionState { last_trigger: None, last_tick: None };
+
+    while !stop.get() {
+        match run_once(&client, &cfg, &store, &mut session, &stop).await {
+            Ok(()) => {
+                if !stop.get() {
+                    eprintln!(
+                        "blackbox: ws closed cleanly; reconnecting in {}s",
+                        backoff.as_secs()
+                    );
+                    sleep_or_stop(backoff, &stop).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(60));
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "blackbox: ws session ended ({e}); reconnecting in {}s",
+                    backoff.as_secs()
+                );
+                sleep_or_stop(backoff, &stop).await;
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+            }
+        }
+    }
+    store.flush_all().await
+}
+
+async fn run_once(
+    client: &Client,
+    cfg: &CollectorConfig,
+    store: &Store,
+    session: &mut SessionState,
+    stop: &Rc<Cell<bool>>,
+) -> Result<(), BlackboxError> {
+    let user_id = fetch_user_id(client, cfg).await?;
+    let ws_url = build_ws_url(&cfg.api_url);
+    let (mut ws, _) = connect_async(&ws_url).await.map_err(|e| BlackboxError::Ws(e.to_string()))?;
+
+    ws.send(Message::Text(format!("auth {}", cfg.token).into()))
+        .await
+        .map_err(|e| BlackboxError::Ws(e.to_string()))?;
+    wait_for_auth(&mut ws, stop).await?;
+
+    let room_ch = format!("room:{}/{}", cfg.shard, cfg.sink_room);
+    let console_ch = format!("user:{user_id}/console");
+    ws.send(Message::Text(format!("subscribe {room_ch}").into()))
+        .await
+        .map_err(|e| BlackboxError::Ws(e.to_string()))?;
+    ws.send(Message::Text(format!("subscribe {console_ch}").into()))
+        .await
+        .map_err(|e| BlackboxError::Ws(e.to_string()))?;
+
+    eprintln!("blackbox: connected to {ws_url} ({room_ch})");
+    if cfg.trigger_keyframe_on_connect {
+        maybe_trigger_keyframe(client, cfg, session).await;
+    }
+
+    let mut reassembler = Reassembler::new();
+    while !stop.get() {
+        let Some(msg) = next_ws_msg(&mut ws, stop).await? else {
+            break;
+        };
+        if let Message::Ping(payload) = msg {
+            let _ = ws.send(Message::Pong(payload)).await;
+            continue;
+        }
+        handle_ws_msg(msg, client, cfg, store, &mut reassembler, session).await?;
+    }
+    Ok(())
+}
+
+async fn next_ws_msg(
+    ws: &mut (impl Stream<Item = Result<Message, compio_ws::tungstenite::Error>> + Unpin),
+    stop: &Rc<Cell<bool>>,
+) -> Result<Option<Message>, BlackboxError> {
+    let deadline = Instant::now() + WS_READ_TIMEOUT;
+    while !stop.get() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(BlackboxError::Ws("read timeout".into()));
+        }
+        let step = remaining.min(Duration::from_secs(1));
+        let next = ws.next();
+        let timer = compio::time::sleep(step);
+        match select(pin!(next), pin!(timer)).await {
+            Either::Left((Some(Ok(msg)), _)) => return Ok(Some(msg)),
+            Either::Left((Some(Err(e)), _)) => return Err(BlackboxError::Ws(e.to_string())),
+            Either::Left((None, _)) => return Ok(None),
+            Either::Right(((), _)) => {}
+        }
+    }
+    Ok(None)
+}
+
+async fn handle_ws_msg(
+    msg: Message,
+    client: &Client,
+    cfg: &CollectorConfig,
+    store: &Store,
+    reassembler: &mut Reassembler,
+    session: &mut SessionState,
+) -> Result<(), BlackboxError> {
+    let Message::Text(text) = msg else {
+        return Ok(());
+    };
+    let Ok(Value::Array(pair)) = serde_json::from_str::<Value>(&text) else {
+        return Ok(());
+    };
+    if pair.len() < 2 {
+        return Ok(());
+    }
+    let channel = pair[0].as_str().unwrap_or("");
+    let data = &pair[1];
+    if channel.starts_with("room:") {
+        handle_room_event(data, client, cfg, store, reassembler, session).await?;
+    } else if channel.ends_with("/console") {
+        handle_console_event(data, &cfg.shard, store).await?;
+    }
+    Ok(())
+}
+
+async fn handle_room_event(
+    data: &Value,
+    client: &Client,
+    cfg: &CollectorConfig,
+    store: &Store,
+    reassembler: &mut Reassembler,
+    session: &mut SessionState,
+) -> Result<(), BlackboxError> {
+    let Some(visual) = data.get("visual").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if visual.is_empty() {
+        return Ok(());
+    }
+    let rows = match reassembler.feed_visual_text(visual, now_ms()) {
+        Ok(rows) => rows,
+        Err(e) => {
+            eprintln!("blackbox: skipping malformed visual frame: {e}");
+            return Ok(());
+        }
+    };
+    for row in rows {
+        let gap = session.last_tick.is_some_and(|prev| row.meta.tick > prev + 1);
+        session.last_tick = Some(row.meta.tick);
+        if cfg.trigger_keyframe_on_connect && gap && !row.meta.is_keyframe {
+            maybe_trigger_keyframe(client, cfg, session).await;
+        }
+        if row.meta.is_keyframe {
+            cache_missing_terrains(client, cfg, store, &row.packet).await;
+        }
+        store.push_tick(row).await?;
+    }
+    Ok(())
+}
+
+async fn handle_console_event(
+    data: &Value,
+    default_shard: &str,
+    store: &Store,
+) -> Result<(), BlackboxError> {
+    let shard = data.get("shard").and_then(Value::as_str).unwrap_or(default_shard);
+    let ts = now_ms();
+    if let Some(err) = data.get("error").and_then(Value::as_str) {
+        store
+            .push_console(ConsoleRow {
+                ts_ms: ts,
+                shard: shard.to_owned(),
+                kind: "error".into(),
+                message: err.to_owned(),
+            })
+            .await?;
+    }
+    let Some(msgs) = data.get("messages") else {
+        return Ok(());
+    };
+    push_console_list(msgs.get("log"), "log", shard, ts, store).await?;
+    push_console_list(msgs.get("results"), "result", shard, ts, store).await?;
+    Ok(())
+}
+
+async fn push_console_list(
+    list: Option<&Value>,
+    kind: &str,
+    shard: &str,
+    ts_ms: i64,
+    store: &Store,
+) -> Result<(), BlackboxError> {
+    let Some(arr) = list.and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for item in arr {
+        if let Some(msg) = item.as_str() {
+            store
+                .push_console(ConsoleRow {
+                    ts_ms,
+                    shard: shard.to_owned(),
+                    kind: kind.to_owned(),
+                    message: msg.to_owned(),
+                })
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn cache_missing_terrains(
+    client: &Client,
+    cfg: &CollectorConfig,
+    store: &Store,
+    raw_packet: &[u8],
+) {
+    let Ok(pkt) = decode_record_packet(raw_packet) else {
+        return;
+    };
+    let mut pool = Vec::new();
+    let Ok((frame, _)) = decode_tick_frame_cached(&pkt.tick_frame, &mut pool, None) else {
+        return;
+    };
+    for &room in frame.rooms.keys() {
+        let name = room.to_string();
+        if store.has_terrain(&name).await {
+            continue;
+        }
+        if let Ok(Some(encoded)) = fetch_terrain(client, cfg, &name).await {
+            let _ = store.save_terrain(&name, &encoded).await;
+        }
+    }
+}
+
+async fn wait_for_auth(
+    ws: &mut (impl Stream<Item = Result<Message, compio_ws::tungstenite::Error>> + Unpin),
+    stop: &Rc<Cell<bool>>,
+) -> Result<(), BlackboxError> {
+    while let Some(msg) = next_ws_msg(ws, stop).await? {
+        if let Message::Text(text) = msg {
+            if text.starts_with("auth ok") {
+                return Ok(());
+            }
+            if text.starts_with("auth failed") {
+                return Err(BlackboxError::Msg("Screeps WS auth failed".into()));
+            }
+        }
+    }
+    Err(BlackboxError::Msg("Screeps WS closed before auth".into()))
+}
+
+async fn fetch_user_id(client: &Client, cfg: &CollectorConfig) -> Result<String, BlackboxError> {
+    let url = format!("{}/api/auth/me", cfg.api_url.trim_end_matches('/'));
+    let resp = client.get(&url)?.header("X-Token", &cfg.token)?.send().await?;
+    let v: Value = resp.json().await?;
+    v.get("_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| BlackboxError::Msg(format!("missing _id from /api/auth/me: {v}")))
+}
+
+async fn fetch_terrain(
+    client: &Client,
+    cfg: &CollectorConfig,
+    room: &str,
+) -> Result<Option<String>, BlackboxError> {
+    let base = cfg.api_url.trim_end_matches('/');
+    let url = format!("{base}/api/game/room-terrain?room={room}&encoded=1&shard={}", cfg.shard);
+    let resp = client.get(&url)?.header("X-Token", &cfg.token)?.send().await?;
+    let v: Value = resp.json().await?;
+    Ok(v.get("terrain")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("terrain"))
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
+async fn maybe_trigger_keyframe(
+    client: &Client,
+    cfg: &CollectorConfig,
+    session: &mut SessionState,
+) {
+    if session.last_trigger.is_some_and(|t| t.elapsed() < KEYFRAME_TRIGGER_COOLDOWN) {
+        return;
+    }
+    session.last_trigger = Some(Instant::now());
+    let base = cfg.api_url.trim_end_matches('/');
+    let url = format!("{base}/api/user/console");
+    let body = serde_json::json!({
+        "expression": "globalThis.__otKeyframe = true;",
+        "shard": cfg.shard,
+    });
+    if let Ok(req) = client.post(&url)
+        && let Ok(req) = req.header("X-Token", &cfg.token)
+        && let Ok(req) = req.json(&body)
+    {
+        let _ = req.send().await;
+    }
+}
+
+fn build_ws_url(api_url: &str) -> String {
+    let trimmed = api_url.trim_end_matches('/');
+    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        trimmed.to_owned()
+    };
+    format!("{ws_base}/socket/websocket")
+}
+
+async fn sleep_or_stop(dur: Duration, stop: &Rc<Cell<bool>>) {
+    let step = Duration::from_millis(250);
+    let mut left = dur;
+    while !stop.get() && !left.is_zero() {
+        let d = left.min(step);
+        compio::time::sleep(d).await;
+        left = left.saturating_sub(d);
+    }
+}

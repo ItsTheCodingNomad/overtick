@@ -10,7 +10,10 @@ use overtick_types::{
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use crate::view::{CreepView, WorldView};
+use crate::{
+    blackbox::BlackboxConfig,
+    view::{CreepView, WorldView},
+};
 
 /// Write backend implemented by Native `&mut IntentSink` and Wasm `overtick-wire` batching guest.
 pub trait WriteBackend {
@@ -39,6 +42,7 @@ pub trait WriteBackend {
     fn add_map_visual(&mut self, data: &str);
     fn log(&mut self, message: &str);
     fn host_ext_notify(&mut self, _tag: i32, _payload: &[u8]) {}
+    fn set_blackbox(&mut self, _cfg: BlackboxConfig) {}
 }
 
 /// Write-only per-tick command sink, borrow-disjoint from [`WorldView`].
@@ -123,6 +127,10 @@ impl<'a> TickOut<'a> {
 
     pub fn host_ext_notify(&mut self, tag: i32, payload: &[u8]) {
         self.backend.host_ext_notify(tag, payload);
+    }
+
+    pub fn set_blackbox(&mut self, cfg: BlackboxConfig) {
+        self.backend.set_blackbox(cfg);
     }
 
     pub fn creep<'b>(&'b mut self, creep: CreepView<'_>) -> CreepCmd<'b, 'a> {
