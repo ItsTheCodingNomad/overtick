@@ -635,7 +635,8 @@ fn parse_creep(
     mapper: &mut UserMapper,
 ) -> Option<Creep> {
     let owner = mapper.optional_id(obj, "user")?;
-    let name = obj.get("name").and_then(Value::as_str).unwrap_or("creep");
+    let raw_name = obj.get("name").and_then(Value::as_str).unwrap_or("creep");
+    let name = remap_keeper_name(owner, raw_name, world, time, mapper);
     let body = parse_body(obj.get("body"));
     let hits_max = obj
         .get("hitsMax")
@@ -684,6 +685,23 @@ fn parse_creep(
         stronghold_id,
         user_summoned,
     })
+}
+
+fn remap_keeper_name(
+    owner: UserId,
+    raw_name: &str,
+    world: &mut World,
+    time: u32,
+    mapper: &mut UserMapper,
+) -> String {
+    if owner == UserId::SOURCE_KEEPER
+        && let Some(raw_lair) = raw_name.strip_prefix("Keeper")
+        && (mapper.obj_ids.contains_key(raw_lair) || mapper.ranks.contains_key(raw_lair))
+    {
+        let lair_id = mapper.map_obj_id(Some(&Value::String(raw_lair.to_owned())), world, time);
+        return format!("Keeper{lair_id}");
+    }
+    raw_name.to_owned()
 }
 
 fn parse_say(obj: &Value) -> Option<Say> {
@@ -1523,6 +1541,35 @@ mod tests {
         let names: Vec<String> = ids.iter().map(ToString::to_string).collect();
         assert!(names.iter().zip(stored).all(|(id, raw)| id.ends_with(raw)), "{names:?}");
         assert_eq!(ids[4], crate::state::RoomIdGen::new("W1N1".parse().unwrap(), 1).alloc());
+    }
+
+    #[test]
+    fn imported_keeper_name_remaps_short_lair_id() {
+        let plain = "0".repeat(2500);
+        let doc = json!({
+            "time": 100,
+            "users": { "3": "Source Keeper" },
+            "rooms": [{
+                "name": "W6S5",
+                "terrain": plain,
+                "objects": [
+                    { "_id": "c0213", "type": "keeperLair", "room": "W6S5", "x": 5, "y": 9 },
+                    {
+                        "_id": "c0221", "type": "creep", "room": "W6S5", "x": 7, "y": 8,
+                        "user": "3", "name": "Keeperc0213", "hits": 5000, "hitsMax": 5000,
+                        "body": [{ "type": "tough", "hits": 100 }], "ageTime": 600
+                    }
+                ]
+            }]
+        });
+        let mut loaded = load_screeps_world_json(&doc).unwrap();
+        let room_name: RoomName = "W6S5".parse().unwrap();
+        let lair_id = loaded.object_ids["c0213"];
+        assert_eq!(loaded.world.rooms[&room_name].creeps[0].name, format!("Keeper{lair_id}"));
+        loaded.world.active_rooms.insert(room_name);
+        loaded.world.step(&BTreeMap::new());
+        let lair = &loaded.world.rooms[&room_name].structures[0];
+        assert!(matches!(lair.data, StructureData::KeeperLair { next_spawn_time: None }));
     }
 
     #[test]
