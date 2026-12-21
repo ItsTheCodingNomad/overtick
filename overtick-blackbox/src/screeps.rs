@@ -27,7 +27,8 @@ use crate::{
 };
 
 const KEYFRAME_TRIGGER_COOLDOWN: Duration = Duration::from_secs(300);
-const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const WS_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const ROOM_RESUB_AFTER: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct CollectorConfig {
@@ -59,7 +60,12 @@ pub async fn run_collector(
     };
 
     while !stop.get() {
-        match run_once(&client, &cfg, &store, &mut session, &stop).await {
+        let started = Instant::now();
+        let res = run_once(&client, &cfg, &store, &mut session, &stop).await;
+        if started.elapsed() >= WS_READ_TIMEOUT {
+            backoff = Duration::from_secs(2);
+        }
+        match res {
             Ok(()) => {
                 if !stop.get() {
                     eprintln!(
@@ -114,6 +120,8 @@ async fn run_once(
     }
 
     let mut reassembler = Reassembler::new();
+    let mut last_visual = Instant::now();
+    let mut last_resub = Instant::now();
     while !stop.get() {
         let Some(msg) = next_ws_msg(&mut ws, stop).await? else {
             break;
@@ -122,7 +130,20 @@ async fn run_once(
             let _ = ws.send(Message::Pong(payload)).await;
             continue;
         }
-        handle_ws_msg(msg, client, cfg, store, &mut reassembler, session).await?;
+        if handle_ws_msg(msg, client, cfg, store, &mut reassembler, session).await? {
+            last_visual = Instant::now();
+        } else if last_visual.elapsed() >= ROOM_RESUB_AFTER
+            && last_resub.elapsed() >= ROOM_RESUB_AFTER
+        {
+            last_resub = Instant::now();
+            eprintln!(
+                "blackbox: no room visual for {}s; re-subscribing {room_ch}",
+                last_visual.elapsed().as_secs()
+            );
+            ws.send(Message::Text(format!("subscribe {room_ch}").into()))
+                .await
+                .map_err(|e| BlackboxError::Ws(e.to_string()))?;
+        }
     }
     Ok(())
 }
@@ -131,16 +152,15 @@ async fn next_ws_msg(
     ws: &mut (impl Stream<Item = Result<Message, compio_ws::tungstenite::Error>> + Unpin),
     stop: &Rc<Cell<bool>>,
 ) -> Result<Option<Message>, BlackboxError> {
+    let mut next = pin!(ws.next());
     let deadline = Instant::now() + WS_READ_TIMEOUT;
     while !stop.get() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(BlackboxError::Ws("read timeout".into()));
         }
-        let step = remaining.min(Duration::from_secs(1));
-        let next = ws.next();
-        let timer = compio::time::sleep(step);
-        match select(pin!(next), pin!(timer)).await {
+        let timer = pin!(compio::time::sleep(remaining.min(Duration::from_secs(1))));
+        match select(next.as_mut(), timer).await {
             Either::Left((Some(Ok(msg)), _)) => return Ok(Some(msg)),
             Either::Left((Some(Err(e)), _)) => return Err(BlackboxError::Ws(e.to_string())),
             Either::Left((None, _)) => return Ok(None),
@@ -157,24 +177,25 @@ async fn handle_ws_msg(
     store: &Store,
     reassembler: &mut Reassembler,
     session: &mut SessionState,
-) -> Result<(), BlackboxError> {
+) -> Result<bool, BlackboxError> {
     let Message::Text(text) = msg else {
-        return Ok(());
+        return Ok(false);
     };
     let Ok(Value::Array(pair)) = serde_json::from_str::<Value>(&text) else {
-        return Ok(());
+        return Ok(false);
     };
     if pair.len() < 2 {
-        return Ok(());
+        return Ok(false);
     }
     let channel = pair[0].as_str().unwrap_or("");
     let data = &pair[1];
     if channel.starts_with("room:") {
-        handle_room_event(data, client, cfg, store, reassembler, session).await?;
-    } else if channel.ends_with("/console") {
+        return handle_room_event(data, client, cfg, store, reassembler, session).await;
+    }
+    if channel.ends_with("/console") {
         handle_console_event(data, &cfg.shard, store).await?;
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn handle_room_event(
@@ -184,18 +205,18 @@ async fn handle_room_event(
     store: &Store,
     reassembler: &mut Reassembler,
     session: &mut SessionState,
-) -> Result<(), BlackboxError> {
+) -> Result<bool, BlackboxError> {
     let Some(visual) = data.get("visual").and_then(Value::as_str) else {
-        return Ok(());
+        return Ok(false);
     };
     if visual.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let rows = match reassembler.feed_visual_text(visual, now_ms()) {
         Ok(rows) => rows,
         Err(e) => {
             eprintln!("blackbox: skipping malformed visual frame: {e}");
-            return Ok(());
+            return Ok(true);
         }
     };
     for row in rows {
@@ -210,7 +231,7 @@ async fn handle_room_event(
         }
         store.push_tick(row).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn handle_console_event(
