@@ -140,6 +140,9 @@ async fn run_once(
                 "blackbox: no room visual for {}s; re-subscribing {room_ch}",
                 last_visual.elapsed().as_secs()
             );
+            ws.send(Message::Text(format!("unsubscribe {room_ch}").into()))
+                .await
+                .map_err(|e| BlackboxError::Ws(e.to_string()))?;
             ws.send(Message::Text(format!("subscribe {room_ch}").into()))
                 .await
                 .map_err(|e| BlackboxError::Ws(e.to_string()))?;
@@ -220,6 +223,9 @@ async fn handle_room_event(
         }
     };
     for row in rows {
+        if session.last_tick.is_some_and(|prev| row.meta.tick <= prev) {
+            continue;
+        }
         let gap = session.last_tick.is_some_and(|prev| row.meta.tick > prev + 1);
         session.last_tick = Some(row.meta.tick);
         if cfg.trigger_keyframe_on_connect && gap && !row.meta.is_keyframe {

@@ -113,6 +113,9 @@ impl Store {
     }
 
     pub async fn push_tick(&self, row: TickRow) -> Result<(), BlackboxError> {
+        if self.lock().stats.last_tick.is_some_and(|prev| row.meta.tick <= prev) {
+            return Ok(());
+        }
         let wal_bytes = encode_wal_entry(&row);
         self.append_wal(wal_bytes).await?;
         let should_flush = {
@@ -599,6 +602,9 @@ mod tests {
         store.push_tick(mk_row(100, true)).await.unwrap();
         store.push_tick(mk_row(101, false)).await.unwrap();
         store.push_tick(mk_row(102, false)).await.unwrap();
+        store.push_tick(mk_row(102, false)).await.unwrap();
+        assert_eq!(store.stats().total_ticks, 3);
+        assert_eq!(store.stats().buffered_ticks, 1);
 
         let wal_len_before = std::fs::metadata(dir.join("ticks/active.wal")).unwrap().len();
         let ro = Store::open_readonly(dir.clone(), "shardSeason".into()).unwrap();
