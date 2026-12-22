@@ -42,11 +42,20 @@ impl TickHashes {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ReplayReport {
     pub ticks: usize,
     pub mismatches: Vec<TickHashes>,
     pub details: Vec<TickReplayDetail>,
+}
+
+impl ReplayReport {
+    fn record_hashes(&mut self, hashes: TickHashes, filter: &TickFilter) {
+        self.ticks += 1;
+        if !hashes.matches() && filter.contains_tick(hashes.tick) {
+            self.mismatches.push(hashes);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -284,15 +293,12 @@ pub fn replay_parquet(
     let engine = Engine::default();
     let mut runner = WasmRunner::load(&engine, wasm_path, opts.terrain_dir.as_deref())?;
     let mut decoder = FrameDecoder::default();
-    let mut report = ReplayReport { ticks: 0, mismatches: Vec::new(), details: Vec::new() };
+    let mut report = ReplayReport::default();
 
     for row in &rows {
         let pkt = decode_record_packet(&row.packet)?;
         let run = runner.step_tick(&pkt)?;
-        report.ticks += 1;
-        if !run.hashes.matches() {
-            report.mismatches.push(run.hashes);
-        }
+        report.record_hashes(run.hashes, &opts.tick);
         if opts.capture_intents {
             let maybe_detail = decoder.decode_with_labels(&pkt, |_, labels| {
                 opts.tick
@@ -633,6 +639,27 @@ fn host_ext_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_counts_warmup_ticks_but_ignores_their_mismatches() {
+        let filter = TickFilter { from: Some(103), to: Some(104), ..Default::default() };
+        let mut report = ReplayReport::default();
+        let warmup = TickHashes {
+            tick: 102,
+            expected_out: 0,
+            actual_out: 1,
+            expected_mem: 0,
+            actual_mem: 0,
+        };
+        let selected = TickHashes { tick: 104, actual_out: 0, actual_mem: 1, ..warmup };
+
+        report.record_hashes(warmup, &filter);
+        report.record_hashes(TickHashes { tick: 103, actual_out: 0, ..warmup }, &filter);
+        report.record_hashes(selected, &filter);
+
+        assert_eq!(report.ticks, 3);
+        assert_eq!(report.mismatches, [selected]);
+    }
 
     #[test]
     fn multiset_diff_preserves_duplicate_intent_counts() {
