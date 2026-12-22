@@ -3,8 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use bytes::Bytes;
-use overtick_types::{RoomName, Terrain};
+use overtick_types::{GlobalIntent, Intent, RoomName, Terrain};
 use overtick_wire::{
     ABI_MODULE, ChannelId, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED, FN_FETCH_CHANNEL,
     FN_FLUSH_BATCH, FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG,
@@ -16,27 +15,96 @@ use overtick_wire::{
         hash_batch_decisions,
     },
 };
-use wasmtime::{Caller, Engine, Linker, Module, Store as WasmStore, TypedFunc};
+use wasmtime::{Caller, Engine, Linker, Memory, Module, Store as WasmStore, TypedFunc};
 
 use crate::{
     BlackboxError,
-    schema::{TickRow, find_keyframe_at_or_before, read_tick_rows},
-    store::{list_tick_parquet_files, resolve_slice_start},
+    inspect::{
+        EntityLabels, FrameDecoder, TickFilter, format_global_intent, format_intent,
+        intent_mentions_creep,
+    },
+    store::load_tick_rows,
 };
 
-#[derive(Debug)]
-pub struct ReplayReport {
-    pub ticks: usize,
-    pub mismatches: Vec<TickMismatch>,
-}
-
-#[derive(Debug)]
-pub struct TickMismatch {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickHashes {
     pub tick: u32,
     pub expected_out: u64,
     pub actual_out: u64,
     pub expected_mem: u64,
     pub actual_mem: u64,
+}
+
+impl TickHashes {
+    #[must_use]
+    pub const fn matches(self) -> bool {
+        self.actual_out == self.expected_out && self.actual_mem == self.expected_mem
+    }
+}
+
+#[derive(Debug)]
+pub struct ReplayReport {
+    pub ticks: usize,
+    pub mismatches: Vec<TickHashes>,
+    pub details: Vec<TickReplayDetail>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TickReplayDetail {
+    pub hashes: TickHashes,
+    pub intents: Vec<String>,
+    pub global_intents: Vec<String>,
+    pub logs: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ReplayOptions {
+    pub terrain_dir: Option<PathBuf>,
+    pub tick: TickFilter,
+    pub capture_intents: bool,
+    pub capture_logs: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct DiffOptions {
+    pub terrain_dir: Option<PathBuf>,
+    pub tick: TickFilter,
+    pub only_intents: bool,
+}
+
+#[derive(Debug)]
+pub struct DiffReport {
+    pub ticks_replayed: usize,
+    pub ticks_compared: usize,
+    pub base_live_out_matches: usize,
+    pub base_live_mem_matches: usize,
+    pub head_live_out_matches: usize,
+    pub head_live_mem_matches: usize,
+    pub first_diff_tick: Option<u32>,
+    pub diffs: Vec<TickDiff>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TickDiff {
+    pub tick: u32,
+    pub base_out: u64,
+    pub head_out: u64,
+    pub live_out: u64,
+    pub base_mem: u64,
+    pub head_mem: u64,
+    pub live_mem: u64,
+    pub base_only: Vec<String>,
+    pub head_only: Vec<String>,
+    pub base_global_only: Vec<String>,
+    pub head_global_only: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TickRun {
+    hashes: TickHashes,
+    intents: Vec<(RoomName, Intent)>,
+    global_intents: Vec<GlobalIntent>,
+    logs: Vec<String>,
 }
 
 struct ReplayHost {
@@ -50,10 +118,30 @@ struct ReplayHost {
     written_mem: Option<Vec<u8>>,
     refusals: Vec<Vec<u8>>,
     flush_idx: usize,
+    intents: Vec<(RoomName, Intent)>,
+    global_intents: Vec<GlobalIntent>,
     logs: Vec<String>,
 }
 
 impl ReplayHost {
+    fn new(terrain_dir: Option<PathBuf>) -> Self {
+        Self {
+            channels: BTreeMap::new(),
+            host_exts: BTreeMap::new(),
+            terrains: BTreeMap::new(),
+            terrain_dir,
+            keyframe_flags: KeyframeFlags::default(),
+            last_written_mem: Vec::new(),
+            out_hash: 0,
+            written_mem: None,
+            refusals: Vec::new(),
+            flush_idx: 0,
+            intents: Vec::new(),
+            global_intents: Vec::new(),
+            logs: Vec::new(),
+        }
+    }
+
     fn reset_tick(&mut self, pkt: &RecordPacket) {
         self.channels.clear();
         for (ch, data) in &pkt.channels {
@@ -92,6 +180,8 @@ impl ReplayHost {
         self.written_mem = None;
         self.refusals = pkt.refusals.clone();
         self.flush_idx = 0;
+        self.intents.clear();
+        self.global_intents.clear();
         self.logs.clear();
     }
 
@@ -108,64 +198,55 @@ impl ReplayHost {
     }
 }
 
-pub fn replay_parquet(
-    wasm_path: &Path,
-    input_path: &Path,
-    terrain_dir: Option<&Path>,
-    from: Option<u32>,
-    to: Option<u32>,
-) -> Result<ReplayReport, BlackboxError> {
-    let rows = load_rows(input_path, from, to)?;
-    let engine = Engine::default();
-    let module = Module::from_file(&engine, wasm_path)
-        .map_err(|e| BlackboxError::Msg(format!("wasm load: {e}")))?;
+struct WasmRunner {
+    store: WasmStore<ReplayHost>,
+    mem: Memory,
+    alloc: TypedFunc<i32, i32>,
+    tick_fn: TypedFunc<(i32, i32), i32>,
+}
 
-    let mut store = WasmStore::new(
-        &engine,
-        ReplayHost {
-            channels: BTreeMap::new(),
-            host_exts: BTreeMap::new(),
-            terrains: BTreeMap::new(),
-            terrain_dir: terrain_dir.map(Path::to_path_buf),
-            keyframe_flags: KeyframeFlags::default(),
-            last_written_mem: Vec::new(),
-            out_hash: 0,
-            written_mem: None,
-            refusals: Vec::new(),
-            flush_idx: 0,
-            logs: Vec::new(),
-        },
-    );
-    let linker = build_linker(&engine)?;
-    let instance = linker
-        .instantiate(&mut store, &module)
-        .map_err(|e| BlackboxError::Msg(format!("wasm instantiate: {e}")))?;
-    let mem = instance
-        .get_memory(&mut store, EXPORT_MEMORY)
-        .ok_or_else(|| BlackboxError::Msg("missing wasm memory export".into()))?;
-    let alloc: TypedFunc<i32, i32> = instance
-        .get_typed_func(&mut store, EXPORT_ALLOC)
-        .map_err(|e| BlackboxError::Msg(format!("missing {EXPORT_ALLOC}: {e}")))?;
-    let tick_fn: TypedFunc<(i32, i32), i32> = instance
-        .get_typed_func(&mut store, EXPORT_TICK)
-        .map_err(|e| BlackboxError::Msg(format!("missing {EXPORT_TICK}: {e}")))?;
+impl WasmRunner {
+    fn load(
+        engine: &Engine,
+        wasm_path: &Path,
+        terrain_dir: Option<&Path>,
+    ) -> Result<Self, BlackboxError> {
+        let module = Module::from_file(engine, wasm_path)
+            .map_err(|e| BlackboxError::Msg(format!("wasm load {}: {e}", wasm_path.display())))?;
+        let mut store = WasmStore::new(engine, ReplayHost::new(terrain_dir.map(Path::to_path_buf)));
+        let linker = build_linker(engine)?;
+        let instance = linker
+            .instantiate(&mut store, &module)
+            .map_err(|e| BlackboxError::Msg(format!("wasm instantiate: {e}")))?;
+        let mem = instance
+            .get_memory(&mut store, EXPORT_MEMORY)
+            .ok_or_else(|| BlackboxError::Msg("missing wasm memory export".into()))?;
+        let alloc = instance
+            .get_typed_func(&mut store, EXPORT_ALLOC)
+            .map_err(|e| BlackboxError::Msg(format!("missing {EXPORT_ALLOC}: {e}")))?;
+        let tick_fn = instance
+            .get_typed_func(&mut store, EXPORT_TICK)
+            .map_err(|e| BlackboxError::Msg(format!("missing {EXPORT_TICK}: {e}")))?;
+        Ok(Self { store, mem, alloc, tick_fn })
+    }
 
-    let mut report = ReplayReport { ticks: 0, mismatches: Vec::new() };
-    for row in &rows {
-        let pkt = decode_record_packet(&row.packet)?;
-        store.data_mut().reset_tick(&pkt);
-        let ptr = alloc
-            .call(&mut store, pkt.tick_frame.len() as i32)
+    fn step_tick(&mut self, pkt: &RecordPacket) -> Result<TickRun, BlackboxError> {
+        self.store.data_mut().reset_tick(pkt);
+        let ptr = self
+            .alloc
+            .call(&mut self.store, pkt.tick_frame.len() as i32)
             .map_err(|e| BlackboxError::Msg(format!("alloc: {e}")))?;
-        mem.write(&mut store, ptr as usize, &pkt.tick_frame)
+        self.mem
+            .write(&mut self.store, ptr as usize, &pkt.tick_frame)
             .map_err(|e| BlackboxError::Msg(format!("mem write: {e}")))?;
-        let rc = tick_fn
-            .call(&mut store, (ptr, pkt.tick_frame.len() as i32))
+        let rc = self
+            .tick_fn
+            .call(&mut self.store, (ptr, pkt.tick_frame.len() as i32))
             .map_err(|e| BlackboxError::Msg(format!("tick {}: {e}", pkt.tick)))?;
         if rc != 0 {
             return Err(BlackboxError::Msg(format!("tick {} returned rc={rc}", pkt.tick)));
         }
-        let host = store.data_mut();
+        let host = self.store.data_mut();
         let mem_bytes = host
             .written_mem
             .as_deref()
@@ -179,50 +260,209 @@ pub fn replay_parquet(
         {
             host.last_written_mem = m.clone();
         }
-        report.ticks += 1;
-        if host.out_hash != pkt.out_hash || actual_mem != pkt.mem_hash {
-            report.mismatches.push(TickMismatch {
+        Ok(TickRun {
+            hashes: TickHashes {
                 tick: pkt.tick,
                 expected_out: pkt.out_hash,
                 actual_out: host.out_hash,
                 expected_mem: pkt.mem_hash,
                 actual_mem,
-            });
+            },
+            intents: std::mem::take(&mut host.intents),
+            global_intents: std::mem::take(&mut host.global_intents),
+            logs: std::mem::take(&mut host.logs),
+        })
+    }
+}
+
+pub fn replay_parquet(
+    wasm_path: &Path,
+    input_path: &Path,
+    opts: &ReplayOptions,
+) -> Result<ReplayReport, BlackboxError> {
+    let rows = load_tick_rows(input_path, opts.tick.from, opts.tick.to)?;
+    let engine = Engine::default();
+    let mut runner = WasmRunner::load(&engine, wasm_path, opts.terrain_dir.as_deref())?;
+    let mut decoder = FrameDecoder::default();
+    let mut report = ReplayReport { ticks: 0, mismatches: Vec::new(), details: Vec::new() };
+
+    for row in &rows {
+        let pkt = decode_record_packet(&row.packet)?;
+        let run = runner.step_tick(&pkt)?;
+        report.ticks += 1;
+        if !run.hashes.matches() {
+            report.mismatches.push(run.hashes);
+        }
+        if opts.capture_intents {
+            let maybe_detail = decoder.decode_with_labels(&pkt, |_, labels| {
+                opts.tick
+                    .contains_tick(pkt.tick)
+                    .then(|| build_replay_detail(run, Some(labels), opts))
+            })?;
+            if let Some(detail) = maybe_detail {
+                report.details.push(detail);
+            }
+        } else if opts.capture_logs && opts.tick.contains_tick(pkt.tick) {
+            report.details.push(build_replay_detail(run, None, opts));
         }
     }
     Ok(report)
 }
 
-fn load_rows(
-    path: &Path,
-    from: Option<u32>,
-    to: Option<u32>,
-) -> Result<Vec<TickRow>, BlackboxError> {
-    let hi = to.unwrap_or(u32::MAX);
-    if path.is_file() {
-        let raw = Bytes::from(std::fs::read(path)?);
-        let lo = match from {
-            Some(f) => find_keyframe_at_or_before(raw.clone(), f)?.unwrap_or(f),
-            None => 0,
-        };
-        return read_tick_rows(raw, lo, hi);
-    }
-    let files = list_tick_parquet_files(path)?;
-    let lo = match from {
-        Some(f) => resolve_slice_start(&files, &[], f)?,
-        None => 0,
-    };
-    let mut rows = Vec::new();
-    for (p, f_lo, f_hi) in files {
-        if f_hi < lo || f_lo > hi {
-            continue;
+fn build_replay_detail(
+    run: TickRun,
+    labels: Option<&EntityLabels>,
+    opts: &ReplayOptions,
+) -> TickReplayDetail {
+    let (intents, global_intents) = match labels {
+        Some(lbl) => {
+            let intents = format_filtered_intents(&run.intents, lbl, &opts.tick);
+            let globals = if opts.tick.is_narrowed() {
+                Vec::new()
+            } else {
+                run.global_intents.iter().map(|g| format_global_intent(g, lbl)).collect()
+            };
+            (intents, globals)
         }
-        let raw = std::fs::read(&p)?;
-        rows.extend(read_tick_rows(Bytes::from(raw), lo, hi)?);
+        None => (Vec::new(), Vec::new()),
+    };
+    TickReplayDetail {
+        hashes: run.hashes,
+        intents,
+        global_intents,
+        logs: if opts.capture_logs { run.logs } else { Vec::new() },
     }
-    rows.sort_by_key(|r| r.meta.tick);
-    rows.dedup_by_key(|r| r.meta.tick);
-    Ok(rows)
+}
+
+pub fn diff_parquet(
+    base_wasm: &Path,
+    head_wasm: &Path,
+    input_path: &Path,
+    opts: &DiffOptions,
+) -> Result<DiffReport, BlackboxError> {
+    let rows = load_tick_rows(input_path, opts.tick.from, opts.tick.to)?;
+    let engine = Engine::default();
+    let mut base = WasmRunner::load(&engine, base_wasm, opts.terrain_dir.as_deref())?;
+    let mut head = WasmRunner::load(&engine, head_wasm, opts.terrain_dir.as_deref())?;
+    let mut decoder = FrameDecoder::default();
+
+    let mut report = DiffReport {
+        ticks_replayed: 0,
+        ticks_compared: 0,
+        base_live_out_matches: 0,
+        base_live_mem_matches: 0,
+        head_live_out_matches: 0,
+        head_live_mem_matches: 0,
+        first_diff_tick: None,
+        diffs: Vec::new(),
+    };
+
+    for row in &rows {
+        let pkt = decode_record_packet(&row.packet)?;
+        let base_run = base.step_tick(&pkt)?;
+        let head_run = head.step_tick(&pkt)?;
+        report.ticks_replayed += 1;
+
+        let maybe_diff = decoder.decode_with_labels(&pkt, |_, labels| {
+            if !opts.tick.contains_tick(pkt.tick) {
+                return None;
+            }
+            report.ticks_compared += 1;
+            report.base_live_out_matches += usize::from(base_run.hashes.actual_out == pkt.out_hash);
+            report.base_live_mem_matches += usize::from(base_run.hashes.actual_mem == pkt.mem_hash);
+            report.head_live_out_matches += usize::from(head_run.hashes.actual_out == pkt.out_hash);
+            report.head_live_mem_matches += usize::from(head_run.hashes.actual_mem == pkt.mem_hash);
+            compare_tick_runs(&pkt, &base_run, &head_run, labels, opts)
+        })?;
+        if let Some(diff) = maybe_diff {
+            report.first_diff_tick.get_or_insert(pkt.tick);
+            report.diffs.push(diff);
+        }
+    }
+    Ok(report)
+}
+
+fn compare_tick_runs(
+    pkt: &RecordPacket,
+    base_run: &TickRun,
+    head_run: &TickRun,
+    labels: &EntityLabels,
+    opts: &DiffOptions,
+) -> Option<TickDiff> {
+    let base_lines = format_filtered_intents(&base_run.intents, labels, &opts.tick);
+    let head_lines = format_filtered_intents(&head_run.intents, labels, &opts.tick);
+    let (base_only, head_only) = multiset_diff(&base_lines, &head_lines);
+    let filtered = opts.tick.is_narrowed();
+    let (base_global_only, head_global_only) = if filtered {
+        (Vec::new(), Vec::new())
+    } else {
+        let base_g: Vec<_> =
+            base_run.global_intents.iter().map(|g| format_global_intent(g, labels)).collect();
+        let head_g: Vec<_> =
+            head_run.global_intents.iter().map(|g| format_global_intent(g, labels)).collect();
+        multiset_diff(&base_g, &head_g)
+    };
+    let intent_diff = !base_only.is_empty()
+        || !head_only.is_empty()
+        || !base_global_only.is_empty()
+        || !head_global_only.is_empty();
+    let hash_diff = !opts.only_intents
+        && !filtered
+        && (base_run.hashes.actual_out != head_run.hashes.actual_out
+            || base_run.hashes.actual_mem != head_run.hashes.actual_mem);
+    (intent_diff || hash_diff).then_some(TickDiff {
+        tick: pkt.tick,
+        base_out: base_run.hashes.actual_out,
+        head_out: head_run.hashes.actual_out,
+        live_out: pkt.out_hash,
+        base_mem: base_run.hashes.actual_mem,
+        head_mem: head_run.hashes.actual_mem,
+        live_mem: pkt.mem_hash,
+        base_only,
+        head_only,
+        base_global_only,
+        head_global_only,
+    })
+}
+
+fn format_filtered_intents(
+    intents: &[(RoomName, Intent)],
+    labels: &EntityLabels,
+    filter: &TickFilter,
+) -> Vec<String> {
+    let mut lines: Vec<String> = intents
+        .iter()
+        .filter(|(r, _)| filter.room.is_none_or(|want| want == *r))
+        .filter(|(_, intent)| {
+            filter.creep.as_deref().is_none_or(|sub| intent_mentions_creep(intent, labels, sub))
+        })
+        .map(|(r, intent)| format_intent(*r, intent, labels))
+        .collect();
+    lines.sort();
+    lines
+}
+
+fn multiset_diff(base: &[String], head: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut counts: BTreeMap<&str, i32> = BTreeMap::new();
+    for s in base {
+        *counts.entry(s.as_str()).or_default() -= 1;
+    }
+    for s in head {
+        *counts.entry(s.as_str()).or_default() += 1;
+    }
+    let (mut base_only, mut head_only) = (Vec::new(), Vec::new());
+    for (s, delta) in counts {
+        if delta < 0 {
+            for _ in 0..(-delta) {
+                base_only.push(s.to_owned());
+            }
+        } else if delta > 0 {
+            for _ in 0..delta {
+                head_only.push(s.to_owned());
+            }
+        }
+    }
+    (base_only, head_only)
 }
 
 fn build_linker(engine: &Engine) -> Result<Linker<ReplayHost>, BlackboxError> {
@@ -321,6 +561,8 @@ fn host_flush_batch(
         if let Some(raw_mem) = batch.updated_raw_memory {
             data.written_mem = Some(raw_mem);
         }
+        data.intents.extend(batch.intents);
+        data.global_intents.extend(batch.global_intents);
     }
     let idx = data.flush_idx;
     data.flush_idx += 1;
@@ -386,4 +628,26 @@ fn host_ext_call(
         return -(bytes.len() as i32);
     }
     if mem.write(&mut caller, out_ptr as usize, &bytes).is_ok() { bytes.len() as i32 } else { -1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiset_diff_preserves_duplicate_intent_counts() {
+        let base = vec![
+            "E13N26 m2: Heal(m3)".to_owned(),
+            "E13N26 m2: Heal(m3)".to_owned(),
+            "E13N26 m0: Move(Top)".to_owned(),
+        ];
+        let head = vec![
+            "E13N26 m2: Heal(m3)".to_owned(),
+            "E13N26 m2: Heal(m0)".to_owned(),
+            "E13N26 m0: Move(Top)".to_owned(),
+        ];
+        let (bo, ho) = multiset_diff(&base, &head);
+        assert_eq!(bo, vec!["E13N26 m2: Heal(m3)"]);
+        assert_eq!(ho, vec!["E13N26 m2: Heal(m0)"]);
+    }
 }

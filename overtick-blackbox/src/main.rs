@@ -2,19 +2,39 @@
 
 use std::{cell::Cell, net::SocketAddr, path::PathBuf, rc::Rc};
 
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand};
 use overtick_blackbox::{
     BlackboxError, http,
+    inspect::{InspectFilter, TickFilter, inspect_parquet, render_inspection},
     schema::QueryFilter,
     screeps::{CollectorConfig, run_collector},
     store::{Store, StoreConfig},
 };
+use overtick_types::RoomName;
 
 #[derive(Debug, Parser)]
 #[command(name = "overtick-blackbox", about = "24/7 compio + Parquet Screeps wire blackbox")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Debug, Args)]
+struct FilterArgs {
+    #[arg(long)]
+    from: Option<u32>,
+    #[arg(long)]
+    to: Option<u32>,
+    #[arg(long)]
+    room: Option<RoomName>,
+    #[arg(long)]
+    creep: Option<String>,
+}
+
+impl From<FilterArgs> for TickFilter {
+    fn from(a: FilterArgs) -> Self {
+        Self { from: a.from, to: a.to, room: a.room, creep: a.creep }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -61,6 +81,36 @@ enum Cmd {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    Inspect {
+        #[arg(long)]
+        input: PathBuf,
+        #[command(flatten)]
+        filter: FilterArgs,
+        #[arg(
+            long,
+            default_value_t = true,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            action = ArgAction::Set
+        )]
+        events: bool,
+        #[arg(long)]
+        all_events: bool,
+        #[arg(
+            long,
+            default_value_t = true,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            action = ArgAction::Set
+        )]
+        structures: bool,
+        #[arg(long)]
+        obs: bool,
+        #[arg(long)]
+        memory: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[cfg(feature = "replay")]
     Replay {
         #[arg(long)]
@@ -69,10 +119,31 @@ enum Cmd {
         input: PathBuf,
         #[arg(long)]
         terrain_dir: Option<PathBuf>,
+        #[command(flatten)]
+        filter: FilterArgs,
         #[arg(long)]
-        from: Option<u32>,
+        show_intents: bool,
         #[arg(long)]
-        to: Option<u32>,
+        show_logs: bool,
+        #[arg(long)]
+        allow_mismatch: bool,
+    },
+    #[cfg(feature = "replay")]
+    Diff {
+        #[arg(long)]
+        base: PathBuf,
+        #[arg(long)]
+        head: PathBuf,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        terrain_dir: Option<PathBuf>,
+        #[command(flatten)]
+        filter: FilterArgs,
+        #[arg(long, default_value_t = 20)]
+        max_diffs: usize,
+        #[arg(long)]
+        only_intents: bool,
     },
 }
 
@@ -158,28 +229,156 @@ async fn run() -> Result<(), BlackboxError> {
             }
             Ok(())
         }
-        #[cfg(feature = "replay")]
-        Cmd::Replay { wasm, input, terrain_dir, from, to } => {
-            let report = overtick_blackbox::replay::replay_parquet(
-                &wasm,
+        Cmd::Inspect { input, filter, events, all_events, structures, obs, memory, json } => {
+            let rows = inspect_parquet(
                 &input,
-                terrain_dir.as_deref(),
-                from,
-                to,
+                &InspectFilter {
+                    tick: filter.into(),
+                    events: events || all_events,
+                    all_events,
+                    structures,
+                    obs,
+                    memory,
+                },
             )?;
-            println!("replayed {} ticks: {} mismatches", report.ticks, report.mismatches.len());
-            for m in report.mismatches.iter().take(10) {
-                println!(
-                    "  DIFFER t{}: out {:016x} != {:016x}, mem {:016x} != {:016x}",
-                    m.tick, m.expected_out, m.actual_out, m.expected_mem, m.actual_mem
-                );
-            }
-            if !report.mismatches.is_empty() {
-                std::process::exit(1);
+            for insp in &rows {
+                if json {
+                    println!("{}", serde_json::to_string(insp)?);
+                } else {
+                    print!("{}", render_inspection(insp));
+                }
             }
             Ok(())
         }
+        #[cfg(feature = "replay")]
+        Cmd::Replay {
+            wasm,
+            input,
+            terrain_dir,
+            filter,
+            show_intents,
+            show_logs,
+            allow_mismatch,
+        } => run_replay(
+            &wasm,
+            &input,
+            overtick_blackbox::replay::ReplayOptions {
+                terrain_dir,
+                tick: filter.into(),
+                capture_intents: show_intents,
+                capture_logs: show_logs,
+            },
+            allow_mismatch,
+        ),
+        #[cfg(feature = "replay")]
+        Cmd::Diff { base, head, input, terrain_dir, filter, max_diffs, only_intents } => run_diff(
+            &base,
+            &head,
+            &input,
+            overtick_blackbox::replay::DiffOptions {
+                terrain_dir,
+                tick: filter.into(),
+                only_intents,
+            },
+            max_diffs,
+        ),
     }
+}
+
+#[cfg(feature = "replay")]
+fn run_replay(
+    wasm: &std::path::Path,
+    input: &std::path::Path,
+    opts: overtick_blackbox::replay::ReplayOptions,
+    allow_mismatch: bool,
+) -> Result<(), BlackboxError> {
+    let report = overtick_blackbox::replay::replay_parquet(wasm, input, &opts)?;
+    println!("replayed {} ticks: {} mismatches", report.ticks, report.mismatches.len());
+    for m in report.mismatches.iter().take(10) {
+        println!(
+            "  DIFFER t{}: out {:016x} != {:016x}, mem {:016x} != {:016x}",
+            m.tick, m.expected_out, m.actual_out, m.expected_mem, m.actual_mem
+        );
+    }
+    for d in &report.details {
+        print_replay_detail(d, opts.capture_intents, opts.capture_logs);
+    }
+    if !allow_mismatch && !report.mismatches.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "replay")]
+fn print_replay_detail(
+    d: &overtick_blackbox::replay::TickReplayDetail,
+    show_intents: bool,
+    show_logs: bool,
+) {
+    let h = d.hashes;
+    let mark = if h.matches() { "OK" } else { "DIFF" };
+    println!(
+        "=== t{} [{mark}] out={:016x} (live {:016x}) mem={:016x} (live {:016x}) ===",
+        h.tick, h.actual_out, h.expected_out, h.actual_mem, h.expected_mem
+    );
+    if show_intents {
+        for line in &d.intents {
+            println!("  {line}");
+        }
+        for line in &d.global_intents {
+            println!("  [global] {line}");
+        }
+    }
+    if show_logs {
+        for line in &d.logs {
+            println!("  [log] {line}");
+        }
+    }
+}
+
+#[cfg(feature = "replay")]
+fn run_diff(
+    base: &std::path::Path,
+    head: &std::path::Path,
+    input: &std::path::Path,
+    opts: overtick_blackbox::replay::DiffOptions,
+    max_diffs: usize,
+) -> Result<(), BlackboxError> {
+    let report = overtick_blackbox::replay::diff_parquet(base, head, input, &opts)?;
+    println!(
+        "replayed {} ticks (compared {}): {} ticks differed (first: {:?}); base matched live out={}/{} mem={}/{}, head matched live out={}/{} mem={}/{}",
+        report.ticks_replayed,
+        report.ticks_compared,
+        report.diffs.len(),
+        report.first_diff_tick,
+        report.base_live_out_matches,
+        report.ticks_compared,
+        report.base_live_mem_matches,
+        report.ticks_compared,
+        report.head_live_out_matches,
+        report.ticks_compared,
+        report.head_live_mem_matches,
+        report.ticks_compared,
+    );
+    for d in report.diffs.iter().take(max_diffs) {
+        println!(
+            "=== t{} out base={:016x} head={:016x} (live {:016x}) | mem base={:016x} head={:016x} (live {:016x}) ===",
+            d.tick, d.base_out, d.head_out, d.live_out, d.base_mem, d.head_mem, d.live_mem
+        );
+        for line in &d.base_only {
+            println!("  - {line}");
+        }
+        for line in &d.head_only {
+            println!("  + {line}");
+        }
+        for line in &d.base_global_only {
+            println!("  - [global] {line}");
+        }
+        for line in &d.head_global_only {
+            println!("  + [global] {line}");
+        }
+    }
+    Ok(())
 }
 
 fn resolve_token(

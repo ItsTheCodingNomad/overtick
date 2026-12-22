@@ -454,6 +454,46 @@ fn decode_wal_body(slice: &[u8]) -> Result<TickRow, overtick_wire::WireError> {
     })
 }
 
+pub fn load_tick_rows(
+    path: &Path,
+    from: Option<u32>,
+    to: Option<u32>,
+) -> Result<Vec<TickRow>, BlackboxError> {
+    if !path.exists() {
+        return Err(BlackboxError::Msg(format!("input path not found: {}", path.display())));
+    }
+    if let (Some(f), Some(t)) = (from, to)
+        && f > t
+    {
+        return Err(BlackboxError::Msg(format!("invalid tick range: --from {f} > --to {t}")));
+    }
+    let hi = to.unwrap_or(u32::MAX);
+    if path.is_file() {
+        let raw = Bytes::from(std::fs::read(path)?);
+        let lo = match from {
+            Some(f) => find_keyframe_at_or_before(raw.clone(), f)?.unwrap_or(f),
+            None => 0,
+        };
+        return read_tick_rows(raw, lo, hi);
+    }
+    let files = list_tick_parquet_files(path)?;
+    let lo = match from {
+        Some(f) => resolve_slice_start(&files, &[], f)?,
+        None => 0,
+    };
+    let mut rows = Vec::new();
+    for (p, f_lo, f_hi) in files {
+        if f_hi < lo || f_lo > hi {
+            continue;
+        }
+        let raw = std::fs::read(&p)?;
+        rows.extend(read_tick_rows(Bytes::from(raw), lo, hi)?);
+    }
+    rows.sort_by_key(|r| r.meta.tick);
+    rows.dedup_by_key(|r| r.meta.tick);
+    Ok(rows)
+}
+
 pub fn list_tick_parquet_files(root: &Path) -> Result<Vec<(PathBuf, u32, u32)>, BlackboxError> {
     let mut files = Vec::new();
     collect_parquet_paths(root, &mut files)?;

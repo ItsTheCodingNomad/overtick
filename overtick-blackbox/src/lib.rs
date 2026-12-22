@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod http;
+pub mod inspect;
 pub mod reassemble;
 #[cfg(feature = "replay")]
 pub mod replay;
