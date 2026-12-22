@@ -412,7 +412,7 @@ fn tri_target_same_wasm_runs_on_native_wasmtime_and_official_js_bridge() {
 /// Logs each frame bridge.js hands the guest and the payload it serves on `channel` that tick,
 /// as a bot ignoring the revision would see it (fetched after the tick: the guest's input buffer
 /// is reused). `prelude` runs in `loop` before the bridge.
-fn bridge_capture_main(channel: ChannelId, prelude: &str) -> String {
+fn bridge_capture_main(channel: ChannelId, prelude: &str, options: &str) -> String {
     let ch = channel.as_i32();
     format!(
         r"
@@ -431,7 +431,7 @@ WebAssembly.Instance = function (module, imports) {{
   return {{ exports: {{ ...ex, overtick_tick }} }};
 }};
 const {{ createBridge }} = require('bridge');
-const bridged = createBridge(require('bot'));
+const bridged = createBridge(require('bot'), {options});
 module.exports.loop = () => {{ {prelude}; bridged(); }};
 "
     )
@@ -448,11 +448,34 @@ fn captured_frame_and_channel(logs: &[String]) -> (TickFrame, Vec<u8>) {
 }
 
 #[test]
+fn bridge_js_preserves_full_source_regeneration() {
+    let user = UserId(1);
+    let home: RoomName = "W0N0".parse().unwrap();
+    let mut world = World::new(103);
+    world.register_user(user, "hive");
+    world.insert_room(make_colony_room(home, 100, user));
+    let options = "{ roadHitsStride: 4, skipNonStructureEffects: true }";
+    let main = bridge_capture_main(ChannelId::OwnOrder, "", options);
+    let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
+    let mut bot = bridge_bot(&main, config);
+
+    // With stride 4, source 101 is read at ticks 103 and 107.
+    for time in 103..=108 {
+        world.time = time;
+        let timer = (time < 107).then_some(106);
+        world.rooms.get_mut(&home).unwrap().sources[0].next_regeneration_time = timer;
+        let logs = bot.run_tick(&world, user).unwrap().output.logs;
+        let (frame, _) = captured_frame_and_channel(&logs);
+        assert_eq!(frame.rooms[&home].sources[0].next_regeneration_time, timer, "tick {time}");
+    }
+}
+
+#[test]
 fn bridge_js_own_order_revision_moves_only_with_the_order() {
     let (mut world, user) = runtime_parity_world(100);
     let home: RoomName = "W0N0".parse().unwrap();
     let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
-    let mut bot = bridge_bot(&bridge_capture_main(ChannelId::OwnOrder, ""), config);
+    let mut bot = bridge_bot(&bridge_capture_main(ChannelId::OwnOrder, "", "{}"), config);
     let creep = |id, name| {
         Creep::new(
             ObjId::from_u64(id),
@@ -513,7 +536,8 @@ fn bridge_js_names_custom_resources_on_their_channel() {
         &[BodyPartType::Carry, BodyPartType::Move],
     ));
     let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
-    let mut bot = bridge_bot(&bridge_capture_main(ChannelId::CustomResources, prelude), config);
+    let mut bot =
+        bridge_bot(&bridge_capture_main(ChannelId::CustomResources, prelude, "{}"), config);
     let mut ticks = Vec::new();
     for _ in 0..6 {
         let logs = bot.run_tick(&world, user).unwrap().output.logs;
