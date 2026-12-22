@@ -1,43 +1,38 @@
 # overtick
 
-A Rust development environment for Screeps: write a bot once, test it in a
-microsecond headless simulator, play it on your own server, and deploy the same
-build to Official Screeps. Underneath is a deterministic engine held to official
-`@screeps/engine` behavior by differential tests.
+Write your Screeps bot in Rust, test it in milliseconds, and ship the same
+`.wasm` to Official Screeps.
 
-One `ScreepsBot`, compiled once, runs on three targets:
+- **5,000 ticks in 23 ms.** That is a one-room starter colony as native code, or
+  111 ms as `.wasm` (Ryzen 9 9950X3D). Bot tests become ordinary `cargo test`s.
+- **The real rules.** The engine is a Rust port checked against the official
+  `@screeps/engine` 4.4.3 by differential tests and fuzzing. The same world and
+  bot always give the same result, and every intentional difference is
+  [documented](docs/DIVERGENCES.md).
+- **One bot, three places.** The same code runs in the simulator, on your own
+  server and on Official Screeps, without `wasm-bindgen`.
+- **Replay what happened live.** Record your bot on the official server, re-run
+  those ticks offline, and see which intents a new build would change.
+- **A private server in one binary.** It speaks the official client protocol,
+  runs JavaScript and Rust bots side by side, and loads an official `db.json`.
 
-- **Native headless sim** — the bot runs zero-copy against `SimRunner`.
-- **overtick server** — the same `.wasm` runs in a Wasmtime sandbox (calibrated
-  fuel, epoch timeout, memory cap, vision isolation); JavaScript bots run in V8.
-- **Official Screeps** — the same `.wasm` runs on the live server through
-  `overtick-bridge-js` (no `wasm-bindgen`).
+**Already have a `screeps-game-api` bot?** You can take just the pathfinder:
+[`overtick-screeps`](overtick-screeps/README.md) replaces `screeps::pathfinder`
+with the same results in 1.5–2.3× less time.
 
-Intents are validated by the same rules everywhere (`overtick-rules`).
-Intentional differences from official behavior are listed in
-[docs/DIVERGENCES.md](docs/DIVERGENCES.md); the design is in
-[ARCHITECTURE.md](ARCHITECTURE.md).
+## Write a bot
 
-## Workspace
+```toml
+[lib]
+crate-type = ["cdylib", "rlib"]
 
-| Crate | Purpose |
-| --- | --- |
-| `overtick-types` | Primitives (`Pos`, `RoomName`, `Terrain`, `Store`, `RoomState`), constants, `Intent`, `ErrorCode`. `wasm32`-clean. |
-| `overtick-rules` | Intent validation shared by the engine and the SDK (`local-validate`). `wasm32`-clean. |
-| `overtick-wire` | Compact linear-memory binary ABI between host and `.wasm` bot (`TickFrame`, cached channels, `TickBatch`, `IntentRefusal`, `host_ext`). `wasm32`-clean. |
-| `overtick-pathfinder` | Pure Rust multi-room `PathFinder` with official semantics, plus multi-goal distance fields and distance transforms. `wasm32`-clean. |
-| `overtick-screeps` | Drop-in `screeps::pathfinder` for `screeps-game-api` bots: searches inside their wasm, terrain cached once per room. |
-| `overtick-engine` | Deterministic kernel: parallel Room Phase, sorted-`Outbox` Global Phase, NPCs (Source Keeper, Invader, strongholds), sector world generation, `RuleMod`, `CpuMeter`, `SimRunner`. |
-| `overtick-sdk` | Bot SDK: `ScreepsBot`, `WorldView` / `TickOut`, `export_bot!`. Features `native` (zero-copy on `SimRunner`) and `local-validate` (default). |
-| `overtick-runtime-wasm` | Wasmtime host for `overtick-wire` bots. |
-| `overtick-runtime-v8` | V8 isolate with a Screeps JS API shim and a `TerminateExecution` watchdog, for JavaScript bots. |
-| `overtick-bridge-js/` | `bridge.js`: hosts an `overtick-wire` `.wasm` bot on Official Screeps. |
-| `overtick-server` | Screeps-compatible HTTP / WebSocket / SockJS server with room diffs for observed rooms only and `redb` snapshots. |
-| `overtick-blackbox` | 24/7 Screeps WebSocket wire collector (`compio` + WAL + ZSTD Parquet), timeline `inspect`, and Wasmtime `replay` / `diff`. |
-| `overtick` | CLI: `sim`, `bench`, `serve`. |
-| `oracle/` | Node harness that runs official `@screeps/engine` with the real driver for differential tests (`nix develop ./oracle`). |
+[dependencies]
+overtick-sdk = { git = "https://github.com/Xerxes-2/overtick" }
 
-## Writing a bot
+[dev-dependencies]
+overtick-engine = { git = "https://github.com/Xerxes-2/overtick" }
+overtick-sdk = { git = "https://github.com/Xerxes-2/overtick", features = ["native"] }
+```
 
 ```rust
 use overtick_sdk::{ScreepsBot, TickOut, WorldView};
@@ -48,66 +43,116 @@ pub struct MyBot;
 impl ScreepsBot for MyBot {
     fn tick(&mut self, world: &WorldView<'_>, out: &mut TickOut<'_>) {
         for creep in world.my_creeps() {
-            let room = creep.room;
-            if let Some(src) = world.sources(room).first() {
-                let _ = out.creep(creep).harvest(src.id);
+            if let Some(source) = world.sources(creep.room).first() {
+                let _ = out.creep(creep).harvest(source.id);
             }
         }
     }
 }
 
-// Emits the `overtick-wire` exports on wasm32; does nothing on native targets.
 overtick_sdk::export_bot!(MyBot);
 ```
 
-Build it with `cargo build --release --target wasm32-unknown-unknown`. A full
-example lives in `overtick-runtime-wasm/fixtures/colony-bot`.
+[`colony-bot`](overtick-runtime-wasm/fixtures/colony-bot) is a fuller example.
 
-On Official Screeps, upload the `.wasm` as a binary module next to `bridge.js`:
+## Test it
+
+Start from a world in JSON: an official `db.json`, or a small scenario of your
+own with the same object fields.
+
+```rust
+use my_bot::MyBot;
+use overtick_engine::{SimRunner, load_screeps_world_str};
+use overtick_sdk::{NativeBotAdapter, ResourceType};
+
+#[test]
+fn miner_fills_up() {
+    let saved = load_screeps_world_str(include_str!("colony.json")).unwrap();
+    let me = saved.user_ids["me"];
+
+    let mut sim = SimRunner::new(saved.world);
+    sim.seat_bot(me, "me", Box::new(NativeBotAdapter::new(MyBot)));
+    sim.run_ticks(30);
+
+    let room = &sim.world().rooms[&"W1N1".parse().unwrap()];
+    assert_eq!(room.creeps[0].store.amount(ResourceType::Energy), 50);
+}
+```
+
+`tests/colony.json` (a room without `terrain` is all plain):
+
+```json
+{
+  "gameTime": 100,
+  "users": { "me": "me" },
+  "rooms": [{
+    "name": "W1N1",
+    "objects": [
+      { "_id": "a1", "type": "source", "x": 10, "y": 10, "energy": 3000, "energyCapacity": 3000 },
+      { "_id": "a2", "type": "controller", "x": 30, "y": 30, "level": 1, "user": "me" },
+      { "_id": "a3", "type": "creep", "x": 11, "y": 10, "name": "miner", "user": "me",
+        "body": [{ "type": "work", "hits": 100 }, { "type": "carry", "hits": 100 }],
+        "hits": 200, "hitsMax": 200, "store": {}, "storeCapacity": 50, "ageTime": 1600 }
+    ]
+  }]
+}
+```
+
+## Ship it to Official Screeps
+
+```bash
+cargo build --release --target wasm32-unknown-unknown
+```
+
+Upload the `.wasm` as a binary module (here `my_bot`) next to
+[`bridge.js`](overtick-bridge-js/bridge.js), with this as `main`:
 
 ```js
 const { createBridge } = require("bridge");
 module.exports.loop = createBridge(require("my_bot"));
 ```
 
-## CLI
+Build the bot and take `bridge.js` from the same overtick commit: the two share
+a binary format that is versioned together.
+
+## Run your own server
+
+From a clone of this repository:
 
 ```bash
-# Headless sim with the built-in native bot, or a wasm32 bot
-cargo run --release -p overtick -- sim --ticks 500 --rooms 1
-cargo run --release -p overtick -- sim --ticks 500 --rooms 1 --wasm path/to/bot.wasm
+# A fresh 10×10 sector, saved to disk, with invaders, power banks and deposits
+cargo run --release -p overtick -- serve --sector --director --db world.redb
 
-# Multi-room throughput benchmark
-cargo run --release -p overtick -- bench --ticks 1000 --rooms 8
-
-# Screeps-compatible server
-cargo run --release -p overtick -- serve --db overtick.redb --rooms 4
-
-# Live wire blackbox (collect / query / inspect; replay & diff need `--features replay`)
-cargo run --release -p overtick-blackbox -- inspect --input slice.parquet --from 100 --to 120 --room E13N26
-cargo run --release -p overtick-blackbox --features replay -- replay --wasm bot.wasm --input slice.parquet --show-intents --allow-mismatch
-cargo run --release -p overtick-blackbox --features replay -- diff --base old.wasm --head new.wasm --input slice.parquet --room E13N26
+# Continue from an official private server's save, with your code already loaded
+cargo run --release -p overtick -- serve --load db.json \
+    --load-user me --load-password secret --load-code ./dist
 ```
 
-`serve` options:
+It listens on `127.0.0.1:21025`; register, place a spawn and upload code as on
+any private server. `--tick-ms` sets the speed, `--sectors WxH` a bigger world,
+and `--season12` the Season 12 rules. `serve --help` lists the rest.
 
-| Flag | Effect |
-| --- | --- |
-| `--bind ADDR` | Listen address (default `127.0.0.1:21025`). |
-| `--db PATH` | Persist snapshots to a `redb` file. |
-| `--tick-ms N` | Tick interval (default `200`). |
-| `--rooms N` | Simple world with `N` rooms. |
-| `--sector` / `--sectors WxH` | Generated sector world(s) with highways, keeper rooms, centre rooms and portals. |
-| `--director` | Spawn power banks, deposits, invader cores and invaders. |
-| `--terminal-nodes` | Enable terminal nodes. |
-| `--season12` | Season 12 rules (implies terminal nodes; no portals, highway keepers, NPC-only market, own terminals only). |
+## Record and replay live games
 
-## Verification
+Turn on the SDK's `blackbox` feature and call `out.set_blackbox(..)` each tick,
+naming a `sink_room` whose visuals carry the recording. Then collect it and
+work offline:
 
 ```bash
-./scripts/check.sh
+# Record the live bot (token in SCREEPS_TOKEN)
+cargo run --release -p overtick-blackbox -- collect --sink-room E13N26 \
+    --api-url https://screeps.com --shard shard3
+
+# What happened in this room?
+cargo run --release -p overtick-blackbox -- inspect --input slice.parquet \
+    --from 100 --to 120 --room E13N26
+
+# What would the new build have done differently?
+cargo run --release -p overtick-blackbox --features replay -- diff \
+    --base old.wasm --head new.wasm --input slice.parquet
 ```
 
-Runs nightly `rustfmt`, native and `wasm32` clippy, `rustqual`, and
-`cargo test --workspace`, including the differential tests against `oracle/`.
-It enters `nix develop ./oracle` itself.
+---
+
+Contributing: [ARCHITECTURE.md](ARCHITECTURE.md) has the design, and
+`./scripts/check.sh` must pass. MIT licensed.
