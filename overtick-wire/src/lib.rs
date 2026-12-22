@@ -15,7 +15,7 @@ pub mod room;
 
 pub use room::FrameCache;
 
-pub const WIRE_MAGIC: u32 = 0x4F54_5707;
+pub const WIRE_MAGIC: u32 = 0x4F54_5708;
 
 pub const ABI_MODULE: &str = "overtick";
 pub const EXPORT_MEMORY: &str = "memory";
