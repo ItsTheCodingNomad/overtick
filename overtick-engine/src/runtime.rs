@@ -699,6 +699,19 @@ impl SimRunner {
         self.storage.entry(user).or_default().segments.insert(id, data);
     }
 
+    /// IDs selected for the user's next tick, including segments with no stored data.
+    #[must_use]
+    pub fn active_segments(&self, user: UserId) -> &[u8] {
+        self.storage.get(&user).map_or(&[], |s| s.active_segments.as_slice())
+    }
+
+    /// Restore the selection before the first tick of a resumed simulation.
+    pub fn set_active_segments(&mut self, user: UserId, ids: Vec<u8>) -> Result<(), ErrorCode> {
+        overtick_types::constants::validate_active_segments(&ids)?;
+        self.storage.entry(user).or_default().active_segments = ids;
+        Ok(())
+    }
+
     #[must_use]
     pub fn last_visuals(&self, user: UserId) -> Option<&BTreeMap<String, String>> {
         self.storage.get(&user).map(|s| &s.last_visuals)
