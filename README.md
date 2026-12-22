@@ -33,6 +33,7 @@ Intentional differences from official behavior are listed in
 | `overtick-runtime-v8` | V8 isolate with a Screeps JS API shim and a `TerminateExecution` watchdog, for JavaScript bots. |
 | `overtick-bridge-js/` | `bridge.js`: hosts an `overtick-wire` `.wasm` bot on Official Screeps. |
 | `overtick-server` | Screeps-compatible HTTP / WebSocket / SockJS server with room diffs for observed rooms only and `redb` snapshots. |
+| `overtick-blackbox` | 24/7 Screeps WebSocket wire collector (`compio` + WAL + ZSTD Parquet), timeline `inspect`, and Wasmtime `replay` / `diff`. |
 | `overtick` | CLI: `sim`, `bench`, `serve`. |
 | `oracle/` | Node harness that runs official `@screeps/engine` with the real driver for differential tests (`nix develop ./oracle`). |
 
@@ -81,6 +82,11 @@ cargo run --release -p overtick -- bench --ticks 1000 --rooms 8
 
 # Screeps-compatible server
 cargo run --release -p overtick -- serve --db overtick.redb --rooms 4
+
+# Live wire blackbox (collect / query / inspect; replay & diff need `--features replay`)
+cargo run --release -p overtick-blackbox -- inspect --input slice.parquet --from 100 --to 120 --room E13N26
+cargo run --release -p overtick-blackbox --features replay -- replay --wasm bot.wasm --input slice.parquet --show-intents --allow-mismatch
+cargo run --release -p overtick-blackbox --features replay -- diff --base old.wasm --head new.wasm --input slice.parquet --room E13N26
 ```
 
 `serve` options:
