@@ -2618,32 +2618,20 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const g = gSrc[i];
       w.objIdWords(g.w0, g.w1, g.w2);
       w.pos(g.x, g.y);
-      if (s === null) {
-        w.u32(g.prevE);
-        w.u32(g.prevCap);
-        if (g.prevE === 0 && g.regenAt > now) w.optU32(g.regenAt);
-        else w.u8(0);
-        w.u32(0);
-        continue;
-      }
-      regTickObj(g.w0, g.w1, g.w2, s);
-      if (!skipNonStructEffects) pushEffects(g.w0, g.w1, g.w2, s);
-      const sef = s.effects;
-      g.hasEffects = Boolean(sef && sef.length > 0);
-      const e = s.energy | 0;
-      const cap = s.energyCapacity | 0;
-      g.prevE = e;
-      g.prevCap = cap;
-      w.u32(e);
-      w.u32(cap);
-      if (e === cap) {
-        g.regenAt = 0;
-        w.u8(0);
-      } else {
+      if (s !== null) {
+        regTickObj(g.w0, g.w1, g.w2, s);
+        if (!skipNonStructEffects) pushEffects(g.w0, g.w1, g.w2, s);
+        const sef = s.effects;
+        g.hasEffects = Boolean(sef && sef.length > 0);
+        g.prevE = s.energy | 0;
+        g.prevCap = s.energyCapacity | 0;
+        // A reservation can expire mid-cycle, leaving a full source with a running timer.
         const regen = s.ticksToRegeneration;
-        g.regenAt = regen != null ? now + regen : 0;
-        w.optU32(regen != null ? g.regenAt : undefined);
+        g.regenAt = regen != null ? now + regen : undefined;
       }
+      w.u32(g.prevE);
+      w.u32(g.prevCap);
+      w.optU32(g.regenAt);
       w.u32(0);
     }
 
