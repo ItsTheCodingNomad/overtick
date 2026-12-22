@@ -256,6 +256,38 @@ fn build_starter_world() -> World {
 }
 
 #[test]
+fn restored_segments_are_visible_on_the_first_tick() {
+    struct Reader;
+
+    impl Bot for Reader {
+        fn tick(&mut self, snapshot: &WorldSnapshot<'_>, sink: &mut IntentSink<'_>) {
+            assert_eq!(snapshot.segment(7), Some("saved"));
+            assert_eq!(snapshot.segment(3), Some(""));
+            assert_eq!(snapshot.segment(4), None);
+            sink.set_active_segments(vec![4]).unwrap();
+        }
+    }
+
+    let mut sim = SimRunner::new(World::new(100));
+    sim.set_segment(U1, 7, "saved".into());
+    sim.set_segment(U1, 4, "inactive".into());
+    sim.set_active_segments(U1, vec![7, 3]).unwrap();
+    sim.seat_bot(U1, "alice", Box::new(Reader));
+
+    sim.step_tick();
+    assert_eq!(sim.active_segments(U1), &[4]);
+    assert!(sim.active_segments(U2).is_empty());
+}
+
+#[test]
+fn invalid_active_segments_leave_the_selection_unchanged() {
+    let mut sim = SimRunner::new(World::new(100));
+    sim.set_active_segments(U1, vec![7, 3]).unwrap();
+    assert_eq!(sim.set_active_segments(U1, vec![u8::MAX]), Err(ErrorCode::InvalidArgs));
+    assert_eq!(sim.active_segments(U1), &[7, 3]);
+}
+
+#[test]
 fn native_bot_full_colony_loop_is_deterministic_and_levels_rcl2() {
     let mut sim_a = SimRunner::new(build_starter_world());
     sim_a.seat_bot(U1, "alice", Box::new(ColonyBot::default()));
