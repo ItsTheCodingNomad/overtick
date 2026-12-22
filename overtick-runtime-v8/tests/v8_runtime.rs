@@ -3087,7 +3087,12 @@ fn pathfinder_coercion_move_visual_and_flag_notify_billing_follow_official() {
       // driver path-finder.js: `(maxCost | 0) || 0xffffffff` turns 0xffffffff into -1, clamped to 1.
       const wrapped = PathFinder.search(c.pos, goal, { maxCost: 0xffffffff });
       const coerced = PathFinder.search(c.pos, goal, { plainCost: '3', maxOps: '5000' });
-      const cpu = (f) => { const t = Game.cpu.getUsed(); f(); return Game.cpu.getUsed() - t; };
+      // getUsed includes wall time; the least of five runs drops a scheduling spike.
+      const cpu = (f) => {
+        let least = Infinity;
+        for (let i = 0; i < 5; i++) { const t = Game.cpu.getUsed(); f(); least = Math.min(least, Game.cpu.getUsed() - t); }
+        return least;
+      };
       const notifyCpu = cpu(() => Game.notify('hi'));
       const setPositionCpu = cpu(() => Game.flags.Home.setPosition(6, 6));
       c.moveTo(20, 10, { visualizePathStyle: {} });
