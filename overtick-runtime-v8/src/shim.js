@@ -604,10 +604,9 @@ function makeStore(raw, isLab) {
     },
   });
   return new Proxy(target, {
-    get(obj, prop, receiver) {
-      if (prop in obj) return Reflect.get(obj, prop, receiver);
-      if (typeof prop === 'string' && RESOURCES_SET.has(prop)) return 0;
-      return undefined;
+    get(obj, prop) {
+      if (obj[prop] !== undefined) return obj[prop];
+      return RESOURCES_SET.has(prop) ? 0 : undefined;
     },
   });
 }

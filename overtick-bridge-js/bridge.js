@@ -464,6 +464,21 @@ function sameIds(a, b) {
   return true;
 }
 
+// The engine wraps each Store in a Proxy whose `get` trap runs on every read. The trap answers from
+// the Store inside, so this getter on the prototype hands that Store back.
+const RAW_STORE = Symbol("rawStore");
+function rawStore(st) {
+  return st[RAW_STORE] ?? hookStore(st);
+}
+function hookStore(st) {
+  const proto = Object.getPrototypeOf(st);
+  if (proto === null || proto === Object.prototype) return st;
+  try {
+    Object.defineProperty(proto, RAW_STORE, { get() { return this; } });
+  } catch {}
+  return st[RAW_STORE] ?? st;
+}
+
 const idWordsCache = new Map();
 function parseHexIdRaw(id) {
   if (typeof id !== "string" || id.length === 0 || id.length > 24) return [0, 0, 0];
@@ -684,28 +699,6 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     return undefined;
   }
 
-  // The engine's Store sets its resources before its methods, so its own names end the resources
-  // at STORE_END; Object.keys walks its Proxy's slow path, twice as slow. The first Store with a
-  // resource checks that order once and falls back to Object.keys, loudly, if an engine breaks it.
-  const STORE_END = "getCapacity";
-  let storeOrderChecked = false;
-  let stopAtMethods = true;
-  function storeKeys(st) {
-    if (!storeOrderChecked) {
-      const keys = Object.keys(st);
-      if (keys.length > 0) {
-        storeOrderChecked = true;
-        const names = Object.getOwnPropertyNames(st);
-        const end = names.indexOf(STORE_END);
-        if (end >= 0 && keys.some((k) => names.indexOf(k) > end)) {
-          stopAtMethods = false;
-          console.log("bridge: a Store defines its methods before its resources; walking Object.keys");
-        }
-      }
-    }
-    return stopAtMethods ? Object.getOwnPropertyNames(st) : Object.keys(st);
-  }
-
   // Officially a just-built extension holds 0 energy capacity and a level change reaches it a
   // tick late (processor extensions/tick.js), so the level's table value is trusted only once read.
   function extensionCap(f, s, ctx) {
@@ -745,7 +738,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.u32(0);
       return;
     }
-    const keys = storeKeys(st);
+    const raw = rawStore(st);
+    const keys = Object.keys(raw);
     const countPos = w.at;
     w.u32(0);
     let heldCount = 0;
@@ -754,8 +748,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     let hasOtherKey = false;
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (k === STORE_END) break;
-      const v = st[k];
+      const v = raw[k];
       if (v > 0) {
         w.resource(k);
         w.u32(v);
@@ -782,8 +775,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         let pCount = 1;
         for (let i = 0; hasNonEnergy && i < keys.length; i++) {
           const k = keys[i];
-          if (k === STORE_END) break;
-          if (k === "energy" || !(st[k] > 0)) continue;
+          if (k === "energy" || !(raw[k] > 0)) continue;
           w.resource(k);
           w.u32(globalThis.LAB_MINERAL_CAPACITY);
           pCount++;
@@ -854,8 +846,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
-        if (k === STORE_END) break;
-        if (k === "energy" || k === extraKey || !(st[k] > 0)) continue;
+        if (k === "energy" || k === extraKey || !(raw[k] > 0)) continue;
         const c = st.getCapacity(k);
         if (typeof c === "number" && c > 0) {
           w.resource(k);
@@ -993,14 +984,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.u8(0);
         w.u32(f.carryCap);
       } else {
-        const keys = storeKeys(st);
+        const raw = rawStore(st);
+        const keys = Object.keys(raw);
         const cPos = w.at;
         w.u32(0);
         let n = 0;
         for (let i = 0; i < keys.length; i++) {
           const k = keys[i];
-          if (k === STORE_END) break;
-          const v = st[k];
+          const v = raw[k];
           if (v > 0) {
             w.resource(k);
             w.u32(v);
