@@ -2583,6 +2583,24 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     return -10;
   }
 
+  // `spawnCreep` pins `Memory` to the text it parsed, and `RawMemory.set` then orphans that object:
+  // console commands, which run after the bot, would write to it and be lost (#22).
+  function relinkMemory() {
+    const pin = (desc) => Object.defineProperty(globalThis, "Memory", { configurable: true, enumerable: true, ...desc });
+    pin({
+      get() {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(RawMemory.get() || "{}");
+          Object.setPrototypeOf(parsed, null);
+        } catch {}
+        RawMemory._parsed = parsed;
+        pin({ value: parsed });
+        return parsed;
+      },
+    });
+  }
+
   let wasm = null;
   let running = false;
   let wasmBuf = null;
@@ -2641,7 +2659,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           idx++;
         }
         const rawMem = rd.opt(() => rd.bytes());
-        if (rawMem !== undefined) RawMemory.set(utf8Decode(rawMem, 0, rawMem.length));
+        if (rawMem !== undefined) {
+          RawMemory.set(utf8Decode(rawMem, 0, rawMem.length));
+          relinkMemory();
+        }
 
         const nSegs = rd.u32();
         for (let i = 0; i < nSegs; i++) {

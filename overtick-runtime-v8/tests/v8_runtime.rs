@@ -9,14 +9,16 @@ use overtick_sdk::{
     BodyPartType, ErrorCode, NativeBotAdapter, ObjId, Pos, ResourceType, RoomName, ScreepsBot,
     StructureData, TickOut, WorldView,
     wire::{
-        ChannelId, FrameCache, TickFrame,
+        ChannelId, FrameCache, TickBatch, TickFrame,
+        codec::Writer,
         frame::{
             decode_custom_resources, decode_own_order, decode_tick_frame, decode_tick_frame_cached,
         },
+        intent::encode_tick_batch,
     },
 };
 use overtick_types::{
-    Creep, MarketOrder, OrderType, Source, Store, Structure, Terrain, TileTerrain, UserId,
+    Creep, Intent, MarketOrder, OrderType, Source, SpawnAction, Store, Structure, Terrain, TileTerrain, UserId,
     constants::{
         CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
         TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
@@ -541,6 +543,64 @@ fn bridge_js_delta_encodings_decode_to_the_plain_frame() {
             frame
         };
         assert_eq!(frame("delta ", Some(&mut cache)), frame("plain ", None), "tick {tick}");
+    }
+}
+
+/// A guest whose whole tick is one flush of `BATCH`.
+const BRIDGE_ONE_FLUSH_MAIN: &str = r"
+const Instance = WebAssembly.Instance;
+WebAssembly.Instance = function (module, imports) {
+  const ex = new Instance(module, imports).exports;
+  const overtick_tick = () => {
+    const ptr = ex.overtick_alloc(4096), out = ptr + 2048;
+    new Uint8Array(ex.memory.buffer, ptr, BATCH.length).set(BATCH);
+    imports.overtick.flush_batch(ptr, BATCH.length, out, 2048);
+    console.log('refused ' + new DataView(ex.memory.buffer).getUint32(out, true));
+    return 0;
+  };
+  return { exports: { ...ex, overtick_tick } };
+};
+module.exports.loop = require('bridge').createBridge(require('bot'));
+";
+
+#[test]
+fn bridge_js_keeps_console_memory_writes_after_a_spawn_and_memory_flush() {
+    let (world, user) = runtime_parity_world(100);
+    let spawn = Intent::Spawn {
+        actor: ObjId::from_u64(102),
+        action: SpawnAction::SpawnCreep {
+            name: "born".into(),
+            body: vec![BodyPartType::Move],
+            directions: None,
+            energy_structures: None,
+        },
+    };
+    let batch = TickBatch {
+        intents: vec![("W0N0".parse().unwrap(), spawn)],
+        updated_raw_memory: Some(br#"{ "bot": 2 }"#.to_vec()),
+        ..TickBatch::default()
+    };
+    let mut bytes = Vec::new();
+    encode_tick_batch(&mut Writer::new(&mut bytes), &batch);
+    let main = format!("const BATCH = {bytes:?};{BRIDGE_ONE_FLUSH_MAIN}");
+    let mut bot = bridge_bot(&main, V8SandboxConfig::default());
+    let snap = overtick_engine::WorldSnapshot::for_user(&world, user);
+    for (console, want) in [
+        ("Memory.console = Memory.bot + 1", r#"{"bot":2,"console":3}"#),
+        // Untouched, the bot's own bytes stay as written.
+        ("0", r#"{ "bot": 2 }"#),
+    ] {
+        let result = bot
+            .run_owned_snapshot_with_console(
+                snap.to_tick_snapshot(),
+                snap.all_terrains(),
+                br#"{"old":1}"#.to_vec(),
+                &[console.to_owned()],
+            )
+            .unwrap();
+        assert_eq!(result.output.logs, ["refused 0"]);
+        let memory = result.output.raw_memory.unwrap();
+        assert_eq!(String::from_utf8(memory).unwrap(), want);
     }
 }
 
