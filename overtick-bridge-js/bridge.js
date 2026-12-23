@@ -899,6 +899,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const spawning = f.spawned ? false : (c.spawning === true);
     if (!spawning) f.spawned = true;
     const consecutive = f.prevTick === now - 1;
+    // It may have been boosted out of sight.
+    if (!consecutive) f.bodyBytes = null;
     const hits = spawning ? f.hitsMax : c.hits | 0;
     w.u32(hits);
     w.u32(f.hitsMax);

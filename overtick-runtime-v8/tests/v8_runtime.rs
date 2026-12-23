@@ -547,6 +547,33 @@ fn bridge_js_delta_encodings_decode_to_the_plain_frame() {
     }
 }
 
+#[test]
+fn bridge_js_rereads_the_body_of_a_creep_back_in_sight() {
+    let (mut world, user) = runtime_parity_world(100);
+    let home: RoomName = "W0N0".parse().unwrap();
+    let id = ObjId::from_u64(702);
+    let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
+    let mut bot = bridge_bot(&bridge_capture_main(ChannelId::OwnOrder, ""), config);
+    let mut hauler = world.rooms[&home].creep(id).unwrap().clone();
+    let boost = Some(ResourceType::CatalyzedKeaniumAcid);
+    for tick in 0..5 {
+        world.time = 100 + tick;
+        let creeps = &mut world.rooms.get_mut(&home).unwrap().creeps;
+        match tick {
+            2 => creeps.retain(|c| c.id != id),
+            3 => {
+                hauler.body[0].boost = boost;
+                creeps.push(hauler.clone());
+            }
+            _ => {}
+        }
+        let logs = bot.run_tick(&world, user).unwrap().output.logs;
+        let (frame, _) = captured_frame_and_channel(&logs);
+        let packed = frame.rooms[&home].creep(id).map(|c| &c.body);
+        assert_eq!(packed, world.rooms[&home].creep(id).map(|c| &c.body), "tick {tick}");
+    }
+}
+
 /// A guest whose whole tick is one flush of `BATCH`.
 const BRIDGE_ONE_FLUSH_MAIN: &str = r"
 const Instance = WebAssembly.Instance;
