@@ -10,6 +10,7 @@ use overtick_types::{
     BotOutput, RoomName, Terrain, TickSnapshot, UserId,
     constants::{CPU_BUCKET_SIZE, cpu_bucket_after_run, cpu_bucket_after_skip, cpu_tick_limit},
 };
+use v8::script_compiler::{self, CompileOptions, NoCacheReason, Source};
 
 use crate::{
     callbacks::{ActiveV8Tick, V8HostSlot, install_host_callbacks},
@@ -362,12 +363,14 @@ fn build_isolate_state(
         let mut scope = v8::ContextScope::new(handle_scope, ctx);
         let global = ctx.global(&scope);
         install_host_callbacks(&mut scope, global);
-        eval_script(&mut scope, LODASH_SOURCE)?;
+        eval_script(&mut scope, LODASH_SOURCE, CompileOptions::NoCompileOptions)?;
         eval_script(
             &mut scope,
             &format!("Object.assign(globalThis, {});", screeps_constants_json()),
+            CompileOptions::NoCompileOptions,
         )?;
-        eval_script(&mut scope, SHIM_SOURCE)?;
+        // The first API call should not bill the bot for compiling the shim.
+        eval_script(&mut scope, SHIM_SOURCE, CompileOptions::EagerCompile)?;
         for (name, entry) in modules {
             match entry {
                 JsModule::Text(src) => {
@@ -458,11 +461,13 @@ fn forward_v8_result(res: V8TickResult, sink: &mut IntentSink<'_>) {
 fn eval_script(
     scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>,
     source: &str,
+    options: CompileOptions,
 ) -> Result<(), V8Error> {
     v8::tc_scope!(let tc, scope);
     let code =
         v8::String::new(tc, source).ok_or_else(|| V8Error::Compile("string alloc".to_owned()))?;
-    let script = v8::Script::compile(tc, code, None)
+    let mut source = Source::new(code, None);
+    let script = script_compiler::compile(tc, &mut source, options, NoCacheReason::NoReason)
         .ok_or_else(|| V8Error::Compile(extract_tc_error(tc)))?;
     let _ = script.run(tc).ok_or_else(|| V8Error::Runtime(extract_tc_error(tc)))?;
     Ok(())
