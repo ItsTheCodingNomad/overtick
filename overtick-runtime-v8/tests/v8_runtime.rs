@@ -18,7 +18,8 @@ use overtick_sdk::{
     },
 };
 use overtick_types::{
-    Creep, Intent, MarketOrder, OrderType, Source, SpawnAction, Store, Structure, Terrain, TileTerrain, UserId,
+    Creep, Intent, MarketOrder, OrderType, Source, SpawnAction, Store, Structure, Terrain,
+    TileTerrain, UserId,
     constants::{
         CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
         TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
