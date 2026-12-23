@@ -878,7 +878,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w0: words[0], w1: words[1], w2: words[2],
         nameBytes: utf8Bytes(c.name || ""), owner: ownerId(c), hitsMax: c.hitsMax | 0,
         prevX: -1, prevY: -1, prevRoom: "", prevFatigue: -1, prevTick: -2,
-        types, carryCap: carry * 50, spawned: false, bodyBytes: null, bodySentTick: -2, boostedCarry: false, nearLab: true, pass,
+        types, carryCap: carry * 50, spawned: false, bodyBytes: null, bodySentTick: -2,
+        bodyAgeTime: undefined, boostedCarry: false, nearLab: true, pass,
       };
       if (id) fixedCreep.set(id, f);
     } else f.pass = pass;
@@ -910,7 +911,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     f.prevTick = now;
     w.u32(fatigue);
     const ttl = spawning ? undefined : c.ticksToLive;
-    w.optU32(typeof ttl === "number" ? now + ttl : undefined);
+    const ageTime = typeof ttl === "number" ? now + ttl : undefined;
+    w.optU32(ageTime);
     w.bool(spawning);
     const len = f.types.length;
     const full = hits === f.hitsMax;
@@ -925,11 +927,13 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
     }
     let boostedCarry = false;
-    if (deltaEncodings && full && f.bodySentTick === now - 1 && !f.nearLab && !nowNearLab) {
+    // Renewing a creep changes its expiry tick and strips boosts, even away from labs.
+    const reuseBody = full && !f.nearLab && !nowNearLab && f.bodyAgeTime === ageTime;
+    if (deltaEncodings && reuseBody && f.bodySentTick === now - 1) {
       w.u32(BODY_CACHED_TAG);
       boostedCarry = f.boostedCarry;
       f.bodySentTick = now;
-    } else if (full && f.bodyBytes !== null && !f.nearLab && !nowNearLab) {
+    } else if (reuseBody && f.bodyBytes !== null) {
       w.raw(f.bodyBytes);
       boostedCarry = f.boostedCarry;
     } else {
@@ -960,6 +964,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
       w.at = a;
       if (full) {
+        f.bodyAgeTime = ageTime;
         if (deltaEncodings) f.bodySentTick = now;
         else f.bodyBytes = b.slice(start, a);
         f.boostedCarry = boostedCarry;

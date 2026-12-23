@@ -510,7 +510,14 @@ fn bridge_js_delta_encodings_decode_to_the_plain_frame() {
         off: false,
         data: StructureData::Road { next_decay_time: 1000 },
     };
-    world.rooms.get_mut(&home).unwrap().structures.extend([road(720, 14), road(721, 15)]);
+    let room = world.rooms.get_mut(&home).unwrap();
+    room.structures.extend([road(720, 14), road(721, 15)]);
+    let id = ObjId::from_u64(702);
+    let hauler = room.creep_mut(id).unwrap();
+    hauler.pos = Pos::new(24, 20).unwrap();
+    hauler.age_time = Some(200);
+    hauler.body[0].boost = Some(ResourceType::CatalyzedKeaniumAcid);
+    hauler.store = Store::with_general_capacity(hauler.carry_capacity());
     let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
     let mut bot = bridge_bot(BRIDGE_DELTA_PAIR_MAIN, config);
     let mut cache = FrameCache::default();
@@ -543,7 +550,16 @@ fn bridge_js_delta_encodings_decode_to_the_plain_frame() {
             }
             frame
         };
-        assert_eq!(frame("delta ", Some(&mut cache)), frame("plain ", None), "tick {tick}");
+        let plain = frame("plain ", None);
+        assert_eq!(frame("delta ", Some(&mut cache)), plain, "tick {tick}");
+        let packed = plain.rooms[&home].creep(id).unwrap();
+        assert_eq!(packed.body, world.rooms[&home].creep(id).unwrap().body, "tick {tick}");
+        if tick == 1 {
+            let renew =
+                Intent::Spawn { actor: ObjId::from_u64(102), action: SpawnAction::RenewCreep(id) };
+            world.step(&BTreeMap::from([(home, vec![(user, renew)])]));
+            assert_eq!(world.rooms[&home].creep(id).unwrap().body[0].boost, None);
+        }
     }
 }
 
