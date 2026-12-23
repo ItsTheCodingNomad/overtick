@@ -197,7 +197,6 @@ fn decode_roads(
             }
         }
         2 => {
-            let patch_n = r.u32()?;
             let roads = cache
                 .and_then(|c| c.get_mut(&name))
                 .ok_or(WireError::InvalidTag("road_delta_cache", 2))?;
@@ -205,17 +204,20 @@ fn decode_roads(
                 out.truncate(start);
                 out.extend_from_slice(roads);
             }
-            for _ in 0..patch_n {
-                let idx = r.u16()? as usize;
-                let hits = r.u32()?;
-                for side in [&mut roads[..], &mut out[start..]] {
-                    if let Some(st) = side.get_mut(idx) {
-                        st.hits = hits;
-                    }
-                }
-            }
+            patch_road_hits(r, [roads, &mut out[start..]])?;
         }
         v => return Err(WireError::InvalidTag("road_delta_mode", u32::from(v))),
+    }
+    Ok(())
+}
+
+fn patch_road_hits(r: &mut Reader<'_>, mut copies: [&mut [Structure]; 2]) -> Result<(), WireError> {
+    for _ in 0..r.u32()? {
+        let idx = r.u16()? as usize;
+        let hits = r.u32()?;
+        for road in copies.iter_mut().filter_map(|roads| roads.get_mut(idx)) {
+            road.hits = hits;
+        }
     }
     Ok(())
 }
