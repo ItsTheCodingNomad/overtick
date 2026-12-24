@@ -35,7 +35,7 @@ impl Default for V8SandboxConfig {
         Self {
             cpu_limit: overtick_types::constants::CPU_DEFAULT_LIMIT,
             timeout_ms: 5_000,
-            max_heap_bytes: 64 * 1024 * 1024,
+            max_heap_bytes: 256 * 1024 * 1024,
             max_logs_per_tick: 64,
             max_log_bytes: 1024,
         }
@@ -50,6 +50,8 @@ pub enum V8Error {
     Compile(String),
     #[error("v8 runtime error: {0}")]
     Runtime(String),
+    #[error("Isolate was disposed during execution due to memory limit")]
+    HeapExhausted,
     #[error("v8 snapshot encode error: {0}")]
     Encode(#[from] simd_json::Error),
 }

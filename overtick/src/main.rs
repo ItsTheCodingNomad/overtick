@@ -131,6 +131,9 @@ struct ServeArgs {
     /// `Game.cpu.limit` for every player.
     #[arg(long, default_value_t = CPU_DEFAULT_LIMIT)]
     cpu_limit: f64,
+    /// Heap limit of each JavaScript bot in MiB; a bot over it restarts with a fresh global.
+    #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(16..))]
+    heap_mb: u32,
 }
 
 fn parse_sectors(val: &str) -> Result<(u8, u8), String> {
@@ -211,6 +214,7 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
     };
     server_cfg.sandbox.cpu_limit = cfg.cpu_limit;
     server_cfg.v8_sandbox.cpu_limit = cfg.cpu_limit;
+    server_cfg.v8_sandbox.max_heap_bytes = cfg.heap_mb as usize * 1024 * 1024;
     let state = ServerState::new(world, store, server_cfg)?;
     if let Some(l) = &loaded {
         seed_loaded_players(&state, l)?;

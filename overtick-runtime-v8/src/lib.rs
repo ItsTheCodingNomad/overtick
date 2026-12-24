@@ -3,6 +3,7 @@
 pub mod callbacks;
 pub mod config;
 pub(crate) mod constants_bridge;
+mod heap;
 pub mod sandbox;
 
 pub use config::{ForeignSegment, JsModule, V8Error, V8SandboxConfig, V8TickOutcome, V8TickResult};

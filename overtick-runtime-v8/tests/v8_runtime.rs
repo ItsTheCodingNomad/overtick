@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, path::Path, process::Command, sync::OnceLock, time::Instant};
 
 use overtick_engine::{RoomState, SimRunner, World};
-use overtick_runtime_v8::{V8BotInstance, V8SandboxConfig, V8TickOutcome};
+use overtick_runtime_v8::{V8BotInstance, V8Error, V8SandboxConfig, V8TickOutcome};
 use overtick_runtime_wasm::{SandboxConfig, WasmEngine};
 use overtick_sdk::{
     BodyPartType, ErrorCode, NativeBotAdapter, ObjId, Pos, ResourceType, RoomName, ScreepsBot,
@@ -212,6 +212,53 @@ fn js_infinite_loop_halted_by_terminate_execution_and_recovers() {
     let r2 = bot.run_tick(&world, user).unwrap();
     assert_eq!(r2.outcome, V8TickOutcome::Ok);
     assert_eq!(r2.output.logs, vec!["recovered at 101"]);
+}
+
+/// A bot over its heap limit loses the tick and its global, not the process.
+#[test]
+fn js_heap_exhaustion_restarts_the_isolate() {
+    let user = UserId(1);
+    let home: RoomName = "W0N0".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(user, "hog");
+    world.insert_room(make_colony_room(home, 100, user));
+    let cfg = V8SandboxConfig { max_heap_bytes: 32 << 20, ..V8SandboxConfig::default() };
+
+    for hog in [
+        "const a = []; while (true) a.push({ i: a.length, s: [1, 2, 3] });",
+        "const a = []; while (true) a.push(new Array(1e6).fill(1.5));",
+        "const a = []; while (true) a.push(new Array(3e6).fill({}));",
+        "let s = 'x'; while (true) { s += s + Math.random(); s.charCodeAt(0); }",
+        "const a = []; while (true) a.push('x'.repeat(1e6).split(''));",
+        "JSON.parse('[' + '{\"a\":[1]},'.repeat(5e5) + '1]');",
+        "const m = new Map(); while (true) m.set(m.size, [m.size]);",
+        "const a = []; while (true) { try { while (true) a.push([a]); } catch (e) {} }",
+        "Memory.big = { toJSON() { const a = []; while (true) a.push([a]); } };",
+    ] {
+        let src = format!(
+            "global.age = 0; module.exports.loop = function() {{
+               console.log(++global.age);
+               if (Game.time === 101) {{ Memory.lost = 1; {hog} }}
+             }};"
+        );
+        let mut bot = V8BotInstance::from_main_js(&src, cfg).unwrap();
+        let mut run = |time| {
+            world.time = time;
+            bot.run_tick(&world, user).unwrap()
+        };
+        assert_eq!(run(100).outcome, V8TickOutcome::Ok, "{hog}");
+        let full = run(101);
+        assert_eq!(
+            full.outcome,
+            V8TickOutcome::Exception(V8Error::HeapExhausted.to_string()),
+            "{hog}"
+        );
+        assert_eq!(full.output.logs, ["2"], "{hog}");
+        assert!(full.output.raw_memory.is_none(), "{hog}");
+        let after = run(102);
+        assert_eq!(after.outcome, V8TickOutcome::Ok, "{hog}");
+        assert_eq!(after.output.logs, ["1"], "a fresh global: {hog}");
+    }
 }
 
 #[test]

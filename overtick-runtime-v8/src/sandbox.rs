@@ -16,6 +16,7 @@ use crate::{
     callbacks::{ActiveV8Tick, V8HostSlot, install_host_callbacks},
     config::{ForeignSegment, JsModule, V8Error, V8SandboxConfig, V8TickOutcome, V8TickResult},
     constants_bridge::screeps_constants_json,
+    heap::{HeapGuard, near_heap_limit},
 };
 
 const LODASH_SOURCE: &str = include_str!("lodash-3.10.1.min.js");
@@ -229,6 +230,7 @@ impl V8BotInstance {
             });
         }
 
+        let heap = HeapGuard::enter(&state.isolate);
         let outcome =
             run_guarded(state, loop_timeout_ms(tick_limit, self.config.timeout_ms), |st| {
                 invoke_js_tick(st, &snapshot_json, &console_json)
@@ -238,14 +240,19 @@ impl V8BotInstance {
             .get_slot::<V8HostSlot>()
             .and_then(|s| s.active.as_ref())
             .is_some_and(|a| a.halt_requested);
-        let finish = if halt {
+        let mut finish = if halt || heap.exhausted() {
             V8TickOutcome::Ok
         } else {
             run_guarded(state, self.config.timeout_ms, invoke_js_finish)
         };
+        let exhausted = heap.exhausted();
+        drop(heap);
+        if exhausted {
+            finish = V8TickOutcome::Exception(V8Error::HeapExhausted.to_string());
+        }
 
         let result = self.extract_tick_result(outcome, &finish, halt);
-        if halt {
+        if halt || exhausted {
             // Drop the old isolate BEFORE creating the new one (V8 enforces strict LIFO isolate exit).
             self.state = None;
             if let Ok(fresh) = build_isolate_state(&self.modules, self.config) {
@@ -356,40 +363,44 @@ fn build_isolate_state(
     let params = v8::CreateParams::default().heap_limits(0, config.max_heap_bytes);
     let mut isolate = v8::Isolate::new(params);
     isolate.set_slot(V8HostSlot { config, active: None });
+    isolate.add_near_heap_limit_callback(near_heap_limit, std::ptr::null_mut());
 
-    let context = {
-        v8::scope!(let handle_scope, &mut isolate);
-        let ctx = v8::Context::new(handle_scope, v8::ContextOptions::default());
-        let mut scope = v8::ContextScope::new(handle_scope, ctx);
-        let global = ctx.global(&scope);
-        install_host_callbacks(&mut scope, global);
-        eval_script(&mut scope, LODASH_SOURCE, CompileOptions::NoCompileOptions)?;
-        eval_script(
-            &mut scope,
-            &format!("Object.assign(globalThis, {});", screeps_constants_json()),
-            CompileOptions::NoCompileOptions,
-        )?;
-        // The first API call should not bill the bot for compiling the shim.
-        eval_script(&mut scope, SHIM_SOURCE, CompileOptions::EagerCompile)?;
-        for (name, entry) in modules {
-            match entry {
-                JsModule::Text(src) => {
-                    call_register_module(
-                        &mut scope,
-                        global,
-                        "__overtick_register_module",
-                        name,
-                        src,
-                    )?;
-                }
-                JsModule::Binary { binary } => {
-                    call_register_binary_module(&mut scope, global, name, binary)?;
-                }
+    let heap = HeapGuard::enter(&isolate);
+    let context = load_context(&mut isolate, modules);
+    if heap.exhausted() {
+        return Err(V8Error::HeapExhausted);
+    }
+    Ok(V8IsolateState { context: context?, isolate })
+}
+
+fn load_context(
+    isolate: &mut v8::OwnedIsolate,
+    modules: &BTreeMap<String, JsModule>,
+) -> Result<v8::Global<v8::Context>, V8Error> {
+    v8::scope!(let handle_scope, isolate);
+    let ctx = v8::Context::new(handle_scope, v8::ContextOptions::default());
+    let mut scope = v8::ContextScope::new(handle_scope, ctx);
+    let global = ctx.global(&scope);
+    install_host_callbacks(&mut scope, global);
+    eval_script(&mut scope, LODASH_SOURCE, CompileOptions::NoCompileOptions)?;
+    eval_script(
+        &mut scope,
+        &format!("Object.assign(globalThis, {});", screeps_constants_json()),
+        CompileOptions::NoCompileOptions,
+    )?;
+    // The first API call should not bill the bot for compiling the shim.
+    eval_script(&mut scope, SHIM_SOURCE, CompileOptions::EagerCompile)?;
+    for (name, entry) in modules {
+        match entry {
+            JsModule::Text(src) => {
+                call_register_module(&mut scope, global, "__overtick_register_module", name, src)?;
+            }
+            JsModule::Binary { binary } => {
+                call_register_binary_module(&mut scope, global, name, binary)?;
             }
         }
-        v8::Global::new(&scope, ctx)
-    };
-    Ok(V8IsolateState { context, isolate })
+    }
+    Ok(v8::Global::new(&scope, ctx))
 }
 
 fn invoke_js_tick(
