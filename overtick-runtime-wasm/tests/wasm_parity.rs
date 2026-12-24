@@ -8,8 +8,6 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::OnceLock,
-    thread,
-    time::Duration,
 };
 
 use colony_bot::ColonyBot;
@@ -172,24 +170,20 @@ fn native_and_wasm_colony_bots_are_bit_exact_over_500_ticks() {
 }
 
 #[test]
-fn wasm_tick_metering_is_deterministic_and_captures_logs() {
+fn wasm_tick_bills_intents_and_captures_logs() {
     let wasm_bytes = build_colony_bot_wasm();
     let engine = WasmEngine::new().unwrap();
     let module = engine.compile(wasm_bytes).unwrap();
     let (world, _home, _hidden, user) = make_test_world();
 
-    let mut inst_a = module.instantiate(SandboxConfig::default()).unwrap();
-    let mut inst_b = module.instantiate(SandboxConfig::default()).unwrap();
+    let mut bot = module.instantiate(SandboxConfig::default()).unwrap();
 
-    let res_a = inst_a.run_tick(&world, user).unwrap();
-    let res_b = inst_b.run_tick(&world, user).unwrap();
+    let res = bot.run_tick(&world, user).unwrap();
 
-    assert_eq!(res_a.outcome, TickOutcome::Ok);
-    assert_eq!(res_b.outcome, TickOutcome::Ok);
-    assert_eq!(res_a.fuel_consumed, res_b.fuel_consumed);
-    assert_eq!(res_a.accepted_intents, 1);
-    assert_eq!(res_a.output.logs, vec!["colony online"]);
-    assert!(res_a.cpu_used > 0.2, "cpu_used should include fuel + 0.2 intent cost");
+    assert_eq!(res.outcome, TickOutcome::Ok);
+    assert_eq!(res.accepted_intents, 1);
+    assert_eq!(res.output.logs, vec!["colony online"]);
+    assert!(res.cpu_used > 0.2, "time plus 0.2 for the intent");
 }
 
 /// Encodes a minimal valid Wasm module importing `overtick.*` and exporting `memory`,
@@ -288,50 +282,16 @@ fn build_minimal_wasm(tick_body: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn fuel_exhaustion_halts_infinite_loop_cleanly() {
-    // (loop (br 0)) i32.const 0
-    let body = [0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00];
-    let wasm = build_minimal_wasm(&body);
-
+fn an_endless_loop_times_out() {
+    let wasm = build_minimal_wasm(&[0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00]);
     let engine = WasmEngine::new().unwrap();
-    let module = engine.compile(&wasm).unwrap();
-    let cfg = SandboxConfig { cpu_limit: 1.0, fuel_per_cpu: 50_000, ..SandboxConfig::default() };
-    let mut bot = module.instantiate(cfg).unwrap();
+    let mut bot = engine.compile(&wasm).unwrap().instantiate(SandboxConfig::default()).unwrap();
+    bot.set_cpu_bucket(0.0);
     let (world, _home, _hidden, user) = make_test_world();
 
     let res = bot.run_tick(&world, user).unwrap();
-    assert_eq!(res.outcome, TickOutcome::OutOfFuel);
-    assert!(res.fuel_consumed >= 40_000);
-}
-
-#[test]
-fn epoch_interruption_halts_runaway_guest() {
-    // (loop (br 0)) i32.const 0
-    let body = [0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00];
-    let wasm = build_minimal_wasm(&body);
-
-    let engine = WasmEngine::new().unwrap();
-    let module = engine.compile(&wasm).unwrap();
-    let cfg = SandboxConfig {
-        cpu_limit: 100_000.0,
-        fuel_per_cpu: 1_000_000_000,
-        epoch_ticks_limit: 2,
-        ..SandboxConfig::default()
-    };
-    let mut bot = module.instantiate(cfg).unwrap();
-    let (world, _home, _hidden, user) = make_test_world();
-
-    let watchdog_engine = engine.clone();
-    let handle = thread::spawn(move || {
-        for _ in 0..20 {
-            thread::sleep(Duration::from_millis(5));
-            watchdog_engine.increment_epoch();
-        }
-    });
-
-    let res = bot.run_tick(&world, user).unwrap();
-    let _ = handle.join();
-    assert_eq!(res.outcome, TickOutcome::EpochTimeout);
+    assert_eq!(res.outcome, TickOutcome::TimedOut);
+    assert!(res.cpu_used >= 25.0, "stopped after {} ms", res.cpu_used);
 }
 
 #[test]
@@ -499,27 +459,6 @@ fn say_flush_world_and_body(says: usize) -> (World, UserId, Vec<u8>) {
 }
 
 #[test]
-fn intent_cpu_budget_returns_busy_when_exhausted() {
-    // Submit two valid say intents in one batch against a 0.3 CPU budget
-    // (0.2 CPU per intent -> first succeeds, second hits Busy = -4).
-    let (world, user, mut body) = say_flush_world_and_body(2);
-    body.push(0x41);
-    push_sleb(&mut body, 4008);
-    body.extend_from_slice(&[0x2c, 0x00, 0x00]); // i32.load8_s (first refusal's code)
-
-    let wasm = build_minimal_wasm(&body);
-    let engine = WasmEngine::new().unwrap();
-    let module = engine.compile(&wasm).unwrap();
-    let cfg = SandboxConfig { cpu_limit: 0.3, fuel_per_cpu: 1_000_000, ..SandboxConfig::default() };
-    let mut bot = module.instantiate(cfg).unwrap();
-    bot.set_cpu_bucket(0.0);
-
-    let res = bot.run_tick(&world, user).unwrap();
-    assert_eq!(res.accepted_intents, 1);
-    assert_eq!(res.outcome, TickOutcome::GuestError(i32::from(ErrorCode::Busy.as_i8())));
-}
-
-#[test]
 fn guest_trap_keeps_the_intents_it_flushed() {
     // Officially an exception out of `loop()` still commits the intents already issued.
     let (world, user, mut body) = say_flush_world_and_body(1);
@@ -538,7 +477,7 @@ fn guest_trap_keeps_the_intents_it_flushed() {
 #[test]
 fn bucket_funds_tick_limit_and_follows_official_accounting() {
     let engine = WasmEngine::new().unwrap();
-    let cfg = SandboxConfig { cpu_limit: 1.0, fuel_per_cpu: 50_000, ..SandboxConfig::default() };
+    let cfg = SandboxConfig::default();
     let (world, _home, _hidden, user) = make_test_world();
 
     // An idle tick banks `limit - ceil(used)`.
@@ -547,74 +486,47 @@ fn bucket_funds_tick_limit_and_follows_official_accounting() {
     bot.set_cpu_bucket(3.0);
     let res = bot.run_tick(&world, user).unwrap();
     assert_eq!(res.outcome, TickOutcome::Ok);
-    assert!((res.cpu_bucket - (3.0 + 1.0 - res.cpu_used.ceil())).abs() < 1e-9);
+    assert!((res.cpu_bucket - (3.0 + cfg.cpu_limit - res.cpu_used.ceil())).abs() < 1e-9);
 
     // A runaway tick may burn `min(bucket + limit, 500)` CPU; a timeout leaves the bucket alone.
     let spin =
         engine.compile(&build_minimal_wasm(&[0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00])).unwrap();
     let mut bot = spin.instantiate(cfg).unwrap();
-    bot.set_cpu_bucket(3.0);
+    bot.set_cpu_bucket(60.0);
     let res = bot.run_tick(&world, user).unwrap();
-    assert_eq!(res.outcome, TickOutcome::OutOfFuel);
-    assert!(res.fuel_consumed > 3 * 50_000, "the bucket funds fuel beyond `limit`");
-    assert!((res.cpu_bucket - 3.0).abs() < 1e-9);
+    assert_eq!(res.outcome, TickOutcome::TimedOut);
+    assert!(res.cpu_used >= 80.0, "the bucket funds time beyond `limit`");
+    assert!((res.cpu_bucket - 60.0).abs() < 1e-9);
 
     // A negative bucket skips the tick and refills by `limit`.
     bot.set_cpu_bucket(-0.5);
     let res = bot.run_tick(&world, user).unwrap();
     assert_eq!(res.outcome, TickOutcome::BucketEmpty);
-    assert!((res.cpu_bucket - 0.5).abs() < 1e-9);
+    assert!((res.cpu_bucket - (cfg.cpu_limit - 0.5)).abs() < 1e-9);
 }
 
 #[test]
 fn wasm_instance_recovers_after_trap_instead_of_bricking() {
-    let (world, _home, _hidden, user) = make_test_world();
-    // Trap with `unreachable` (0x00) on tick 1 when time == 100 (or simply trap once via tight fuel
-    // then run again with a healthy module; here a tight-fuel infinite loop traps on OutOfFuel and
-    // must still cleanly reset and trap cleanly again — and for a stateful guest that only traps
-    // when memory flag is 0, resetting lets the next tick run without BorrowMutError).
-    let wasm = build_colony_bot_wasm();
+    let (mut world, _home, _hidden, user) = make_test_world();
     let engine = WasmEngine::new().unwrap();
-    let module = engine.compile(wasm).unwrap();
-    // First give tiny fuel so colony_bot traps OutOfFuel mid-`BOT_INSTANCE.borrow_mut()`.
-    let tight =
-        SandboxConfig { cpu_limit: 0.0001, fuel_per_cpu: 1_000_000, ..SandboxConfig::default() };
-    let mut bot = module.instantiate(tight).unwrap();
-    bot.set_cpu_bucket(0.0);
-    let r1 = bot.run_tick(&world, user).unwrap();
-    assert_eq!(r1.outcome, TickOutcome::OutOfFuel);
-
-    // If `BOT_INSTANCE` RefCell stayed borrowed, the next tick would trap with BorrowMutError
-    // even if fuel were sufficient; verifying clean reset on another low-fuel or normal run:
-    let normal = SandboxConfig::default();
-    let mut bot2 = module.instantiate(normal).unwrap();
-    let r_ok = bot2.run_tick(&world, user).unwrap();
-    assert_eq!(r_ok.outcome, TickOutcome::Ok);
-
-    // Also test direct trap recovery on the SAME instance: guest traps when world.time == 100,
-    // succeeds when world.time == 101. Since colony_bot allocates/runs cleanly once re-instantiated,
-    // verify an unreachable-on-first-call-only wasm recovers cleanly on the same instance.
-    let mut body = Vec::new();
-    // Snapshot starts with 4-byte WIRE_MAGIC followed by little-endian `time: u32` at offset 4.
-    body.extend_from_slice(&[
-        0x20, 0x00, // local.get 0 (ptr)
-        0x2d, 0x00, 0x04, // i32.load8_u offset=4
-        0x45, // i32.eqz (true when time == 0)
-        0x04, 0x40, // if
-        0x00, // unreachable (trap!)
-        0x0b, // end
-        0x41, 0x00, // i32.const 0 (TICK_OK)
-    ]);
-    let trap_wasm = build_minimal_wasm(&body);
-    let trap_mod = engine.compile(&trap_wasm).unwrap();
-    let mut trap_bot = trap_mod.instantiate(SandboxConfig::default()).unwrap();
-    let mut w = world;
-    w.time = 0;
-    let t1 = trap_bot.run_tick(&w, user).unwrap();
-    assert!(matches!(t1.outcome, TickOutcome::Trapped(_)));
-    w.time = 1;
-    let t2 = trap_bot.run_tick(&w, user).unwrap();
-    assert_eq!(t2.outcome, TickOutcome::Ok);
+    let failures = [
+        (&[0x00][..], TickOutcome::Trapped(String::new())), // unreachable
+        (&[0x03, 0x40, 0x0c, 0x00, 0x0b][..], TickOutcome::TimedOut), // loop { }
+    ];
+    for (fail, expected) in failures {
+        // Fails while the low byte of `time` is 0 (after the 4-byte WIRE_MAGIC).
+        let mut body = vec![0x20, 0x00, 0x2d, 0x00, 0x04, 0x45, 0x04, 0x40];
+        body.extend_from_slice(fail);
+        body.extend_from_slice(&[0x0b, 0x41, 0x00]);
+        let module = engine.compile(&build_minimal_wasm(&body)).unwrap();
+        let mut bot = module.instantiate(SandboxConfig::default()).unwrap();
+        bot.set_cpu_bucket(0.0);
+        world.time = 0;
+        let failed = bot.run_tick(&world, user).unwrap().outcome;
+        assert_eq!(std::mem::discriminant(&failed), std::mem::discriminant(&expected));
+        world.time = 1;
+        assert_eq!(bot.run_tick(&world, user).unwrap().outcome, TickOutcome::Ok);
+    }
 }
 
 fn push_sleb(out: &mut Vec<u8>, mut v: i32) {

@@ -1,16 +1,22 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    thread,
+    time::{Duration, Instant},
+};
 
 use overtick_engine::{
     Bot, GlobalValidationCtx, IntentSink, IntentValidationCtx, World, WorldSnapshot,
     validate_global_intent_snapshot, validate_visible_intent,
 };
+use overtick_rules::IntentCpu;
 use overtick_types::{
     BotOutput, CpuInfo, ErrorCode, GlobalIntent, Intent, IntentRefusal, RoomName, RoomStatusKind,
     TERRAIN_BYTES, Terrain, TickSnapshot, UserId,
     constants::{
-        CPU_BUCKET_SIZE, MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH, append_visual,
-        cpu_bucket_after_run, cpu_bucket_after_skip, cpu_tick_limit, validate_active_segments,
-        validate_raw_memory, validate_segment_id, validate_segment_ids, validate_segment_write,
+        CPU_BUCKET_SIZE, CPU_MAX_PER_TICK, MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH,
+        append_visual, cpu_bucket_after_run, cpu_bucket_after_skip, cpu_loop_timeout_ms,
+        cpu_tick_limit, validate_active_segments, validate_raw_memory, validate_segment_id,
+        validate_segment_ids, validate_segment_write,
     },
 };
 use overtick_wire::{
@@ -35,8 +41,9 @@ use wasmtime::{
 
 use crate::config::{SandboxConfig, TickOutcome, WasmError, WasmTickResult};
 
-/// Shared deterministic Wasmtime engine configured with fuel, epoch interruption,
-/// and canonical NaNs for cross-CPU determinism.
+const EPOCH_MS: u64 = 5;
+
+/// Shared Wasmtime engine with canonical NaNs, whose epoch advances every `EPOCH_MS`.
 #[derive(Clone)]
 pub struct WasmEngine {
     engine: Engine,
@@ -51,10 +58,18 @@ impl std::fmt::Debug for WasmEngine {
 impl WasmEngine {
     pub fn new() -> Result<Self, WasmError> {
         let mut cfg = Config::new();
-        cfg.consume_fuel(true);
         cfg.epoch_interruption(true);
         cfg.cranelift_nan_canonicalization(true);
         let engine = Engine::new(&cfg).map_err(|e| WasmError::EngineInit(e.to_string()))?;
+        let weak = engine.weak();
+        thread::Builder::new()
+            .name("wasm-epoch".to_owned())
+            .spawn(move || {
+                while weak.upgrade().map(|e| e.increment_epoch()).is_some() {
+                    thread::sleep(Duration::from_millis(EPOCH_MS));
+                }
+            })
+            .map_err(|e| WasmError::EngineInit(e.to_string()))?;
         Ok(Self { engine })
     }
 
@@ -62,10 +77,6 @@ impl WasmEngine {
         let module =
             Module::new(&self.engine, wasm_bytes).map_err(|e| WasmError::Compile(e.to_string()))?;
         Ok(WasmModule { engine: self.engine.clone(), module })
-    }
-
-    pub fn increment_epoch(&self) {
-        self.engine.increment_epoch();
     }
 }
 
@@ -97,8 +108,15 @@ struct ActiveTick {
     accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     global_accepted: Vec<(UserId, GlobalIntent)>,
     accepted_count: u32,
-    fuel_budget: u64,
+    intent_cpu: IntentCpu,
+    start: Instant,
     channel_scratch: Vec<u8>,
+}
+
+impl ActiveTick {
+    fn cpu_used(&self) -> f64 {
+        self.start.elapsed().as_secs_f64() * 1000.0 + self.intent_cpu.running()
+    }
 }
 
 struct HostState {
@@ -153,9 +171,7 @@ impl WasmBotInstance {
         };
         let mut store = Store::new(engine, state);
         store.limiter(|s| &mut s.limits);
-        let init_fuel = config.total_fuel_budget().max(1_000_000);
-        store.set_fuel(init_fuel).map_err(|e| WasmError::Instantiate(e.to_string()))?;
-        store.set_epoch_deadline(config.epoch_ticks_limit.max(1));
+        store.set_epoch_deadline(epochs_within(cpu_loop_timeout_ms(CPU_MAX_PER_TICK)));
 
         let mut linker = Linker::<HostState>::new(engine);
         register_host_imports(&mut linker)?;
@@ -296,7 +312,6 @@ impl WasmBotInstance {
         let tick_snapshot = snapshot.to_tick_snapshot();
         self.sync_missing_terrains(snapshot);
         let tick_limit = cpu_tick_limit(self.cpu_bucket, config.cpu_limit);
-        let fuel_budget = config.cpu_to_fuel(tick_limit);
         let channel_revs = self.update_channel_revs(snapshot, &tick_snapshot);
 
         let header = TickHeader {
@@ -337,19 +352,16 @@ impl WasmBotInstance {
             accepted: BTreeMap::new(),
             global_accepted: Vec::new(),
             accepted_count: 0,
-            fuel_budget,
+            intent_cpu: IntentCpu::default(),
+            start: Instant::now(),
             channel_scratch: Vec::new(),
         });
 
-        let _ = self.store.set_fuel(fuel_budget);
-        self.store.set_epoch_deadline(config.epoch_ticks_limit.max(1));
-
+        self.store.set_epoch_deadline(epochs_within(cpu_loop_timeout_ms(tick_limit)));
         let outcome = self.invoke_guest();
-        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
-        let fuel_consumed = fuel_budget.saturating_sub(remaining_fuel);
-        let cpu_used = config.fuel_to_cpu(fuel_consumed);
+        let cpu_used = self.store.data().active.as_ref().map_or(0.0, ActiveTick::cpu_used);
 
-        let result = self.finish_tick(outcome, cpu_used, fuel_consumed, config)?;
+        let result = self.finish_tick(outcome, cpu_used, config)?;
         self.last_result = Some(result.clone());
         Ok(result)
     }
@@ -358,11 +370,10 @@ impl WasmBotInstance {
         &mut self,
         outcome: TickOutcome,
         cpu_used: f64,
-        fuel_consumed: u64,
         config: SandboxConfig,
     ) -> Result<WasmTickResult, WasmError> {
         // Officially an exception out of `loop()` still commits the tick; only a CPU timeout loses it.
-        let timed_out = matches!(outcome, TickOutcome::OutOfFuel | TickOutcome::EpochTimeout);
+        let timed_out = outcome == TickOutcome::TimedOut;
         let active = self.store.data_mut().active.take();
         if !matches!(outcome, TickOutcome::Ok | TickOutcome::GuestError(_)) {
             self.reset_after_trap(config)?;
@@ -372,7 +383,6 @@ impl WasmBotInstance {
         }
         let mut result = WasmTickResult::empty(outcome, self.cpu_bucket);
         result.cpu_used = cpu_used;
-        result.fuel_consumed = fuel_consumed;
         if let Some(a) = active {
             if timed_out {
                 result.output.logs = a.out.logs;
@@ -419,11 +429,15 @@ impl Bot for WasmBotInstance {
     }
 }
 
+/// The current epoch is already partly over, hence one more.
+const fn epochs_within(ms: u64) -> u64 {
+    ms.div_ceil(EPOCH_MS) + 1
+}
+
 fn classify_wasm_error(err: &wasmtime::Error) -> TickOutcome {
     if let Some(trap) = err.downcast_ref::<Trap>() {
         return match trap {
-            Trap::OutOfFuel => TickOutcome::OutOfFuel,
-            Trap::Interrupt => TickOutcome::EpochTimeout,
+            Trap::Interrupt => TickOutcome::TimedOut,
             other => TickOutcome::Trapped(other.to_string()),
         };
     }
@@ -473,15 +487,6 @@ fn write_guest_bytes(caller: &mut Caller<'_, HostState>, out_ptr: i32, bytes: &[
         return 0;
     }
     i32::try_from(bytes.len()).unwrap_or(0)
-}
-
-/// Host work is invisible to Wasmtime's fuel counter, so bulk copies are charged explicitly;
-/// running dry makes the guest trap on its next instruction.
-fn charge_host_bytes(caller: &mut Caller<'_, HostState>, bytes: usize) {
-    let per_byte = caller.data().config.host_fuel_per_byte;
-    let cost = per_byte.saturating_mul(u64::try_from(bytes).unwrap_or(u64::MAX));
-    let remaining = caller.get_fuel().unwrap_or(0);
-    let _ = caller.set_fuel(remaining.saturating_sub(cost));
 }
 
 fn host_get_terrain(mut caller: Caller<'_, HostState>, wx: i32, wy: i32, out_ptr: i32) -> i32 {
@@ -544,7 +549,6 @@ fn host_fetch_channel(
     };
     encode_channel_into(active, ch);
     let bytes = std::mem::take(&mut active.channel_scratch);
-    charge_host_bytes(&mut caller, bytes.len());
     let written = if bytes.len() > cap {
         -i32::try_from(bytes.len()).unwrap_or(i32::MAX)
     } else {
@@ -569,7 +573,6 @@ fn host_flush_batch(
     let Some(bytes) = read_guest_bytes(&mut caller, in_ptr, in_len, max_batch) else {
         return FLUSH_ERR_DECODE;
     };
-    charge_host_bytes(&mut caller, bytes.len());
     let Ok(batch) = decode_tick_batch(&bytes) else {
         return FLUSH_ERR_DECODE;
     };
@@ -585,19 +588,18 @@ fn host_flush_batch(
 
 fn apply_batch(caller: &mut Caller<'_, HostState>, mut batch: TickBatch) -> Vec<IntentRefusal> {
     let config = caller.data().config;
-    let intent_fuel = config.intent_fuel_cost();
     let mut refusals = Vec::new();
     let mut idx = 0u32;
 
     for (room, intent) in std::mem::take(&mut batch.intents) {
-        let res = submit_one_room_intent(caller, room, intent, intent_fuel);
+        let res = validate_and_record_intent(caller.data_mut(), room, intent);
         if let Err(code) = res {
             refusals.push(IntentRefusal { index: idx, code });
         }
         idx += 1;
     }
     for intent in std::mem::take(&mut batch.global_intents) {
-        let res = submit_one_global_intent(caller, intent, intent_fuel);
+        let res = validate_and_record_global_intent(caller.data_mut(), intent);
         if let Err(code) = res {
             refusals.push(IntentRefusal { index: idx, code });
         }
@@ -692,35 +694,6 @@ fn apply_batch_visuals_and_logs(
     }
 }
 
-fn submit_one_room_intent(
-    caller: &mut Caller<'_, HostState>,
-    room: RoomName,
-    intent: Intent,
-    intent_fuel: u64,
-) -> Result<(), ErrorCode> {
-    let remaining = caller.get_fuel().unwrap_or(0);
-    if remaining < intent_fuel {
-        return Err(ErrorCode::Busy);
-    }
-    validate_and_record_intent(caller.data_mut(), room, intent)?;
-    let _ = caller.set_fuel(remaining.saturating_sub(intent_fuel));
-    Ok(())
-}
-
-fn submit_one_global_intent(
-    caller: &mut Caller<'_, HostState>,
-    intent: GlobalIntent,
-    intent_fuel: u64,
-) -> Result<(), ErrorCode> {
-    let remaining = caller.get_fuel().unwrap_or(0);
-    if remaining < intent_fuel {
-        return Err(ErrorCode::Busy);
-    }
-    validate_and_record_global_intent(caller.data_mut(), intent)?;
-    let _ = caller.set_fuel(remaining.saturating_sub(intent_fuel));
-    Ok(())
-}
-
 fn validate_and_record_global_intent(
     state: &mut HostState,
     intent: GlobalIntent,
@@ -730,6 +703,7 @@ fn validate_and_record_global_intent(
     let user = active.snapshot.user;
     active.global_ctx.record(user, &intent);
     active.accepted_count += 1;
+    active.intent_cpu.charge_push();
     active.global_accepted.push((user, intent));
     Ok(())
 }
@@ -758,15 +732,13 @@ fn validate_and_record_intent(
         overtick_rules::validate_blind_intent(user, &intent, sites)?;
     }
     active.accepted_count += 1;
+    active.intent_cpu.charge(&intent);
     overtick_rules::push_accepted(&mut active.accepted, room_name, user, intent);
     Ok(())
 }
 
 fn host_cpu_used(caller: Caller<'_, HostState>) -> f64 {
-    let config = caller.data().config;
-    let budget = caller.data().active.as_ref().map_or(0, |a| a.fuel_budget);
-    let remaining = caller.get_fuel().unwrap_or(0);
-    config.fuel_to_cpu(budget.saturating_sub(remaining))
+    caller.data().active.as_ref().map_or(0.0, ActiveTick::cpu_used)
 }
 
 fn host_has_terminal_connection(
@@ -799,7 +771,6 @@ fn host_log(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) {
     let Some(bytes) = read_guest_bytes(&mut caller, ptr, len, config.max_log_bytes) else {
         return;
     };
-    charge_host_bytes(&mut caller, bytes.len());
     let msg = String::from_utf8_lossy(&bytes).into_owned();
     if let Some(active) = caller.data_mut().active.as_mut() {
         active.out.logs.push(msg);

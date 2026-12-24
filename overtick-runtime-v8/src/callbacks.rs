@@ -1,9 +1,4 @@
-use std::{
-    cell::Cell,
-    collections::{BTreeMap, HashSet},
-    sync::Arc,
-    time::Instant,
-};
+use std::{cell::Cell, collections::BTreeMap, sync::Arc, time::Instant};
 
 use overtick_engine::{
     GlobalValidationCtx, IntentValidationCtx, validate_global_intent_snapshot,
@@ -12,12 +7,12 @@ use overtick_engine::{
 use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchAbort, SearchOpts, WorldPos, search_checked,
 };
+use overtick_rules::{IntentCpu, creep_action_name, intent_cpu_slot, power_creep_action_name};
 use overtick_types::{
-    BotOutput, ControllerAction, CreepAction, ErrorCode, GlobalIntent, Intent, LabAction, ObjId,
-    Pos, PowerCreepAction, ROOM_SIZE, RoomAction, RoomName, RoomStatusKind, SpawnAction, Terrain,
-    TickSnapshot, TileTerrain, TowerAction, UserId,
+    BotOutput, ControllerAction, ErrorCode, GlobalIntent, Intent, ObjId, Pos, ROOM_SIZE,
+    RoomAction, RoomName, RoomStatusKind, Terrain, TickSnapshot, TileTerrain, UserId,
     constants::{
-        INTENT_CPU_COST, MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK,
+        MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK,
         RAW_MEMORY_MAX_BYTES,
     },
 };
@@ -56,48 +51,12 @@ impl ActiveV8Tick {
 
     /// `Game.cpu.getUsed()`: the running intent charge, refunds included (runtime.js).
     pub(crate) fn cpu_used(&self) -> f64 {
-        self.compute_ms() + self.intent_cpu.running
+        self.compute_ms() + self.intent_cpu.running()
     }
 
     /// Bucket charge: intents still standing at tick end (make.js `intentsCount`).
     pub(crate) fn billed_cpu(&self) -> f64 {
         self.compute_ms() + self.intent_cpu.billed()
-    }
-}
-
-/// Official runtime `intents` CPU: per-object intents replace each other and
-/// `say`/`pull` are free; room and global pushes are charged each time.
-#[derive(Default)]
-pub(crate) struct IntentCpu {
-    running: f64,
-    slots: HashSet<(ObjId, &'static str)>,
-    pushes: u32,
-}
-
-impl IntentCpu {
-    fn charge(&mut self, slot: Option<(ObjId, &'static str)>) {
-        match slot {
-            Some((_, "say" | "pull")) => {}
-            Some(key) => {
-                if self.slots.insert(key) {
-                    self.running += INTENT_CPU_COST;
-                }
-            }
-            None => {
-                self.pushes += 1;
-                self.running += INTENT_CPU_COST;
-            }
-        }
-    }
-
-    /// `intents.remove` refunds even free methods.
-    fn refund(&mut self, actor: ObjId, name: &'static str) {
-        self.slots.remove(&(actor, name));
-        self.running -= INTENT_CPU_COST;
-    }
-
-    fn billed(&self) -> f64 {
-        (self.slots.len() + self.pushes as usize) as f64 * INTENT_CPU_COST
     }
 }
 
@@ -242,7 +201,7 @@ fn submit_validated_intent(
         return Err(ErrorCode::NotFound);
     }
     active.accepted_count += 1;
-    active.intent_cpu.charge(intent_cpu_slot(&intent));
+    active.intent_cpu.charge(&intent);
     active.accepted.entry(room_name).or_default().push((user, intent));
     Ok(())
 }
@@ -287,7 +246,7 @@ fn cb_charge_intent(
     _rv: v8::ReturnValue<'_>,
 ) {
     if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
-        active.intent_cpu.charge(None);
+        active.intent_cpu.charge_push();
     }
 }
 
@@ -345,57 +304,6 @@ fn cancel_actor_order(
     false
 }
 
-/// Official `intents.set(id, name)` key; `None` for `push`/`pushByName` intents.
-fn intent_cpu_slot(intent: &Intent) -> Option<(ObjId, &'static str)> {
-    let (actor, name) = match intent {
-        Intent::Creep { actor, action } => (*actor, creep_action_name(action)),
-        Intent::PowerCreep { actor, action } => (*actor, power_creep_action_name(action)),
-        Intent::Spawn { actor, action } => (
-            *actor,
-            match action {
-                SpawnAction::SpawnCreep { .. } => "createCreep",
-                SpawnAction::RenewCreep(_) => "renewCreep",
-                SpawnAction::RecycleCreep(_) => "recycleCreep",
-                SpawnAction::CancelSpawning => "cancelSpawning",
-                SpawnAction::SetDirections(_) => "setSpawnDirections",
-            },
-        ),
-        Intent::Tower { actor, action } => (
-            *actor,
-            match action {
-                TowerAction::Attack(_) => "attack",
-                TowerAction::Heal(_) => "heal",
-                TowerAction::Repair(_) => "repair",
-            },
-        ),
-        Intent::Lab { actor, action } => (
-            *actor,
-            match action {
-                LabAction::RunReaction { .. } => "runReaction",
-                LabAction::ReverseReaction { .. } => "reverseReaction",
-                LabAction::BoostCreep { .. } => "boostCreep",
-                LabAction::UnboostCreep(_) => "unboostCreep",
-            },
-        ),
-        Intent::Controller { actor, action } => (
-            *actor,
-            match action {
-                ControllerAction::Unclaim => "unclaim",
-                ControllerAction::ActivateSafeMode => "activateSafeMode",
-            },
-        ),
-        Intent::LinkTransfer { actor, .. } => (*actor, "transfer"),
-        Intent::TerminalSend { actor, .. } => (*actor, "send"),
-        Intent::ObserveRoom { actor, .. } => (*actor, "observeRoom"),
-        Intent::ProcessPower { actor } => (*actor, "processPower"),
-        Intent::LaunchNuke { actor, .. } => (*actor, "launchNuke"),
-        Intent::FactoryProduce { actor, .. } => (*actor, "produce"),
-        Intent::SetPublic { actor, .. } => (*actor, "setPublic"),
-        Intent::Room(_) => return None,
-    };
-    Some((actor, name))
-}
-
 fn intent_matches_cancel(intent: &Intent, actor_id: ObjId, action_name: &str) -> bool {
     match intent {
         Intent::Creep { actor, action } if *actor == actor_id => {
@@ -405,48 +313,6 @@ fn intent_matches_cancel(intent: &Intent, actor_id: ObjId, action_name: &str) ->
             power_creep_action_name(action) == action_name
         }
         _ => false,
-    }
-}
-
-fn creep_action_name(action: &CreepAction) -> &'static str {
-    match action {
-        CreepAction::Move(_) | CreepAction::MoveToCreep(_) => "move",
-        CreepAction::Pull(_) => "pull",
-        CreepAction::Harvest(_) => "harvest",
-        CreepAction::Attack(_) => "attack",
-        CreepAction::RangedAttack(_) => "rangedAttack",
-        CreepAction::RangedMassAttack => "rangedMassAttack",
-        CreepAction::Heal(_) => "heal",
-        CreepAction::RangedHeal(_) => "rangedHeal",
-        CreepAction::Build(_) => "build",
-        CreepAction::Repair(_) => "repair",
-        CreepAction::Dismantle(_) => "dismantle",
-        CreepAction::Transfer { .. } => "transfer",
-        CreepAction::Withdraw { .. } => "withdraw",
-        CreepAction::Drop { .. } => "drop",
-        CreepAction::Pickup(_) => "pickup",
-        CreepAction::UpgradeController(_) => "upgradeController",
-        CreepAction::ClaimController(_) => "claimController",
-        CreepAction::ReserveController(_) => "reserveController",
-        CreepAction::AttackController(_) => "attackController",
-        CreepAction::SignController { .. } => "signController",
-        CreepAction::GenerateSafeMode(_) => "generateSafeMode",
-        CreepAction::Say { .. } => "say",
-        CreepAction::Suicide => "suicide",
-    }
-}
-
-fn power_creep_action_name(action: &PowerCreepAction) -> &'static str {
-    match action {
-        PowerCreepAction::Move(_) | PowerCreepAction::MoveToCreep(_) => "move",
-        PowerCreepAction::UsePower { .. } => "usePower",
-        PowerCreepAction::EnableRoom(_) => "enableRoom",
-        PowerCreepAction::Renew(_) => "renew",
-        PowerCreepAction::Transfer { .. } => "transfer",
-        PowerCreepAction::Withdraw { .. } => "withdraw",
-        PowerCreepAction::Drop { .. } => "drop",
-        PowerCreepAction::Pickup(_) => "pickup",
-        PowerCreepAction::Say { .. } => "say",
     }
 }
 
@@ -477,7 +343,7 @@ fn submit_validated_global_intent(
     let user = active.snapshot.user;
     active.global_ctx.record(user, &intent);
     active.accepted_count += 1;
-    active.intent_cpu.charge(None);
+    active.intent_cpu.charge_push();
     active.global_accepted.push((user, intent));
     Ok(())
 }

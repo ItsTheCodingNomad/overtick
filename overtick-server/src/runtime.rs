@@ -3629,20 +3629,13 @@ fn run_non_v8_bot(snapshot: &WorldSnapshot<'_>, seated: &mut SeatedBot) -> BotRu
 
 fn wasm_result_to_outcome(res: overtick_runtime_wasm::WasmTickResult) -> BotRunOutcome {
     let mut errors = Vec::new();
-    let cpu_limit_hit = matches!(
-        res.outcome,
-        overtick_runtime_wasm::TickOutcome::OutOfFuel
-            | overtick_runtime_wasm::TickOutcome::EpochTimeout
-    );
+    let cpu_limit_hit = res.outcome == overtick_runtime_wasm::TickOutcome::TimedOut;
     match res.outcome {
         overtick_runtime_wasm::TickOutcome::Ok => {}
         overtick_runtime_wasm::TickOutcome::BucketEmpty => {
             errors.push("Script execution has been terminated: CPU bucket is empty".to_owned());
         }
-        overtick_runtime_wasm::TickOutcome::OutOfFuel => {
-            errors.push("CPU/fuel limit exceeded".to_owned());
-        }
-        overtick_runtime_wasm::TickOutcome::EpochTimeout => {
+        overtick_runtime_wasm::TickOutcome::TimedOut => {
             errors.push("Script execution timed out".to_owned());
         }
         overtick_runtime_wasm::TickOutcome::Trapped(msg) => errors.push(msg),

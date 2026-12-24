@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod helpers;
+pub mod intent_cpu;
 pub mod submit;
 pub mod validate;
 
@@ -9,6 +10,7 @@ pub use helpers::{
     has_stronger_power_effect, is_invulnerable, lab_mineral, power_target_pos,
     terminal_cooldown_time, tile_accepts_site,
 };
+pub use intent_cpu::{IntentCpu, creep_action_name, intent_cpu_slot, power_creep_action_name};
 pub use submit::{foreign_segment_id, push_accepted, validate_blind_intent};
 pub use validate::{
     GlobalValidationCtx, GlobalView, IntentValidationCtx, VisibleRooms,

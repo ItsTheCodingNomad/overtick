@@ -8,7 +8,10 @@ use std::{
 use overtick_engine::{Bot, IntentSink, World, WorldSnapshot};
 use overtick_types::{
     BotOutput, RoomName, Terrain, TickSnapshot, UserId,
-    constants::{CPU_BUCKET_SIZE, cpu_bucket_after_run, cpu_bucket_after_skip, cpu_tick_limit},
+    constants::{
+        CPU_BUCKET_SIZE, cpu_bucket_after_run, cpu_bucket_after_skip, cpu_loop_timeout_ms,
+        cpu_tick_limit,
+    },
 };
 use v8::script_compiler::{self, CompileOptions, NoCacheReason, Source};
 
@@ -232,7 +235,7 @@ impl V8BotInstance {
 
         let heap = HeapGuard::enter(&state.isolate);
         let outcome =
-            run_guarded(state, loop_timeout_ms(tick_limit, self.config.timeout_ms), |st| {
+            run_guarded(state, cpu_loop_timeout_ms(tick_limit).min(self.config.timeout_ms), |st| {
                 invoke_js_tick(st, &snapshot_json, &console_json)
             });
         let halt = state
@@ -334,11 +337,6 @@ fn empty_result(outcome: V8TickOutcome, cpu_bucket: f64) -> V8TickResult {
         console_error: None,
         updated_inter_shard_memory: None,
     }
-}
-
-/// Driver runtime-driver.js: the loop gets `tickLimit + 5` ms of wall clock, at least 30.
-fn loop_timeout_ms(tick_limit: f64, hard_cap_ms: u64) -> u64 {
-    ((tick_limit.ceil() as u64) + 5).max(30).min(hard_cap_ms)
 }
 
 /// Runs `f` under a watchdog and clears any pending termination before returning,

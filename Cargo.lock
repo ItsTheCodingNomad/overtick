@@ -2584,6 +2584,7 @@ dependencies = [
  "base64 0.23.1",
  "overtick-engine",
  "overtick-pathfinder",
+ "overtick-rules",
  "overtick-runtime-wasm",
  "overtick-sdk",
  "overtick-types",

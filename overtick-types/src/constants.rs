@@ -18,6 +18,12 @@ pub fn cpu_tick_limit(bucket: f64, limit: f64) -> f64 {
     (bucket.max(0.0) + limit).min(CPU_MAX_PER_TICK)
 }
 
+/// Driver runtime-driver.js: the loop gets `tickLimit + 5` ms of wall clock, at least 30.
+#[must_use]
+pub fn cpu_loop_timeout_ms(tick_limit: f64) -> u64 {
+    (tick_limit.ceil() as u64 + 5).max(30)
+}
+
 /// Bucket after a run (driver `make.js`): usage rounds up and may drive it negative.
 #[must_use]
 pub fn cpu_bucket_after_run(bucket: f64, limit: f64, used: f64) -> f64 {

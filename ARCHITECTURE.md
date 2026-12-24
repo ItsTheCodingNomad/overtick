@@ -26,7 +26,7 @@ Screeps server via `overtick-bridge-js` (zero `wasm-bindgen`).
 - `overtick-sdk` — Split-borrow Rust Bot SDK (`WorldView` / `TickOut`)
   compiling the same bot code to Native (zero-copy `&WorldSnapshot` +
   `IntentSink`) and `wasm32` (`overtick-wire` guest ABI).
-- `overtick-runtime-wasm` — Wasmtime sandbox (calibrated fuel + epoch timeout,
+- `overtick-runtime-wasm` — Wasmtime sandbox (wall-clock CPU + epoch timeout,
   vision-isolated `overtick-wire` snapshots and channels).
 - `overtick-runtime-v8` — `rusty_v8` bridge wrapping MIT `@screeps/engine` JS
   game objects for JS bots and official-bridge verification.
@@ -91,10 +91,8 @@ downward, never the reverse.
   validation layer.
 - **Compute cost** via pluggable `CpuMeter`:
   - Native sim: `Unlimited` (passive timing only).
-  - Pure Rust / Wasmtime: `CalibratedFuel` + host calls charged per byte copied
-    (`host_fuel_per_byte`) + epoch hard timeout.
-  - Mixed Rust + V8 server: `CLOCK_THREAD_CPUTIME_ID` + epoch /
-    `TerminateExecution`.
+  - Wasmtime and V8: wall clock, stopped by an epoch / `TerminateExecution` at the
+    official loop timeout.
 
 ## 5. Verification
 

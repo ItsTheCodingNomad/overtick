@@ -9,6 +9,7 @@ publish.workspace = true
 base64.workspace = true
 overtick-engine.workspace = true
 overtick-pathfinder.workspace = true
+overtick-rules.workspace = true
 overtick-types.workspace = true
 serde.workspace = true
 simd-json.workspace = true
