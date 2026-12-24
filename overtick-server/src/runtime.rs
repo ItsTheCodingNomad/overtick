@@ -25,6 +25,7 @@ use overtick_types::{
         RESPAWN_RUIN_DECAY, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
     },
 };
+use rayon::prelude::*;
 use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::*};
 use thiserror::Error;
 
@@ -2382,54 +2383,69 @@ impl ServerState {
             is_season12: self.inner.config.enable_season12,
             controller_structures: BTreeMap::new(),
         };
+        let mut local = Vec::new();
         for (&user, seated) in bots.iter_mut() {
-            let mem = self.raw_memory(user);
-            let cmds = self.take_console_queue(user);
-            let foreign = self.resolve_foreign_segment(&world, user);
-            if matches!(seated, SeatedBot::V8(_)) {
-                let snapshot =
-                    WorldSnapshot::for_user_with_memory(&world, user, &mem).with_rules(&rules);
-                v8_inputs.push(V8TickInput {
-                    user,
-                    tick_snap: snapshot.to_tick_snapshot(),
-                    terrains: snapshot.all_terrains(),
-                    mem,
-                    cmds,
-                    foreign,
-                });
-            } else {
-                let segments = self.active_segments_map(user);
-                let bucket = world.users.get(&user).map_or(CPU_BUCKET_SIZE, UserState::cpu_bucket);
-                let limit = self.inner.config.sandbox.cpu_limit;
-                let cpu_info = overtick_types::CpuInfo {
-                    limit,
-                    tick_limit: overtick_types::constants::cpu_tick_limit(bucket, limit),
-                    bucket,
-                };
-                let snapshot = WorldSnapshot::for_user_with_memory(&world, user, &mem)
-                    .with_segments(&segments)
-                    .with_foreign_segment(foreign.as_ref())
-                    .with_cpu(cpu_info)
-                    .with_rules(&rules);
-                if let SeatedBot::Wasm(inst) = seated {
-                    inst.set_cpu_bucket(bucket);
-                }
-                let mut outcome = run_non_v8_bot(&snapshot, seated);
-                if !cmds.is_empty() {
-                    outcome
-                        .console_results
-                        .push("Console evaluation is only available for JS/V8 bots".to_owned());
-                }
-                let mem_len = outcome.output.raw_memory.as_ref().map_or(mem.len(), Vec::len);
-                let cpu = (!outcome.cpu_limit_hit).then_some(outcome.cpu_used);
-                batch.cpu_by_user.insert(user, (cpu, mem_len));
-                if let Some(bucket) = outcome.cpu_bucket {
-                    batch.bucket_by_user.insert(user, bucket);
-                }
-                record_bot_outcome(batch, user, outcome);
+            if !matches!(seated, SeatedBot::V8(_)) {
+                local.push((user, seated));
+                continue;
             }
+            let mem = self.raw_memory(user);
+            let snapshot =
+                WorldSnapshot::for_user_with_memory(&world, user, &mem).with_rules(&rules);
+            v8_inputs.push(V8TickInput {
+                user,
+                tick_snap: snapshot.to_tick_snapshot(),
+                terrains: snapshot.all_terrains(),
+                cmds: self.take_console_queue(user),
+                foreign: self.resolve_foreign_segment(&world, user),
+                mem,
+            });
+        }
+        // Collected in user order, whichever bot finishes first.
+        let outcomes: Vec<_> = local
+            .into_par_iter()
+            .map(|(user, seated)| (user, self.run_local_bot(&world, &rules, user, seated)))
+            .collect();
+        for (user, (mem_len, outcome)) in outcomes {
+            record_metered_outcome(batch, user, mem_len, outcome);
         }
         v8_inputs
+    }
+
+    /// Runs a Wasm or native bot; also returns the length of its `Memory` afterwards.
+    fn run_local_bot(
+        &self,
+        world: &World,
+        rules: &overtick_types::ServerRules,
+        user: UserId,
+        seated: &mut SeatedBot,
+    ) -> (usize, BotRunOutcome) {
+        let mem = self.raw_memory(user);
+        let foreign = self.resolve_foreign_segment(world, user);
+        let segments = self.active_segments_map(user);
+        let bucket = world.users.get(&user).map_or(CPU_BUCKET_SIZE, UserState::cpu_bucket);
+        let limit = self.inner.config.sandbox.cpu_limit;
+        let cpu_info = overtick_types::CpuInfo {
+            limit,
+            tick_limit: overtick_types::constants::cpu_tick_limit(bucket, limit),
+            bucket,
+        };
+        let snapshot = WorldSnapshot::for_user_with_memory(world, user, &mem)
+            .with_segments(&segments)
+            .with_foreign_segment(foreign.as_ref())
+            .with_cpu(cpu_info)
+            .with_rules(rules);
+        if let SeatedBot::Wasm(inst) = seated {
+            inst.set_cpu_bucket(bucket);
+        }
+        let mut outcome = run_non_v8_bot(&snapshot, seated);
+        if !self.take_console_queue(user).is_empty() {
+            outcome
+                .console_results
+                .push("Console evaluation is only available for JS/V8 bots".to_owned());
+        }
+        let mem_len = outcome.output.raw_memory.as_ref().map_or(mem.len(), Vec::len);
+        (mem_len, outcome)
     }
 
     fn drain_unseated_console(&self, bots: &BTreeMap<UserId, SeatedBot>, batch: &mut BotTickBatch) {
@@ -3680,6 +3696,15 @@ fn finish_v8_bot(bot: RunningV8Bot, batch: &mut BotTickBatch) {
     let user = bot.user;
     let outcome = v8_result_to_outcome(bot.tick.and_then(RunningTick::wait));
     let mem_len = outcome.output.raw_memory.as_ref().map_or(bot.mem_len_before, Vec::len);
+    record_metered_outcome(batch, user, mem_len, outcome);
+}
+
+fn record_metered_outcome(
+    batch: &mut BotTickBatch,
+    user: UserId,
+    mem_len: usize,
+    outcome: BotRunOutcome,
+) {
     let cpu = (!outcome.cpu_limit_hit).then_some(outcome.cpu_used);
     batch.cpu_by_user.insert(user, (cpu, mem_len));
     if let Some(bucket) = outcome.cpu_bucket {

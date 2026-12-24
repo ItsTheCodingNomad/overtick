@@ -3,7 +3,7 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{OnceLock, mpsc as mpsc_std},
 };
 
 use axum::{
@@ -3375,4 +3375,38 @@ fn endless_loops_of_several_bots_overlap() {
         let logs = state.recent_logs(hog);
         assert!(logs.iter().any(|l| l.contains("CPU time limit reached")), "{logs:?}");
     }
+}
+
+/// Its tick succeeds only while the other bot's tick is running too.
+struct Meeting {
+    tell: mpsc_std::Sender<()>,
+    hear: mpsc_std::Receiver<()>,
+    met: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl overtick_engine::Bot for Meeting {
+    fn tick(
+        &mut self,
+        _: &overtick_engine::WorldSnapshot<'_>,
+        _: &mut overtick_engine::IntentSink<'_>,
+    ) {
+        self.tell.send(()).unwrap();
+        if self.hear.recv_timeout(std::time::Duration::from_secs(10)).is_ok() {
+            self.met.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[test]
+fn bots_outside_v8_overlap() {
+    let state = ServerState::new(World::new(1), None, ServerConfig::default()).unwrap();
+    let met = std::sync::Arc::default();
+    let (to_a, from_b) = mpsc_std::channel();
+    let (to_b, from_a) = mpsc_std::channel();
+    for (id, tell, hear) in [(10, to_b, from_b), (11, to_a, from_a)] {
+        let bot = Meeting { tell, hear, met: std::sync::Arc::clone(&met) };
+        state.seat_native_bot(UserId(id), &format!("bot{id}"), Box::new(bot));
+    }
+    state.step_once();
+    assert_eq!(met.load(std::sync::atomic::Ordering::Relaxed), 2);
 }

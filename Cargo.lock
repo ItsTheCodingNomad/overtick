@@ -2662,6 +2662,7 @@ dependencies = [
  "overtick-sdk",
  "overtick-types",
  "postcard",
+ "rayon",
  "redb",
  "serde",
  "sha2 0.11.3",

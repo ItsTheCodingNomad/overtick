@@ -23,6 +23,7 @@ overtick-runtime-v8.workspace = true
 overtick-runtime-wasm.workspace = true
 overtick-types.workspace = true
 postcard.workspace = true
+rayon.workspace = true
 redb.workspace = true
 serde.workspace = true
 sha2.workspace = true
