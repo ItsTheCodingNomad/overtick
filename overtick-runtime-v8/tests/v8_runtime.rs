@@ -2880,6 +2880,43 @@ fn v8_and_oracle_reports(
 }
 
 #[test]
+fn spawn_tick_store_matches_official_engine() {
+    use simd_json::json;
+
+    let scenario = json!({
+        "time": 100,
+        "users": [{ "_id": "u1", "username": "alice" }],
+        "flags": [],
+        "rooms": [{
+            "name": "W0N0", "terrain": "0".repeat(2500),
+            "objects": [{
+                "_id": "000000000000000000000001", "type": "spawn", "name": "Home",
+                "x": 25, "y": 25, "user": "u1", "hits": SPAWN_HITS, "hitsMax": SPAWN_HITS,
+                "store": { "energy": SPAWN_ENERGY_CAPACITY },
+                "storeCapacityResource": { "energy": SPAWN_ENERGY_CAPACITY }
+            }]
+        }]
+    });
+    for method in ["spawnCreep", "createCreep"] {
+        let probe = format!(
+            r"function() {{
+              Game.spawns.Home.{method}([MOVE, CARRY], 'hauler');
+              const c = Game.creeps.hauler;
+              return {{
+                carry: c.carry, carryCapacity: c.carryCapacity,
+                used: c.store.getUsedCapacity(),
+                capacity: c.store.getCapacity(), free: c.store.getFreeCapacity(),
+                energyCapacity: c.store.getCapacity(RESOURCE_ENERGY),
+                energyFree: c.store.getFreeCapacity(RESOURCE_ENERGY),
+              }};
+            }}"
+        );
+        let (ours, official) = v8_and_oracle_reports(&scenario, "u1", &probe);
+        assert_eq!(ours, official, "{method}");
+    }
+}
+
+#[test]
 fn js_arguments_look_flags_exits_and_constants_match_official_engine_oracle() {
     use simd_json::json;
 

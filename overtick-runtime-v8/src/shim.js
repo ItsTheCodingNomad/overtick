@@ -1020,8 +1020,6 @@ Object.assign(StructureSpawn.prototype, {
         }
       }
       const placeholder = Object.create(Creep.prototype);
-      const cap = mapped.filter((p) => p === CARRY).length * 50;
-      const pStore = makeStore({ held: [], capacity: { General: cap } }, false);
       Object.assign(placeholder, {
         name,
         spawning: true,
@@ -1034,9 +1032,10 @@ Object.assign(StructureSpawn.prototype, {
         hits: mapped.length * 100,
         hitsMax: mapped.length * 100,
         fatigue: 0,
-        store: pStore,
-        carry: pStore,
-        carryCapacity: cap,
+        // On the spawn tick only carryCapacity reflects the body (game/structures.js).
+        store: makeStore(null, false),
+        carry: { energy: 0 },
+        carryCapacity: mapped.filter((p) => p === CARRY).length * CARRY_CAPACITY,
         saying: undefined,
       });
       globalThis.Game.creeps[name] = placeholder;
