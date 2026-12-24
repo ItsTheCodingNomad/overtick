@@ -575,7 +575,16 @@ async fn api_user_code(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
     let result = if body.starts_with(b"\0asm") {
-        state.upload_user_wasm(uid, &body).map(|()| now_ms()).map_err(|e| e.to_string())
+        let ticket = state.next_seat_ticket();
+        let (tx, rx) = futures_channel::oneshot::channel();
+        compio::runtime::spawn_blocking(move || {
+            let _ = tx.send(state.upload_user_wasm_as(ticket, uid, &body));
+        })
+        .detach();
+        match rx.await {
+            Ok(result) => result.map(|()| now_ms()).map_err(|e| e.to_string()),
+            Err(_) => Err("compiling the module failed".to_owned()),
+        }
     } else {
         let mut raw = body.to_vec();
         simd_json::from_slice::<JsCodeUpload>(&mut raw)

@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -385,6 +385,11 @@ fn set_memory_child(parent: &mut Value, key: &str, value: Option<Value>) {
 struct ServerInner {
     config: ServerConfig,
     wasm_engine: WasmEngine,
+    /// Not rayon's global pool: compiling there would hold up the bots of every tick.
+    compile_pool: rayon::ThreadPool,
+    next_seat_ticket: AtomicU64,
+    /// Ticket of each user's latest seated code; locked while seating.
+    seat_tickets: Mutex<BTreeMap<UserId, u64>>,
     world: RwLock<World>,
     bots: Mutex<BTreeMap<UserId, SeatedBot>>,
     seated_wasm: RwLock<BTreeMap<UserId, WasmDigest>>,
@@ -437,6 +442,12 @@ impl ServerState {
         config: ServerConfig,
     ) -> Result<Self, ServerError> {
         let wasm_engine = WasmEngine::new()?;
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        let compile_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(cores.div_ceil(2))
+            .thread_name(|i| format!("wasm-compile-{i}"))
+            .build()
+            .map_err(std::io::Error::other)?;
         let mut world = initial_world;
         let mut tokens = BTreeMap::new();
         let mut passwords = BTreeMap::new();
@@ -497,6 +508,9 @@ impl ServerState {
             inner: Arc::new(ServerInner {
                 config,
                 wasm_engine,
+                compile_pool,
+                next_seat_ticket: AtomicU64::new(1),
+                seat_tickets: Mutex::new(BTreeMap::new()),
                 world: RwLock::new(world),
                 bots: Mutex::new(bots),
                 seated_wasm: RwLock::new(seated_wasm),
@@ -613,9 +627,39 @@ impl ServerState {
         self.set_seated_wasm(user, None);
     }
 
+    /// Orders uploads by when they started: a slow compile must not replace newer code.
+    pub(crate) fn next_seat_ticket(&self) -> u64 {
+        self.inner.next_seat_ticket.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn claim_seat(
+        &self,
+        user: UserId,
+        ticket: u64,
+    ) -> Result<MutexGuard<'_, BTreeMap<UserId, u64>>, ServerError> {
+        let mut seats = self.inner.seat_tickets.lock().map_err(|_| ServerError::LockPoisoned)?;
+        if seats.get(&user).is_some_and(|&seated| seated > ticket) {
+            return Err(ServerError::Rejected("replaced by a newer upload"));
+        }
+        seats.insert(user, ticket);
+        Ok(seats)
+    }
+
     pub fn upload_user_wasm(&self, user: UserId, wasm_bytes: &[u8]) -> Result<(), ServerError> {
-        let module = self.inner.wasm_engine.compile(wasm_bytes)?;
+        self.upload_user_wasm_as(self.next_seat_ticket(), user, wasm_bytes)
+    }
+
+    /// Blocks while compiling, for seconds on a large module.
+    pub(crate) fn upload_user_wasm_as(
+        &self,
+        ticket: u64,
+        user: UserId,
+        wasm_bytes: &[u8],
+    ) -> Result<(), ServerError> {
+        let module =
+            self.inner.compile_pool.install(|| self.inner.wasm_engine.compile(wasm_bytes))?;
         let inst = module.instantiate(self.inner.config.sandbox)?;
+        let _seat = self.claim_seat(user, ticket)?;
         if let Ok(mut bots) = self.inner.bots.lock() {
             bots.insert(user, SeatedBot::Wasm(Box::new(inst)));
         }
@@ -672,6 +716,7 @@ impl ServerState {
         hash: Option<Value>,
     ) -> Result<u64, ServerError> {
         let bname = validate_branch_name(branch)?;
+        let _seat = self.claim_seat(user, self.next_seat_ticket())?;
         let merged: BTreeMap<String, JsModule> =
             patch.iter().filter_map(|(k, v)| v.clone().map(|m| (k.clone(), m))).collect();
         let (is_active, snapshot) = {
@@ -844,6 +889,7 @@ impl ServerState {
             return Err(ServerError::InvalidBranchName);
         }
         let dst = validate_branch_name(new_name)?.to_owned();
+        let _seating = self.inner.seat_tickets.lock().map_err(|_| ServerError::LockPoisoned)?;
         let (mods, snapshot) = {
             let mut map =
                 self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
@@ -873,6 +919,7 @@ impl ServerState {
 
     /// Official `delete-branch` silently keeps branches flagged `activeWorld`/`activeSim`.
     pub fn delete_user_branch(&self, user: UserId, branch: &str) -> Result<(), ServerError> {
+        let _seating = self.inner.seat_tickets.lock().map_err(|_| ServerError::LockPoisoned)?;
         let snapshot = {
             let mut map =
                 self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
@@ -901,6 +948,7 @@ impl ServerState {
         branch: &str,
         sim: bool,
     ) -> Result<(), ServerError> {
+        let _seat = self.claim_seat(user, self.next_seat_ticket())?;
         let (modules, snapshot) = {
             let mut map =
                 self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
@@ -3757,5 +3805,35 @@ fn v8_result_to_outcome(result: Result<V8TickResult, V8Error>) -> BotRunOutcome 
             }
         }
         Err(e) => BotRunOutcome { errors: vec![e.to_string()], ..BotRunOutcome::default() },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exports `memory`, `overtick_alloc` and `overtick_tick`; both functions return 1.
+    const BOT: &[u8] = b"\0asm\x01\0\0\0\
+        \x01\x0c\x02\x60\x01\x7f\x01\x7f\x60\x02\x7f\x7f\x01\x7f\
+        \x03\x03\x02\x00\x01\
+        \x05\x03\x01\x00\x01\
+        \x07\x2b\x03\x06memory\x02\x00\x0eovertick_alloc\x00\x00\x0dovertick_tick\x00\x01\
+        \x0a\x0b\x02\x04\x00\x41\x01\x0b\x04\x00\x41\x01\x0b";
+
+    #[test]
+    fn a_slow_compile_never_replaces_newer_code() {
+        let state = ServerState::new(World::new(1), None, ServerConfig::default()).unwrap();
+        let (user, _) = state.register_or_signin("alice").unwrap();
+        let slow = state.next_seat_ticket();
+        let js = BTreeMap::from([("main".to_owned(), "module.exports.loop = () => {}".to_owned())]);
+        state.upload_user_js(user, &js).unwrap();
+
+        let late = state.upload_user_wasm_as(slow, user, BOT);
+        assert!(matches!(late, Err(ServerError::Rejected(_))), "{late:?}");
+        assert!(state.seated_wasm(user).is_none());
+        assert_eq!(state.user_js_branch_modules(user, None).1.len(), 1);
+
+        state.upload_user_wasm(user, BOT).unwrap();
+        assert!(state.seated_wasm(user).is_some());
     }
 }
