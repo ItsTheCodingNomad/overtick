@@ -67,10 +67,24 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
           modules = modulesFor pkgs;
+          # Pinned: other releases report different duplicates.
+          rustqual = pkgs.rustPlatform.buildRustPackage rec {
+            pname = "rustqual";
+            version = "1.8.3";
+            src = pkgs.fetchCrate {
+              inherit pname version;
+              hash = "sha256-xplBYaftBxCRwNZwyoHU68vPi1ooQ2krckwi0RoJ0pM=";
+            };
+            cargoHash = "sha256-oz6R8k7NoE2Gf51N7ZCFaPU+ij/AL315qFzdMz6hCh4=";
+            doCheck = false;
+          };
         in
         {
           default = pkgs.mkShell {
-            packages = [ modules.nodejs ];
+            packages = [
+              modules.nodejs
+              rustqual
+            ];
             # `node` on PATH is the one the native pathfinder was built against.
             shellHook = ''
               link="$(git rev-parse --show-toplevel)/oracle/node_modules"
