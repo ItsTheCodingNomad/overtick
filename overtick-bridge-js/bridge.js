@@ -830,6 +830,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         }
         return;
       }
+      const modePos = w.at;
       w.u8(1);
       const pPos = w.at;
       w.u32(0);
@@ -854,6 +855,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           pCount++;
         }
       }
+      // Stronghold containers report null capacity but still expose a total used capacity.
+      if (pCount === 0 && typeof st.getUsedCapacity?.() === "number") w.buf[modePos] = 0;
       w.dv.setUint32(pPos, pCount, true);
     } else {
       w.u8(0);

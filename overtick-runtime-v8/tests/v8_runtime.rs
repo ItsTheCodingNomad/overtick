@@ -21,8 +21,8 @@ use overtick_types::{
     Creep, Intent, MarketOrder, OrderType, Source, SpawnAction, Store, Structure, Terrain,
     TileTerrain, UserId,
     constants::{
-        CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
-        TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
+        CONTAINER_HITS, CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY,
+        SPAWN_HITS, TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
     },
 };
 
@@ -470,6 +470,36 @@ fn bridge_js_preserves_full_source_regeneration() {
         let logs = bot.run_tick(&world, user).unwrap().output.logs;
         let (frame, _) = captured_frame_and_channel(&logs);
         assert_eq!(frame.rooms[&home].sources[0].next_regeneration_time, timer, "tick {time}");
+    }
+}
+
+#[test]
+fn bridge_js_preserves_zero_capacity_on_stronghold_containers() {
+    let (mut world, user) = runtime_parity_world(100);
+    let home: RoomName = "W0N0".parse().unwrap();
+    let id = ObjId::from_u64(703);
+    world.rooms.get_mut(&home).unwrap().structures.push(Structure {
+        id,
+        pos: Pos::new(15, 15).unwrap(),
+        owner: None,
+        hits: CONTAINER_HITS,
+        hits_max: CONTAINER_HITS,
+        store: Store::with_general_capacity(0),
+        off: false,
+        data: StructureData::Container { next_decay_time: 5000 },
+    });
+    let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
+    let mut bot = bridge_bot(&bridge_capture_main(ChannelId::OwnOrder, ""), config);
+
+    for (energy, bars) in [(0, 0), (50, 0), (0, 1221), (50, 1221)] {
+        let mut store = Store::with_general_capacity(0);
+        store.add_unchecked(ResourceType::Energy, energy);
+        store.add_unchecked(ResourceType::UtriumBar, bars);
+        world.rooms.get_mut(&home).unwrap().structure_mut(id).unwrap().store = store.clone();
+        let logs = bot.run_tick(&world, user).unwrap().output.logs;
+        let (frame, _) = captured_frame_and_channel(&logs);
+        assert_eq!(frame.rooms[&home].structure(id).unwrap().store, store);
+        world.time += 1;
     }
 }
 
