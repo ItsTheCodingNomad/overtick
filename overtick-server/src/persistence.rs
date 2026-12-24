@@ -27,6 +27,7 @@ const SEGMENTS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("us
 const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_tokens");
 const PASSWORD_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_passwords");
 const EMAIL_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("user_emails");
+const STEAM_TABLE: TableDefinition<'_, u64, u64> = TableDefinition::new("user_steam_ids");
 const USER_EXTRAS_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("user_extras");
 
 const META_KEY: &str = "latest";
@@ -64,6 +65,16 @@ pub struct PersistedUserSegments {
     pub default_public_segment: Option<u8>,
     #[serde(default)]
     pub foreign_request: Option<(String, Option<u8>)>,
+}
+
+/// The credentials saved together with a new account.
+#[derive(Clone, Copy)]
+pub(crate) struct NewAccount<'a> {
+    pub user: UserId,
+    pub password: Option<&'a [u8; 48]>,
+    pub email_lower: Option<&'a str>,
+    pub steam_id: Option<u64>,
+    pub token: &'a str,
 }
 
 /// Backend `users` / `users.messages` / `users.code` fields outside the world.
@@ -165,6 +176,7 @@ impl WorldStore {
             let _ = tx.open_table(TOKEN_TABLE)?;
             let _ = tx.open_table(PASSWORD_TABLE)?;
             let _ = tx.open_table(EMAIL_TABLE)?;
+            let _ = tx.open_table(STEAM_TABLE)?;
             let _ = tx.open_table(USER_EXTRAS_TABLE)?;
         }
         tx.commit()?;
@@ -252,15 +264,13 @@ impl WorldStore {
     /// Atomically persists a newly registered user (`META_TABLE`, `ROOMS_TABLE` delta/full,
     /// password, email, and auth token) in a single write transaction so a crash never splits
     /// `META_TABLE` from `ROOMS_TABLE` or leaves an orphaned token without `UserState`.
-    pub fn save_new_user_atomic(
+    pub(crate) fn save_new_user_atomic(
         &self,
         world: &World,
         dirty_rooms: Option<&BTreeSet<RoomName>>,
-        user: UserId,
-        password_record: Option<&[u8; 48]>,
-        email_lower: Option<&str>,
-        token: &str,
+        account: NewAccount<'_>,
     ) -> Result<(), StorageError> {
+        let NewAccount { user, password, email_lower, steam_id, token } = account;
         let meta_bytes = encode_world_meta(world)?;
         let (rooms_to_write, rooms_to_delete) = match dirty_rooms {
             Some(dirty) => (
@@ -284,7 +294,7 @@ impl WorldStore {
             for (key, bytes) in &rooms_to_write {
                 rtbl.insert(*key, bytes.as_slice())?;
             }
-            if let Some(rec) = password_record {
+            if let Some(rec) = password {
                 let mut ptbl = tx.open_table(PASSWORD_TABLE)?;
                 ptbl.insert(user.0, rec.as_slice())?;
             }
@@ -293,6 +303,9 @@ impl WorldStore {
             {
                 let mut etbl = tx.open_table(EMAIL_TABLE)?;
                 etbl.insert(email, user.0)?;
+            }
+            if let Some(id) = steam_id {
+                tx.open_table(STEAM_TABLE)?.insert(id, user.0)?;
             }
             let mut ttbl = tx.open_table(TOKEN_TABLE)?;
             ttbl.insert(token, user.0)?;
@@ -589,6 +602,10 @@ impl WorldStore {
 
     pub fn list_emails(&self) -> Result<Vec<(String, UserId)>, StorageError> {
         self.scan_entries(EMAIL_TABLE, |k, v| (k.to_owned(), UserId(v)))
+    }
+
+    pub fn list_steam_ids(&self) -> Result<Vec<(u64, UserId)>, StorageError> {
+        self.scan_entries(STEAM_TABLE, |k, v| (k, UserId(v)))
     }
 }
 

@@ -11,6 +11,7 @@ pub mod hub;
 mod map_tiles;
 pub mod persistence;
 pub mod runtime;
+mod steam;
 
 use std::{
     net::SocketAddr,
@@ -29,6 +30,7 @@ pub use crate::{
     http::build_router,
     persistence::{StorageError, WorldStore},
     runtime::{MemoryEdit, SeatedBot, ServerConfig, ServerError, ServerState, WasmDigest},
+    steam::SteamConfig,
 };
 
 /// Runs the HTTP/SockJS server and background simulation tick thread until Ctrl-C or SIGTERM,

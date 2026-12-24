@@ -19,6 +19,7 @@ use crate::{
         parse_interior_pos, parse_room_name, tick_to_epoch_ms,
     },
     runtime::ServerState,
+    steam::verify_ticket,
 };
 
 pub(crate) fn mount_extra_routes(router: Router<ServerState>) -> Router<ServerState> {
@@ -59,7 +60,7 @@ pub(crate) fn mount_extra_routes(router: Router<ServerState>) -> Router<ServerSt
         .route("/api/user/badge-svg", get(api_badge_svg))
         .route("/api/user/notify-prefs", post(api_set_notify_prefs))
         .route("/api/user/tutorial-done", post(api_ok_authed))
-        // Accounts here have no Steam id, which official answers with a no-op.
+        // Steam profiles are never shown, so there is nothing to hide.
         .route("/api/user/set-steam-visible", post(api_ok_authed))
         .route("/room-history", get(api_room_history_query))
         .route("/room-history/{room}/{tick}", get(api_room_history))
@@ -90,10 +91,29 @@ async fn api_auth_query_token(
     )
 }
 
-// Steam Web API ticket verification needs an outbound HTTP client and an API key; without them,
-// trusting a client-supplied steamid or ticket fingerprint would let anyone impersonate any account.
-async fn api_auth_steam_ticket() -> Json<Value> {
-    Json(json!({ "error": "authentication method is not supported" }))
+#[derive(Deserialize)]
+struct SteamTicketReq {
+    ticket: Option<String>,
+    #[serde(rename = "useNativeAuth")]
+    use_native_auth: Option<bool>,
+}
+
+async fn api_auth_steam_ticket(
+    State(state): State<ServerState>,
+    Json(req): Json<SteamTicketReq>,
+) -> Json<Value> {
+    let config = state.config().steam.clone().filter(|_| req.use_native_auth != Some(true));
+    let Some(config) = config else {
+        return Json(json!({ "error": "authentication method is not supported" }));
+    };
+    let steam_id = match verify_ticket(config, req.ticket.unwrap_or_default()).await {
+        Ok(id) => id,
+        Err(e) => return Json(json!({ "error": e })),
+    };
+    match state.signin_with_steam(steam_id) {
+        Ok(token) => Json(json!({ "ok": 1, "token": token, "steamid": steam_id.to_string() })),
+        Err(e) => Json(json!({ "error": e.to_string() })),
+    }
 }
 
 #[derive(Deserialize)]

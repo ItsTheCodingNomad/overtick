@@ -34,8 +34,10 @@ use crate::{
     },
     hub::{ClientTx, SubscriptionHub, UserRoomOverlay},
     persistence::{
-        PersistedUserExtras, PersistedUserSegments, StorageError, UserCodeBranches, WorldStore,
+        NewAccount, PersistedUserExtras, PersistedUserSegments, StorageError, UserCodeBranches,
+        WorldStore,
     },
+    steam::SteamConfig,
 };
 
 #[derive(Debug, Error)]
@@ -137,6 +139,8 @@ pub struct ServerConfig {
     /// Enable optional Season 12 rules (`no_portals`, `npc_market_only`, `own_terminals_only`, `highway_keepers`).
     pub enable_season12: bool,
     pub welcome_text: String,
+    /// Steam sign-in; `None` leaves only passwords.
+    pub steam: Option<SteamConfig>,
 }
 
 impl Default for ServerConfig {
@@ -148,6 +152,7 @@ impl Default for ServerConfig {
             enable_director: false,
             enable_season12: false,
             welcome_text: "Welcome to overtick Screeps server".to_owned(),
+            steam: None,
         }
     }
 }
@@ -394,6 +399,7 @@ struct ServerInner {
     tokens: RwLock<BTreeMap<String, UserId>>,
     passwords: RwLock<BTreeMap<UserId, [u8; 48]>>,
     emails: RwLock<BTreeMap<String, UserId>>,
+    steam_ids: RwLock<BTreeMap<u64, UserId>>,
     user_badges: RwLock<BTreeMap<UserId, Value>>,
     user_notify_prefs: RwLock<BTreeMap<UserId, Value>>,
     branch_timestamps: RwLock<BTreeMap<(UserId, String), u64>>,
@@ -430,6 +436,7 @@ impl ServerState {
         let mut tokens = BTreeMap::new();
         let mut passwords = BTreeMap::new();
         let mut emails = BTreeMap::new();
+        let mut steam_ids = BTreeMap::new();
         let mut bots = BTreeMap::new();
         let mut seated_wasm = BTreeMap::new();
         let mut user_branches = BTreeMap::new();
@@ -457,6 +464,7 @@ impl ServerState {
             for (email, uid) in db.list_emails()? {
                 emails.insert(email, uid);
             }
+            steam_ids.extend(db.list_steam_ids()?);
             for (uid, mem) in db.list_user_memories()? {
                 user_memories.insert(uid, mem);
             }
@@ -502,6 +510,7 @@ impl ServerState {
                 tokens: RwLock::new(tokens),
                 passwords: RwLock::new(passwords),
                 emails: RwLock::new(emails),
+                steam_ids: RwLock::new(steam_ids),
                 user_badges: RwLock::new(decode_json_entries(extras.badges)),
                 user_notify_prefs: RwLock::new(decode_json_entries(extras.notify_prefs)),
                 branch_timestamps: RwLock::new(
@@ -988,19 +997,20 @@ impl ServerState {
             if world.users.values().any(|u| u.username.eq_ignore_ascii_case(trimmed)) {
                 return Err(ServerError::UserAlreadyExists);
             }
-            let next_id = world.users.keys().map(|u| u.0).max().unwrap_or(9).max(9) + 1;
-            let uid = UserId(next_id);
-            world.register_user(uid, trimmed);
+            let uid = add_user(&mut world, trimmed);
             (uid, world.clone())
         };
         let record = auth::hash_password(password);
         let token = auth::generate_token();
         self.persist_new_user_atomic(
             &world_snap,
-            user_id,
-            Some(&record),
-            email_norm.as_deref(),
-            &token,
+            NewAccount {
+                user: user_id,
+                password: Some(&record),
+                email_lower: email_norm.as_deref(),
+                steam_id: None,
+                token: &token,
+            },
         )?;
         self.store_registered_credentials(user_id, record, email_norm, token.clone());
         Ok((user_id, token))
@@ -1009,10 +1019,7 @@ impl ServerState {
     fn persist_new_user_atomic(
         &self,
         world_snap: &World,
-        user_id: UserId,
-        password_record: Option<&[u8; 48]>,
-        email_lower: Option<&str>,
-        token: &str,
+        account: NewAccount<'_>,
     ) -> Result<(), ServerError> {
         let Some(ref db_lock) = self.inner.store else {
             return Ok(());
@@ -1029,14 +1036,7 @@ impl ServerState {
             }
             None
         };
-        if let Err(err) = db.save_new_user_atomic(
-            world_snap,
-            dirty.as_ref(),
-            user_id,
-            password_record,
-            email_lower,
-            token,
-        ) {
+        if let Err(err) = db.save_new_user_atomic(world_snap, dirty.as_ref(), account) {
             if let Some(d) = dirty {
                 extend_set(&self.inner.dirty_rooms, d);
             }
@@ -1076,6 +1076,42 @@ impl ServerState {
             self.authenticate_basic(username, password).ok_or(ServerError::InvalidCredentials)?;
         let token = self.issue_token(uid)?;
         Ok((uid, token))
+    }
+
+    /// Signs in the account of a verified Steam id, creating it without a name on first use.
+    pub fn signin_with_steam(&self, steam_id: u64) -> Result<String, ServerError> {
+        // Held throughout, so two first sign-ins cannot both create an account.
+        let mut steam_ids = self.inner.steam_ids.write().map_err(|_| ServerError::LockPoisoned)?;
+        if let Some(&user) = steam_ids.get(&steam_id) {
+            return self.issue_token(user);
+        }
+        let (user, world_snap) = {
+            let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+            let user = add_user(&mut world, "");
+            (user, world.clone())
+        };
+        let token = auth::generate_token();
+        self.persist_new_user_atomic(
+            &world_snap,
+            NewAccount {
+                user,
+                password: None,
+                email_lower: None,
+                steam_id: Some(steam_id),
+                token: &token,
+            },
+        )?;
+        steam_ids.insert(steam_id, user);
+        if let Ok(mut tokens) = self.inner.tokens.write() {
+            tokens.insert(token.clone(), user);
+        }
+        Ok(token)
+    }
+
+    #[must_use]
+    pub fn user_steam_id(&self, user: UserId) -> Option<u64> {
+        let steam_ids = self.inner.steam_ids.read().ok()?;
+        steam_ids.iter().find(|&(_, &u)| u == user).map(|(&id, _)| id)
     }
 
     /// Verifies HTTP Basic Auth (`username` or `email`, `password`) against stored password hashes.
@@ -1131,15 +1167,22 @@ impl ServerState {
             {
                 (existing.id, None)
             } else {
-                let next_id = world.users.keys().map(|u| u.0).max().unwrap_or(9).max(9) + 1;
-                let uid = UserId(next_id);
-                world.register_user(uid, trimmed);
+                let uid = add_user(&mut world, trimmed);
                 (uid, Some(world.clone()))
             }
         };
         if let Some(world_snap) = created_snap {
             let token = auth::generate_token();
-            self.persist_new_user_atomic(&world_snap, user_id, None, None, &token)?;
+            self.persist_new_user_atomic(
+                &world_snap,
+                NewAccount {
+                    user: user_id,
+                    password: None,
+                    email_lower: None,
+                    steam_id: None,
+                    token: &token,
+                },
+            )?;
             if let Ok(mut tokens) = self.inner.tokens.write() {
                 tokens.insert(token.clone(), user_id);
             }
@@ -3181,6 +3224,13 @@ fn claim_controller(
         *safe_mode = Some(time + SAFE_MODE_DURATION);
     }
     Ok(())
+}
+
+fn add_user(world: &mut World, username: &str) -> UserId {
+    let next_id = world.users.keys().map(|u| u.0).max().unwrap_or(9).max(9) + 1;
+    let user = UserId(next_id);
+    world.register_user(user, username);
+    user
 }
 
 fn load_persisted_segments(

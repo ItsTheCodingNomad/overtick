@@ -21,7 +21,8 @@ use overtick_engine::{
 use overtick_runtime_wasm::{SandboxConfig, WasmEngine, WasmError};
 use overtick_sdk::NativeBotAdapter;
 use overtick_server::{
-    JsModule, MemoryEdit, ServerConfig, ServerError, ServerState, StorageError, WorldStore,
+    JsModule, MemoryEdit, ServerConfig, ServerError, ServerState, SteamConfig, StorageError,
+    WorldStore,
 };
 use overtick_types::{StructureData, UserId, constants::CPU_DEFAULT_LIMIT};
 use thiserror::Error;
@@ -210,18 +211,20 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
     let mut server_cfg = ServerConfig {
         enable_director: cfg.director,
         enable_season12: cfg.season12,
+        steam: std::env::var("STEAM_KEY").ok().filter(|k| !k.is_empty()).map(SteamConfig::new),
         ..ServerConfig::default()
     };
     server_cfg.sandbox.cpu_limit = cfg.cpu_limit;
     server_cfg.v8_sandbox.cpu_limit = cfg.cpu_limit;
     server_cfg.v8_sandbox.max_heap_bytes = cfg.heap_mb as usize * 1024 * 1024;
+    let steam = server_cfg.steam.is_some();
     let state = ServerState::new(world, store, server_cfg)?;
     if let Some(l) = &loaded {
         seed_loaded_players(&state, l)?;
     }
     seed_load_user(&state, &cfg)?;
     println!(
-        "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, terminal_nodes={}, season12={})",
+        "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, terminal_nodes={}, season12={}, steam={steam})",
         cfg.bind, cfg.tick_ms, room_count, cfg.director, terminal_nodes, cfg.season12
     );
     let rt = compio::runtime::Runtime::new().map_err(CliError::RuntimeInit)?;

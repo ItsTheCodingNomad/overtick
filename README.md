@@ -128,6 +128,10 @@ cargo run --release -p overtick -- serve --load db.json \
     --load-user me --load-password secret --load-code ./dist
 ```
 
+The Steam client signs in with a Steam ticket, which the server checks with a
+[Steam Web API key](https://steamcommunity.com/dev/apikey) in `STEAM_KEY`;
+without one, only password sign-in works.
+
 It listens on `127.0.0.1:21025`; register, place a spawn and upload code as on
 any private server. `--tick-ms` sets the speed, `--sectors WxH` a bigger world,
 and `--season12` the Season 12 rules. `serve --help` lists the rest.

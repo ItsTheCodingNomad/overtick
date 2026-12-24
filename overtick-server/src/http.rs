@@ -392,6 +392,7 @@ async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> im
     let cpu_limit = state.config().v8_sandbox.cpu_limit;
     let email = state.user_email(uid);
     let has_password = state.user_has_password(uid);
+    let steam_id = state.user_steam_id(uid);
     let badge = state.user_badge(uid);
     let notify_prefs = state.user_notify_prefs(uid);
     let user_json = state.with_world(|world| {
@@ -413,6 +414,9 @@ async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> im
             });
             if let Some(ref em) = email {
                 let _ = obj.insert("email", em.as_str());
+            }
+            if let Some(id) = steam_id {
+                let _ = obj.insert("steam", json!({ "id": id.to_string() }));
             }
             obj
         })

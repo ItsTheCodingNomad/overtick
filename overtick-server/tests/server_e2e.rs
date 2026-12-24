@@ -13,7 +13,7 @@ use axum::{
 use compio::io::{AsyncReadExt, AsyncWriteExt};
 use futures_channel::mpsc;
 use overtick_engine::{RoomState, World};
-use overtick_server::{ServerConfig, ServerState, WorldStore, build_router};
+use overtick_server::{ServerConfig, ServerState, SteamConfig, WorldStore, build_router};
 use overtick_types::{
     ObjId, Pos, ResourceType, RoomName, Source, Store, Structure, StructureData, Terrain, UserId,
     constants::{CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS},
@@ -3274,4 +3274,83 @@ async fn backend_3_3_3_input_hardening() {
     assert!(ok.get("error").is_none(), "{ok:?}");
 
     assert_eq!(post("/api/user/set-steam-visible", json!({ "visible": true })).await["ok"], 1);
+}
+
+/// Stands in for Steam: ticket `aa` is account 1, `bb` account 2, any other invalid.
+async fn fake_steam() -> String {
+    use axum::{extract::RawQuery, routing::get};
+    let answer = |RawQuery(query): RawQuery| async move {
+        let query = query.unwrap_or_default();
+        if !query.contains("key=secret&appid=464350&") {
+            return (StatusCode::FORBIDDEN, "<html>Forbidden</html>".to_owned());
+        }
+        let params = |id| json!({ "response": { "params": { "result": "OK", "steamid": id } } });
+        let body = match query.rsplit_once("ticket=").map(|(_, t)| t) {
+            Some("aa") => params("76561198000000001"),
+            Some("bb") => params("76561198000000002"),
+            _ => json!({ "response": { "error": { "errorcode": 101 } } }),
+        };
+        (StatusCode::OK, body.encode())
+    };
+    let app = axum::Router::new().route("/ISteamUserAuth/AuthenticateUserTicket/v1/", get(answer));
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    compio::runtime::spawn(async move { cyper_axum::serve(listener, app).await }).detach();
+    url
+}
+
+#[compio::test]
+async fn steam_ticket_creates_an_account_once_and_survives_a_restart() {
+    let dir = std::env::temp_dir().join(format!("overtick-steam-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let api_url = fake_steam().await;
+    let start = |key: &str| {
+        let steam = SteamConfig { key: key.to_owned(), api_url: api_url.clone() };
+        let config = ServerConfig { steam: Some(steam), ..ServerConfig::default() };
+        let store = WorldStore::open(dir.join("world.redb")).unwrap();
+        ServerState::new(World::new(1), Some(store), config).unwrap()
+    };
+    let sign_in = async |state: &ServerState, ticket: &str| {
+        let body = json!({ "ticket": ticket, "useNativeAuth": false });
+        post_anon(&build_router(state.clone()), "/api/auth/steam-ticket", &body).await
+    };
+
+    let state = start("secret");
+    let app = build_router(state.clone());
+    for bad in ["cc", "", "aa&steamid=1", "zz"] {
+        assert_eq!(sign_in(&state, bad).await["error"], "could not authenticate", "{bad}");
+    }
+    assert_eq!(state.with_world(|w| w.users.len()), Some(0));
+
+    let first = sign_in(&state, "aa").await;
+    assert_eq!(first["steamid"], "76561198000000001");
+    let token = first["token"].as_str().unwrap();
+    let me = get_json_auth(&app, token, "/api/auth/me").await;
+    assert_eq!(me["username"], "");
+    assert_eq!(me["steam"]["id"], "76561198000000001");
+    let named = json!({ "username": "alice" });
+    assert_eq!(post_json(&app, token, "/api/register/set-username", &named).await["ok"], 1);
+    let other = sign_in(&state, "bb").await;
+    let other_token = other["token"].as_str().unwrap();
+    assert!(
+        post_json(&app, other_token, "/api/register/set-username", &named).await["error"].is_str()
+    );
+    state.flush_snapshot().unwrap();
+    drop((app, state));
+
+    let state = start("secret");
+    let again = sign_in(&state, "aa").await;
+    let me = get_json_auth(
+        &build_router(state.clone()),
+        again["token"].as_str().unwrap(),
+        "/api/auth/me",
+    )
+    .await;
+    assert_eq!(me["username"], "alice");
+    assert_eq!(state.with_world(|w| w.users.len()), Some(2));
+    drop(state);
+
+    assert_eq!(sign_in(&start("wrong"), "aa").await["error"], "could not reach Steam");
+    let _ = std::fs::remove_dir_all(&dir);
 }
