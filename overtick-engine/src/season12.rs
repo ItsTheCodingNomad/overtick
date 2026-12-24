@@ -5,7 +5,7 @@ use overtick_pathfinder::{
 };
 use overtick_types::{
     BodyPartType, Creep, CreepAction, Direction, Intent, MarketOrder, OrderType, Pos, ResourceType,
-    RoomName, StructureType, Terrain, TileTerrain, UserId,
+    RoomName, Store, StructureType, Terrain, TileTerrain, UserId,
 };
 
 use crate::{
@@ -56,7 +56,7 @@ pub struct Season12Config {
     /// Restrict `Terminal.send` to target terminals owned by the same player.
     pub own_terminals_only: bool,
     /// Boost Highway Source Keepers (27 deterministic boost mixes) and have them attack the
-    /// room's `TerminalNode` when no player creep is in range.
+    /// room's `TerminalNode` when no player creep is in range. They drop nothing.
     pub highway_keepers: bool,
     /// Rotate 1 commodity NPC buy order per crossroads room (`trader_lifetime_min..trader_lifetime_max`).
     pub rotating_traders: bool,
@@ -125,6 +125,11 @@ impl RuleMod for Season12Mod {
     fn post_room_tick(&self, room: &mut RoomState, _time: u32) {
         if self.config.highway_keepers && is_highway_corridor(room.name) {
             boost_highway_keepers(room);
+            for tomb in &mut room.tombstones {
+                if tomb.creep_owner == UserId::SOURCE_KEEPER {
+                    tomb.store = Store::default();
+                }
+            }
         }
     }
 
@@ -580,6 +585,35 @@ mod tests {
                 .amount(ResourceType::Energy),
             50_000
         );
+    }
+
+    #[test]
+    fn season12_highway_keepers_drop_nothing() {
+        let tomb_is_empty = |room: &str, rule_mod: &dyn RuleMod| {
+            let room: RoomName = room.parse().unwrap();
+            let mut world = World::new(100);
+            let user = UserId(10);
+            world.register_user(user, "p1");
+            let mut state = RoomState::empty(room, Terrain::plain());
+            let (keeper, hunter) = (ObjId::from_u64(1), ObjId::from_u64(2));
+            for (id, owner, x) in [(keeper, UserId::SOURCE_KEEPER, 10), (hunter, user, 11)] {
+                let pos = Pos::new(x, 10).unwrap();
+                let mut creep = Creep::new(id, "c", owner, pos, &[BodyPartType::RangedAttack; 10]);
+                creep.age_time = Some(1600);
+                state.creeps.push(creep);
+            }
+            state.creep_mut(keeper).unwrap().hits = 1;
+            world.insert_room(state);
+            let attack = Intent::Creep { actor: hunter, action: CreepAction::RangedAttack(keeper) };
+            let intents = BTreeMap::from([(room, vec![(user, attack)])]);
+            world.step_with_mod(&intents, rule_mod);
+            let [tomb] = &world.rooms[&room].tombstones[..] else { panic!("one tombstone") };
+            tomb.store.is_empty()
+        };
+        let s12 = Season12Mod::default();
+        assert!(tomb_is_empty("E0N1", &s12));
+        assert!(!tomb_is_empty("E5N4", &s12), "sector keepers still drop");
+        assert!(!tomb_is_empty("E0N1", &crate::meter::NoopMod));
     }
 
     #[test]
