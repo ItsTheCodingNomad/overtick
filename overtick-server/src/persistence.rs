@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use overtick_engine::World;
@@ -150,7 +150,9 @@ pub enum StorageError {
 /// ACID embedded `redb` store persisting per-room `World` snapshots (only rewriting dirty rooms),
 /// auth tokens, and user Wasm / JS bot bundles.
 pub struct WorldStore {
-    db: Database,
+    path: PathBuf,
+    /// `None` only after `reopen` failed.
+    db: Option<Database>,
 }
 
 impl fmt::Debug for WorldStore {
@@ -161,26 +163,21 @@ impl fmt::Debug for WorldStore {
 
 impl WorldStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let db = Database::create(path)?;
-        let tx = db.begin_write()?;
-        {
-            let _ = tx.open_table(META_TABLE)?;
-            let _ = tx.open_table(ROOMS_TABLE)?;
-            let _ = tx.open_table(WASM_TABLE)?;
-            let _ = tx.open_table(JS_TABLE)?;
-            let _ = tx.open_table(JS_BIN_TABLE)?;
-            let _ = tx.open_table(BRANCHES_TABLE)?;
-            let _ = tx.open_table(ACTIVE_SIM_TABLE)?;
-            let _ = tx.open_table(MEMORY_TABLE)?;
-            let _ = tx.open_table(SEGMENTS_TABLE)?;
-            let _ = tx.open_table(TOKEN_TABLE)?;
-            let _ = tx.open_table(PASSWORD_TABLE)?;
-            let _ = tx.open_table(EMAIL_TABLE)?;
-            let _ = tx.open_table(STEAM_TABLE)?;
-            let _ = tx.open_table(USER_EXTRAS_TABLE)?;
-        }
-        tx.commit()?;
-        Ok(Self { db })
+        let path = path.as_ref().to_owned();
+        let db = Some(open_database(&path)?);
+        Ok(Self { path, db })
+    }
+
+    /// After one I/O error `redb` refuses every later operation until the file is opened again.
+    pub(crate) fn reopen(&mut self) -> Result<(), StorageError> {
+        // Closes the old handle first: it holds the file lock.
+        self.db = None;
+        self.db = Some(open_database(&self.path)?);
+        Ok(())
+    }
+
+    fn db(&self) -> Result<&Database, StorageError> {
+        self.db.as_ref().ok_or(StorageError::Storage(redb::StorageError::DatabaseClosed))
     }
 
     /// Atomically persists world metadata plus only the specified `dirty_rooms`
@@ -220,7 +217,7 @@ impl WorldStore {
             None => (encode_selected_rooms(world, world.rooms.keys().copied())?, Vec::new()),
         };
 
-        let tx = self.db.begin_write()?;
+        let tx = self.db()?.begin_write()?;
         {
             let mut mtbl = tx.open_table(META_TABLE)?;
             mtbl.insert(META_KEY, meta_bytes.as_slice())?;
@@ -283,7 +280,7 @@ impl WorldStore {
             ),
             None => (encode_selected_rooms(world, world.rooms.keys().copied())?, Vec::new()),
         };
-        let tx = self.db.begin_write()?;
+        let tx = self.db()?.begin_write()?;
         {
             let mut mtbl = tx.open_table(META_TABLE)?;
             mtbl.insert(META_KEY, meta_bytes.as_slice())?;
@@ -315,7 +312,7 @@ impl WorldStore {
     }
 
     pub fn load_world(&self) -> Result<Option<World>, StorageError> {
-        let tx = self.db.begin_read()?;
+        let tx = self.db()?.begin_read()?;
         let mtbl = tx.open_table(META_TABLE)?;
         let Some(guard) = mtbl.get(META_KEY)? else {
             return Ok(None);
@@ -363,7 +360,7 @@ impl WorldStore {
         K: Key + 'static,
         V: RedbValue + 'static,
     {
-        let tx = self.db.begin_write()?;
+        let tx = self.db()?.begin_write()?;
         {
             let mut tbl = tx.open_table(def)?;
             tbl.insert(key, val)?;
@@ -381,7 +378,7 @@ impl WorldStore {
         K: Key + 'static,
         V: RedbValue + 'static,
     {
-        let tx = self.db.begin_read()?;
+        let tx = self.db()?.begin_read()?;
         let tbl = tx.open_table(def)?;
         let mut out = Vec::new();
         for entry in tbl.iter()? {
@@ -392,7 +389,7 @@ impl WorldStore {
     }
 
     pub fn save_user_wasm(&self, user: UserId, wasm_bytes: &[u8]) -> Result<(), StorageError> {
-        let tx = self.db.begin_write()?;
+        let tx = self.db()?.begin_write()?;
         {
             let mut wtbl = tx.open_table(WASM_TABLE)?;
             wtbl.insert(user.0, wasm_bytes)?;
@@ -423,7 +420,7 @@ impl WorldStore {
         }
         let encoded_text = postcard::to_allocvec(&text_mods)?;
         let encoded_bin = postcard::to_allocvec(&bin_mods)?;
-        let tx = self.db.begin_write()?;
+        let tx = self.db()?.begin_write()?;
         {
             let mut jtbl = tx.open_table(JS_TABLE)?;
             jtbl.insert(user.0, encoded_text.as_slice())?;
@@ -500,7 +497,7 @@ impl WorldStore {
                 .collect(),
         };
         let bytes = postcard::to_allocvec(&stored)?;
-        let tx = self.db.begin_write()?;
+        let tx = self.db()?.begin_write()?;
         {
             tx.open_table(BRANCHES_TABLE)?.insert(user.0, bytes.as_slice())?;
             tx.open_table(ACTIVE_SIM_TABLE)?.insert(user.0, data.active_sim.as_str())?;
@@ -568,7 +565,7 @@ impl WorldStore {
     }
 
     pub fn load_user_extras(&self) -> Result<PersistedUserExtras, StorageError> {
-        let tx = self.db.begin_read()?;
+        let tx = self.db()?.begin_read()?;
         let tbl = tx.open_table(USER_EXTRAS_TABLE)?;
         let Some(guard) = tbl.get(META_KEY)? else {
             return Ok(PersistedUserExtras::default());
@@ -609,6 +606,29 @@ impl WorldStore {
     }
 }
 
+fn open_database(path: &Path) -> Result<Database, StorageError> {
+    let db = Database::create(path)?;
+    let tx = db.begin_write()?;
+    {
+        let _ = tx.open_table(META_TABLE)?;
+        let _ = tx.open_table(ROOMS_TABLE)?;
+        let _ = tx.open_table(WASM_TABLE)?;
+        let _ = tx.open_table(JS_TABLE)?;
+        let _ = tx.open_table(JS_BIN_TABLE)?;
+        let _ = tx.open_table(BRANCHES_TABLE)?;
+        let _ = tx.open_table(ACTIVE_SIM_TABLE)?;
+        let _ = tx.open_table(MEMORY_TABLE)?;
+        let _ = tx.open_table(SEGMENTS_TABLE)?;
+        let _ = tx.open_table(TOKEN_TABLE)?;
+        let _ = tx.open_table(PASSWORD_TABLE)?;
+        let _ = tx.open_table(EMAIL_TABLE)?;
+        let _ = tx.open_table(STEAM_TABLE)?;
+        let _ = tx.open_table(USER_EXTRAS_TABLE)?;
+    }
+    tx.commit()?;
+    Ok(db)
+}
+
 fn encode_world_meta(world: &World) -> Result<Vec<u8>, StorageError> {
     let meta = WorldMeta {
         time: world.time,
@@ -642,4 +662,27 @@ fn encode_selected_rooms(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_that_could_not_reopen_recovers_later() {
+        let dir = std::env::temp_dir().join(format!("overtick-reopen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("world.redb");
+        let mut store = WorldStore::open(&path).unwrap();
+        store.save_token("t", UserId(1)).unwrap();
+
+        store.path = dir.join("missing/world.redb");
+        assert!(store.reopen().is_err());
+        assert!(store.save_token("u", UserId(2)).is_err());
+
+        store.path = path;
+        store.reopen().unwrap();
+        assert_eq!(store.load_tokens().unwrap(), [("t".to_owned(), UserId(1))]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

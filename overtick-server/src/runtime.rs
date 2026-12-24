@@ -426,6 +426,7 @@ struct ServerInner {
     last_tick_ms: AtomicU64,
     last_tick_at: Mutex<Option<Instant>>,
     persisted_once: AtomicBool,
+    save_failing: AtomicBool,
     store: Option<Mutex<WorldStore>>,
 }
 
@@ -538,6 +539,7 @@ impl ServerState {
                 last_tick_ms: AtomicU64::new(200),
                 last_tick_at: Mutex::new(None),
                 persisted_once: AtomicBool::new(loaded_from_db),
+                save_failing: AtomicBool::new(false),
                 store: store.map(Mutex::new),
             }),
         })
@@ -1998,7 +2000,15 @@ impl ServerState {
         let Some(ref db_lock) = self.inner.store else {
             return Ok(());
         };
-        let db = db_lock.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut db = db_lock.lock().map_err(|_| StorageError::LockPoisoned)?;
+        if self.save_dirty(&db).is_ok() {
+            return Ok(());
+        }
+        db.reopen()?;
+        self.save_dirty(&db)
+    }
+
+    fn save_dirty(&self, db: &WorldStore) -> Result<(), StorageError> {
         let already_persisted = self.inner.persisted_once.load(Ordering::Relaxed);
         // Snapshot world + take dirty sets atomically under `world.read()` so concurrent
         // HTTP writes cannot slip between cloning `world` and clearing dirty markers.
@@ -2182,9 +2192,23 @@ impl ServerState {
 
         let interval = self.inner.config.snapshot_interval;
         if interval > 0 && new_time.is_multiple_of(interval) {
-            let _ = self.flush_snapshot();
+            self.save_periodically(new_time);
         }
         new_time
+    }
+
+    /// Reports the first failure and the recovery; what a failed save left out stays queued.
+    fn save_periodically(&self, time: u32) {
+        let result = self.flush_snapshot();
+        let was_failing = self.inner.save_failing.swap(result.is_err(), Ordering::Relaxed);
+        match result {
+            Err(e) if !was_failing => eprintln!(
+                "SAVE FAILED at tick {time}: {e}. Progress since the last save is lost if the server stops; retrying every {} ticks.",
+                self.inner.config.snapshot_interval
+            ),
+            Ok(()) if was_failing => eprintln!("Saving works again at tick {time}."),
+            _ => {}
+        }
     }
 
     fn record_tick_interval(&self) {
