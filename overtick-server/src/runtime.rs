@@ -1,9 +1,10 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread,
     time::Instant,
 };
 
@@ -12,7 +13,9 @@ use overtick_engine::{
     WorldDirectorMod, WorldSnapshot, validate_global_intent, validate_visible_intent,
     validation_ctx_for_world,
 };
-use overtick_runtime_v8::{ForeignSegment, JsModule, V8BotWorker, V8SandboxConfig};
+use overtick_runtime_v8::{
+    ForeignSegment, JsModule, RunningTick, V8BotWorker, V8Error, V8SandboxConfig, V8TickResult,
+};
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
 use overtick_types::{
     BotOutput, GlobalIntent, Intent, ObjId, Pos, ResourceType, RoomName, RoomStatusKind, Store,
@@ -2359,36 +2362,10 @@ impl ServerState {
         let v8_inputs = self.collect_bot_inputs(&mut bots, &mut batch);
 
         // Execute V8 workers without holding `world` lock.
-        for input in v8_inputs {
-            if let Some(SeatedBot::V8(worker)) = bots.get(&input.user) {
-                self.run_metered_v8(worker, input, &mut batch);
-            }
-        }
+        run_v8_bots(&bots, v8_inputs, &mut batch);
 
         self.drain_unseated_console(&bots, &mut batch);
         batch
-    }
-
-    /// The worker applies official bucket accounting (`cpu_bucket_after_run`/`_after_skip`);
-    /// its signed bucket is mirrored into `UserState` for `Game.cpu.bucket` and persistence.
-    fn run_metered_v8(&self, worker: &V8BotWorker, input: V8TickInput, batch: &mut BotTickBatch) {
-        let user = input.user;
-        let mem_len_before = input.mem.len();
-        let outcome = run_v8_worker(
-            worker,
-            input.tick_snap,
-            input.terrains,
-            input.mem,
-            input.cmds,
-            input.foreign,
-        );
-        let mem_len = outcome.output.raw_memory.as_ref().map_or(mem_len_before, Vec::len);
-        let cpu = (!outcome.cpu_limit_hit).then_some(outcome.cpu_used);
-        batch.cpu_by_user.insert(user, (cpu, mem_len));
-        if let Some(bucket) = outcome.cpu_bucket {
-            batch.bucket_by_user.insert(user, bucket);
-        }
-        record_bot_outcome(batch, user, outcome);
     }
 
     fn collect_bot_inputs(
@@ -3654,15 +3631,65 @@ fn now_epoch_ms() -> u64 {
         .map_or(0u64, |d| d.as_millis() as u64)
 }
 
-fn run_v8_worker(
-    worker: &V8BotWorker,
-    tick_snap: overtick_types::TickSnapshot,
-    terrains: BTreeMap<RoomName, overtick_types::Terrain>,
-    raw_memory: Vec<u8>,
-    console_cmds: Vec<String>,
-    foreign: Option<ForeignSegment>,
-) -> BotRunOutcome {
-    match worker.run_owned_snapshot_full(tick_snap, terrains, raw_memory, console_cmds, foreign) {
+struct RunningV8Bot {
+    user: UserId,
+    mem_len_before: usize,
+    tick: Result<RunningTick, V8Error>,
+}
+
+/// Runs at most one bot per CPU at a time, as their CPU is billed by wall clock. Results
+/// are recorded in user order, whichever bot finishes first.
+fn run_v8_bots(
+    bots: &BTreeMap<UserId, SeatedBot>,
+    inputs: Vec<V8TickInput>,
+    batch: &mut BotTickBatch,
+) {
+    let limit = thread::available_parallelism().map_or(1, usize::from);
+    let mut inputs = inputs.into_iter();
+    let mut running = VecDeque::new();
+    loop {
+        let free = limit - running.len();
+        running.extend(inputs.by_ref().take(free).filter_map(|input| start_v8_bot(bots, input)));
+        let Some(bot) = running.pop_front() else {
+            return;
+        };
+        finish_v8_bot(bot, batch);
+    }
+}
+
+fn start_v8_bot(bots: &BTreeMap<UserId, SeatedBot>, input: V8TickInput) -> Option<RunningV8Bot> {
+    let Some(SeatedBot::V8(worker)) = bots.get(&input.user) else {
+        return None;
+    };
+    Some(RunningV8Bot {
+        user: input.user,
+        mem_len_before: input.mem.len(),
+        tick: worker.start_owned_snapshot(
+            input.tick_snap,
+            input.terrains,
+            input.mem,
+            input.cmds,
+            input.foreign,
+        ),
+    })
+}
+
+/// The worker applies official bucket accounting (`cpu_bucket_after_run`/`_after_skip`);
+/// its signed bucket is mirrored into `UserState` for `Game.cpu.bucket` and persistence.
+fn finish_v8_bot(bot: RunningV8Bot, batch: &mut BotTickBatch) {
+    let user = bot.user;
+    let outcome = v8_result_to_outcome(bot.tick.and_then(RunningTick::wait));
+    let mem_len = outcome.output.raw_memory.as_ref().map_or(bot.mem_len_before, Vec::len);
+    let cpu = (!outcome.cpu_limit_hit).then_some(outcome.cpu_used);
+    batch.cpu_by_user.insert(user, (cpu, mem_len));
+    if let Some(bucket) = outcome.cpu_bucket {
+        batch.bucket_by_user.insert(user, bucket);
+    }
+    record_bot_outcome(batch, user, outcome);
+}
+
+fn v8_result_to_outcome(result: Result<V8TickResult, V8Error>) -> BotRunOutcome {
+    match result {
         Ok(res) => {
             let mut errors = Vec::new();
             let cpu_limit_hit = res.outcome == overtick_runtime_v8::V8TickOutcome::TimedOut;

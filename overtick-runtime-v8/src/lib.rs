@@ -7,4 +7,4 @@ mod heap;
 pub mod sandbox;
 
 pub use config::{ForeignSegment, JsModule, V8Error, V8SandboxConfig, V8TickOutcome, V8TickResult};
-pub use sandbox::{V8BotInstance, V8BotWorker, init_v8_platform};
+pub use sandbox::{RunningTick, V8BotInstance, V8BotWorker, init_v8_platform};

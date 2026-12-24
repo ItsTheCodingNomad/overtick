@@ -3354,3 +3354,25 @@ async fn steam_ticket_creates_an_account_once_and_survives_a_restart() {
     assert_eq!(sign_in(&start("wrong"), "aa").await["error"], "could not reach Steam");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn endless_loops_of_several_bots_overlap() {
+    let state = ServerState::new(World::new(1), None, ServerConfig::default()).unwrap();
+    let upload = |name: &str, body: &str| {
+        let (user, _) = state.register_or_signin(name).unwrap();
+        let main = format!("module.exports.loop = function() {{ {body} }};");
+        state.upload_user_js(user, &[("main".to_owned(), main)].into()).unwrap();
+        user
+    };
+    let hogs = ["hog1", "hog2", "hog3", "hog4"].map(|name| upload(name, "while (true) {}"));
+    let good = upload("good", "console.log('ran');");
+    let start = std::time::Instant::now();
+    state.step_once();
+    let elapsed = start.elapsed().as_millis();
+    assert!((500..1500).contains(&elapsed), "4 loops of 500 ms took {elapsed} ms");
+    assert_eq!(state.recent_logs(good), ["ran"]);
+    for hog in hogs {
+        let logs = state.recent_logs(hog);
+        assert!(logs.iter().any(|l| l.contains("CPU time limit reached")), "{logs:?}");
+    }
+}
