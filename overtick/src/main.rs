@@ -111,6 +111,9 @@ struct ServeArgs {
     sector: bool,
     #[arg(long, value_parser = parse_sectors, value_name = "WxH")]
     sectors: Option<(u8, u8)>,
+    /// Another seed gives another `--sector` or `--sectors` map
+    #[arg(long, default_value_t = SectorConfig::default().seed)]
+    seed: u64,
     #[arg(long)]
     director: bool,
     #[arg(long)]
@@ -239,8 +242,8 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
 fn generate_serve_world(cfg: &ServeArgs, terminal_nodes: bool) -> World {
     if cfg.sector || cfg.sectors.is_some() {
         let mut sc = match cfg.sectors {
-            Some((sx, sy)) => SectorConfig::multi_sector(sx, sy, SectorConfig::default().seed),
-            None => SectorConfig::default(),
+            Some((sx, sy)) => SectorConfig::multi_sector(sx, sy, cfg.seed),
+            None => SectorConfig { seed: cfg.seed, ..SectorConfig::default() },
         };
         sc.enable_terminal_nodes = terminal_nodes;
         sc.enable_highway_lairs = cfg.season12;
