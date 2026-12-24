@@ -706,11 +706,11 @@ function actorMoveByPath(actor, path) {
   const step = path.find(
     (s) =>
       (!s.roomName || s.roomName === actor.pos.roomName)
-      && s.x - (s.dx || 0) === actor.pos.x
-      && s.y - (s.dy || 0) === actor.pos.y,
+      && s.x - s.dx === actor.pos.x
+      && s.y - s.dy === actor.pos.y,
   );
   if (!step) return ERR_NOT_FOUND;
-  return actor.move(step.direction || actor.pos.getDirectionTo(step.x, step.y));
+  return actor.move(step.direction);
 }
 
 // engine creeps.js `moveTo`: path search through `findPathTo`, reused from `memory._move`.

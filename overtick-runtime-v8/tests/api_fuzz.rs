@@ -796,3 +796,36 @@ impl FuzzCase for ApiCase {
 fn fuzz_player_api_against_official_runtime() {
     run_fuzz::<ApiCase>();
 }
+
+fn check_move_by_path(path: Value) {
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    let id = ObjId::from_u64(1);
+    let mut creep = Creep::new(id, "mover", U1, Pos::new(10, 10).unwrap(), &[BodyPartType::Move]);
+    creep.age_time = Some(START + 500);
+    room.creeps.push(creep);
+    let steps = vec![json!(["call", id.to_string(), "moveByPath", [path]])];
+    assert_eq!(ApiCase { room, steps }.check(), None);
+}
+
+#[test]
+fn move_by_path_missing_direction() {
+    check_move_by_path(json!([{ "x": 11, "y": 10, "dx": 1, "dy": 0 }]));
+}
+
+#[test]
+fn move_by_path_zero_direction() {
+    check_move_by_path(json!([{ "x": 11, "y": 10, "dx": 1, "dy": 0, "direction": 0 }]));
+}
+
+#[test]
+fn move_by_path_missing_dy() {
+    check_move_by_path(json!([{ "x": 11, "y": 10, "dx": 1, "direction": 3 }]));
+}
+
+#[test]
+fn move_by_path_skips_a_step_with_missing_dx() {
+    check_move_by_path(json!([
+        { "x": 10, "y": 11, "dy": 1, "direction": 5 },
+        { "x": 11, "y": 10, "dx": 1, "dy": 0, "direction": 3 }
+    ]));
+}
