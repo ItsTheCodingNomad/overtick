@@ -128,25 +128,8 @@ cargo run --release -p overtick -- serve --load db.json \
     --load-user me --load-password secret --load-code ./dist
 ```
 
-The Steam client signs in with a Steam ticket, which the server checks with a
-[Steam Web API key](https://steamcommunity.com/dev/apikey) in `STEAM_KEY`;
-without one, only password sign-in works.
-
-Tools outside the client, such as an upload script, need a token. Stop the
-server and make one; it does not expire, and whoever holds it controls the
-account:
-
-```bash
-cargo run --release -p overtick -- token me --db world.redb
-
-# A raw .wasm runs in Wasmtime
-curl -H "X-Token: $SCREEPS_TOKEN" --data-binary @bot.wasm \
-    http://127.0.0.1:21025/api/user/code
-```
-
-The server listens on `127.0.0.1:21025`; register, place a spawn and upload code as on
-any private server. `--tick-ms` sets the speed, `--sectors WxH` a bigger world, `--seed` another map,
-and `--season12` the Season 12 rules. `serve --help` lists the rest.
+[Running and joining a server](docs/SERVER.md) covers Steam sign-in, uploading
+code, backups and the NixOS module.
 
 ## Record and replay live games
 
