@@ -61,6 +61,9 @@ What outside code may lean on, by reader:
 - **Typed SoA/table layout per room**: `RoomState` stores entities in typed
   tables (`creeps`, `power_creeps`, `structures`, `sites`, `sources`,
   `minerals`, `deposits`, `resources`, `tombstones`, `ruins`, `nukes`).
+- **`Room` wraps `RoomState`** in the engine: `World.rooms` holds `Room`, which
+  adds the action log and NPC path memory. A field no bot may see goes there;
+  snapshots, the SDK and `RuleMod` get the inner `RoomState`.
 - **Compact primitives**:
   - `Pos(u16)` packs `x: 0..50`, `y: 0..50`.
   - `RoomName(i32)` packs world coordinates deterministically.

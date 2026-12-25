@@ -7,14 +7,15 @@ use std::{
 };
 
 use overtick_types::{
-    BodyPartType, Creep, Direction, NpcMoveMemory, ObjId, Pos, ResourceType, Structure,
-    StructureData, Terrain, TileTerrain, UserId,
+    BodyPartType, Creep, Direction, ObjId, Pos, ResourceType, Structure, StructureData, Terrain,
+    TileTerrain, UserId,
     constants::{INVADER_CORE_HITS, RAMPART_HITS_MAX, STRONGHOLD_RAMPART_HITS},
 };
 use simd_json::{OwnedValue as Value, json, prelude::*};
 
 use super::{NpcMoves, gather_npc_intents};
 use crate::{
+    NpcMoveMemory, Room,
     processor::intents::{MoveTarget, RoomIntentTable},
     state::RoomState,
 };
@@ -33,13 +34,16 @@ fn uid(u: UserId) -> String {
 }
 
 struct Scene {
-    room: RoomState,
+    room: Room,
     objects: Vec<Value>,
 }
 
 impl Scene {
     fn new() -> Self {
-        Self { room: RoomState::empty("W5N5".parse().unwrap(), Terrain::plain()), objects: vec![] }
+        Self {
+            room: RoomState::empty("W5N5".parse().unwrap(), Terrain::plain()).into(),
+            objects: vec![],
+        }
     }
 
     fn core(&mut self, level: u8, behavior: &str) {

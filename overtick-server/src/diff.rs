@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use overtick_engine::World;
+use overtick_engine::{Room, World};
 use overtick_types::{
     Creep, Effect, EffectId, PowerCreep, ResourceType, RoomName, RoomState, Store, StoreCapacity,
     Structure, StructureData, UserId,
@@ -23,7 +23,7 @@ impl RoomDiffTracker {
     /// Produces the full initial object map for a newly subscribed client,
     /// caching the baseline only if the room is not already tracked (avoiding
     /// clobbering an active baseline when a second client subscribes).
-    pub fn snapshot_for(&mut self, room: &RoomState, time: u32) -> Value {
+    pub fn snapshot_for(&mut self, room: &Room, time: u32) -> Value {
         let map = self.baselines.entry(room.name).or_insert_with(|| serialize_room_objects(room));
         build_room_frame(map_to_json_obj(map), time, None)
     }
@@ -77,7 +77,7 @@ impl RoomDiffTracker {
     /// Computes a minimal Screeps client diff patch (`changed fields` / `null` deletions)
     /// against the room's last broadcast state and advances the baseline.
     /// Returns `None` if nothing changed on this tick.
-    pub fn diff_and_advance(&mut self, room: &RoomState, time: u32) -> Option<Value> {
+    pub fn diff_and_advance(&mut self, room: &Room, time: u32) -> Option<Value> {
         let next = serialize_room_objects(room);
         let patch = match self.baselines.get(&room.name) {
             Some(prev) => compute_object_diff(prev, &next),
@@ -168,17 +168,17 @@ fn diff_single_object(prev: &Value, next: &Value, depth: u8) -> Value {
 }
 
 #[must_use]
-pub fn serialize_room_objects(room: &RoomState) -> ObjectMap {
+pub fn serialize_room_objects(room: &Room) -> ObjectMap {
     serialize_room_objects_inner(room, None, true)
 }
 
 #[must_use]
-pub fn serialize_room_objects_public(room: &RoomState) -> ObjectMap {
+pub fn serialize_room_objects_public(room: &Room) -> ObjectMap {
     serialize_room_objects_inner(room, None, false)
 }
 
 #[must_use]
-pub fn serialize_room_objects_for_viewer(room: &RoomState, viewer: Option<UserId>) -> ObjectMap {
+pub fn serialize_room_objects_for_viewer(room: &Room, viewer: Option<UserId>) -> ObjectMap {
     serialize_room_objects_inner(room, viewer, false)
 }
 
@@ -205,7 +205,7 @@ pub fn private_says_for_user(room: &RoomState, viewer: UserId) -> BTreeMap<Strin
 }
 
 fn serialize_room_objects_inner(
-    room: &RoomState,
+    room: &Room,
     viewer: Option<UserId>,
     include_all_private: bool,
 ) -> ObjectMap {
@@ -498,7 +498,7 @@ fn event_action_log_entry(
     }
 }
 
-fn attach_action_logs(room: &RoomState, out: &mut ObjectMap) {
+fn attach_action_logs(room: &Room, out: &mut ObjectMap) {
     let ctrl_pos = room.controller().map(|c| c.pos);
     let mut updates: Vec<(String, &'static str, Value)> = Vec::new();
     let mut actions = room.actions.iter().peekable();
@@ -1269,12 +1269,12 @@ mod tests {
     use overtick_types::{BodyPartType, Creep, ObjId, Pos, RoomName, RoomState, Terrain, UserId};
     use simd_json::prelude::*;
 
-    use super::RoomDiffTracker;
+    use super::{Room, RoomDiffTracker};
 
     #[test]
     fn incremental_diff_emits_only_changed_fields_and_null_deletions() {
         let name: RoomName = "W0N0".parse().unwrap();
-        let mut room = RoomState::empty(name, Terrain::plain());
+        let mut room = Room::from(RoomState::empty(name, Terrain::plain()));
         let id = ObjId::from_u64(42);
         room.creeps.push(Creep::new(
             id,
@@ -1320,7 +1320,7 @@ mod tests {
         let mut world = World::new(50);
         world.register_user(UserId(1), "alice");
 
-        let mut room = RoomState::empty(rname, Terrain::plain());
+        let mut room = Room::from(RoomState::empty(rname, Terrain::plain()));
         room.power_enabled = true;
 
         let cid = ObjId::from_u64(10);
@@ -1526,7 +1526,7 @@ mod tests {
         use super::{compute_object_diff, serialize_room_objects};
 
         let rname: RoomName = "W0N0".parse().unwrap();
-        let mut room = RoomState::empty(rname, Terrain::plain());
+        let mut room = Room::from(RoomState::empty(rname, Terrain::plain()));
         let cid = ObjId::from_u64(1);
         let mut c1 = Creep::new(
             cid,
@@ -1606,7 +1606,7 @@ mod tests {
         };
 
         let rname: RoomName = "W0N0".parse().unwrap();
-        let mut room = RoomState::empty(rname, Terrain::plain());
+        let mut room = Room::from(RoomState::empty(rname, Terrain::plain()));
         let tower_id = ObjId::from_u64(1);
         let lab_id = ObjId::from_u64(2);
         let lair_id = ObjId::from_u64(3);

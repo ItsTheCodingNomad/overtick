@@ -163,8 +163,8 @@ pub(crate) fn room_has_any_terminal_node_state(room: &RoomState) -> bool {
 /// Recomputes `world.terminal_network` from all rooms' active `TerminalNode`s when
 /// terminal-node enforcement is enabled (or any room holds terminal-node state).
 pub fn rebuild_terminal_network(world: &mut World) {
-    let any_node =
-        world.terminal_nodes_enabled || world.rooms.values().any(room_has_any_terminal_node_state);
+    let any_node = world.terminal_nodes_enabled
+        || world.rooms.values().any(|r| room_has_any_terminal_node_state(r));
     if !any_node {
         world.terminal_network = None;
         return;

@@ -29,6 +29,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
 use crate::{
+    Room,
     meter::RuleMod,
     processor::{
         active_structures::{
@@ -181,7 +182,7 @@ pub(crate) fn step_world(
         }
     }
 
-    let mut results: Vec<(RoomName, RoomState, Vec<ErrorCode>, Outbox)> = work
+    let mut results: Vec<(RoomName, Room, Vec<ErrorCode>, Outbox)> = work
         .into_par_iter()
         .map(|(name, mut room, room_intents, limits)| {
             rule_mod.pre_room_tick(&mut room, time);
@@ -316,7 +317,7 @@ fn collect_global_intents(
 /// Official `suicidePowerCreep` acts on the pre-move object, so a power creep that suicides while
 /// crossing an exit dies on the source room's edge tile.
 fn keep_suiciding_power_creeps(
-    results: &mut [(RoomName, RoomState, Vec<ErrorCode>, Outbox)],
+    results: &mut [(RoomName, Room, Vec<ErrorCode>, Outbox)],
     accepted: &[(UserId, GlobalIntent)],
 ) {
     let suiciding: FxHashSet<ObjId> = accepted
@@ -341,7 +342,7 @@ fn keep_suiciding_power_creeps(
 fn install_room_results(
     world: &mut World,
     time: u32,
-    results: Vec<(RoomName, RoomState, Vec<ErrorCode>, Outbox)>,
+    results: Vec<(RoomName, Room, Vec<ErrorCode>, Outbox)>,
     rule_mod: &dyn RuleMod,
 ) -> (TickReport, std::collections::BTreeSet<ObjId>) {
     world.observed_rooms.clear();
@@ -423,7 +424,7 @@ fn can_enter_room(world: &World, from: RoomName, dest: RoomName, time: u32) -> b
     true
 }
 
-fn next_room_wake_time(room: &RoomState, time: u32, terminal_nodes_enabled: bool) -> Option<u32> {
+fn next_room_wake_time(room: &Room, time: u32, terminal_nodes_enabled: bool) -> Option<u32> {
     if room_needs_immediate_next_tick(room, terminal_nodes_enabled) {
         return Some(time + 1);
     }
@@ -437,7 +438,7 @@ fn next_room_wake_time(room: &RoomState, time: u32, terminal_nodes_enabled: bool
     earliest
 }
 
-fn room_needs_immediate_next_tick(room: &RoomState, terminal_nodes_enabled: bool) -> bool {
+fn room_needs_immediate_next_tick(room: &Room, terminal_nodes_enabled: bool) -> bool {
     if !room.events.is_empty()
         || !room.actions.is_empty()
         || !room.creeps.is_empty()
@@ -799,7 +800,7 @@ struct RoomExecCtx {
 }
 
 pub fn process_room(
-    room: &mut RoomState,
+    room: &mut Room,
     time: u32,
     intents: &[(UserId, Intent)],
 ) -> (Vec<ErrorCode>, Outbox) {
@@ -822,7 +823,7 @@ struct RoomWorldLimits {
 }
 
 pub fn process_room_with_network(
-    room: &mut RoomState,
+    room: &mut Room,
     time: u32,
     intents: &[(UserId, Intent)],
     terminal_network: Option<&TerminalNetwork>,
@@ -841,7 +842,7 @@ pub fn process_room_with_network(
 }
 
 fn process_room_with_context(
-    room: &mut RoomState,
+    room: &mut Room,
     time: u32,
     intents: &[(UserId, Intent)],
     extra_intents: &[(UserId, Intent)],
@@ -1365,7 +1366,7 @@ fn pre_tick_withdraw_held(room: &RoomState, target_id: ObjId, resource: Resource
 
 #[allow(clippy::too_many_arguments)]
 fn execute_intents_in_user_order(
-    room: &mut RoomState,
+    room: &mut Room,
     exec: &mut RoomExecCtx,
     outbox: &mut Outbox,
     time: u32,
@@ -1400,7 +1401,7 @@ fn execute_intents_in_user_order(
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_actor_intent(
-    room: &mut RoomState,
+    room: &mut Room,
     exec: &mut RoomExecCtx,
     outbox: &mut Outbox,
     time: u32,
@@ -1627,7 +1628,7 @@ fn exec_creep_controller(
 }
 
 fn execute_single_spawn_intents(
-    room: &mut RoomState,
+    room: &mut Room,
     exec: &mut RoomExecCtx,
     time: u32,
     table: &RoomIntentTable,
@@ -1655,7 +1656,7 @@ fn execute_single_spawn_intents(
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_structure_intent(
-    room: &mut RoomState,
+    room: &mut Room,
     exec: &mut RoomExecCtx,
     outbox: &mut Outbox,
     time: u32,
@@ -1691,7 +1692,7 @@ fn dispatch_structure_intent(
 }
 
 fn dispatch_endgame_structure_intent(
-    room: &mut RoomState,
+    room: &mut Room,
     outbox: &mut Outbox,
     time: u32,
     table: &RoomIntentTable,
@@ -1746,7 +1747,7 @@ fn dispatch_endgame_structure_intent(
 }
 
 fn execute_single_lab_intents(
-    room: &mut RoomState,
+    room: &mut Room,
     exec: &mut RoomExecCtx,
     time: u32,
     table: &RoomIntentTable,

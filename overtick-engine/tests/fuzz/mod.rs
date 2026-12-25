@@ -2334,8 +2334,7 @@ impl FuzzCase for MarketCase {
     }
 
     fn describe(&self) -> String {
-        let rooms: Vec<Value> =
-            self.world.rooms.values().flat_map(room_to_oracle_objects).collect();
+        let rooms: Vec<Value> = self.world.rooms.values().flat_map(live_room_objects).collect();
         let credits: Vec<(UserId, u64)> =
             self.world.users.iter().map(|(&u, s)| (u, s.credits_milli)).collect();
         format!(
@@ -2590,7 +2589,7 @@ impl FuzzCase for BorderCase {
             register_power_creeps(&mut world, &room);
             world.insert_room(room);
         }
-        let known: Vec<ObjId> = world.rooms.values().flat_map(room_ids).collect();
+        let known: Vec<ObjId> = world.rooms.values().flat_map(|r| room_ids(r)).collect();
         let mut rng = Rng(seed ^ 0x6b6b_6b6b);
         let mut ticks = Vec::new();
         let mut now = world.clone();
@@ -2653,8 +2652,7 @@ impl FuzzCase for BorderCase {
     }
 
     fn describe(&self) -> String {
-        let rooms: Vec<Value> =
-            self.world.rooms.values().flat_map(room_to_oracle_objects).collect();
+        let rooms: Vec<Value> = self.world.rooms.values().flat_map(live_room_objects).collect();
         format!(
             "rooms: {:?}\nminimal objects: {}\nminimal intents: {:#?}",
             self.world.rooms.keys().map(ToString::to_string).collect::<Vec<_>>(),
@@ -2969,8 +2967,7 @@ impl FuzzCase for AccountCase {
     }
 
     fn describe(&self) -> String {
-        let rooms: Vec<Value> =
-            self.world.rooms.values().flat_map(room_to_oracle_objects).collect();
+        let rooms: Vec<Value> = self.world.rooms.values().flat_map(live_room_objects).collect();
         format!(
             "minimal objects: {}\naccounts: {:#?}\nflags: {:?}\npower: {:?}\nminimal intents: {:#?}",
             canonical_json(&Value::from(rooms)),

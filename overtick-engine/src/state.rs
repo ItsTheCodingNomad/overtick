@@ -9,7 +9,10 @@ pub use overtick_types::{RoomState, UserState};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use crate::meter::{NoopMod, RuleMod};
+use crate::{
+    Room,
+    meter::{NoopMod, RuleMod},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreepExit {
@@ -121,7 +124,7 @@ pub struct TickReport {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct World {
     pub time: u32,
-    pub rooms: BTreeMap<RoomName, RoomState>,
+    pub rooms: BTreeMap<RoomName, Room>,
     pub active_rooms: BTreeSet<RoomName>,
     /// Sleeping rooms scheduled to wake on a future tick (`room -> wake_time`).
     #[serde(default)]
@@ -327,7 +330,8 @@ impl World {
         });
     }
 
-    pub fn insert_room(&mut self, room: RoomState) {
+    pub fn insert_room(&mut self, room: impl Into<Room>) {
+        let room = room.into();
         let name = room.name;
         self.rooms.insert(name, room);
         self.active_rooms.insert(name);

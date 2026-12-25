@@ -1,8 +1,8 @@
-//! Compares the `actionLog` entries `RoomState::actions` carries; shared by the oracle harnesses.
+//! Compares the `actionLog` entries `Room::actions` carries; shared by the oracle harnesses.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use overtick_engine::RoomState;
+use overtick_engine::Room;
 use overtick_types::{EventKind, ObjId};
 use simd_json::{OwnedValue as Value, prelude::*};
 
@@ -12,7 +12,7 @@ pub(crate) type ActionLogs = Vec<(String, String, String)>;
 /// A `healed` that a heal event may also write, and an `attack` of anything but a power creep,
 /// come from events instead.
 pub(crate) fn logged_actions(
-    room: &RoomState,
+    room: &Room,
     official: &Value,
     id: impl Fn(String) -> String,
     canonical: fn(&Value) -> String,

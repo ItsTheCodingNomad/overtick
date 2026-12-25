@@ -656,7 +656,7 @@ mod tests {
         assert!((share("Catalyst") - 0.04).abs() < 0.01);
 
         let world = generate_sector_world(SectorConfig::multi_sector(2, 2, 11));
-        let normals: Vec<&RoomState> = world
+        let normals: Vec<&crate::Room> = world
             .rooms
             .iter()
             .filter(|(n, _)| classify_room(**n) == RoomKind::Normal)

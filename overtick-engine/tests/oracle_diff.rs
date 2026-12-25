@@ -3352,7 +3352,7 @@ fn diff_portal_teleport_and_world_delivery() {
 
     // 1. Differential parity against official @screeps/engine
     let oracle = run_oracle(&room, 100, std::slice::from_ref(&tick0));
-    let mut rust_room = room.clone();
+    let mut rust_room = Room::from(room.clone());
     let (codes, outbox) = process_room(&mut rust_room, 100, &tick0);
     assert_eq!(codes, vec![ErrorCode::Ok]);
     assert!(rust_room.events.is_empty(), "portal teleport must not emit EVENT_EXIT");
@@ -3542,7 +3542,7 @@ fn diff_rcl8_boosted_upgrade_renew_overflow_rampart_site_and_exit_kill() {
     ];
 
     assert_parity(&room, 100, std::slice::from_ref(&tick0));
-    let mut after = room;
+    let mut after = Room::from(room);
     let (_codes, outbox) = process_room(&mut after, 100, &tick0);
     // Walker moved onto own Rampart construction site
     assert_eq!(after.creep(walker_id).unwrap().pos, Pos::new(15, 15).unwrap());
@@ -4754,7 +4754,7 @@ fn diff_phase4_downgrade_remainder_link_abort_frozen_amount_and_ruin_cleanup() {
     assert_parity(&room, 100, std::slice::from_ref(&tick0));
 
     // Also verify post-tick invariants directly: storage effects cleared & ruin store capacity reset to 0.
-    let mut r_check = room.clone();
+    let mut r_check = Room::from(room.clone());
     overtick_engine::processor::process_room(&mut r_check, 100, &tick0);
     assert!(!r_check.effects.contains_key(&storage_id));
     let ruin = r_check.ruins.iter().find(|r| r.structure_id == storage_id).unwrap();
@@ -5908,6 +5908,7 @@ fn diff_ownerless_timed_walls_keep_hits_under_every_attack() {
         actor: ObjId::from_u64(10),
         action: CreepAction::Dismantle(ObjId::from_u64(3)),
     };
+    let mut room = Room::from(room);
     let (codes, _) = process_room(&mut room, 100, &[(U1, dismantle)]);
     assert_eq!(codes, [ErrorCode::Ok]);
     assert_eq!(room.structure(ObjId::from_u64(3)).map(|s| s.hits), Some(1000));

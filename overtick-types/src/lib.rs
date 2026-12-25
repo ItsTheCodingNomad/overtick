@@ -37,7 +37,7 @@ pub use entities::{
 pub use ids::{ObjId, ObjIdParseError, UserId};
 pub use intent::{
     AttackType, ControllerAction, CreepAction, DestroyedObjectType, EventKind, HealType, Intent,
-    LabAction, LoggedAction, LoggedActionKind, RoomAction, RoomEvent, SpawnAction, TowerAction,
+    LabAction, RoomAction, RoomEvent, SpawnAction, TowerAction,
 };
 pub use market::{
     FlagAction, GlobalIntent, MarketAction, MarketHistoryEntry, MarketOrder, MarketTransaction,
@@ -49,8 +49,8 @@ pub use power::{
     PowerState, power_creep_delete_cost, power_level,
 };
 pub use snapshot::{
-    BotOutput, CpuInfo, ForeignSegment, IntentRefusal, NpcMoveMemory, NpcPath, NpcRoute, RoomState,
-    RoomStatusInfo, RoomStatusKind, ServerRules, TickSnapshot, UserState,
+    BotOutput, CpuInfo, ForeignSegment, IntentRefusal, RoomState, RoomStatusInfo, RoomStatusKind,
+    ServerRules, TickSnapshot, UserState,
 };
 pub use store::{Store, StoreCapacity};
 pub use terminal_network::TerminalNetwork;

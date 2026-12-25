@@ -2311,8 +2311,8 @@ fn diff_dying_power_creep_on_exit_tile_leaves_tombstone_in_source_room() {
             delete_time: None,
         },
     );
-    world.rooms.insert(rname, room);
-    world.rooms.insert(west, RoomState::empty(west, Terrain::plain()));
+    world.rooms.insert(rname, room.into());
+    world.rooms.insert(west, RoomState::empty(west, Terrain::plain()).into());
 
     let after = assert_power_parity(
         &world,
@@ -2373,8 +2373,8 @@ fn diff_power_creep_suicide_while_exiting_leaves_tombstone_on_source_edge() {
             delete_time: None,
         },
     );
-    world.rooms.insert(rname, room);
-    world.rooms.insert(west, RoomState::empty(west, Terrain::plain()));
+    world.rooms.insert(rname, room.into());
+    world.rooms.insert(west, RoomState::empty(west, Terrain::plain()).into());
 
     let after = assert_power_parity(
         &world,
@@ -2403,7 +2403,7 @@ fn diff_power_creep_names_truncate_to_50_utf16_units() {
     world.register_user(U1, "alice");
     world.users.get_mut(&U1).unwrap().power = 1_000_000;
     let (room, _ctrl, _ps) = rcl8_room_with_power_spawn(rname);
-    world.rooms.insert(rname, room);
+    world.rooms.insert(rname, room.into());
     let pc0 = ObjId::from_u64(500);
     world.power_creeps.insert(
         pc0,

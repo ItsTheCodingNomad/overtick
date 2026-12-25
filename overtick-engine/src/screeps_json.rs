@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_types::{
     BodyPart, BodyPartType, Color, ConstructionSite, ControllerSign, Creep, Deposit,
-    DroppedResource, Effect, EffectId, Flag, LoggedActionKind, MarketOrder, Mineral, Nuke, ObjId,
-    OrderType, Pos, PowerClass, PowerCreep, PowerCreepAccount, PowerCreepTombstone, PowerId,
-    PowerState, Reservation, ResourceType, RoomName, Ruin, Say, Source, SpawningCreep, Store,
-    StoreCapacity, Structure, StructureData, StructureType, Terrain, Tombstone, UserId,
+    DroppedResource, Effect, EffectId, Flag, MarketOrder, Mineral, Nuke, ObjId, OrderType, Pos,
+    PowerClass, PowerCreep, PowerCreepAccount, PowerCreepTombstone, PowerId, PowerState,
+    Reservation, ResourceType, RoomName, Ruin, Say, Source, SpawningCreep, Store, StoreCapacity,
+    Structure, StructureData, StructureType, Terrain, Tombstone, UserId,
     constants::{
         BODYPART_HITS, CARRY_CAPACITY, CONTAINER_CAPACITY, CONTAINER_HITS,
         EXTENSION_ENERGY_CAPACITY, EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
@@ -24,6 +24,7 @@ use smallvec::SmallVec;
 use thiserror::Error;
 
 use crate::{
+    LoggedActionKind,
     state::{RoomState, World, imported_id},
     worldgen::mix64,
 };
@@ -218,7 +219,7 @@ fn load_scenario(
         }
         has_terminal_nodes |= room_has_nodes;
         let name = room.name;
-        world.rooms.insert(name, room);
+        world.rooms.insert(name, room.into());
         world.active_rooms.insert(name);
     }
 
@@ -1485,7 +1486,7 @@ mod tests {
         let loaded = load_screeps_world_str(&text).unwrap();
         let world = &loaded.world;
         assert_eq!((world.time, world.rooms.len()), (1, 121));
-        let count = |f: fn(&RoomState) -> usize| world.rooms.values().map(f).sum::<usize>();
+        let count = |f: fn(&RoomState) -> usize| world.rooms.values().map(|r| f(r)).sum::<usize>();
         assert_eq!(count(|r| r.sources.len()), 141);
         assert_eq!(count(|r| r.minerals.len()), 81);
         let spawns = |r: &RoomState| {

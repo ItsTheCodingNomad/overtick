@@ -4,11 +4,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use overtick_engine::World;
+use overtick_engine::{Room, World};
 use overtick_runtime_v8::JsModule;
 use overtick_types::{
-    Flag, MarketOrder, MarketTransaction, ObjId, PowerCreepAccount, RoomName, RoomState,
-    RoomStatusInfo, UserId, UserState,
+    Flag, MarketOrder, MarketTransaction, ObjId, PowerCreepAccount, RoomName, RoomStatusInfo,
+    UserId, UserState,
 };
 use redb::{Database, Key, ReadableDatabase, ReadableTable, TableDefinition, Value as RedbValue};
 use serde::{Deserialize, Serialize};
@@ -321,7 +321,7 @@ impl WorldStore {
         let mut rooms = BTreeMap::new();
         for entry in rtbl.iter()? {
             let (_k, v) = entry?;
-            let room = postcard::from_bytes::<RoomState>(v.value())?;
+            let room = postcard::from_bytes::<Room>(v.value())?;
             rooms.insert(room.name, room);
         }
 
@@ -652,6 +652,25 @@ fn encode_selected_rooms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_room_keeps_the_layout_of_older_saves() {
+        use overtick_engine::{LoggedActionKind, NpcMoveMemory, RoomState};
+        use overtick_types::{Pos, Terrain};
+
+        let id = ObjId::from_u64(7);
+        let pos = Pos::new(3, 4).unwrap();
+        let mut room = Room::from(RoomState::empty("W1N1".parse().unwrap(), Terrain::plain()));
+        room.unknown_obstacles.push(pos);
+        room.log_action(id, LoggedActionKind::Healed { by: pos });
+        room.npc_move.insert(id, NpcMoveMemory { route: None, last_move: Some(9) });
+
+        let bytes = postcard::to_allocvec(&room).unwrap();
+        // Actions, NPC memory, then obstacles, straight after the last field a bot sees.
+        let tail = (&room.actions, &room.npc_move, &room.unknown_obstacles);
+        assert!(bytes.ends_with(&postcard::to_allocvec(&tail).unwrap()));
+        assert_eq!(postcard::from_bytes::<Room>(&bytes).unwrap(), room);
+    }
 
     #[test]
     fn a_store_that_could_not_reopen_recovers_later() {

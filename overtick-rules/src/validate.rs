@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Borrow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use overtick_types::{
     BodyPartType, ControllerAction, Creep, CreepAction, EffectId, ErrorCode, Flag, FlagAction,
@@ -323,15 +326,9 @@ pub trait VisibleRooms {
     fn room_with_object(&self, id: ObjId) -> Option<&RoomState>;
 }
 
-impl VisibleRooms for BTreeMap<RoomName, RoomState> {
+impl<R: Borrow<RoomState>> VisibleRooms for BTreeMap<RoomName, R> {
     fn room_with_object(&self, id: ObjId) -> Option<&RoomState> {
-        self.values().find(|r| any_room_object_pos(r, id).is_some())
-    }
-}
-
-impl VisibleRooms for BTreeMap<RoomName, &RoomState> {
-    fn room_with_object(&self, id: ObjId) -> Option<&RoomState> {
-        self.values().copied().find(|r| any_room_object_pos(r, id).is_some())
+        self.values().map(R::borrow).find(|r| any_room_object_pos(r, id).is_some())
     }
 }
 

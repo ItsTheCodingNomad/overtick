@@ -103,8 +103,6 @@ pub fn decode_room_cached(
     decode_effects(r, &mut room.effects)?;
     r.fill_vec(&mut room.events, decode_event)?;
     r.fill_vec(&mut room.unknown_obstacles, Reader::pos)?;
-    room.actions.clear();
-    room.npc_move.clear();
     Ok((room, has_terrain))
 }
 

@@ -4,6 +4,7 @@ pub mod cpu_time;
 pub mod director;
 pub mod meter;
 pub mod processor;
+mod room;
 pub mod runtime;
 pub mod screeps_json;
 pub mod season12;
@@ -19,6 +20,7 @@ pub use director::{
 };
 pub use meter::{ChainedMod, CpuMeter, NoopMod, RuleMod, UnlimitedMeter};
 pub use overtick_types::BotOutput;
+pub use room::{LoggedAction, LoggedActionKind, NpcMoveMemory, NpcPath, NpcRoute, Room};
 pub use runtime::{Bot, IntentSink, SimRunner, SinkOutput, WorldSnapshot};
 pub use screeps_json::{
     LoadedScreepsWorld, WorldLoadError, action_log_entry, load_screeps_world_json,

@@ -1,6 +1,6 @@
 use overtick_types::{
-    BodyPartType, Creep, Direction, LoggedActionKind, ObjId, Pos, PowerId, ResourceType,
-    SpawnAction, SpawningCreep, StructureData, StructureType, TileTerrain, UserId,
+    BodyPartType, Creep, Direction, ObjId, Pos, PowerId, ResourceType, SpawnAction, SpawningCreep,
+    StructureData, StructureType, TileTerrain, UserId,
     constants::{
         CREEP_LIFE_TIME, MAX_CREEP_SIZE, SPAWN_ENERGY_CAPACITY, body_cost, controller_structures,
         creep_spawn_time, renew_creep_cost, renew_creep_effect,
@@ -9,6 +9,7 @@ use overtick_types::{
 use smallvec::SmallVec;
 
 use crate::{
+    LoggedActionKind, Room,
     processor::{
         combat::{CombatLedger, kill_creep_with_rate},
         movement::MovementPlanner,
@@ -169,7 +170,7 @@ pub(crate) fn exec_spawn_set_directions(
 }
 
 pub(crate) fn exec_spawn_renew(
-    room: &mut RoomState,
+    room: &mut Room,
     id_gen: &mut RoomIdGen,
     time: u32,
     spawn_id: ObjId,

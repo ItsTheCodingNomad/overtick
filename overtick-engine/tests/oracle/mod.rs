@@ -13,14 +13,14 @@ pub(crate) use std::{
 };
 
 pub(crate) use overtick_engine::{
-    RoomState, World, processor::process_room, rampart_hits_goal, stronghold_population,
+    Room, RoomState, World, processor::process_room, rampart_hits_goal, stronghold_population,
     stronghold_template_for_level,
 };
 pub(crate) use overtick_types::{
     BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, Deposit,
     DestroyedObjectType, Direction, DroppedResource, Effect, EffectId, ErrorCode, EventKind,
     FlagAction, GlobalIntent, Intent, KEEPER_REUSE_PATH, LabAction, MarketAction, MarketOrder,
-    Mineral, NPC_REUSE_PATH, NpcMoveMemory, Nuke, ObjId, OrderType, Pos, PowerClass, PowerCreep,
+    Mineral, NPC_REUSE_PATH, Nuke, ObjId, OrderType, Pos, PowerClass, PowerCreep,
     PowerCreepAccount, PowerCreepAction, PowerCreepGlobalAction, PowerId, PowerState, Reservation,
     ResourceType, RoomAction, RoomEvent, RoomName, Ruin, Source, SpawnAction, Store, Structure,
     StructureData, StructureType, Terrain, TileTerrain, Tombstone, TowerAction, UserId,
@@ -124,6 +124,18 @@ fn stronghold_core(room: &RoomState) -> Option<(ObjId, u8, ObjId)> {
         }
         _ => None,
     })
+}
+
+/// [`room_to_oracle_objects`] with what only a running room has: its NPC creeps' `memory_move`.
+pub(crate) fn live_room_objects(room: &Room) -> Vec<Value> {
+    let mut objs = room_to_oracle_objects(room);
+    for (id, mem) in &room.npc_move {
+        let id = id.to_string();
+        if let Some(o) = objs.iter_mut().find(|o| o.get_str("_id") == Some(id.as_str())) {
+            o.insert("memory_move", memory_move_to_json(mem)).unwrap();
+        }
+    }
+    objs
 }
 
 pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
@@ -540,9 +552,6 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
         if let Some(core) = c.stronghold_id {
             let sid = stronghold_id.clone().unwrap_or_else(|| core.to_string());
             obj.insert("strongholdId", sid).unwrap();
-        }
-        if let Some(mem) = room.npc_move.get(&c.id) {
-            obj.insert("memory_move", memory_move_to_json(mem)).unwrap();
         }
         objs.push(obj);
     }
@@ -1514,7 +1523,7 @@ fn pack_local(p: Pos) -> char {
     char::from_u32(32 + (u32::from(p.x()) << 6 | u32::from(p.y()))).unwrap()
 }
 
-fn memory_move_to_json(mem: &NpcMoveMemory) -> Value {
+fn memory_move_to_json(mem: &overtick_engine::NpcMoveMemory) -> Value {
     let mut out = json!({});
     if let Some(r) = &mem.route {
         out.insert("dest", pack_local(r.dest).to_string()).unwrap();
@@ -1655,12 +1664,12 @@ pub(crate) fn normalize_object(o: &Value, time: u64, known: &[Value]) -> Map {
 
 /// Every field of every object must match, not only the ones a test looks at.
 pub(crate) fn full_state_diffs(
-    room: &RoomState,
+    room: &Room,
     oracle_objs: &[Value],
     time: u64,
     known: &[Value],
 ) -> Vec<String> {
-    let rust = room_to_oracle_objects(room);
+    let rust = live_room_objects(room);
     let mut oracle_left: Vec<&Value> = oracle_objs.iter().collect();
     let mut diffs = Vec::new();
     for r in &rust {
@@ -2173,7 +2182,7 @@ fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
             }),
         );
     }
-    let objects: Vec<Value> = world.rooms.values().flat_map(room_to_oracle_objects).collect();
+    let objects: Vec<Value> = world.rooms.values().flat_map(live_room_objects).collect();
     let power_creeps: Vec<Value> =
         world.power_creeps.values().map(|a| account_to_oracle(a, world.time)).collect();
     let payload = json!({
@@ -2244,7 +2253,7 @@ pub(crate) fn world_parity_diff(initial: &World, ticks: &[WorldTick]) -> Option<
     let oracle = run_world_oracle(initial, ticks);
     let mut world = initial.clone();
     let known: Vec<Value> =
-        initial.rooms.values().flat_map(room_to_oracle_objects).map(|o| o["_id"].clone()).collect();
+        initial.rooms.values().flat_map(live_room_objects).map(|o| o["_id"].clone()).collect();
     for (i, tick) in ticks.iter().enumerate() {
         let room_intents = tick
             .room

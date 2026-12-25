@@ -22,7 +22,6 @@ pub type RoomIntentsMap = BTreeMap<RoomName, Vec<(UserId, Intent)>>;
 
 fn sanitize_room_for_user(room: &RoomState, user: UserId) -> RoomState {
     let mut r = room.clone();
-    r.npc_move.clear();
     for c in &mut r.creeps {
         if c.owner != user && c.say.as_ref().is_some_and(|s| !s.is_public) {
             c.say = None;
@@ -61,7 +60,7 @@ impl<'a> WorldSnapshot<'a> {
 
     #[must_use]
     pub fn for_user_with_memory(world: &'a World, user: UserId, raw_memory: &'a [u8]) -> Self {
-        let mut visible_rooms = BTreeMap::new();
+        let mut visible_rooms: BTreeMap<RoomName, &RoomState> = BTreeMap::new();
         for (&name, room) in &world.rooms {
             if world.has_vision(user, name) {
                 visible_rooms.insert(name, room);

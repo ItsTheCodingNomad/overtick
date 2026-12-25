@@ -2200,7 +2200,7 @@ mod tests {
         ));
         room.structures.extend(controller);
         let mut world = World::default();
-        world.rooms.insert(name, room);
+        world.rooms.insert(name, room.into());
         (world, name)
     }
 

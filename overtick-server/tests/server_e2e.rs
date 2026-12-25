@@ -2674,10 +2674,11 @@ fn place_spawn_checks_only_controller_and_ruins_owned_structures() {
 /// Official `processor.js` null-key `actionLog` and logged actions, stronghold `decayTime`, and effect `duration`.
 #[test]
 fn room_objects_carry_null_action_logs_decay_time_and_effect_durations() {
-    use overtick_types::{BodyPartType, Creep, Effect, EffectId, LoggedActionKind, Say};
+    use overtick_engine::{LoggedActionKind, Room};
+    use overtick_types::{BodyPartType, Creep, Effect, EffectId, Say};
 
     let r0: RoomName = "W0N0".parse().unwrap();
-    let mut room = RoomState::empty(r0, Terrain::plain());
+    let mut room = Room::from(RoomState::empty(r0, Terrain::plain()));
     room.structures.push(owned_structure(1, 5, None, controller_data(0, None)));
     room.structures.push(owned_structure(2, 6, Some(UserId(1)), StructureData::Tower));
     room.structures.push(owned_structure(

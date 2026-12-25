@@ -5,11 +5,10 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, LoggedAction,
-    LoggedActionKind, MarketOrder, MarketTransaction, Mineral, Nuke, ObjId, Pos, PowerCreep,
-    PowerCreepAccount, ResourceType, RoomEvent, RoomName, Ruin, Source, Structure, StructureData,
-    StructureType, TerminalNetwork, Terrain, Tombstone, UserId,
-    constants::{KEEPER_REUSE_PATH, controller_structures},
+    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, MarketOrder,
+    MarketTransaction, Mineral, Nuke, ObjId, Pos, PowerCreep, PowerCreepAccount, ResourceType,
+    RoomEvent, RoomName, Ruin, Source, Structure, StructureData, StructureType, TerminalNetwork,
+    Terrain, Tombstone, UserId, constants::controller_structures,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,34 +33,11 @@ pub struct RoomState {
     #[serde(default)]
     pub power_enabled: bool,
     pub events: Vec<RoomEvent>,
-    #[serde(default)]
-    pub actions: Vec<LoggedAction>,
-    /// Official NPC creep `memory_move`, keyed by creep.
-    #[serde(default)]
-    pub npc_move: BTreeMap<ObjId, NpcMoveMemory>,
     /// Tiles occupied by unrecognised seasonal structures (e.g. non-standard obstacle types).
-    #[serde(default)]
+    /// Skipped here because saves hold it after fields that only the engine's `Room` has.
+    #[serde(skip)]
     pub unknown_obstacles: Vec<Pos>,
 }
-
-/// Official NPC `memory_move`: the `fake-runtime.js` `moveTo` path cache.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NpcMoveMemory {
-    /// `dest`/`time`/`path`; `walkTo` clears it when it pushes this creep back.
-    pub route: Option<NpcRoute>,
-    pub last_move: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NpcRoute {
-    pub dest: Pos,
-    pub time: u32,
-    /// Only the head is kept: within `reusePath` ticks a creep advances at most that many tiles.
-    pub path: NpcPath,
-}
-
-/// A cached path's first `reusePath + 1` tiles.
-pub type NpcPath = SmallVec<[Pos; KEEPER_REUSE_PATH as usize + 1]>;
 
 impl RoomState {
     #[must_use]
@@ -83,15 +59,8 @@ impl RoomState {
             effects: BTreeMap::new(),
             power_enabled: false,
             events: Vec::new(),
-            actions: Vec::new(),
-            npc_move: BTreeMap::new(),
             unknown_obstacles: Vec::new(),
         }
-    }
-
-    pub fn log_action(&mut self, object_id: ObjId, kind: LoggedActionKind) {
-        let after_events = self.events.len();
-        self.actions.push(LoggedAction { object_id, after_events, kind });
     }
 
     #[must_use]

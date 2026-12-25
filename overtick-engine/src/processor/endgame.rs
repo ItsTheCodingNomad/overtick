@@ -1,6 +1,6 @@
 use overtick_types::{
-    AttackType, DestroyedObjectType, EffectId, EventKind, LoggedActionKind, Nuke, ObjId, Pos,
-    PowerId, ResourceType, RoomEvent, RoomName, StructureData, StructureType,
+    AttackType, DestroyedObjectType, EffectId, EventKind, Nuke, ObjId, Pos, PowerId, ResourceType,
+    RoomEvent, RoomName, StructureData, StructureType,
     commodities::commodity_recipe,
     constants::{
         CONTROLLER_NUKE_BLOCKED_UPGRADE, NUKE_DAMAGE_CENTER, NUKE_DAMAGE_SPLASH, NUKE_LAND_TIME,
@@ -10,6 +10,7 @@ use overtick_types::{
 };
 
 use crate::{
+    LoggedActionKind, Room,
     processor::intents::RoomIntentTable,
     state::{NukeLaunch, Outbox, RoomIdGen, RoomState},
 };
@@ -112,7 +113,7 @@ pub(crate) fn exec_launch_nuke(
 }
 
 pub(crate) fn exec_factory_produce(
-    room: &mut RoomState,
+    room: &mut Room,
     time: u32,
     actor: ObjId,
     resource: ResourceType,

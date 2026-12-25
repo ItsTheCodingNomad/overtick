@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use overtick_types::{
-    Effect, EffectId, EventKind, GlobalIntent, LoggedActionKind, ObjId, POWER_CREEP_CARRY,
+    Effect, EffectId, EventKind, GlobalIntent, ObjId, POWER_CREEP_CARRY,
     POWER_CREEP_DELETE_COOLDOWN_TICKS, POWER_CREEP_HITS, POWER_CREEP_LIFE_TIME,
     POWER_CREEP_MAX_LEVEL, POWER_CREEP_SPAWN_COOLDOWN_TICKS, Pos, PowerCreep, PowerCreepAccount,
     PowerCreepGlobalAction, PowerCreepTombstone, PowerId, PowerState, ResourceType, RoomEvent,
@@ -12,6 +12,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
+    LoggedActionKind, Room,
     processor::{
         controller::truncate_utf16,
         harvest::{create_dropped_resource, decay_piles_before},
@@ -381,7 +382,7 @@ fn record_pc_move_target(
 /// Official `power-creeps/intents.js` order:
 /// `move -> usePower -> withdraw -> transfer -> say -> drop -> pickup -> enableRoom -> renew`.
 pub(crate) fn execute_single_pc_intents(
-    room: &mut RoomState,
+    room: &mut Room,
     id_gen: &mut RoomIdGen,
     pending_structures: &mut Vec<Structure>,
     planner: &mut MovementPlanner,
@@ -481,7 +482,7 @@ fn pc_portal_exit(room: &RoomState, pos: Pos) -> Option<(RoomName, Pos)> {
     })
 }
 
-fn exec_enable_room(room: &mut RoomState, time: u32, pc_id: ObjId, ctrl_id: ObjId) {
+fn exec_enable_room(room: &mut Room, time: u32, pc_id: ObjId, ctrl_id: ObjId) {
     let Some(pc) = room.power_creep(pc_id) else {
         return;
     };
@@ -500,7 +501,7 @@ fn exec_enable_room(room: &mut RoomState, time: u32, pc_id: ObjId, ctrl_id: ObjI
     room.log_action(pc_id, LoggedActionKind::Attack { target });
 }
 
-fn exec_renew(room: &mut RoomState, time: u32, pc_id: ObjId, target_id: ObjId) {
+fn exec_renew(room: &mut Room, time: u32, pc_id: ObjId, target_id: ObjId) {
     let Some(pc_pos) = room.power_creep(pc_id).map(|p| p.pos) else {
         return;
     };

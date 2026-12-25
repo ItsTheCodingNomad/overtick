@@ -32,7 +32,7 @@ pub fn validate_global_intent(
         time: world.time,
         user,
         account: world.users.get(&user),
-        room_in: |room_name| world.rooms.get(&room_name),
+        room_in: |room_name| world.rooms.get(&room_name).map(|r| &r.state),
         orders: world.orders.values().collect(),
         power_creeps: world.power_creeps.values().collect(),
         flags: world.flags.values().collect(),

@@ -1,7 +1,6 @@
 use overtick_rules::lab_mineral;
 use overtick_types::{
-    BodyPartType, EffectId, LoggedActionKind, ObjId, Pos, PowerId, ResourceType, StructureData,
-    StructureType,
+    BodyPartType, EffectId, ObjId, Pos, PowerId, ResourceType, StructureData, StructureType,
     boosts::{
         can_boost_part, reaction_product, reaction_time, reverse_reaction_reagents,
         total_reaction_time,
@@ -13,6 +12,7 @@ use overtick_types::{
 };
 
 use crate::{
+    LoggedActionKind, Room,
     processor::{combat::recalc_creep_body, harvest::create_dropped_resource},
     state::{RoomIdGen, RoomState},
 };
@@ -27,7 +27,7 @@ fn lab_reaction_amount(room: &RoomState, lab_id: ObjId, time: u32) -> u32 {
 }
 
 pub(crate) fn exec_lab_run_reaction(
-    room: &mut RoomState,
+    room: &mut Room,
     time: u32,
     lab_id: ObjId,
     lab1_id: ObjId,
@@ -99,7 +99,7 @@ fn validate_reaction_exec(
 }
 
 pub(crate) fn exec_lab_reverse_reaction(
-    room: &mut RoomState,
+    room: &mut Room,
     time: u32,
     lab_id: ObjId,
     lab1_id: ObjId,
@@ -188,7 +188,7 @@ fn consume_lab_mineral(room: &mut RoomState, lab_id: ObjId, mineral: ResourceTyp
 }
 
 pub(crate) fn exec_lab_boost_creep(
-    room: &mut RoomState,
+    room: &mut Room,
     lab_id: ObjId,
     target_id: ObjId,
     body_parts_count: Option<i8>,

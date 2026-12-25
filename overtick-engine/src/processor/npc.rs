@@ -4,13 +4,13 @@ use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchOpts, TerrainProvider, WorldPos, search,
 };
 use overtick_types::{
-    BodyPartType, Creep, CreepAction, Direction, KEEPER_REUSE_PATH, NPC_REUSE_PATH, NpcMoveMemory,
-    NpcRoute, ObjId, Pos, RoomName, StructureData, StructureType, Terrain, UserId,
-    constants::ENERGY_REGEN_TIME,
+    BodyPartType, Creep, CreepAction, Direction, KEEPER_REUSE_PATH, NPC_REUSE_PATH, ObjId, Pos,
+    RoomName, StructureData, StructureType, Terrain, UserId, constants::ENERGY_REGEN_TIME,
 };
 use rustc_hash::FxHashMap;
 
 use crate::{
+    NpcMoveMemory, NpcRoute, Room,
     processor::intents::RoomIntentTable,
     state::{RoomIdGen, RoomState},
 };
@@ -348,7 +348,7 @@ pub(crate) fn flee_direction(
 
 /// Generates official Source Keeper (`UserId::SOURCE_KEEPER`), Invader (`UserId::INVADER`),
 /// and Stronghold intents before room intent execution.
-pub(crate) fn run_npc_pretick(room: &mut RoomState, time: u32, table: &mut RoomIntentTable) {
+pub(crate) fn run_npc_pretick(room: &mut Room, time: u32, table: &mut RoomIntentTable) {
     let mut moves = NpcMoves { time, mem: std::mem::take(&mut room.npc_move) };
     gather_npc_intents(room, &mut moves, table);
     let creeps = &room.creeps;
