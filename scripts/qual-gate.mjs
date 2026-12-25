@@ -13,7 +13,7 @@ const raw = execFileSync('rustqual', ['--no-fail', '--json', '.'], {
 });
 const report = JSON.parse(raw);
 
-const isShipped = (file) => file.includes('/src/') && !file.includes('/tests/');
+const isShipped = (file) => file.includes('/src/') && !file.includes('/tests/') && !file.endsWith('_tests.rs');
 // Only guest-side extern "C" FFI glue is allowed localized unsafe blocks.
 const ALLOW_FFI_UNSAFE = new Set(['overtick-sdk/src/wasm_abi.rs']);
 

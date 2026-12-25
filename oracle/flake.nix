@@ -70,12 +70,12 @@
           # Pinned: other releases report different duplicates.
           rustqual = pkgs.rustPlatform.buildRustPackage rec {
             pname = "rustqual";
-            version = "1.8.3";
+            version = "1.12.1";
             src = pkgs.fetchCrate {
               inherit pname version;
-              hash = "sha256-xplBYaftBxCRwNZwyoHU68vPi1ooQ2krckwi0RoJ0pM=";
+              hash = "sha256-3Ldw8byUIfr3O16Bb5jqnZxhjwaEyw+b52zHTZBrs6A=";
             };
-            cargoHash = "sha256-oz6R8k7NoE2Gf51N7ZCFaPU+ij/AL315qFzdMz6hCh4=";
+            cargoHash = "sha256-qb8ezR6unXcp/zE64pCQEtDAilKeBNVxg2xNm6eQp3g=";
             doCheck = false;
           };
         in

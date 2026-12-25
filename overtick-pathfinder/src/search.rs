@@ -506,9 +506,9 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> SearchState
         if dx != 0 && dy != 0 {
             self.expand_forced_diag(ctx, dx, dy);
         } else if dx != 0 {
-            self.expand_forced_horizontal(ctx, dx, border_dy);
+            self.expand_forced_straight(ctx, (dx, 0), (0, 1), border_dy);
         } else {
-            self.expand_forced_vertical(ctx, dy, border_dx);
+            self.expand_forced_straight(ctx, (0, dy), (1, 0), border_dx);
         }
     }
 
@@ -525,21 +525,20 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> SearchState
         }
     }
 
-    fn expand_forced_horizontal(&mut self, ctx: &StepCtx, dx: i32, border_dy: i32) {
-        if border_dy == 1 || self.near(&ctx.around, ctx.pos, 0, 1) != ctx.cost {
-            self.forced(ctx, dx, 1);
-        }
-        if border_dy == -1 || self.near(&ctx.around, ctx.pos, 0, -1) != ctx.cost {
-            self.forced(ctx, dx, -1);
-        }
-    }
-
-    fn expand_forced_vertical(&mut self, ctx: &StepCtx, dy: i32, border_dx: i32) {
-        if border_dx == 1 || self.near(&ctx.around, ctx.pos, 1, 0) != ctx.cost {
-            self.forced(ctx, 1, dy);
-        }
-        if border_dx == -1 || self.near(&ctx.around, ctx.pos, -1, 0) != ctx.cost {
-            self.forced(ctx, -1, dy);
+    /// `side` points along the axis perpendicular to the move `(dx, dy)`.
+    #[inline]
+    fn expand_forced_straight(
+        &mut self,
+        ctx: &StepCtx,
+        (dx, dy): (i32, i32),
+        side: (i32, i32),
+        side_border: i32,
+    ) {
+        for sign in [1, -1] {
+            let (sx, sy) = (side.0 * sign, side.1 * sign);
+            if side_border == sign || self.near(&ctx.around, ctx.pos, sx, sy) != ctx.cost {
+                self.forced(ctx, dx + sx, dy + sy);
+            }
         }
     }
 

@@ -37,6 +37,38 @@ pub enum CreepAction {
     Suicide,
 }
 
+impl CreepAction {
+    #[must_use]
+    pub const fn target(&self) -> Option<ObjId> {
+        match self {
+            Self::MoveToCreep(t)
+            | Self::Pull(t)
+            | Self::Harvest(t)
+            | Self::Attack(t)
+            | Self::RangedAttack(t)
+            | Self::Heal(t)
+            | Self::RangedHeal(t)
+            | Self::Build(t)
+            | Self::Repair(t)
+            | Self::Dismantle(t)
+            | Self::UpgradeController(t)
+            | Self::ClaimController(t)
+            | Self::ReserveController(t)
+            | Self::AttackController(t)
+            | Self::GenerateSafeMode(t)
+            | Self::Pickup(t)
+            | Self::SignController { target: t, .. }
+            | Self::Transfer { target: t, .. }
+            | Self::Withdraw { target: t, .. } => Some(*t),
+            Self::Move(_)
+            | Self::RangedMassAttack
+            | Self::Drop { .. }
+            | Self::Say { .. }
+            | Self::Suicide => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpawnAction {
     SpawnCreep {

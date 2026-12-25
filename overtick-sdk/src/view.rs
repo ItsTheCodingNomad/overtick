@@ -448,25 +448,17 @@ impl<'a> RoomView<'a> {
     }
 
     pub fn my_creeps(&self) -> impl Iterator<Item = CreepView<'a>> + '_ {
-        let user = self.user;
-        let room = self.name;
-        let time = self.time;
-        self.state.creeps.iter().filter(move |c| c.owner == user).map(move |creep| CreepView {
-            room,
-            creep,
-            time,
-        })
+        self.creeps_where(true)
     }
 
     pub fn hostile_creeps(&self) -> impl Iterator<Item = CreepView<'a>> + '_ {
-        let user = self.user;
-        let room = self.name;
-        let time = self.time;
-        self.state.creeps.iter().filter(move |c| c.owner != user).map(move |creep| CreepView {
-            room,
-            creep,
-            time,
-        })
+        self.creeps_where(false)
+    }
+
+    fn creeps_where(&self, is_mine: bool) -> impl Iterator<Item = CreepView<'a>> + '_ {
+        let Self { name: room, state, user, time } = *self;
+        let creeps = state.creeps.iter().filter(move |c| (c.owner == user) == is_mine);
+        creeps.map(move |creep| CreepView { room, creep, time })
     }
 
     pub fn my_spawns(&self) -> impl Iterator<Item = &'a Structure> + '_ {

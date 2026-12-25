@@ -200,19 +200,11 @@ impl SubscriptionHub {
         channel: String,
         tx: ClientTx,
     ) {
-        let list = self.map_visual_subs.entry(user).or_default();
-        if !list.iter().any(|(id, ch, _)| *id == client_id && ch == &channel) {
-            list.push((client_id, channel, tx));
-        }
+        add_channel_sub(&mut self.map_visual_subs, client_id, user, channel, tx);
     }
 
     pub fn unsubscribe_map_visual(&mut self, client_id: u64, user: UserId) {
-        if let Some(list) = self.map_visual_subs.get_mut(&user) {
-            list.retain(|(id, ..)| *id != client_id);
-            if list.is_empty() {
-                self.map_visual_subs.remove(&user);
-            }
-        }
+        retain_subs(&mut self.map_visual_subs, user, |(id, ..)| *id != client_id);
     }
 
     pub fn subscribe_memory(
@@ -230,12 +222,9 @@ impl SubscriptionHub {
     }
 
     pub fn unsubscribe_memory(&mut self, client_id: u64, user: UserId, channel: &str) {
-        if let Some(list) = self.memory_subs.get_mut(&user) {
-            list.retain(|s| !(s.client_id == client_id && s.channel == channel));
-            if list.is_empty() {
-                self.memory_subs.remove(&user);
-            }
-        }
+        retain_subs(&mut self.memory_subs, user, |s| {
+            s.client_id != client_id || s.channel != channel
+        });
     }
 
     pub fn subscribe_map2(
@@ -245,19 +234,11 @@ impl SubscriptionHub {
         channel: String,
         tx: ClientTx,
     ) {
-        let list = self.map2_subs.entry(room).or_default();
-        if !list.iter().any(|(id, ch, _)| *id == client_id && ch == &channel) {
-            list.push((client_id, channel, tx));
-        }
+        add_channel_sub(&mut self.map2_subs, client_id, room, channel, tx);
     }
 
     pub fn unsubscribe_map2(&mut self, client_id: u64, room: RoomName) {
-        if let Some(list) = self.map2_subs.get_mut(&room) {
-            list.retain(|(id, ..)| *id != client_id);
-            if list.is_empty() {
-                self.map2_subs.remove(&room);
-            }
-        }
+        retain_subs(&mut self.map2_subs, room, |(id, ..)| *id != client_id);
     }
 
     /// Updates the authenticated user on all active room subscriptions for `client_id`.
@@ -316,27 +297,15 @@ impl SubscriptionHub {
     }
 
     pub fn publish_map2(&mut self, room: RoomName, frame: &Value) {
-        if let Some(list) = self.map2_subs.get_mut(&room) {
-            list.retain(|(_, channel, tx)| {
-                let msg = json!([channel, frame]).encode();
-                tx.unbounded_send(msg).is_ok()
-            });
-            if list.is_empty() {
-                self.map2_subs.remove(&room);
-            }
-        }
+        retain_subs(&mut self.map2_subs, room, |(_, channel, tx)| {
+            tx.unbounded_send(json!([channel, frame]).encode()).is_ok()
+        });
     }
 
     pub fn publish_map_visual(&mut self, user: UserId, visual: &str) {
-        if let Some(list) = self.map_visual_subs.get_mut(&user) {
-            list.retain(|(_, channel, tx)| {
-                let msg = json!([channel, visual]).encode();
-                tx.unbounded_send(msg).is_ok()
-            });
-            if list.is_empty() {
-                self.map_visual_subs.remove(&user);
-            }
-        }
+        retain_subs(&mut self.map_visual_subs, user, |(_, channel, tx)| {
+            tx.unbounded_send(json!([channel, visual]).encode()).is_ok()
+        });
     }
 }
 
@@ -649,20 +618,32 @@ fn add_user_sub<K: Ord>(
     }
 }
 
-fn remove_user_sub<K: Ord>(map: &mut BTreeMap<K, Vec<(u64, ClientTx)>>, client_id: u64, user: K) {
-    if let Some(list) = map.get_mut(&user) {
-        list.retain(|(id, _)| *id != client_id);
+fn add_channel_sub<K: Ord>(
+    map: &mut BTreeMap<K, Vec<(u64, String, ClientTx)>>,
+    client_id: u64,
+    key: K,
+    channel: String,
+    tx: ClientTx,
+) {
+    let list = map.entry(key).or_default();
+    if !list.iter().any(|(id, ch, _)| *id == client_id && *ch == channel) {
+        list.push((client_id, channel, tx));
+    }
+}
+
+fn retain_subs<K: Ord, S>(map: &mut BTreeMap<K, Vec<S>>, key: K, keep: impl FnMut(&S) -> bool) {
+    if let Some(list) = map.get_mut(&key) {
+        list.retain(keep);
         if list.is_empty() {
-            map.remove(&user);
+            map.remove(&key);
         }
     }
 }
 
+fn remove_user_sub<K: Ord>(map: &mut BTreeMap<K, Vec<(u64, ClientTx)>>, client_id: u64, user: K) {
+    retain_subs(map, user, |(id, _)| *id != client_id);
+}
+
 fn broadcast_user_sub<K: Ord>(map: &mut BTreeMap<K, Vec<(u64, ClientTx)>>, user: K, msg: &str) {
-    if let Some(list) = map.get_mut(&user) {
-        list.retain(|(_, tx)| tx.unbounded_send(msg.to_owned()).is_ok());
-        if list.is_empty() {
-            map.remove(&user);
-        }
-    }
+    retain_subs(map, user, |(_, tx)| tx.unbounded_send(msg.to_owned()).is_ok());
 }

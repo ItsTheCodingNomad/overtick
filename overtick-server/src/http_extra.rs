@@ -15,9 +15,10 @@ use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 use crate::{
     diff::{format_user_id, parse_user_id},
     http::{
-        Json, Query, build_room_status_doc, extract_auth_user, iso_date, optional_name,
+        Json, Query, build_room_status_doc, extract_auth_user, iso_date, js_truthy, optional_name,
         parse_interior_pos, parse_room_name, tick_to_epoch_ms,
     },
+    http_game::authed,
     runtime::ServerState,
     steam::verify_ticket,
 };
@@ -557,13 +558,10 @@ async fn api_remove_flag(
     headers: HeaderMap,
     Json(req): Json<RemoveFlagReq>,
 ) -> impl IntoResponse {
-    let Some(uid) = extract_auth_user(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
-    };
-    match state.remove_flag_direct(uid, &req.name) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
-        Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
-    }
+    authed(&state, &headers, |uid| {
+        state.remove_flag_direct(uid, &req.name)?;
+        Ok(json!({}))
+    })
 }
 
 #[derive(Deserialize)]
@@ -942,15 +940,6 @@ fn js_to_number(v: &Value) -> f64 {
         Value::String(s) if s.trim().is_empty() => 0.0,
         Value::String(s) => s.trim().parse().unwrap_or(f64::NAN),
         other => other.cast_f64().unwrap_or(f64::NAN),
-    }
-}
-
-fn js_truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Static(simd_json::StaticNode::Null)) => false,
-        Some(Value::Static(simd_json::StaticNode::Bool(b))) => *b,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(other) => other.cast_f64().is_none_or(|n| n != 0.0 && !n.is_nan()),
     }
 }
 

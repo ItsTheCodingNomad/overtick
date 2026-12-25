@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use overtick_types::{
     BodyPartType, Color, Direction, ObjId, OrderType, Pos, PowerClass, PowerId, PowerState,
     ResourceType, RoomName, RoomStatusKind, Store, StoreCapacity, StructureType, UserId,
@@ -399,6 +401,14 @@ impl<'a> Reader<'a> {
 
     pub fn opt_smol_str(&mut self) -> Result<Option<SmolStr>, WireError> {
         self.opt(Self::smol_str)
+    }
+
+    pub fn map<K: Ord, V>(
+        &mut self,
+        mut f: impl FnMut(&mut Self) -> Result<(K, V), WireError>,
+    ) -> Result<BTreeMap<K, V>, WireError> {
+        let n = self.u32()?;
+        (0..n).map(|_| f(self)).collect()
     }
 
     pub fn vec<T>(

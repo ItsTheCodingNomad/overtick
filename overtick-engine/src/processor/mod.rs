@@ -1292,56 +1292,29 @@ fn freeze_actor_logistics(
     }
 }
 
+/// A macro because creep and power creep actions share these variants but no type.
+macro_rules! freeze_logistics {
+    ($action:expr, $ty:ident, $room:expr, $store:expr) => {{
+        let mut action = $action.clone();
+        let (target, resource, amount, is_withdraw) = match &mut action {
+            $ty::Drop { resource, amount } => (None, *resource, amount, false),
+            $ty::Transfer { target, resource, amount } => (Some(*target), *resource, amount, false),
+            $ty::Withdraw { target, resource, amount } => (Some(*target), *resource, amount, true),
+            _ => return action,
+        };
+        if amount.unwrap_or(0) == 0 {
+            *amount = Some(freeze_actor_logistics($room, $store, target, resource, is_withdraw));
+        }
+        action
+    }};
+}
+
 fn freeze_creep_action(room: &RoomState, actor: ObjId, action: &CreepAction) -> CreepAction {
-    let store = room.creep(actor).map(|c| &c.store);
-    match action {
-        CreepAction::Drop { resource, amount } if amount.unwrap_or(0) == 0 => CreepAction::Drop {
-            resource: *resource,
-            amount: Some(freeze_actor_logistics(room, store, None, *resource, false)),
-        },
-        CreepAction::Transfer { target, resource, amount } if amount.unwrap_or(0) == 0 => {
-            CreepAction::Transfer {
-                target: *target,
-                resource: *resource,
-                amount: Some(freeze_actor_logistics(room, store, Some(*target), *resource, false)),
-            }
-        }
-        CreepAction::Withdraw { target, resource, amount } if amount.unwrap_or(0) == 0 => {
-            CreepAction::Withdraw {
-                target: *target,
-                resource: *resource,
-                amount: Some(freeze_actor_logistics(room, store, Some(*target), *resource, true)),
-            }
-        }
-        other => other.clone(),
-    }
+    freeze_logistics!(action, CreepAction, room, room.creep(actor).map(|c| &c.store))
 }
 
 fn freeze_pc_action(room: &RoomState, actor: ObjId, action: &PowerCreepAction) -> PowerCreepAction {
-    let store = room.power_creep(actor).map(|p| &p.store);
-    match action {
-        PowerCreepAction::Drop { resource, amount } if amount.unwrap_or(0) == 0 => {
-            PowerCreepAction::Drop {
-                resource: *resource,
-                amount: Some(freeze_actor_logistics(room, store, None, *resource, false)),
-            }
-        }
-        PowerCreepAction::Transfer { target, resource, amount } if amount.unwrap_or(0) == 0 => {
-            PowerCreepAction::Transfer {
-                target: *target,
-                resource: *resource,
-                amount: Some(freeze_actor_logistics(room, store, Some(*target), *resource, false)),
-            }
-        }
-        PowerCreepAction::Withdraw { target, resource, amount } if amount.unwrap_or(0) == 0 => {
-            PowerCreepAction::Withdraw {
-                target: *target,
-                resource: *resource,
-                amount: Some(freeze_actor_logistics(room, store, Some(*target), *resource, true)),
-            }
-        }
-        other => other.clone(),
-    }
+    freeze_logistics!(action, PowerCreepAction, room, room.power_creep(actor).map(|p| &p.store))
 }
 
 fn freeze_link_transfer(

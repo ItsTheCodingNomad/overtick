@@ -134,11 +134,7 @@ fn decode_user_state(r: &mut Reader<'_>) -> Result<UserState, WireError> {
     let power = r.u64()?;
     let credits_milli = r.u64()?;
     let cpu_bucket_milli = r.i64()?;
-    let n = r.u32()? as usize;
-    let mut resources = BTreeMap::new();
-    for _ in 0..n {
-        resources.insert(r.resource()?, r.u32()?);
-    }
+    let resources = r.map(|r| Ok((r.resource()?, r.u32()?)))?;
     Ok(UserState { id, username, gcl, power, credits_milli, resources, cpu_bucket_milli })
 }
 
@@ -318,16 +314,12 @@ pub fn encode_room_status(w: &mut Writer<'_>, map: &BTreeMap<RoomName, RoomStatu
 }
 
 pub fn decode_room_status(bytes: &[u8]) -> Result<BTreeMap<RoomName, RoomStatusInfo>, WireError> {
-    let mut r = Reader::new(bytes);
-    let n = r.u32()? as usize;
-    let mut out = BTreeMap::new();
-    for _ in 0..n {
-        let rn = r.room_name()?;
-        let status = r.room_status_kind()?;
-        let end_time = r.opt_u32()?;
-        out.insert(rn, RoomStatusInfo { status, end_time });
-    }
-    Ok(out)
+    Reader::new(bytes).map(|r| {
+        Ok((
+            r.room_name()?,
+            RoomStatusInfo { status: r.room_status_kind()?, end_time: r.opt_u32()? },
+        ))
+    })
 }
 
 pub fn encode_usernames(w: &mut Writer<'_>, map: &BTreeMap<UserId, SmolStr>) {
@@ -339,14 +331,7 @@ pub fn encode_usernames(w: &mut Writer<'_>, map: &BTreeMap<UserId, SmolStr>) {
 }
 
 pub fn decode_usernames(bytes: &[u8]) -> Result<BTreeMap<UserId, SmolStr>, WireError> {
-    let mut r = Reader::new(bytes);
-    let n = r.u32()? as usize;
-    let mut out = BTreeMap::new();
-    for _ in 0..n {
-        let uid = r.user_id()?;
-        out.insert(uid, r.smol_str()?);
-    }
-    Ok(out)
+    Reader::new(bytes).map(|r| Ok((r.user_id()?, r.smol_str()?)))
 }
 
 pub fn encode_my_sites(w: &mut Writer<'_>, sites: &[(RoomName, ConstructionSite)]) {
@@ -469,12 +454,5 @@ pub fn encode_segments(w: &mut Writer<'_>, segments: &BTreeMap<u8, String>) {
 }
 
 pub fn decode_segments(bytes: &[u8]) -> Result<BTreeMap<u8, String>, WireError> {
-    let mut r = Reader::new(bytes);
-    let n = r.u32()? as usize;
-    let mut out = BTreeMap::new();
-    for _ in 0..n {
-        let id = r.u8()?;
-        out.insert(id, r.string()?);
-    }
-    Ok(out)
+    Reader::new(bytes).map(|r| Ok((r.u8()?, r.string()?)))
 }

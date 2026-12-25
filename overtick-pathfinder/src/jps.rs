@@ -82,21 +82,12 @@ pub(crate) fn is_blocked_edge_step(pos: WPos, n: WPos) -> bool {
         .unwrap_or(false)
 }
 
-fn x_border_neighbors(pos: WPos, dx: i32, exit_dir: i32) -> ([WPos; 3], usize) {
-    if dx == exit_dir {
-        ([pos.add(exit_dir, 0), WPos::NULL, WPos::NULL], 1)
-    } else if dx == -exit_dir {
-        ([pos.add(-exit_dir, -1), pos.add(-exit_dir, 0), pos.add(-exit_dir, 1)], 3)
-    } else {
-        ([WPos::NULL; 3], 0)
-    }
-}
-
-fn y_border_neighbors(pos: WPos, dy: i32, exit_dir: i32) -> ([WPos; 3], usize) {
-    if dy == exit_dir {
-        ([pos.add(0, exit_dir), WPos::NULL, WPos::NULL], 1)
-    } else if dy == -exit_dir {
-        ([pos.add(-1, -exit_dir), pos.add(0, -exit_dir), pos.add(1, -exit_dir)], 3)
+/// `at(out, side)` is the neighbor `out` steps across the border and `side` steps along it.
+fn exit_neighbors(d: i32, exit_dir: i32, at: impl Fn(i32, i32) -> WPos) -> ([WPos; 3], usize) {
+    if d == exit_dir {
+        ([at(d, 0), WPos::NULL, WPos::NULL], 1)
+    } else if d == -exit_dir {
+        ([at(d, -1), at(d, 0), at(d, 1)], 3)
     } else {
         ([WPos::NULL; 3], 0)
     }
@@ -105,12 +96,14 @@ fn y_border_neighbors(pos: WPos, dy: i32, exit_dir: i32) -> ([WPos; 3], usize) {
 /// Official `pf.cc` border-tile expansion: only moves through or away from the exit are legal.
 /// `None` for interior tiles; a border tile with 0 legal neighbors falls through to interior JPS.
 pub(crate) fn border_neighbors(pos: WPos, dx: i32, dy: i32) -> Option<([WPos; 3], usize)> {
+    let across_x = |out, side| pos.add(out, side);
+    let across_y = |out, side| pos.add(side, out);
     match pos.x % 50 {
-        0 => Some(x_border_neighbors(pos, dx, -1)),
-        49 => Some(x_border_neighbors(pos, dx, 1)),
+        0 => Some(exit_neighbors(dx, -1, across_x)),
+        49 => Some(exit_neighbors(dx, 1, across_x)),
         _ => match pos.y % 50 {
-            0 => Some(y_border_neighbors(pos, dy, -1)),
-            49 => Some(y_border_neighbors(pos, dy, 1)),
+            0 => Some(exit_neighbors(dy, -1, across_y)),
+            49 => Some(exit_neighbors(dy, 1, across_y)),
             _ => None,
         },
     }

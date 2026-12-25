@@ -381,17 +381,8 @@ fn load_users_array(arr: &[Value], default_gcl: u64, world: &mut World, mapper: 
 }
 
 fn load_closed_rooms(root: &Value) -> BTreeSet<RoomName> {
-    let mut closed = BTreeSet::new();
-    if let Some(arr) = root.get("closed").and_then(Value::as_array) {
-        for v in arr {
-            if let Some(s) = v.as_str()
-                && let Ok(name) = s.parse::<RoomName>()
-            {
-                closed.insert(name);
-            }
-        }
-    }
-    closed
+    let closed = root.get("closed").and_then(Value::as_array).into_iter().flatten();
+    closed.filter_map(|v| v.as_str()?.parse().ok()).collect()
 }
 
 fn extract_raw_memory(root: &Value) -> Option<String> {
@@ -404,17 +395,8 @@ fn extract_raw_memory(root: &Value) -> Option<String> {
 }
 
 fn extract_segments(root: &Value) -> BTreeMap<u8, String> {
-    let mut out = BTreeMap::new();
-    if let Some(obj) = root.get("segments").and_then(Value::as_object) {
-        for (k, v) in obj {
-            if let Ok(idx) = k.parse::<u8>()
-                && let Some(s) = v.as_str()
-            {
-                out.insert(idx, s.to_owned());
-            }
-        }
-    }
-    out
+    let segments = root.get("segments").and_then(Value::as_object).into_iter().flatten();
+    segments.filter_map(|(k, v)| Some((k.parse().ok()?, v.as_str()?.to_owned()))).collect()
 }
 
 fn parse_room(

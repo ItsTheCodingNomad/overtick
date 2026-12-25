@@ -384,35 +384,6 @@ impl<'a> Reach<'a> {
     }
 }
 
-fn creep_action_target(action: &CreepAction) -> Option<ObjId> {
-    match action {
-        CreepAction::MoveToCreep(id)
-        | CreepAction::Pull(id)
-        | CreepAction::Harvest(id)
-        | CreepAction::Attack(id)
-        | CreepAction::RangedAttack(id)
-        | CreepAction::Heal(id)
-        | CreepAction::RangedHeal(id)
-        | CreepAction::Build(id)
-        | CreepAction::Repair(id)
-        | CreepAction::Dismantle(id)
-        | CreepAction::UpgradeController(id)
-        | CreepAction::ClaimController(id)
-        | CreepAction::ReserveController(id)
-        | CreepAction::AttackController(id)
-        | CreepAction::GenerateSafeMode(id)
-        | CreepAction::Pickup(id) => Some(*id),
-        CreepAction::SignController { target, .. }
-        | CreepAction::Transfer { target, .. }
-        | CreepAction::Withdraw { target, .. } => Some(*target),
-        CreepAction::Move(_)
-        | CreepAction::RangedMassAttack
-        | CreepAction::Drop { .. }
-        | CreepAction::Say { .. }
-        | CreepAction::Suicide => None,
-    }
-}
-
 fn power_creep_action_target(action: &PowerCreepAction) -> Option<ObjId> {
     match action {
         PowerCreepAction::Pickup(id)
@@ -438,7 +409,7 @@ fn validate_intent_inner(
     match intent {
         Intent::Creep { actor, action } => {
             let creep = room.creep(*actor).ok_or(ErrorCode::NotFound)?;
-            let reach = Reach::new(room, creep_action_target(action), visible);
+            let reach = Reach::new(room, action.target(), visible);
             validate_creep_action(reach, time, user, creep, action, ctx)
         }
         Intent::Spawn { actor, action } => {

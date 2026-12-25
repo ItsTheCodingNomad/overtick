@@ -2,6 +2,8 @@ use std::f64::consts::{FRAC_2_PI, PI};
 
 use simd_json::{OwnedValue as Value, prelude::*};
 
+use crate::http::js_truthy;
+
 const I26: &str = "\n                          ";
 const I28: &str = "\n                            ";
 const I31: &str = "\n                               ";
@@ -146,19 +148,6 @@ fn escape(s: &str) -> String {
         }
     }
     out
-}
-
-fn js_truthy(value: Option<&Value>) -> bool {
-    match value {
-        None => false,
-        Some(v) if v.is_null() => false,
-        Some(v) => match (v.as_bool(), v.as_str(), v.cast_f64()) {
-            (Some(b), ..) => b,
-            (_, Some(s), _) => !s.is_empty(),
-            (.., Some(n)) => n != 0.0 && !n.is_nan(),
-            _ => true,
-        },
-    }
 }
 
 /// JS `ToNumber` for the numeric operands official feeds `param` into; strings become NaN.
@@ -323,9 +312,19 @@ fn rem_pio2_medium(t: f64, ix: u32) -> (i32, f64, f64) {
     (n, y0, (r - y0) - w)
 }
 
+/// `base`, moved by `delta` percent of a positive `param`.
+fn grow(p: f64, base: f64, delta: f64) -> f64 {
+    base + p.max(0.0) * delta / 100.0
+}
+
+/// `base`, moved by `delta` percent of a negative `param`.
+fn shrink(p: f64, base: f64, delta: f64) -> f64 {
+    base + p.min(0.0) * delta / 100.0
+}
+
 fn t1(p: f64) -> Paths {
-    let vert = if p > 0.0 { p * 30.0 / 100.0 } else { 0.0 };
-    let hor = if p < 0.0 { -p * 30.0 / 100.0 } else { 0.0 };
+    let vert = grow(p, 0.0, 30.0);
+    let hor = shrink(p, 0.0, -30.0);
     (
         format!("M 50 {} L {} 50 H {} Z", num(100.0 - vert), num(hor), num(100.0 - hor)),
         format!("M {} 50 H {} L 50 {} Z", num(hor), num(100.0 - hor), num(vert)),
@@ -333,8 +332,8 @@ fn t1(p: f64) -> Paths {
 }
 
 fn t2(p: f64) -> Paths {
-    let x = if p > 0.0 { p * 30.0 / 100.0 } else { 0.0 };
-    let y = if p < 0.0 { -p * 30.0 / 100.0 } else { 0.0 };
+    let x = grow(p, 0.0, 30.0);
+    let y = shrink(p, 0.0, -30.0);
     let (x, y, x2, y2) = (num(x), num(y), num(100.0 - x), num(100.0 - y));
     (
         format!("M {x} {y} L 50 50 L {x2} {y} V -1 H -1 Z"),
@@ -418,8 +417,8 @@ fn t9(p: f64) -> Paths {
 }
 
 fn t10(p: f64) -> Paths {
-    let r = if p > 0.0 { 30.0 + p * 50.0 / 100.0 } else { 30.0 };
-    let d = if p < 0.0 { 7.0 - p * 20.0 / 100.0 } else { 7.0 };
+    let r = grow(p, 30.0, 50.0);
+    let d = shrink(p, 7.0, -20.0);
     let (rs, top, bottom) = (num(r), num(50.0 - r), num(50.0 + r));
     let (right, left) = (num(50.0 + d + r), num(50.0 - d - r));
     (
@@ -429,7 +428,7 @@ fn t10(p: f64) -> Paths {
 }
 
 fn t11(p: f64) -> Paths {
-    let a1 = if p > 0.0 { 30.0 + p * 25.0 / 100.0 } else { 30.0 };
+    let a1 = grow(p, 30.0, 25.0);
     let a2 = match p {
         _ if p > 0.0 => 30.0 + p * 25.0 / 100.0,
         _ if p < 0.0 => 30.0 - p * 50.0 / 100.0,
@@ -450,8 +449,8 @@ fn t11(p: f64) -> Paths {
 }
 
 fn t12(p: f64) -> Paths {
-    let a1 = num(if p > 0.0 { 30.0 + p * 30.0 / 100.0 } else { 30.0 });
-    let a2 = if p < 0.0 { 35.0 + p * 15.0 / 100.0 } else { 35.0 };
+    let a1 = num(grow(p, 30.0, 30.0));
+    let a2 = shrink(p, 35.0, 15.0);
     (
         format!("M 0 {a1} H 100 V 100 H 0 Z"),
         format!(
@@ -463,8 +462,8 @@ fn t12(p: f64) -> Paths {
 }
 
 fn t13(p: f64) -> Paths {
-    let r = if p > 0.0 { 30.0 + p * 50.0 / 100.0 } else { 30.0 };
-    let d = if p < 0.0 { 0.0 - p * 20.0 / 100.0 } else { 0.0 };
+    let r = grow(p, 30.0, 50.0);
+    let d = shrink(p, 0.0, -20.0);
     let (rs, left) = (num(r), num(50.0 - r));
     (
         "M 0 0 H 50 V 100 H 0 Z".to_owned(),
@@ -526,13 +525,14 @@ fn blades16(a: f64, d: f64, offset: f64) -> String {
 fn t16(p: f64) -> Paths {
     let a = 30.0 * PI / 180.0;
     let a = if p > 0.0 { a + 30.0 * PI / 180.0 * p / 100.0 } else { a };
-    let d = if p < 0.0 { 25.0 + p * 25.0 / 100.0 } else { 25.0 };
+    let d = shrink(p, 25.0, 25.0);
     (blades16(a, d, -PI / 2.0), blades16(a, d, PI / 2.0))
 }
 
+// qual:allow(dry, duplicate) reason: "each badge type is its own formula"
 fn t17(p: f64) -> Paths {
-    let w = if p > 0.0 { 35.0 + p * 20.0 / 100.0 } else { 35.0 };
-    let h = if p < 0.0 { 45.0 - p * 30.0 / 100.0 } else { 45.0 };
+    let w = grow(p, 35.0, 20.0);
+    let h = shrink(p, 45.0, -30.0);
     let (l, r) = (num(50.0 - w), num(50.0 + w));
     (format!("M 50 45 L {l} {} H {r} Z", num(h + 45.0)), format!("M 50 0 L {l} {} H {r} Z", num(h)))
 }
@@ -551,7 +551,7 @@ fn blade18(a: f64, d: f64, i: u8) -> String {
 fn t18(p: f64) -> Paths {
     let a = 90.0 * PI / 180.0;
     let a = if p > 0.0 { a - 60.0 / 180.0 * PI * p / 100.0 } else { a };
-    let d = if p < 0.0 { 10.0 - p * 15.0 / 100.0 } else { 10.0 };
+    let d = shrink(p, 10.0, -15.0);
     (blade18(a, d, 0), blade18(a, d, 1) + &blade18(a, d, 2))
 }
 
@@ -567,8 +567,8 @@ fn t19(p: f64) -> Paths {
 }
 
 fn t20(p: f64) -> Paths {
-    let w = if p > 0.0 { 10.0 + p * 20.0 / 100.0 } else { 10.0 };
-    let h = if p < 0.0 { 20.0 + p * 40.0 / 100.0 } else { 20.0 };
+    let w = grow(p, 10.0, 20.0);
+    let h = shrink(p, 20.0, 40.0);
     (
         format!("M 0 {} H {} V 100 H 0 Z", num(50.0 - h), num(50.0 - w)),
         format!("M {} 0 V {} H 100 V 0 Z", num(50.0 + w), num(50.0 + h)),
@@ -576,8 +576,8 @@ fn t20(p: f64) -> Paths {
 }
 
 fn t21(p: f64) -> Paths {
-    let w = num(if p > 0.0 { 40.0 - p * 20.0 / 100.0 } else { 40.0 } + 50.0);
-    let h = if p < 0.0 { 50.0 + p * 20.0 / 100.0 } else { 50.0 };
+    let w = num(grow(p, 40.0, -20.0) + 50.0);
+    let h = shrink(p, 50.0, 20.0);
     let (hs, hr) = (num(h), num(100.0 - h));
     (
         format!("M 50 {hs} Q {w} 0 50 0 T 50 {hs} Z{I26}M 50 {hr} Q {w} 100 50 100 T 50 {hr} Z"),
@@ -611,14 +611,14 @@ fn zigzag(w: f64, h: f64, y: f64) -> String {
 }
 
 fn t23(p: f64) -> Paths {
-    let w = if p > 0.0 { 17.0 + p * 35.0 / 100.0 } else { 17.0 };
-    let h = if p < 0.0 { 25.0 - p * 23.0 / 100.0 } else { 25.0 };
+    let w = grow(p, 17.0, 35.0);
+    let h = shrink(p, 25.0, -23.0);
     (zigzag(w, h, 50.0 - h), zigzag(w, h, 50.0 + h))
 }
 
 fn t24(p: f64) -> Paths {
-    let w = if p > 0.0 { 50.0 + p * 60.0 / 100.0 } else { 50.0 };
-    let h = num(if p < 0.0 { 45.0 + p * 30.0 / 100.0 } else { 45.0 });
+    let w = grow(p, 50.0, 60.0);
+    let h = num(shrink(p, 45.0, 30.0));
     (
         format!("M 0 {h} L 50 70 L 100 {h} V 100 H 0 Z"),
         format!(

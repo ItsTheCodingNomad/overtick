@@ -782,19 +782,28 @@ fn cb_get_segments(
     }
 }
 
+fn store_segment_ids(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    max: usize,
+    field: fn(&mut BotOutput) -> &mut Option<Vec<u8>>,
+) {
+    let mut raw = args.get(0).to_rust_string_lossy(scope).into_bytes();
+    if let Ok(ids) = simd_json::from_slice::<Vec<u8>>(&mut raw)
+        && ids.len() <= max
+        && ids.iter().all(|&id| usize::from(id) < MEMORY_SEGMENT_COUNT)
+        && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
+    {
+        *field(&mut active.out) = Some(ids);
+    }
+}
+
 fn cb_set_active_segments(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_>,
 ) {
-    let mut raw = args.get(0).to_rust_string_lossy(scope).into_bytes();
-    if let Ok(ids) = simd_json::from_slice::<Vec<u8>>(&mut raw)
-        && ids.len() <= MEMORY_SEGMENTS_PER_TICK
-        && ids.iter().all(|&id| usize::from(id) < MEMORY_SEGMENT_COUNT)
-        && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
-    {
-        active.out.active_segments = Some(ids);
-    }
+    store_segment_ids(scope, &args, MEMORY_SEGMENTS_PER_TICK, |out| &mut out.active_segments);
 }
 
 fn cb_save_segments(
@@ -930,14 +939,7 @@ fn cb_set_public_segments(
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_>,
 ) {
-    let mut raw = args.get(0).to_rust_string_lossy(scope).into_bytes();
-    if let Ok(ids) = simd_json::from_slice::<Vec<u8>>(&mut raw)
-        && ids.len() <= MEMORY_SEGMENT_COUNT
-        && ids.iter().all(|&id| usize::from(id) < MEMORY_SEGMENT_COUNT)
-        && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
-    {
-        active.out.public_segments = Some(ids);
-    }
+    store_segment_ids(scope, &args, MEMORY_SEGMENT_COUNT, |out| &mut out.public_segments);
 }
 
 fn cb_set_default_public_segment(

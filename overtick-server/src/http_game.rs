@@ -49,7 +49,7 @@ fn respond(result: ApiResult) -> (StatusCode, Json<Value>) {
     }
 }
 
-fn authed(
+pub(crate) fn authed(
     state: &ServerState,
     headers: &HeaderMap,
     f: impl FnOnce(UserId) -> ApiResult,

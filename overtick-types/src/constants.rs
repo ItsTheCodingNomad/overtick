@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use strum::{Display, EnumDiscriminants, EnumString, IntoStaticStr, VariantArray};
+use strum::{Display, EnumDiscriminants, EnumString, FromRepr, IntoStaticStr, VariantArray};
 
 pub const INTENT_CPU_COST: f64 = 0.2;
 pub const RAW_MEMORY_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -256,7 +256,7 @@ pub const RAMPART_HITS_MAX: [u32; 9] =
 
 pub const EXTENSION_ENERGY_CAPACITY: [u32; 9] = [50, 50, 50, 50, 50, 50, 50, 100, 200];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, FromRepr)]
 #[repr(i8)]
 pub enum ErrorCode {
     Ok = 0,
@@ -285,25 +285,7 @@ impl ErrorCode {
 
     #[must_use]
     pub const fn from_i8(code: i8) -> Option<Self> {
-        match code {
-            0 => Some(Self::Ok),
-            -1 => Some(Self::NotOwner),
-            -2 => Some(Self::NoPath),
-            -3 => Some(Self::NameExists),
-            -4 => Some(Self::Busy),
-            -5 => Some(Self::NotFound),
-            -6 => Some(Self::NotEnough),
-            -7 => Some(Self::InvalidTarget),
-            -8 => Some(Self::Full),
-            -9 => Some(Self::NotInRange),
-            -10 => Some(Self::InvalidArgs),
-            -11 => Some(Self::Tired),
-            -12 => Some(Self::NoBodypart),
-            -14 => Some(Self::RclNotEnough),
-            -15 => Some(Self::GclNotEnough),
-            -16 => Some(Self::AccessDenied),
-            _ => None,
-        }
+        Self::from_repr(code)
     }
 
     /// Decodes a host FFI return code (`0` for `Ok`, negative `ErrorCode` discriminant for `Err`).

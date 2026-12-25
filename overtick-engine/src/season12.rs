@@ -607,8 +607,9 @@ mod tests {
             let attack = Intent::Creep { actor: hunter, action: CreepAction::RangedAttack(keeper) };
             let intents = BTreeMap::from([(room, vec![(user, attack)])]);
             world.step_with_mod(&intents, rule_mod);
-            let [tomb] = &world.rooms[&room].tombstones[..] else { panic!("one tombstone") };
-            tomb.store.is_empty()
+            let tombs = &world.rooms[&room].tombstones;
+            assert_eq!(tombs.len(), 1);
+            tombs[0].store.is_empty()
         };
         let s12 = Season12Mod::default();
         assert!(tomb_is_empty("E0N1", &s12));

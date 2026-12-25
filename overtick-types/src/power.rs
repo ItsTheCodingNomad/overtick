@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use strum::FromRepr;
 
 use crate::{
     Direction, EffectId, ObjId, Pos, ResourceType, RoomName, Say, Store, UserId,
@@ -61,7 +62,9 @@ impl PowerClass {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, FromRepr,
+)]
 #[repr(u16)]
 pub enum PowerId {
     GenerateOps = 1,
@@ -369,28 +372,7 @@ impl PowerId {
 
     #[must_use]
     pub const fn from_u16(raw: u16) -> Option<Self> {
-        match raw {
-            1 => Some(Self::GenerateOps),
-            2 => Some(Self::OperateSpawn),
-            3 => Some(Self::OperateTower),
-            4 => Some(Self::OperateStorage),
-            5 => Some(Self::OperateLab),
-            6 => Some(Self::OperateExtension),
-            7 => Some(Self::OperateObserver),
-            8 => Some(Self::OperateTerminal),
-            9 => Some(Self::DisruptSpawn),
-            10 => Some(Self::DisruptTower),
-            11 => Some(Self::DisruptSource),
-            12 => Some(Self::Shield),
-            13 => Some(Self::RegenSource),
-            14 => Some(Self::RegenMineral),
-            15 => Some(Self::DisruptTerminal),
-            16 => Some(Self::OperatePower),
-            17 => Some(Self::Fortify),
-            18 => Some(Self::OperateController),
-            19 => Some(Self::OperateFactory),
-            _ => None,
-        }
+        Self::from_repr(raw)
     }
 
     #[must_use]

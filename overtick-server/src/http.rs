@@ -522,13 +522,10 @@ async fn api_delete_branch(
     headers: HeaderMap,
     Json(req): Json<BranchNameRequest>,
 ) -> impl IntoResponse {
-    let Some(uid) = extract_auth_user(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
-    };
-    match state.delete_user_branch(uid, &req.branch) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": now_ms() }))),
-        Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
-    }
+    crate::http_game::authed(&state, &headers, |uid| {
+        state.delete_user_branch(uid, &req.branch)?;
+        Ok(json!({ "timestamp": now_ms() }))
+    })
 }
 
 async fn api_set_active_branch(

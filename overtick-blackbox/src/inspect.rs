@@ -414,7 +414,7 @@ pub fn intent_mentions_creep(intent: &Intent, labels: &EntityLabels, sub: &str) 
     let matches_id = |id: ObjId| labels.obj(id).contains(sub);
     match intent {
         Intent::Creep { actor, action } => {
-            matches_id(*actor) || creep_action_target(action).is_some_and(matches_id)
+            matches_id(*actor) || action.target().is_some_and(matches_id)
         }
         Intent::Spawn { actor, action } => {
             matches_id(*actor) || spawn_mentions(action, labels, sub)
@@ -448,35 +448,6 @@ const fn lab_target(action: &LabAction) -> Option<ObjId> {
     match action {
         LabAction::BoostCreep { target, .. } | LabAction::UnboostCreep(target) => Some(*target),
         LabAction::RunReaction { .. } | LabAction::ReverseReaction { .. } => None,
-    }
-}
-
-const fn creep_action_target(action: &CreepAction) -> Option<ObjId> {
-    match action {
-        CreepAction::MoveToCreep(t)
-        | CreepAction::Pull(t)
-        | CreepAction::Harvest(t)
-        | CreepAction::Attack(t)
-        | CreepAction::RangedAttack(t)
-        | CreepAction::Heal(t)
-        | CreepAction::RangedHeal(t)
-        | CreepAction::Build(t)
-        | CreepAction::Repair(t)
-        | CreepAction::Dismantle(t)
-        | CreepAction::UpgradeController(t)
-        | CreepAction::ClaimController(t)
-        | CreepAction::ReserveController(t)
-        | CreepAction::AttackController(t)
-        | CreepAction::GenerateSafeMode(t)
-        | CreepAction::Pickup(t)
-        | CreepAction::SignController { target: t, .. }
-        | CreepAction::Transfer { target: t, .. }
-        | CreepAction::Withdraw { target: t, .. } => Some(*t),
-        CreepAction::Move(_)
-        | CreepAction::RangedMassAttack
-        | CreepAction::Drop { .. }
-        | CreepAction::Say { .. }
-        | CreepAction::Suicide => None,
     }
 }
 
