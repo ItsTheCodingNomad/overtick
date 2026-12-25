@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod cpu_time;
 pub mod director;
 pub mod meter;
 pub mod processor;
@@ -11,6 +12,7 @@ pub mod stronghold;
 pub mod validate;
 pub mod worldgen;
 
+pub use cpu_time::{BOT_WALL_LIMIT_MS, CpuDeadline, ThreadClock};
 pub use director::{
     DirectorConfig, InvaderRole, InvaderSize, WorldDirectorMod, invader_body, plan_invader_squad,
     restock_npc_market_orders, spawn_invader_wave,

@@ -20,7 +20,7 @@ pub struct V8SandboxConfig {
     /// `Game.cpu.limit`, refilling the bucket each tick.
     pub cpu_limit: f64,
     /// Hard wall-clock cap in milliseconds on top of the official `tickLimit + 5` loop
-    /// timeout; also bounds end-of-tick Memory/segment work.
+    /// timeout, which counts CPU time; also bounds end-of-tick Memory/segment work.
     pub timeout_ms: u64,
     /// Maximum V8 old-space heap size in bytes.
     pub max_heap_bytes: usize,
@@ -34,7 +34,7 @@ impl Default for V8SandboxConfig {
     fn default() -> Self {
         Self {
             cpu_limit: overtick_types::constants::CPU_DEFAULT_LIMIT,
-            timeout_ms: 5_000,
+            timeout_ms: overtick_engine::BOT_WALL_LIMIT_MS,
             max_heap_bytes: 256 * 1024 * 1024,
             max_logs_per_tick: 64,
             max_log_bytes: 1024,

@@ -3358,7 +3358,10 @@ async fn steam_ticket_creates_an_account_once_and_survives_a_restart() {
 
 #[test]
 fn endless_loops_of_several_bots_overlap() {
-    let state = ServerState::new(World::new(1), None, ServerConfig::default()).unwrap();
+    let mut config = ServerConfig::default();
+    // The wall-clock cap, since loops that share a busy core take longer to use up their CPU.
+    config.v8_sandbox.timeout_ms = 500;
+    let state = ServerState::new(World::new(1), None, config).unwrap();
     let upload = |name: &str, body: &str| {
         let (user, _) = state.register_or_signin(name).unwrap();
         let main = format!("module.exports.loop = function() {{ {body} }};");

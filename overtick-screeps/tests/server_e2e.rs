@@ -2,7 +2,7 @@
 //! `fixtures/pathfinder-bot`, a `screeps-game-api` bot, on `overtick-server`: each tick it runs the
 //! same searches through the runtime's `PathFinder` and through `overtick_screeps::pathfinder`.
 
-use std::{collections::BTreeMap, path::Path, process::Command};
+use std::{collections::BTreeMap, path::Path, process::Command, sync::Mutex};
 
 use base64::Engine as _;
 use overtick_engine::{RoomState, SectorConfig, generate_sector_world};
@@ -16,6 +16,9 @@ const SCENARIOS: usize = 10;
 
 /// The bot's modules: `main`, its loader, wasm-bindgen's glue, and the wasm.
 fn bundle(main: String) -> BTreeMap<String, JsModule> {
+    // The tests write and read the same files.
+    static FILES: Mutex<()> = Mutex::new(());
+    let _files = FILES.lock();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture = root.join("fixtures/pathfinder-bot");
     let target = root.join("../target/wasm-fixtures");

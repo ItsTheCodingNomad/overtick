@@ -1,12 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use overtick_engine::{
-    Bot, GlobalValidationCtx, IntentSink, IntentValidationCtx, World, WorldSnapshot,
-    validate_global_intent_snapshot, validate_visible_intent,
+    BOT_WALL_LIMIT_MS, Bot, CpuDeadline, GlobalValidationCtx, IntentSink, IntentValidationCtx,
+    ThreadClock, World, WorldSnapshot, validate_global_intent_snapshot, validate_visible_intent,
 };
 use overtick_rules::IntentCpu;
 use overtick_types::{
@@ -36,7 +36,7 @@ use overtick_wire::{
 };
 use wasmtime::{
     Caller, Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits,
-    StoreLimitsBuilder, Trap, TypedFunc,
+    StoreLimitsBuilder, Trap, TypedFunc, UpdateDeadline,
 };
 
 use crate::config::{SandboxConfig, TickOutcome, WasmError, WasmTickResult};
@@ -109,13 +109,13 @@ struct ActiveTick {
     global_accepted: Vec<(UserId, GlobalIntent)>,
     accepted_count: u32,
     intent_cpu: IntentCpu,
-    start: Instant,
+    clock: ThreadClock,
     channel_scratch: Vec<u8>,
 }
 
 impl ActiveTick {
     fn cpu_used(&self) -> f64 {
-        self.start.elapsed().as_secs_f64() * 1000.0 + self.intent_cpu.running()
+        self.clock.elapsed_ms() + self.intent_cpu.running()
     }
 }
 
@@ -125,6 +125,7 @@ struct HostState {
     terrains: BTreeMap<RoomName, Terrain>,
     sent_terrains: BTreeSet<RoomName>,
     active: Option<ActiveTick>,
+    deadline: CpuDeadline,
 }
 
 /// Persistent sandboxed Wasmtime instance for a single player bot.
@@ -168,10 +169,18 @@ impl WasmBotInstance {
             terrains: BTreeMap::new(),
             sent_terrains: BTreeSet::new(),
             active: None,
+            deadline: CpuDeadline::start(cpu_loop_timeout_ms(CPU_MAX_PER_TICK), BOT_WALL_LIMIT_MS),
         };
         let mut store = Store::new(engine, state);
         store.limiter(|s| &mut s.limits);
-        store.set_epoch_deadline(epochs_within(cpu_loop_timeout_ms(CPU_MAX_PER_TICK)));
+        store.epoch_deadline_callback(|ctx| {
+            if ctx.data().deadline.passed() {
+                Err(Trap::Interrupt.into())
+            } else {
+                Ok(UpdateDeadline::Continue(1))
+            }
+        });
+        store.set_epoch_deadline(1);
 
         let mut linker = Linker::<HostState>::new(engine);
         register_host_imports(&mut linker)?;
@@ -343,11 +352,13 @@ impl WasmBotInstance {
             global_accepted: Vec::new(),
             accepted_count: 0,
             intent_cpu: IntentCpu::default(),
-            start: Instant::now(),
+            clock: ThreadClock::start(),
             channel_scratch: Vec::new(),
         });
 
-        self.store.set_epoch_deadline(epochs_within(cpu_loop_timeout_ms(tick_limit)));
+        self.store.data_mut().deadline =
+            CpuDeadline::start(cpu_loop_timeout_ms(tick_limit), BOT_WALL_LIMIT_MS);
+        self.store.set_epoch_deadline(1);
         let outcome = self.invoke_guest();
         let cpu_used = self.store.data().active.as_ref().map_or(0.0, ActiveTick::cpu_used);
 
@@ -417,11 +428,6 @@ impl Bot for WasmBotInstance {
         sink.accept_bot_output(res.output);
         sink.accept_prevalidated(res.intents, res.global_intents);
     }
-}
-
-/// The current epoch is already partly over, hence one more.
-const fn epochs_within(ms: u64) -> u64 {
-    ms.div_ceil(EPOCH_MS) + 1
 }
 
 fn classify_wasm_error(err: &wasmtime::Error) -> TickOutcome {

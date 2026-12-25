@@ -2574,6 +2574,7 @@ dependencies = [
  "overtick-types",
  "rayon",
  "rustc-hash",
+ "rustix 1.1.7",
  "serde",
  "simd-json",
  "smallvec",

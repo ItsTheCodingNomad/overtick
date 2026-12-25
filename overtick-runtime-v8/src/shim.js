@@ -1,3 +1,5 @@
+// `host` holds the Rust callbacks. Bots never see it: `host.tick_start` would hide their CPU use.
+(function (host) {
 'use strict';
 
 const _JSON_parse = JSON.parse;
@@ -170,7 +172,7 @@ let pendingTargets = [];
 function submitIntent(roomName, intentObj) {
   const targets = pendingTargets;
   pendingTargets = [];
-  const code = __overtick_submit_intent(roomName, JSON.stringify(intentObj));
+  const code = host.submit_intent(roomName, JSON.stringify(intentObj));
   if (code === ERR_INVALID_TARGET) targets.forEach(assertTargetObject);
   return code;
 }
@@ -685,7 +687,7 @@ globalThis.PathFinder = {
       goals: goalList,
       opts: cleanOpts,
     };
-    const rawRes = __overtick_pathfind(JSON.stringify(req), roomCb);
+    const rawRes = host.pathfind(JSON.stringify(req), roomCb);
     const res = JSON.parse(rawRes);
     res.path = res.path.map((p) => new RoomPosition(p.x, p.y, p.room));
     return res;
@@ -783,8 +785,8 @@ function targetId(t) {
 function submitDrop(roomName, intentOf, resource, amount) {
   if (amount !== undefined && amount !== null && Number(amount) < 0) {
     const all = JSON.stringify(intentOf({ Drop: { resource, amount: null } }));
-    const code = __overtick_check_intent(roomName, all);
-    if (code === OK) __overtick_charge_intent();
+    const code = host.check_intent(roomName, all);
+    if (code === OK) host.charge_intent();
     return code;
   }
   return submitIntent(roomName, intentOf({ Drop: { resource, amount: toUintOpt(amount) } }));
@@ -816,7 +818,7 @@ Object.assign(Creep.prototype, {
     return OK;
   },
   cancelOrder(methodName) {
-    return this.room ? __overtick_cancel_order(this.room.name, this.id, String(methodName)) : ERR_NOT_FOUND;
+    return this.room ? host.cancel_order(this.room.name, this.id, String(methodName)) : ERR_NOT_FOUND;
   },
   toString() { return `[creep ${this.name}]`; },
   move(target) {
@@ -1203,12 +1205,12 @@ Object.assign(Flag.prototype, {
     if (encoded === null && Number.isFinite(x) && Number.isFinite(y)) {
       // Official removes the flag, then the create fails its range check: the flag is gone.
       const code = this.remove();
-      if (code === OK) __overtick_charge_intent();
+      if (code === OK) host.charge_intent();
       return code;
     }
     if (encoded === null) return ERR_INVALID_TARGET;
     const code = submitGlobalIntent({ Flag: { SetPosition: { name: this.name, room: roomName || this.pos.roomName, pos: encoded } } });
-    if (code === OK) __overtick_charge_intent();
+    if (code === OK) host.charge_intent();
     return code;
   },
   setColor(c, sc) {
@@ -1216,7 +1218,7 @@ Object.assign(Flag.prototype, {
     const secondary = sc || c;
     if (!COLORS_ALL.includes(secondary)) return ERR_INVALID_ARGS;
     const code = submitGlobalIntent({ Flag: { SetColor: { name: this.name, color: COLOR_TO_ENUM[c], secondary_color: COLOR_TO_ENUM[secondary] } } });
-    if (code === OK) __overtick_charge_intent();
+    if (code === OK) host.charge_intent();
     return code;
   },
 });
@@ -2068,15 +2070,15 @@ Room.deserializePath = function (str) {
 
 
 globalThis.InterShardMemory = {
-  getLocal() { return __overtick_get_intershard_memory(); },
+  getLocal() { return host.get_intershard_memory(); },
   setLocal(v) {
     if (v === null || v === undefined) {
-      __overtick_set_intershard_memory(null);
+      host.set_intershard_memory(null);
       return;
     }
     if (typeof v !== 'string') throw new Error('InterShardMemory value is not a string');
     if (v.length > 100 * 1024) throw new RangeError('InterShardMemory exceeds 100 KB limit');
-    const code = __overtick_set_intershard_memory(v);
+    const code = host.set_intershard_memory(v);
     if (code !== 0) throw new RangeError('InterShardMemory exceeds 100 KB limit');
   },
   getRemote() { return null; },
@@ -2086,11 +2088,11 @@ globalThis.RawMemory = {
   segments: {},
   foreignSegment: undefined,
   get() {
-    return __overtick_get_raw_memory();
+    return host.get_raw_memory();
   },
   set(value) {
     if (typeof value !== 'string') throw new Error('Raw memory value is not a string');
-    if (__overtick_set_raw_memory(value, false) !== 0) {
+    if (host.set_raw_memory(value, false) !== 0) {
       throw new Error('Raw memory length exceeded 2 MB limit');
     }
     delete this._parsed;
@@ -2102,7 +2104,7 @@ globalThis.RawMemory = {
       if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${n}`);
       return num;
     });
-    __overtick_set_active_segments(JSON.stringify(parsed));
+    host.set_active_segments(JSON.stringify(parsed));
   },
   setPublicSegments(ids) {
     if (!Array.isArray(ids) || ids.length > 100) throw new Error('At most 100 public segments allowed');
@@ -2111,28 +2113,28 @@ globalThis.RawMemory = {
       if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${n}`);
       return num;
     });
-    __overtick_set_public_segments(JSON.stringify(parsed));
+    host.set_public_segments(JSON.stringify(parsed));
   },
   setDefaultPublicSegment(id) {
     if (id === null || id === undefined) {
-      __overtick_set_default_public_segment(null);
+      host.set_default_public_segment(null);
       return;
     }
     const num = Number(id);
     if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${id}`);
-    __overtick_set_default_public_segment(num);
+    host.set_default_public_segment(num);
   },
   get interShardSegment() { return globalThis.InterShardMemory.getLocal(); },
   set interShardSegment(v) { globalThis.InterShardMemory.setLocal(v); },
   setActiveForeignSegment(username, id) {
     if (username === null || username === undefined) {
-      __overtick_set_active_foreign_segment(null, null);
+      host.set_active_foreign_segment(null, null);
     } else if (id === undefined || id === null) {
-      __overtick_set_active_foreign_segment(String(username), null);
+      host.set_active_foreign_segment(String(username), null);
     } else {
       const num = Number(id);
       if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${id}`);
-      __overtick_set_active_foreign_segment(String(username), num);
+      host.set_active_foreign_segment(String(username), num);
     }
   },
 };
@@ -2145,10 +2147,10 @@ function formatConsoleArg(a) {
 }
 
 globalThis.console = {
-  log(...args) { __overtick_log(args.map(formatConsoleArg).join(' ')); },
-  logUnsafe(...args) { __overtick_log(args.map(formatConsoleArg).join(' ')); },
-  warn(...args) { __overtick_log(args.map(formatConsoleArg).join(' ')); },
-  error(...args) { __overtick_log(args.map(formatConsoleArg).join(' ')); },
+  log(...args) { host.log(args.map(formatConsoleArg).join(' ')); },
+  logUnsafe(...args) { host.log(args.map(formatConsoleArg).join(' ')); },
+  warn(...args) { host.log(args.map(formatConsoleArg).join(' ')); },
+  error(...args) { host.log(args.map(formatConsoleArg).join(' ')); },
 };
 
 const __modules = Object.create(null);
@@ -2157,17 +2159,17 @@ const __moduleCache = Object.create(null);
 const __loadingModules = new Set();
 __moduleCache['lodash'] = globalThis._;
 
-globalThis.__overtick_register_module = function (name, source) {
+function registerModule(name, source) {
   __modules[name] = source;
   delete __binaryModules[name];
   delete __moduleCache[name];
-};
+}
 
-globalThis.__overtick_register_binary_module = function (name, bytes) {
+function registerBinaryModule(name, bytes) {
   __binaryModules[name] = bytes;
   delete __modules[name];
   delete __moduleCache[name];
-};
+}
 
 globalThis.require = function (name) {
   const clean = __modules[name] !== undefined || __binaryModules[name] !== undefined
@@ -2214,7 +2216,7 @@ class RoomTerrain {
   constructor(roomName) {
     const rn = String(roomName);
     if (!parseRoomXY(rn)) throw new Error(`Invalid room name: ${rn}`);
-    const raw = __overtick_get_room_terrain(rn);
+    const raw = host.get_room_terrain(rn);
     if (!raw) throw new Error(`Could not access room ${rn}`);
     this.roomName = rn;
     this._raw = raw;
@@ -2395,7 +2397,7 @@ Object.assign(PowerCreep.prototype, {
   cancelOrder(methodName) {
     if (!this.my) return ERR_NOT_OWNER;
     if (!this.room) return ERR_BUSY;
-    return __overtick_cancel_order(this.room.name, this.id, String(methodName));
+    return host.cancel_order(this.room.name, this.id, String(methodName));
   },
   move(target) {
     if (!this.room) return ERR_BUSY;
@@ -2706,7 +2708,7 @@ function findRoomRoute(fromRoom, toRoom, opts) {
 }
 
 function submitGlobalIntent(intent) {
-  return __overtick_submit_global_intent(JSON.stringify(intent));
+  return host.submit_global_intent(JSON.stringify(intent));
 }
 
 function hydrateMarket(snap) {
@@ -2780,7 +2782,7 @@ function hydrateMarket(snap) {
         active = globalThis._.filter(active, filter);
       }
       if (roomName !== undefined && roomName !== null) {
-        active = active.filter((o) => !o.roomName || __overtick_has_terminal_connection(String(roomName), o.roomName));
+        active = active.filter((o) => !o.roomName || host.has_terminal_connection(String(roomName), o.roomName));
       }
       return active;
     },
@@ -2844,10 +2846,10 @@ function hydrateMarket(snap) {
   };
 }
 
-globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
+function runTick(snapshotJson, consoleJson) {
   __defaultCostMatrixCache = Object.create(null);
-  globalThis.RawMemory.segments = JSON.parse(__overtick_get_segments() || '{}');
-  const rawForeign = __overtick_get_foreign_segment();
+  globalThis.RawMemory.segments = JSON.parse(host.get_segments() || '{}');
+  const rawForeign = host.get_foreign_segment();
   globalThis.RawMemory.foreignSegment = rawForeign ? JSON.parse(rawForeign) : undefined;
   delete globalThis.RawMemory._parsed;
   // Official game.js pins the first parse as a read-only value, so `Memory = x` never sticks;
@@ -2858,7 +2860,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
     get() {
       let parsed;
       try {
-        parsed = JSON.parse(__overtick_get_raw_memory() || '{}');
+        parsed = JSON.parse(host.get_raw_memory() || '{}');
         if (parsed && typeof parsed === 'object') Object.setPrototypeOf(parsed, null);
       } catch (_) {
         parsed = null;
@@ -2887,7 +2889,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
   __mapVisualSize = 0;
 
   let notifyCount = 0;
-  const cpuInfo = JSON.parse(__overtick_cpu_info());
+  const cpuInfo = JSON.parse(host.cpu_info());
   const gclTotal = snap.user_state ? snap.user_state.gcl || 0 : 0;
   const gclLevel = Math.floor(Math.pow(gclTotal / 1000000, 1 / 2.4)) + 1;
   const gclBase = gclLevel <= 1 ? 0 : Math.pow(gclLevel - 1, 2.4) * 1000000;
@@ -2907,9 +2909,9 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
       shardLimits: { shard0: cpuInfo.limit },
       unlocked: false,
       unlockedTime: undefined,
-      getUsed: () => __overtick_cpu_used(),
-      getHeapStatistics: () => JSON.parse(__overtick_heap_stats()),
-      halt: () => __overtick_cpu_halt(),
+      getUsed: () => host.cpu_used(),
+      getHeapStatistics: () => JSON.parse(host.heap_stats()),
+      halt: () => host.cpu_halt(),
       unlock: () => ERR_NOT_ENOUGH_RESOURCES,
       setShardLimits(limits) {
         if (!limits || typeof limits !== 'object' || Array.isArray(limits)) return ERR_INVALID_ARGS;
@@ -2945,18 +2947,18 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
     notify() {
       if (notifyCount >= 20) return ERR_FULL;
       notifyCount++;
-      __overtick_charge_intent();
+      host.charge_intent();
       return OK;
     },
     map: {
-      hasTerminalConnection: (r1, r2) => __overtick_has_terminal_connection(String(r1), String(r2)),
+      hasTerminalConnection: (r1, r2) => host.has_terminal_connection(String(r1), String(r2)),
       getRoomTerrain: (roomName) => new RoomTerrain(roomName),
       getTerrainAt(x, y, roomName) {
         const p = typeof x === 'object' && x !== null ? (x.pos || x) : { x, y, roomName };
         if (typeof p.x !== 'number' || typeof p.y !== 'number' || p.x < 0 || p.x > 49 || p.y < 0 || p.y > 49) {
           return undefined;
         }
-        if (!__overtick_room_exists(String(p.roomName))) return undefined;
+        if (!host.room_exists(String(p.roomName))) return undefined;
         const v = new RoomTerrain(p.roomName).get(p.x, p.y);
         return v === 1 ? 'wall' : v === 2 ? 'swamp' : 'plain';
       },
@@ -2965,7 +2967,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
         return !!st && st.status !== 'closed';
       },
       describeExits: (roomName) => {
-        const raw = __overtick_describe_exits(String(roomName));
+        const raw = host.describe_exits(String(roomName));
         return raw ? JSON.parse(raw) : null;
       },
       findRoute: (fromRoom, toRoom, opts) => findRoomRoute(fromRoom, toRoom, opts),
@@ -2980,7 +2982,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
         let dx = Math.abs(x2 - x1);
         let dy = Math.abs(y2 - y1);
         if (continuous) {
-          const ws = __overtick_world_size();
+          const ws = host.world_size();
           dx = Math.min(ws - dx, dx);
           dy = Math.min(ws - dy, dy);
         }
@@ -2993,11 +2995,11 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
         if (info) {
           return { status: info.status, timestamp: info.end_time != null ? info.end_time : null };
         }
-        return __overtick_room_exists(rn)
+        return host.room_exists(rn)
           ? { status: 'normal', timestamp: null }
           : { status: 'closed', timestamp: null };
       },
-      getWorldSize: () => __overtick_world_size(),
+      getWorldSize: () => host.world_size(),
       visual: MapVisual,
     },
     season12: { score: snap.season12_score || 0 },
@@ -3068,7 +3070,7 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
     }
   }
 
-  __overtick_tick_start();
+  host.tick_start();
   const mainMod = globalThis.require('main');
   if (mainMod && typeof mainMod.loop === 'function') {
     mainMod.loop();
@@ -3081,17 +3083,17 @@ globalThis.__overtick_run_tick = function (snapshotJson, consoleJson) {
   const consoleCmds = consoleJson ? JSON.parse(consoleJson) : [];
   for (const expr of consoleCmds) {
     try {
-      __overtick_console_result('' + (0, eval)(expr));
+      host.console_result('' + (0, eval)(expr));
     } catch (e) {
-      __overtick_console_error(e && e.stack ? String(e.stack) : String(e && e.message ? e.message : e));
+      host.console_error(e && e.stack ? String(e.stack) : String(e && e.message ? e.message : e));
       break;
     }
   }
-};
+}
 
 // Runs after the loop even if it threw or timed out (runtime.js:246-269);
 // a throw here discards the whole tick.
-globalThis.__overtick_finish_tick = function () {
+function finishTick() {
   const visOut = {};
   for (const [rn, list] of Object.entries(__visualStore)) {
     if (Array.isArray(list) && list.length > 0) {
@@ -3099,17 +3101,20 @@ globalThis.__overtick_finish_tick = function () {
     }
   }
   if (Object.keys(visOut).length > 0) {
-    __overtick_save_visuals(JSON.stringify(visOut));
+    host.save_visuals(JSON.stringify(visOut));
   }
   if (__mapVisualStore.length > 0) {
-    __overtick_save_map_visual(__mapVisualStore.join('\n'));
+    host.save_map_visual(__mapVisualStore.join('\n'));
   }
   if (globalThis.RawMemory._parsed) {
-    __overtick_set_raw_memory(JSON.stringify(globalThis.RawMemory._parsed), true);
+    host.set_raw_memory(JSON.stringify(globalThis.RawMemory._parsed), true);
   }
   const segs = globalThis.RawMemory.segments;
-  const segErr = __overtick_save_segments(
+  const segErr = host.save_segments(
     JSON.stringify(Object.keys(segs).map((k) => [k, typeof segs[k] === 'string' ? segs[k] : null])),
   );
   if (segErr) throw segErr;
-};
+}
+
+return { registerModule, registerBinaryModule, runTick, finishTick };
+})

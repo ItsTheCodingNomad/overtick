@@ -262,7 +262,28 @@ fn js_heap_exhaustion_restarts_the_isolate() {
 }
 
 #[test]
-fn js_vision_isolation_hides_enemy_room_and_rejects_blind_intent() {
+fn cpu_time_leaves_out_waiting_and_bots_cannot_reach_the_host() {
+    let (world, user) = runtime_parity_world(1);
+    let src = r#"
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    module.exports.loop = function() {
+      const before = Game.cpu.getUsed();
+      Atomics.wait(pause, 0, 0, 60);
+      console.log(Game.cpu.getUsed() - before < 20);
+      const own = Object.getOwnPropertyNames(globalThis);
+      console.log(own.filter((name) => /overtick/.test(name)).length);
+      console.log(typeof host, typeof runTick);
+    };
+    "#;
+    let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
+    bot.set_cpu_bucket(0.0);
+    let res = bot.run_tick(&world, user).unwrap();
+    assert_eq!(res.outcome, V8TickOutcome::Ok, "60 ms of waiting fits a 30 ms CPU timeout");
+    assert_eq!(res.output.logs, ["true", "0", "undefined undefined"]);
+}
+
+#[test]
+fn js_vision_isolation_hides_enemy_room() {
     let user = UserId(1);
     let enemy = UserId(2);
     let home: RoomName = "W0N0".parse().unwrap();
@@ -285,16 +306,13 @@ fn js_vision_isolation_hides_enemy_room_and_rejects_blind_intent() {
     let src = r#"
     module.exports.loop = function() {
       const seen = Object.keys(Game.rooms).join(',');
-      const code = __overtick_submit_intent('E0N0', JSON.stringify({
-        Creep: { actor: '0000000000000000000003e7', action: 'Suicide' }
-      }));
-      console.log(seen + '|' + code);
+      console.log(seen + '|' + Game.getObjectById('0000000000000000000003e7'));
     };
     "#;
     let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
     let res = bot.run_tick(&world, user).unwrap();
     assert_eq!(res.outcome, V8TickOutcome::Ok);
-    assert_eq!(res.output.logs, vec!["W0N0|-5"]);
+    assert_eq!(res.output.logs, vec!["W0N0|null"]);
     assert_eq!(res.accepted_intents, 0);
 }
 

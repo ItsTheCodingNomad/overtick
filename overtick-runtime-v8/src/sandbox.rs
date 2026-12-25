@@ -1,11 +1,10 @@
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Condvar, Mutex, Once, mpsc},
+    sync::{Arc, Once, mpsc},
     thread,
-    time::{Duration, Instant},
 };
 
-use overtick_engine::{Bot, IntentSink, World, WorldSnapshot};
+use overtick_engine::{Bot, IntentSink, ThreadClock, World, WorldSnapshot};
 use overtick_types::{
     BotOutput, RoomName, Terrain, TickSnapshot, UserId,
     constants::{
@@ -20,6 +19,7 @@ use crate::{
     config::{ForeignSegment, JsModule, V8Error, V8SandboxConfig, V8TickOutcome, V8TickResult},
     constants_bridge::screeps_constants_json,
     heap::{HeapGuard, near_heap_limit},
+    watchdog::Watchdog,
 };
 
 const LODASH_SOURCE: &str = include_str!("lodash-3.10.1.min.js");
@@ -36,8 +36,10 @@ pub fn init_v8_platform() {
 }
 
 struct V8IsolateState {
-    // Drop `context` before `isolate` so all v8::Global handles release before Isolate teardown.
+    // `isolate` comes last so all v8::Global handles release before Isolate teardown.
     context: v8::Global<v8::Context>,
+    run_tick: v8::Global<v8::Function>,
+    finish_tick: v8::Global<v8::Function>,
     isolate: v8::OwnedIsolate,
 }
 
@@ -219,14 +221,15 @@ impl V8BotInstance {
                 halt_requested: false,
                 console_results: Vec::new(),
                 console_error: None,
-                start: Instant::now(),
+                clock: ThreadClock::start(),
             });
         }
 
         let heap = HeapGuard::enter(&state.isolate);
         let outcome =
-            run_guarded(state, cpu_loop_timeout_ms(tick_limit).min(self.config.timeout_ms), |st| {
-                invoke_js_tick(st, &snapshot_json, &console_json)
+            run_guarded(state, cpu_loop_timeout_ms(tick_limit), self.config.timeout_ms, |st| {
+                let run_tick = st.run_tick.clone();
+                invoke_shim(st, &run_tick, &[&snapshot_json, &console_json])
             });
         let halt = state
             .isolate
@@ -236,7 +239,10 @@ impl V8BotInstance {
         let mut finish = if halt || heap.exhausted() {
             V8TickOutcome::Ok
         } else {
-            run_guarded(state, self.config.timeout_ms, invoke_js_finish)
+            run_guarded(state, self.config.timeout_ms, self.config.timeout_ms, |st| {
+                let finish_tick = st.finish_tick.clone();
+                invoke_shim(st, &finish_tick, &[])
+            })
         };
         let exhausted = heap.exhausted();
         drop(heap);
@@ -330,10 +336,11 @@ fn empty_result(outcome: V8TickOutcome, cpu_bucket: f64) -> V8TickResult {
 /// so a late watchdog fire cannot poison the next call.
 fn run_guarded(
     state: &mut V8IsolateState,
-    timeout_ms: u64,
+    cpu_ms: u64,
+    wall_ms: u64,
     f: impl FnOnce(&mut V8IsolateState) -> V8TickOutcome,
 ) -> V8TickOutcome {
-    let watchdog = spawn_watchdog(state.isolate.thread_safe_handle(), timeout_ms);
+    let watchdog = Watchdog::start(state.isolate.thread_safe_handle(), cpu_ms, wall_ms);
     let outcome = f(state);
     watchdog.cancel();
     state.isolate.cancel_terminate_execution();
@@ -351,68 +358,78 @@ fn build_isolate_state(
     isolate.add_near_heap_limit_callback(near_heap_limit, std::ptr::null_mut());
 
     let heap = HeapGuard::enter(&isolate);
-    let context = load_context(&mut isolate, modules);
+    let loaded = load_context(&mut isolate, modules);
     if heap.exhausted() {
         return Err(V8Error::HeapExhausted);
     }
-    Ok(V8IsolateState { context: context?, isolate })
+    let LoadedShim { context, run_tick, finish_tick } = loaded?;
+    Ok(V8IsolateState { context, run_tick, finish_tick, isolate })
+}
+
+struct LoadedShim {
+    context: v8::Global<v8::Context>,
+    run_tick: v8::Global<v8::Function>,
+    finish_tick: v8::Global<v8::Function>,
 }
 
 fn load_context(
     isolate: &mut v8::OwnedIsolate,
     modules: &BTreeMap<String, JsModule>,
-) -> Result<v8::Global<v8::Context>, V8Error> {
+) -> Result<LoadedShim, V8Error> {
     v8::scope!(let handle_scope, isolate);
     let ctx = v8::Context::new(handle_scope, v8::ContextOptions::default());
-    let mut scope = v8::ContextScope::new(handle_scope, ctx);
-    let global = ctx.global(&scope);
-    install_host_callbacks(&mut scope, global);
-    eval_script(&mut scope, LODASH_SOURCE, CompileOptions::NoCompileOptions)?;
+    let scope = &mut v8::ContextScope::new(handle_scope, ctx);
+    let host = v8::Object::new(scope);
+    install_host_callbacks(scope, host);
+    v8::tc_scope!(let tc, scope);
+    eval_script(tc, LODASH_SOURCE, CompileOptions::NoCompileOptions)?;
     eval_script(
-        &mut scope,
+        tc,
         &format!("Object.assign(globalThis, {});", screeps_constants_json()),
         CompileOptions::NoCompileOptions,
     )?;
     // The first API call should not bill the bot for compiling the shim.
-    eval_script(&mut scope, SHIM_SOURCE, CompileOptions::EagerCompile)?;
+    let init = eval_script(tc, SHIM_SOURCE, CompileOptions::EagerCompile)?;
+    let init = v8::Local::<v8::Function>::try_from(init)
+        .map_err(|_| V8Error::Init("the shim is not a function".to_owned()))?;
+    let shim = call(tc, init, &[host.into()])?
+        .to_object(tc)
+        .ok_or_else(|| V8Error::Init("the shim returned no functions".to_owned()))?;
+    let register_text = shim_fn(tc, shim, "registerModule")?;
+    let register_binary = shim_fn(tc, shim, "registerBinaryModule")?;
     for (name, entry) in modules {
+        let key = new_string(tc, name)?.into();
         match entry {
             JsModule::Text(src) => {
-                call_register_module(&mut scope, global, "__overtick_register_module", name, src)?;
+                let src = new_string(tc, src)?.into();
+                call(tc, register_text, &[key, src])?;
             }
             JsModule::Binary { binary } => {
-                call_register_binary_module(&mut scope, global, name, binary)?;
+                let bytes = new_byte_array(tc, name, binary)?.into();
+                call(tc, register_binary, &[key, bytes])?;
             }
         }
     }
-    Ok(v8::Global::new(&scope, ctx))
+    let run_tick = shim_fn(tc, shim, "runTick")?;
+    let finish_tick = shim_fn(tc, shim, "finishTick")?;
+    Ok(LoadedShim {
+        context: v8::Global::new(tc, ctx),
+        run_tick: v8::Global::new(tc, run_tick),
+        finish_tick: v8::Global::new(tc, finish_tick),
+    })
 }
 
-fn invoke_js_tick(
+fn invoke_shim(
     state: &mut V8IsolateState,
-    snapshot_json: &str,
-    console_json: &str,
+    func: &v8::Global<v8::Function>,
+    args: &[&str],
 ) -> V8TickOutcome {
-    invoke_global_fn(state, "__overtick_run_tick", &[snapshot_json, console_json])
-}
-
-fn invoke_js_finish(state: &mut V8IsolateState) -> V8TickOutcome {
-    invoke_global_fn(state, "__overtick_finish_tick", &[])
-}
-
-fn invoke_global_fn(state: &mut V8IsolateState, name: &str, args: &[&str]) -> V8TickOutcome {
     v8::scope!(let handle_scope, &mut state.isolate);
     let ctx = v8::Local::new(handle_scope, &state.context);
     let scope = &mut v8::ContextScope::new(handle_scope, ctx);
     v8::tc_scope!(let tc, scope);
 
-    let global = ctx.global(tc);
-    let Some(func) = v8::String::new(tc, name)
-        .and_then(|key| global.get(tc, key.into()))
-        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-    else {
-        return V8TickOutcome::Exception(format!("missing {name}"));
-    };
+    let func = v8::Local::new(tc, func);
     let mut call_args: Vec<v8::Local<'_, v8::Value>> = Vec::with_capacity(args.len());
     for arg in args {
         let Some(s) = v8::String::new(tc, arg) else {
@@ -420,7 +437,7 @@ fn invoke_global_fn(state: &mut V8IsolateState, name: &str, args: &[&str]) -> V8
         };
         call_args.push(s.into());
     }
-    let _ = func.call(tc, global.into(), &call_args);
+    let _ = func.call(tc, v8::undefined(tc).into(), &call_args);
 
     if tc.is_execution_terminating() {
         return V8TickOutcome::TimedOut;
@@ -454,72 +471,64 @@ fn forward_v8_result(res: V8TickResult, sink: &mut IntentSink<'_>) {
     }
 }
 
-fn eval_script(
-    scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>,
+type Scope<'p, 's, 'o, 'i> = v8::PinnedRef<'p, v8::TryCatch<'s, 'o, v8::HandleScope<'i>>>;
+
+fn eval_script<'i>(
+    tc: &Scope<'_, '_, 'i, '_>,
     source: &str,
     options: CompileOptions,
-) -> Result<(), V8Error> {
-    v8::tc_scope!(let tc, scope);
-    let code =
-        v8::String::new(tc, source).ok_or_else(|| V8Error::Compile("string alloc".to_owned()))?;
-    let mut source = Source::new(code, None);
+) -> Result<v8::Local<'i, v8::Value>, V8Error> {
+    let mut source = Source::new(new_string(tc, source)?, None);
     let script = script_compiler::compile(tc, &mut source, options, NoCacheReason::NoReason)
         .ok_or_else(|| V8Error::Compile(extract_tc_error(tc)))?;
-    let _ = script.run(tc).ok_or_else(|| V8Error::Runtime(extract_tc_error(tc)))?;
-    Ok(())
+    script.run(tc).ok_or_else(|| V8Error::Runtime(extract_tc_error(tc)))
 }
 
-fn call_register_module(
-    scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>,
-    global: v8::Local<'_, v8::Object>,
-    fn_name: &str,
+fn new_string<'i>(
+    tc: &Scope<'_, '_, 'i, '_>,
+    text: &str,
+) -> Result<v8::Local<'i, v8::String>, V8Error> {
+    v8::String::new(tc, text).ok_or_else(|| V8Error::Init("string alloc".to_owned()))
+}
+
+fn call<'i>(
+    tc: &Scope<'_, '_, 'i, '_>,
+    func: v8::Local<'_, v8::Function>,
+    args: &[v8::Local<'_, v8::Value>],
+) -> Result<v8::Local<'i, v8::Value>, V8Error> {
+    let this = v8::undefined(tc).into();
+    func.call(tc, this, args).ok_or_else(|| V8Error::Runtime(extract_tc_error(tc)))
+}
+
+fn shim_fn<'i>(
+    tc: &Scope<'_, '_, 'i, '_>,
+    shim: v8::Local<'_, v8::Object>,
     name: &str,
-    payload: &str,
-) -> Result<(), V8Error> {
-    v8::tc_scope!(let tc, scope);
-    let key = v8::String::new(tc, fn_name).ok_or_else(|| V8Error::Init("alloc".to_owned()))?;
-    let func = global
-        .get(tc, key.into())
-        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-        .ok_or_else(|| V8Error::Init(format!("missing {fn_name}")))?;
-    let n = v8::String::new(tc, name).ok_or_else(|| V8Error::Init("alloc name".to_owned()))?;
-    let s =
-        v8::String::new(tc, payload).ok_or_else(|| V8Error::Init("alloc payload".to_owned()))?;
-    let args: [v8::Local<'_, v8::Value>; 2] = [n.into(), s.into()];
-    func.call(tc, global.into(), &args).ok_or_else(|| V8Error::Runtime(extract_tc_error(tc)))?;
-    Ok(())
+) -> Result<v8::Local<'i, v8::Function>, V8Error> {
+    let key = new_string(tc, name)?;
+    shim.get(tc, key.into())
+        .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok())
+        .ok_or_else(|| V8Error::Init(format!("missing {name}")))
 }
 
-fn call_register_binary_module(
-    scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>,
-    global: v8::Local<'_, v8::Object>,
+fn new_byte_array<'i>(
+    tc: &Scope<'_, '_, 'i, '_>,
     name: &str,
     b64: &str,
-) -> Result<(), V8Error> {
+) -> Result<v8::Local<'i, v8::Uint8Array>, V8Error> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let clean: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     let bytes = STANDARD
         .decode(&clean)
         .map_err(|e| V8Error::Init(format!("invalid base64 in binary module `{name}`: {e}")))?;
     let len = bytes.len();
-    v8::tc_scope!(let tc, scope);
-    let key = v8::String::new(tc, "__overtick_register_binary_module")
-        .ok_or_else(|| V8Error::Init("alloc".to_owned()))?;
-    let func = global
-        .get(tc, key.into())
-        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-        .ok_or_else(|| V8Error::Init("missing __overtick_register_binary_module".to_owned()))?;
-    let n = v8::String::new(tc, name).ok_or_else(|| V8Error::Init("alloc name".to_owned()))?;
     let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-    let ab = v8::ArrayBuffer::with_backing_store(tc, &store);
-    let u8_arr = v8::Uint8Array::new(tc, ab, 0, len)
-        .ok_or_else(|| V8Error::Init("alloc Uint8Array".to_owned()))?;
-    let args: [v8::Local<'_, v8::Value>; 2] = [n.into(), u8_arr.into()];
-    func.call(tc, global.into(), &args).ok_or_else(|| V8Error::Runtime(extract_tc_error(tc)))?;
-    Ok(())
+    let buffer = v8::ArrayBuffer::with_backing_store(tc, &store);
+    v8::Uint8Array::new(tc, buffer, 0, len)
+        .ok_or_else(|| V8Error::Init("alloc Uint8Array".to_owned()))
 }
 
-fn extract_tc_error(tc: &v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) -> String {
+fn extract_tc_error(tc: &Scope<'_, '_, '_, '_>) -> String {
     if let Some(stack) = tc.stack_trace() {
         let s = stack.to_rust_string_lossy(tc);
         if !s.is_empty() {
@@ -527,41 +536,6 @@ fn extract_tc_error(tc: &v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<
         }
     }
     tc.exception().map_or_else(|| "unknown v8 error".to_owned(), |e| e.to_rust_string_lossy(tc))
-}
-
-struct WatchdogGuard {
-    state: Arc<(Mutex<bool>, Condvar)>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl WatchdogGuard {
-    fn cancel(mut self) {
-        let (lock, cvar) = &*self.state;
-        if let Ok(mut done) = lock.lock() {
-            *done = true;
-            cvar.notify_one();
-        }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-fn spawn_watchdog(isolate_handle: v8::IsolateHandle, timeout_ms: u64) -> WatchdogGuard {
-    let state = Arc::new((Mutex::new(false), Condvar::new()));
-    let worker_state = Arc::clone(&state);
-    let timeout = Duration::from_millis(timeout_ms.max(1));
-    let handle = thread::spawn(move || {
-        let (lock, cvar) = &*worker_state;
-        if let Ok(guard) = lock.lock()
-            && !*guard
-            && let Ok((done, _)) = cvar.wait_timeout(guard, timeout)
-            && !*done
-        {
-            isolate_handle.terminate_execution();
-        }
-    });
-    WatchdogGuard { state, handle: Some(handle) }
 }
 
 enum WorkerCmd {

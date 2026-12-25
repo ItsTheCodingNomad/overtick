@@ -61,6 +61,7 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 rayon = "1"
 redb = "5"
 rustc-hash = "2"
+rustix = { version = "1", features = ["time"] }
 screeps-game-api = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

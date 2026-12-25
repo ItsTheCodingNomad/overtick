@@ -1,7 +1,7 @@
-use std::{cell::Cell, collections::BTreeMap, sync::Arc, time::Instant};
+use std::{cell::Cell, collections::BTreeMap, sync::Arc};
 
 use overtick_engine::{
-    GlobalValidationCtx, IntentValidationCtx, validate_global_intent_snapshot,
+    GlobalValidationCtx, IntentValidationCtx, ThreadClock, validate_global_intent_snapshot,
     validate_visible_intent,
 };
 use overtick_pathfinder::{
@@ -41,12 +41,12 @@ pub(crate) struct ActiveV8Tick {
     pub halt_requested: bool,
     pub console_results: Vec<String>,
     pub console_error: Option<String>,
-    pub start: Instant,
+    pub clock: ThreadClock,
 }
 
 impl ActiveV8Tick {
     fn compute_ms(&self) -> f64 {
-        self.start.elapsed().as_secs_f64() * 1000.0
+        self.clock.elapsed_ms()
     }
 
     /// `Game.cpu.getUsed()`: the running intent charge, refunds included (runtime.js).
@@ -67,45 +67,45 @@ pub(crate) struct V8HostSlot {
 
 pub(crate) fn install_host_callbacks(
     scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>,
-    global: v8::Local<'_, v8::Object>,
+    host: v8::Local<'_, v8::Object>,
 ) {
-    bind_fn(scope, global, "__overtick_submit_intent", cb_submit_intent);
-    bind_fn(scope, global, "__overtick_check_intent", cb_check_intent);
-    bind_fn(scope, global, "__overtick_submit_global_intent", cb_submit_global_intent);
-    bind_fn(scope, global, "__overtick_cancel_order", cb_cancel_order);
-    bind_fn(scope, global, "__overtick_charge_intent", cb_charge_intent);
-    bind_fn(scope, global, "__overtick_has_terminal_connection", cb_has_terminal_connection);
-    bind_fn(scope, global, "__overtick_get_room_terrain", cb_get_room_terrain);
-    bind_fn(scope, global, "__overtick_room_exists", cb_room_exists);
-    bind_fn(scope, global, "__overtick_world_size", cb_world_size);
-    bind_fn(scope, global, "__overtick_describe_exits", cb_describe_exits);
-    bind_fn(scope, global, "__overtick_pathfind", cb_pathfind);
-    bind_fn(scope, global, "__overtick_get_raw_memory", cb_get_raw_memory);
-    bind_fn(scope, global, "__overtick_set_raw_memory", cb_set_raw_memory);
-    bind_fn(scope, global, "__overtick_get_intershard_memory", cb_get_intershard_memory);
-    bind_fn(scope, global, "__overtick_set_intershard_memory", cb_set_intershard_memory);
-    bind_fn(scope, global, "__overtick_get_segments", cb_get_segments);
-    bind_fn(scope, global, "__overtick_set_active_segments", cb_set_active_segments);
-    bind_fn(scope, global, "__overtick_save_segments", cb_save_segments);
-    bind_fn(scope, global, "__overtick_get_foreign_segment", cb_get_foreign_segment);
-    bind_fn(scope, global, "__overtick_set_public_segments", cb_set_public_segments);
-    bind_fn(scope, global, "__overtick_set_default_public_segment", cb_set_default_public_segment);
-    bind_fn(scope, global, "__overtick_set_active_foreign_segment", cb_set_active_foreign_segment);
-    bind_fn(scope, global, "__overtick_cpu_used", cb_cpu_used);
-    bind_fn(scope, global, "__overtick_cpu_info", cb_cpu_info);
-    bind_fn(scope, global, "__overtick_tick_start", cb_tick_start);
-    bind_fn(scope, global, "__overtick_heap_stats", cb_heap_stats);
-    bind_fn(scope, global, "__overtick_cpu_halt", cb_cpu_halt);
-    bind_fn(scope, global, "__overtick_log", cb_log);
-    bind_fn(scope, global, "__overtick_console_result", cb_console_result);
-    bind_fn(scope, global, "__overtick_console_error", cb_console_error);
-    bind_fn(scope, global, "__overtick_save_visuals", cb_save_visuals);
-    bind_fn(scope, global, "__overtick_save_map_visual", cb_save_map_visual);
+    bind_fn(scope, host, "submit_intent", cb_submit_intent);
+    bind_fn(scope, host, "check_intent", cb_check_intent);
+    bind_fn(scope, host, "submit_global_intent", cb_submit_global_intent);
+    bind_fn(scope, host, "cancel_order", cb_cancel_order);
+    bind_fn(scope, host, "charge_intent", cb_charge_intent);
+    bind_fn(scope, host, "has_terminal_connection", cb_has_terminal_connection);
+    bind_fn(scope, host, "get_room_terrain", cb_get_room_terrain);
+    bind_fn(scope, host, "room_exists", cb_room_exists);
+    bind_fn(scope, host, "world_size", cb_world_size);
+    bind_fn(scope, host, "describe_exits", cb_describe_exits);
+    bind_fn(scope, host, "pathfind", cb_pathfind);
+    bind_fn(scope, host, "get_raw_memory", cb_get_raw_memory);
+    bind_fn(scope, host, "set_raw_memory", cb_set_raw_memory);
+    bind_fn(scope, host, "get_intershard_memory", cb_get_intershard_memory);
+    bind_fn(scope, host, "set_intershard_memory", cb_set_intershard_memory);
+    bind_fn(scope, host, "get_segments", cb_get_segments);
+    bind_fn(scope, host, "set_active_segments", cb_set_active_segments);
+    bind_fn(scope, host, "save_segments", cb_save_segments);
+    bind_fn(scope, host, "get_foreign_segment", cb_get_foreign_segment);
+    bind_fn(scope, host, "set_public_segments", cb_set_public_segments);
+    bind_fn(scope, host, "set_default_public_segment", cb_set_default_public_segment);
+    bind_fn(scope, host, "set_active_foreign_segment", cb_set_active_foreign_segment);
+    bind_fn(scope, host, "cpu_used", cb_cpu_used);
+    bind_fn(scope, host, "cpu_info", cb_cpu_info);
+    bind_fn(scope, host, "tick_start", cb_tick_start);
+    bind_fn(scope, host, "heap_stats", cb_heap_stats);
+    bind_fn(scope, host, "cpu_halt", cb_cpu_halt);
+    bind_fn(scope, host, "log", cb_log);
+    bind_fn(scope, host, "console_result", cb_console_result);
+    bind_fn(scope, host, "console_error", cb_console_error);
+    bind_fn(scope, host, "save_visuals", cb_save_visuals);
+    bind_fn(scope, host, "save_map_visual", cb_save_map_visual);
 }
 
 fn bind_fn(
     scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>,
-    global: v8::Local<'_, v8::Object>,
+    host: v8::Local<'_, v8::Object>,
     name: &str,
     callback: impl v8::MapFnTo<v8::FunctionCallback>,
 ) {
@@ -113,7 +113,7 @@ fn bind_fn(
         return;
     };
     if let Some(func) = v8::Function::new(scope, callback) {
-        let _ = global.set(scope, key.into(), func.into());
+        let _ = host.set(scope, key.into(), func.into());
     }
 }
 
@@ -616,7 +616,7 @@ fn cb_tick_start(
     _rv: v8::ReturnValue<'_>,
 ) {
     if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
-        active.start = Instant::now();
+        active.clock = ThreadClock::start();
     }
 }
 
