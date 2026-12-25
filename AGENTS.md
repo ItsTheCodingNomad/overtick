@@ -31,8 +31,9 @@ sentence, one place for a fact to two, and short reports to long ones.
   reason, rejected alternative), 1–2 lines. Default: no comment.
 - Paraphrase test: hide the code and read the comment; if it restates the code,
   delete it.
-- Only `ARCHITECTURE.md`, `AGENTS.md`, and `README.md` live at root unless
-  asked.
+- Only `ARCHITECTURE.md`, `AGENTS.md`, `README.md`, and `CHANGELOG.md` live at
+  root unless asked.
+- What a bot or server owner has to change goes in `CHANGELOG.md` with the change.
 
 ## Verification & Gates
 
@@ -41,7 +42,8 @@ Run `./scripts/check.sh` before considering any change done. It enforces:
 2. `cargo clippy --workspace --all-targets -- -D warnings`.
 3. `cargo clippy` on the `wasm32-unknown-unknown` crates (see the script).
 4. `rustqual` complexity and duplication checks.
-5. `cargo test --workspace` (including `@screeps/engine` differential tests).
+5. `scripts/api-check.sh`: a break in a published API needs a version bump.
+6. `cargo test --workspace` (including `@screeps/engine` differential tests).
 
 Every new engine mechanic must include a differential test against `oracle/`
 matching official `@screeps/engine` behavior.

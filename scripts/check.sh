@@ -23,5 +23,8 @@ cargo clippy -p overtick-types -p overtick-rules -p overtick-wire -p overtick-pa
 echo "==> rustqual (complexity + DRY gate)"
 node scripts/qual-gate.mjs
 
+echo "==> published API against the last release"
+./scripts/api-check.sh
+
 echo "==> cargo test"
 cargo test --workspace

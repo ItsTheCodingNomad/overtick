@@ -53,8 +53,12 @@ What outside code may lean on, by reader:
   `rules` and `host` are the whole promise; `types` lists each game type by
   name, so an addition to `overtick-types` is not published by accident.
 - **Simulators and rigs** add `overtick-engine` and the SDK's `native` feature.
-  These may change, with the replacement named in the commit.
+  These may change, with the replacement named in `CHANGELOG.md`.
 - Every other crate, and the SDK's hidden `wire` and `wasm_abi`, is internal.
+
+All crates share one version, and a release is a `v*` tag. Before 1.0 a break
+raises the minor version, in `Cargo.toml` and its `=` requirements, in the first
+commit that breaks; `scripts/api-check.sh` compares with the last tag.
 
 ## 2. Core Data Model
 

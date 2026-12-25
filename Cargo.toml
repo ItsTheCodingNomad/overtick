@@ -26,18 +26,19 @@ exclude = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-publish = false
+repository = "https://github.com/Xerxes-2/overtick"
 
 [workspace.dependencies]
-overtick-types = { path = "overtick-types" }
-overtick-rules = { path = "overtick-rules" }
-overtick-wire = { path = "overtick-wire" }
-overtick-pathfinder = { path = "overtick-pathfinder" }
-overtick-engine = { path = "overtick-engine" }
-overtick-sdk = { path = "overtick-sdk" }
-overtick-runtime-wasm = { path = "overtick-runtime-wasm" }
-overtick-runtime-v8 = { path = "overtick-runtime-v8" }
-overtick-server = { path = "overtick-server" }
+# Exact, so crates of different releases never mix: the internal ones break in any release.
+overtick-types = { path = "overtick-types", version = "=0.1.0" }
+overtick-rules = { path = "overtick-rules", version = "=0.1.0" }
+overtick-wire = { path = "overtick-wire", version = "=0.1.0" }
+overtick-pathfinder = { path = "overtick-pathfinder", version = "=0.1.0" }
+overtick-engine = { path = "overtick-engine", version = "=0.1.0" }
+overtick-sdk = { path = "overtick-sdk", version = "=0.1.0" }
+overtick-runtime-wasm = { path = "overtick-runtime-wasm", version = "=0.1.0" }
+overtick-runtime-v8 = { path = "overtick-runtime-v8", version = "=0.1.0" }
+overtick-server = { path = "overtick-server", version = "=0.1.0" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 arrow-array = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }

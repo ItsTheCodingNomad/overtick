@@ -44,7 +44,7 @@
         in
         rustPlatform.buildRustPackage (
           {
-            version = "0.1.0";
+            version = (pkgs.lib.importTOML ./Cargo.toml).workspace.package.version;
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter =

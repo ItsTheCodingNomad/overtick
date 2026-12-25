@@ -1,9 +1,11 @@
 [package]
 name = "overtick-sdk"
+description = "Write a Screeps bot in Rust, test it in milliseconds, ship the same .wasm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+readme = "../README.md"
 
 [features]
 default = ["local-validate"]

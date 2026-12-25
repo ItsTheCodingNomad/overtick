@@ -1,9 +1,10 @@
 [package]
 name = "overtick-rules"
+description = "Screeps intent validation shared by the overtick engine and SDK"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
 
 [dependencies]
 overtick-types.workspace = true

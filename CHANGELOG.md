@@ -1,0 +1,35 @@
+# Changelog
+
+What a bot or a server owner has to change, newest first.
+
+## 0.1.0 — 2026-12-25
+
+The first tagged release. Coming from a pinned commit (`94497fc0` or later):
+
+**Bots**
+
+- Depend on `overtick-sdk` alone; drop `overtick-types` and
+  `overtick-pathfinder`. Game types are in `overtick_sdk::types`, path search in
+  `overtick_sdk::pathfinder`.
+- `view::X`, `out::X` and `native::X` are now `overtick_sdk::X`; `types::boosts::X`
+  and `types::commodities::X` are now `types::X`.
+- `rules` holds only `can_place_construction_site`.
+- A panic is logged. Override `ScreepsBot::on_panic` to save something first, and
+  `ScreepsBot::before_decode` to time the decode.
+- `host::cpu_used` and `host::has_terminal_connection` work without a `WorldView`.
+- `RoomState` has no `actions` or `npc_move`; bots always got them empty.
+
+**Simulators**
+
+- `World.rooms` holds `overtick_engine::Room`, which derefs to `RoomState` and has
+  `actions` and `npc_move`. Turn a `RoomState` into one with `.into()`.
+- `LoggedAction`, `LoggedActionKind`, `NpcMoveMemory` and `BotOutput` are in
+  `overtick_engine`.
+
+**Servers**
+
+- Bots are billed and timed out by thread CPU time, not wall time.
+- `ArrayBuffer` and WASM memory count toward a JavaScript bot's memory limit.
+- `--start-at` holds the world still until a set time; `overtick token` issues a
+  player's token; a NixOS module is in the flake ([guide](docs/SERVER.md)).
+- Older saves load unchanged.

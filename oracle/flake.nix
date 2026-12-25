@@ -78,12 +78,24 @@
             cargoHash = "sha256-qb8ezR6unXcp/zE64pCQEtDAilKeBNVxg2xNm6eQp3g=";
             doCheck = false;
           };
+          # nixpkgs trails the releases that read the newest rustdoc format.
+          semverChecks = pkgs.rustPlatform.buildRustPackage rec {
+            pname = "cargo-semver-checks";
+            version = "0.52.0";
+            src = pkgs.fetchCrate {
+              inherit pname version;
+              hash = "sha256-oAA9Cgo2OuPu4v4mGYwGpBr0TZm1499jAWoFE78tDXA=";
+            };
+            cargoHash = "sha256-h8HMTs2OUFQWsA912MXIP1+kaY2Wu2TConcl2S7jOiA=";
+            doCheck = false;
+          };
         in
         {
           default = pkgs.mkShell {
             packages = [
               modules.nodejs
               rustqual
+              semverChecks
             ];
             # `node` on PATH is the one the native pathfinder was built against.
             shellHook = ''

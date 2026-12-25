@@ -27,11 +27,11 @@ with the same results in 1.5–2.3× less time.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-overtick-sdk = { git = "https://github.com/Xerxes-2/overtick" }
+overtick-sdk = { git = "https://github.com/Xerxes-2/overtick", tag = "v0.1.0" }
 
 [dev-dependencies]
-overtick-engine = { git = "https://github.com/Xerxes-2/overtick" }
-overtick-sdk = { git = "https://github.com/Xerxes-2/overtick", features = ["native"] }
+overtick-engine = { git = "https://github.com/Xerxes-2/overtick", tag = "v0.1.0" }
+overtick-sdk = { git = "https://github.com/Xerxes-2/overtick", tag = "v0.1.0", features = ["native"] }
 ```
 
 ```rust
@@ -116,7 +116,7 @@ const { createBridge } = require("bridge");
 module.exports.loop = createBridge(require("my_bot"));
 ```
 
-Build the bot and take `bridge.js` from the same overtick commit: the two share
+Build the bot and take `bridge.js` from the same overtick release: the two share
 a binary format that is versioned together.
 
 ## Run your own server
@@ -156,6 +156,8 @@ cargo run --release -p overtick-blackbox --features replay -- diff \
 ```
 
 ---
+
+[CHANGELOG.md](CHANGELOG.md) says what to change when you upgrade.
 
 Contributing: [ARCHITECTURE.md](ARCHITECTURE.md) has the design, and
 `./scripts/check.sh` must pass. MIT licensed.

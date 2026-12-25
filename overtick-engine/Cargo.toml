@@ -1,9 +1,10 @@
 [package]
 name = "overtick-engine"
+description = "Deterministic Screeps simulation engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
 
 [dependencies]
 overtick-pathfinder.workspace = true
