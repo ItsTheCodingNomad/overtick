@@ -32,8 +32,6 @@ pub struct TerminalTransfer {
     pub target_room: RoomName,
     pub resource: ResourceType,
     pub amount: u32,
-    pub energy_cost: u32,
-    pub cooldown: u32,
     pub description: Option<SmolStr>,
 }
 

@@ -1053,12 +1053,6 @@ pub fn default_user_badge(uid: UserId) -> Value {
     })
 }
 
-/// Collects user records (`_id`, `username`, `badge`) for every user referenced in `room`.
-#[must_use]
-pub fn collect_room_users(world: &World, room: &RoomState) -> Map {
-    collect_room_users_with_badges(world, room, &BTreeMap::new())
-}
-
 /// Collects user records applying custom user badges where configured.
 #[must_use]
 pub fn collect_room_users_with_badges(
@@ -1091,18 +1085,6 @@ fn format_flag_entry(f: &overtick_types::Flag) -> String {
         f.pos.x(),
         f.pos.y()
     )
-}
-
-/// Serializes all flags in `room_name` into official Screeps `name~c1~c2~x~y|...` format.
-#[must_use]
-pub fn serialize_room_flags(world: &World, room_name: RoomName) -> String {
-    world
-        .flags
-        .values()
-        .filter(|f| f.room == room_name)
-        .map(format_flag_entry)
-        .collect::<Vec<_>>()
-        .join("|")
 }
 
 /// Serializes only `viewer`'s flags in `room_name` (`None` -> empty string).

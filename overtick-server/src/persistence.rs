@@ -180,16 +180,6 @@ impl WorldStore {
         self.db.as_ref().ok_or(StorageError::Storage(redb::StorageError::DatabaseClosed))
     }
 
-    /// Atomically persists world metadata plus only the specified `dirty_rooms`
-    /// (or all rooms when `dirty_rooms` is `None`).
-    pub fn save_world(
-        &self,
-        world: &World,
-        dirty_rooms: Option<&BTreeSet<RoomName>>,
-    ) -> Result<(), StorageError> {
-        self.save_world_atomic(world, dirty_rooms, &BTreeMap::new(), &BTreeMap::new())
-    }
-
     /// Atomically persists `World` metadata, dirty rooms, user memories, and user segments
     /// in a single ACID `redb` write transaction so crashes never split world vs memory state.
     pub fn save_world_atomic(
@@ -538,21 +528,8 @@ impl WorldStore {
             .collect())
     }
 
-    pub fn save_user_memory(&self, user: UserId, bytes: &[u8]) -> Result<(), StorageError> {
-        self.put_entry(MEMORY_TABLE, user.0, bytes)
-    }
-
     pub fn list_user_memories(&self) -> Result<Vec<(UserId, Vec<u8>)>, StorageError> {
         self.scan_entries(MEMORY_TABLE, |k, v| (UserId(k), v.to_vec()))
-    }
-
-    pub fn save_user_segments(
-        &self,
-        user: UserId,
-        segs: &PersistedUserSegments,
-    ) -> Result<(), StorageError> {
-        let bytes = postcard::to_allocvec(segs)?;
-        self.put_entry(SEGMENTS_TABLE, user.0, bytes.as_slice())
     }
 
     pub fn list_user_segments(&self) -> Result<Vec<(UserId, PersistedUserSegments)>, StorageError> {

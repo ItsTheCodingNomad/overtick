@@ -6,12 +6,12 @@ use overtick_pathfinder::{
 use overtick_types::{
     BotOutput, CpuInfo, Creep, ErrorCode, ForeignSegment, GlobalIntent, Intent, MarketOrder, ObjId,
     RoomName, ServerRules, Structure, StructureType, Terrain, TickSnapshot, UserId,
-    constants::{MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH, append_visual, gcl_level},
+    constants::{MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH, append_visual},
 };
 
 use crate::{
     meter::{CpuMeter, NoopMod, RuleMod, UnlimitedMeter},
-    state::{RoomState, TickReport, UserState, World, creation_order},
+    state::{RoomState, UserState, World, creation_order},
     validate::{
         GlobalValidationCtx, IntentValidationCtx, validate_global_intent, validate_visible_intent,
         validation_ctx_for_world,
@@ -256,11 +256,6 @@ impl<'a> WorldSnapshot<'a> {
     }
 
     #[must_use]
-    pub fn market_history(&self) -> Vec<overtick_types::MarketHistoryEntry> {
-        self.world.market_history.clone()
-    }
-
-    #[must_use]
     pub fn username(&self, uid: UserId) -> Option<smol_str::SmolStr> {
         uid.npc_username()
             .map(Into::into)
@@ -358,11 +353,6 @@ impl<'a> WorldSnapshot<'a> {
     }
 
     #[must_use]
-    pub fn gcl_level(&self) -> u32 {
-        self.user().map_or(1, |u| gcl_level(u.gcl))
-    }
-
-    #[must_use]
     pub fn rooms(&self) -> &BTreeMap<RoomName, &'a RoomState> {
         &self.visible_rooms
     }
@@ -450,10 +440,6 @@ impl<'a> IntentSink<'a> {
         overtick_types::constants::validate_raw_memory(&bytes)?;
         self.output.bot.raw_memory = Some(bytes);
         Ok(())
-    }
-
-    pub fn take_raw_memory(&mut self) -> Option<Vec<u8>> {
-        self.output.bot.raw_memory.take()
     }
 
     pub fn write_segment(&mut self, id: u8, data: String) -> Result<(), ErrorCode> {
@@ -605,11 +591,6 @@ impl<'a> IntentSink<'a> {
     }
 
     #[must_use]
-    pub fn into_intents(self) -> RoomIntentsMap {
-        self.output.intents
-    }
-
-    #[must_use]
     pub fn into_parts(self) -> (RoomIntentsMap, Vec<(UserId, GlobalIntent)>) {
         (self.output.intents, self.output.globals)
     }
@@ -625,13 +606,6 @@ pub trait Bot {
     fn tick(&mut self, snapshot: &WorldSnapshot<'_>, sink: &mut IntentSink<'_>);
 }
 
-#[derive(Debug, Clone)]
-pub struct SimTickStats {
-    pub time: u32,
-    pub bot_cpu: BTreeMap<UserId, f64>,
-    pub report: TickReport,
-}
-
 #[derive(Debug, Default)]
 struct SimUserStorage {
     raw_memory: Vec<u8>,
@@ -641,7 +615,6 @@ struct SimUserStorage {
     default_public_segment: Option<u8>,
     foreign_request: Option<(String, Option<u8>)>,
     last_visuals: BTreeMap<String, String>,
-    last_map_visual: Option<String>,
 }
 
 /// Multi-user headless simulation runner driving seated native Rust bots at microsecond speed.
@@ -673,12 +646,6 @@ impl SimRunner {
             rules: ServerRules::default(),
             rule_mod: Box::new(NoopMod),
         }
-    }
-
-    #[must_use]
-    pub fn with_rules(mut self, rules: ServerRules) -> Self {
-        self.rules = rules;
-        self
     }
 
     #[must_use]
@@ -729,11 +696,6 @@ impl SimRunner {
         bot: Box<dyn Bot>,
     ) {
         self.world.register_user(user, username);
-        self.bots.insert(user, bot);
-    }
-
-    /// Replaces a bot's heap instance (simulating a global reset) while preserving Memory & segments.
-    pub fn reset_bot(&mut self, user: UserId, bot: Box<dyn Bot>) {
         self.bots.insert(user, bot);
     }
 
@@ -790,20 +752,17 @@ impl SimRunner {
             st.foreign_request = (!u.is_empty()).then_some((u, id));
         }
         st.last_visuals = out.visuals;
-        st.last_map_visual = out.map_visual;
     }
 
-    pub fn step_tick(&mut self) -> SimTickStats {
-        let time = self.world.time;
+    pub fn step_tick(&mut self) {
         let mut combined: BTreeMap<RoomName, Vec<(UserId, Intent)>> = BTreeMap::new();
         let mut combined_global: Vec<(UserId, GlobalIntent)> = Vec::new();
-        let mut bot_cpu = BTreeMap::new();
         let users: Vec<UserId> = self.bots.keys().copied().collect();
 
         for user in users {
             let active_segs = self.active_segments_for(user);
             let foreign = self.resolve_foreign_for(user);
-            let (used_cpu, out) = {
+            let out = {
                 let mem = self.storage.get(&user).map_or(&[][..], |s| s.raw_memory.as_slice());
                 let snapshot = WorldSnapshot::for_user_with_memory(&self.world, user, mem)
                     .with_segments(&active_segs)
@@ -814,9 +773,8 @@ impl SimRunner {
                 if let Some(bot) = self.bots.get_mut(&user) {
                     bot.tick(&snapshot, &mut sink);
                 }
-                (sink.cpu_used(), sink.into_output())
+                sink.into_output()
             };
-            bot_cpu.insert(user, used_cpu);
             self.apply_bot_storage(user, out.bot);
             for (room_name, list) in out.intents {
                 combined.entry(room_name).or_default().extend(list);
@@ -824,12 +782,7 @@ impl SimRunner {
             combined_global.extend(out.globals);
         }
 
-        let report = self.world.step_with_global_and_mod(
-            &combined,
-            &combined_global,
-            self.rule_mod.as_ref(),
-        );
-        SimTickStats { time, bot_cpu, report }
+        self.world.step_with_global_and_mod(&combined, &combined_global, self.rule_mod.as_ref());
     }
 
     pub fn run_ticks(&mut self, ticks: u32) {

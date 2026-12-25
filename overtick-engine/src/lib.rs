@@ -15,9 +15,8 @@ pub use director::{
     DirectorConfig, InvaderRole, InvaderSize, WorldDirectorMod, invader_body, plan_invader_squad,
     restock_npc_market_orders, spawn_invader_wave,
 };
-pub use meter::{ChainedMod, CpuMeter, IntentBudgetMeter, NoopMod, RuleMod, UnlimitedMeter};
-pub use processor::structures::destroy_structure_in_room;
-pub use runtime::{Bot, IntentSink, SimRunner, SimTickStats, SinkOutput, WorldSnapshot};
+pub use meter::{ChainedMod, CpuMeter, NoopMod, RuleMod, UnlimitedMeter};
+pub use runtime::{Bot, IntentSink, SimRunner, SinkOutput, WorldSnapshot};
 pub use screeps_json::{
     LoadedScreepsWorld, WorldLoadError, action_log_entry, load_screeps_world_json,
     load_screeps_world_str,

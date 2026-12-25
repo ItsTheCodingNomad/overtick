@@ -225,16 +225,6 @@ impl WasmBotInstance {
         self.cpu_bucket = bucket.min(CPU_BUCKET_SIZE);
     }
 
-    #[must_use]
-    pub const fn cpu_bucket(&self) -> f64 {
-        self.cpu_bucket
-    }
-
-    #[must_use]
-    pub fn last_result(&self) -> Option<&WasmTickResult> {
-        self.last_result.as_ref()
-    }
-
     pub fn run_tick(&mut self, world: &World, user: UserId) -> Result<WasmTickResult, WasmError> {
         let snapshot = WorldSnapshot::for_user(world, user);
         self.run_snapshot(&snapshot)

@@ -287,21 +287,6 @@ impl ErrorCode {
     pub const fn from_i8(code: i8) -> Option<Self> {
         Self::from_repr(code)
     }
-
-    /// Decodes a host FFI return code (`0` for `Ok`, negative `ErrorCode` discriminant for `Err`).
-    pub const fn from_ffi_code(code: i32) -> Result<(), Self> {
-        if code == 0 {
-            return Ok(());
-        }
-        if code < i8::MIN as i32 || code > i8::MAX as i32 {
-            return Err(Self::InvalidArgs);
-        }
-        match Self::from_i8(code as i8) {
-            Some(Self::Ok) => Ok(()),
-            Some(err) => Err(err),
-            None => Err(Self::InvalidArgs),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

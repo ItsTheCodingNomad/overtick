@@ -284,13 +284,11 @@ pub(crate) fn exec_terminal_send(
         return;
     }
     let mut energy_cost = terminal_energy_cost(amount, room.name.distance_to(target_room));
-    let mut cooldown = overtick_types::constants::TERMINAL_COOLDOWN;
     if let Some(eff) = room.effects.get(&actor_id).and_then(|list| {
         list.iter().find(|e| e.id == PowerId::OperateTerminal.effect_id() && e.end_time >= time)
     }) {
         let factor = PowerId::OperateTerminal.info().effect_for(eff.level);
         energy_cost = (f64::from(energy_cost) * factor).ceil() as u32;
-        cooldown = (f64::from(cooldown) * factor).round() as u32;
     }
     let needed_energy =
         if resource == ResourceType::Energy { amount + energy_cost } else { energy_cost };
@@ -303,8 +301,6 @@ pub(crate) fn exec_terminal_send(
         target_room,
         resource,
         amount,
-        energy_cost,
-        cooldown,
         description,
     });
 }

@@ -5,7 +5,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 pub const ROOM_SIZE: u8 = 50;
 pub const TILE_COUNT: usize = (ROOM_SIZE as usize) * (ROOM_SIZE as usize);
 pub const TERRAIN_BYTES: usize = TILE_COUNT / 4;
-pub const TILE_MASK_WORDS: usize = TILE_COUNT.div_ceil(64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -198,8 +197,9 @@ impl RoomName {
         (self.wx.div_euclid(10), self.wy.div_euclid(10))
     }
 
+    /// Room coordinates within the sector; `0` is a highway.
     #[must_use]
-    const fn in_sector(self) -> (u16, u16) {
+    pub const fn in_sector(self) -> (u16, u16) {
         const fn local(c: i16) -> u16 {
             let v = if c < 0 { -(c as i32) - 1 } else { c as i32 };
             (v % 10) as u16
@@ -240,22 +240,6 @@ impl RoomName {
     pub const fn distance_to(self, other: Self) -> u32 {
         let dx = self.wx.abs_diff(other.wx) as u32;
         let dy = self.wy.abs_diff(other.wy) as u32;
-        if dx > dy { dx } else { dy }
-    }
-
-    /// Official `calcRoomsDistance(r1, r2, true)` with wrap-around across a `world_size` world.
-    #[must_use]
-    pub const fn distance_to_continuous(self, other: Self, world_size: u32) -> u32 {
-        let mut dx = self.wx.abs_diff(other.wx) as u32;
-        let mut dy = self.wy.abs_diff(other.wy) as u32;
-        if world_size > 0 {
-            if dx <= world_size && world_size - dx < dx {
-                dx = world_size - dx;
-            }
-            if dy <= world_size && world_size - dy < dy {
-                dy = world_size - dy;
-            }
-        }
         if dx > dy { dx } else { dy }
     }
 
@@ -435,31 +419,6 @@ impl Terrain {
         let mut out = [0u8; TILE_COUNT];
         self.unpack_tiles(&mut out);
         out
-    }
-
-    #[must_use]
-    pub fn tile_mask(&self, match_bits: impl Fn(u8) -> bool) -> [u64; TILE_MASK_WORDS] {
-        let mut mask = [0u64; TILE_MASK_WORDS];
-        for (byte_idx, &byte) in self.0.iter().enumerate() {
-            let base = byte_idx * 4;
-            for sub in 0..4 {
-                if match_bits((byte >> (sub * 2)) & 0b11) {
-                    let idx = base + sub;
-                    mask[idx >> 6] |= 1u64 << (idx & 63);
-                }
-            }
-        }
-        mask
-    }
-
-    #[must_use]
-    pub fn wall_mask(&self) -> [u64; TILE_MASK_WORDS] {
-        self.tile_mask(|b| b & 0b01 != 0)
-    }
-
-    #[must_use]
-    pub fn swamp_mask(&self) -> [u64; TILE_MASK_WORDS] {
-        self.tile_mask(|b| b == 0b10)
     }
 
     #[must_use]

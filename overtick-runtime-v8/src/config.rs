@@ -74,5 +74,4 @@ pub struct V8TickResult {
     pub output: BotOutput,
     pub console_results: Vec<String>,
     pub console_error: Option<String>,
-    pub updated_inter_shard_memory: Option<Option<String>>,
 }

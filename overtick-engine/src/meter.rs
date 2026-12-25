@@ -17,13 +17,6 @@ pub struct UnlimitedMeter {
     intents: u32,
 }
 
-impl UnlimitedMeter {
-    #[must_use]
-    pub const fn intents(&self) -> u32 {
-        self.intents
-    }
-}
-
 impl CpuMeter for UnlimitedMeter {
     fn charge_intent(&mut self) {
         self.intents += 1;
@@ -39,37 +32,6 @@ impl CpuMeter for UnlimitedMeter {
 
     fn is_exhausted(&self) -> bool {
         false
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct IntentBudgetMeter {
-    used: f64,
-    limit: f64,
-}
-
-impl IntentBudgetMeter {
-    #[must_use]
-    pub const fn new(limit: f64) -> Self {
-        Self { used: 0.0, limit }
-    }
-
-    pub fn charge_compute(&mut self, cpu: f64) {
-        self.used += cpu.max(0.0);
-    }
-}
-
-impl CpuMeter for IntentBudgetMeter {
-    fn charge_intent(&mut self) {
-        self.used += INTENT_CPU_COST;
-    }
-
-    fn used(&self) -> f64 {
-        self.used
-    }
-
-    fn limit(&self) -> f64 {
-        self.limit
     }
 }
 

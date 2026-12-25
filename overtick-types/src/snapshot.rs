@@ -5,7 +5,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, Intent, LoggedAction,
+    ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, LoggedAction,
     LoggedActionKind, MarketOrder, MarketTransaction, Mineral, Nuke, ObjId, Pos, PowerCreep,
     PowerCreepAccount, ResourceType, RoomEvent, RoomName, Ruin, Source, Structure, StructureData,
     StructureType, TerminalNetwork, Terrain, Tombstone, UserId,
@@ -492,11 +492,4 @@ pub struct TickSnapshot {
     /// Per-tick CPU tick limit in millicpu (`500_000 == 500.0`).
     #[serde(default)]
     pub cpu_tick_limit_milli: u32,
-}
-
-/// Single intent envelope sent from a sandboxed guest to the host validation layer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IntentEnvelope {
-    pub room: RoomName,
-    pub intent: Intent,
 }

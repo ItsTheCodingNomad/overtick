@@ -34,7 +34,7 @@ use crate::{
     diff::{
         ObjectMap, RoomDiffTracker, collect_room_users_with_badges, compute_object_diff,
         private_says_for_user, serialize_room_flags_for_user, serialize_room_map2,
-        serialize_room_objects, serialize_room_objects_for_viewer, serialize_room_objects_public,
+        serialize_room_objects_for_viewer, serialize_room_objects_public,
     },
     hub::{ClientTx, SubscriptionHub, UserRoomOverlay},
     persistence::{
@@ -1015,15 +1015,6 @@ impl ServerState {
         Ok(())
     }
 
-    /// Registers a new user with a salted PBKDF2 password hash and returns `(UserId, token)`.
-    pub fn register_user_with_password(
-        &self,
-        username: &str,
-        password: &str,
-    ) -> Result<(UserId, String), ServerError> {
-        self.register_user_with_password_and_email(username, None, password)
-    }
-
     /// Registers a new user with optional email + salted PBKDF2 password hash, committing
     /// `META_TABLE`, password, email, and auth token atomically in a single `redb` transaction.
     pub fn register_user_with_password_and_email(
@@ -1251,33 +1242,10 @@ impl ServerState {
         self.inner.tokens.read().ok()?.get(token).copied()
     }
 
-    /// Authenticates strictly by `X-Token` (matching official `@screeps/backend` `passport-token`,
-    /// where clients frequently send `X-Username: <token>` or an email/user id).
-    #[must_use]
-    pub fn authenticate_with_username(
-        &self,
-        token: &str,
-        _expected_username: Option<&str>,
-    ) -> Option<UserId> {
-        self.authenticate(token)
-    }
-
     #[must_use]
     pub fn room_terrain_encoded(&self, room: RoomName) -> Option<String> {
         let world = self.inner.world.read().ok()?;
         world.rooms.get(&room).map(|r| r.terrain.to_screeps_str())
-    }
-
-    #[must_use]
-    pub fn room_objects_json(&self, room: RoomName) -> Option<Vec<Value>> {
-        let world = self.inner.world.read().ok()?;
-        let state = world.rooms.get(&room)?;
-        Some(serialize_room_objects(state).into_values().collect())
-    }
-
-    #[must_use]
-    pub fn room_objects_and_users(&self, room: RoomName) -> Option<(Vec<Value>, Map)> {
-        self.room_objects_and_users_for_viewer(room, None)
     }
 
     #[must_use]
@@ -1791,11 +1759,6 @@ impl ServerState {
         if emptied {
             self.evict_room_caches(&[room]);
         }
-    }
-
-    #[must_use]
-    pub fn user_js_modules(&self, user: UserId) -> BTreeMap<String, JsModule> {
-        self.user_js_branch_modules(user, None).1
     }
 
     /// Official `utils.js` `respawnUser`; market orders are left to expire.

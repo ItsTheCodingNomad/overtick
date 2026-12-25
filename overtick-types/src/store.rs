@@ -133,12 +133,6 @@ impl Store {
         }
     }
 
-    pub fn remove_resource_capacity(&mut self, resource: ResourceType) {
-        if let StoreCapacity::PerResource(ref mut caps) = self.capacity {
-            caps.retain(|(r, _)| *r != resource);
-        }
-    }
-
     #[must_use]
     pub fn capacity_for(&self, resource: ResourceType) -> Option<u32> {
         match &self.capacity {

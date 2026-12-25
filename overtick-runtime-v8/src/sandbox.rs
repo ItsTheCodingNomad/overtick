@@ -129,16 +129,6 @@ impl V8BotInstance {
         self.cpu_bucket = bucket.min(CPU_BUCKET_SIZE);
     }
 
-    #[must_use]
-    pub fn cpu_bucket(&self) -> f64 {
-        self.cpu_bucket
-    }
-
-    #[must_use]
-    pub fn last_result(&self) -> Option<&V8TickResult> {
-        self.last_result.as_ref()
-    }
-
     pub fn run_tick(&mut self, world: &World, user: UserId) -> Result<V8TickResult, V8Error> {
         let snapshot = WorldSnapshot::for_user(world, user);
         self.run_snapshot(&snapshot)
@@ -291,7 +281,6 @@ impl V8BotInstance {
             );
             if halt && let Some(ref next_ism) = active.updated_inter_shard_memory {
                 self.inter_shard_memory = next_ism.clone();
-                res.updated_inter_shard_memory = active.updated_inter_shard_memory;
             }
             res.cpu_used = cpu_used;
             res.output.logs = active.out.logs;
@@ -319,7 +308,6 @@ impl V8BotInstance {
             output: active.out,
             console_results: active.console_results,
             console_error: active.console_error,
-            updated_inter_shard_memory: active.updated_inter_shard_memory,
         }
     }
 }
@@ -335,7 +323,6 @@ fn empty_result(outcome: V8TickOutcome, cpu_bucket: f64) -> V8TickResult {
         output: BotOutput::default(),
         console_results: Vec::new(),
         console_error: None,
-        updated_inter_shard_memory: None,
     }
 }
 

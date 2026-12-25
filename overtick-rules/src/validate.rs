@@ -194,10 +194,6 @@ impl IntentValidationCtx {
         self.created_spawn_names.push((user, name.to_owned()));
     }
 
-    pub fn mark_safe_mode_active(&mut self, user: UserId) {
-        self.safe_mode_active_users.insert(user);
-    }
-
     pub fn record_claim(&mut self, user: UserId) {
         *self.claimed_room_counts.entry(user).or_default() += 1;
         if let Some(rem) = self.remaining_gcl_slots.get_mut(&user) {

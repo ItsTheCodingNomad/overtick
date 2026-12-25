@@ -7,7 +7,6 @@ use simd_json::{OwnedValue as Value, json, prelude::*};
 use crate::diff::format_user_id;
 
 pub type ClientTx = mpsc::UnboundedSender<String>;
-pub type ClientRx = mpsc::UnboundedReceiver<String>;
 
 pub const MAX_ROOM_SUBS_PER_CLIENT: usize = 2;
 

@@ -15,7 +15,7 @@ use crate::{
     meter::RuleMod,
     state::World,
     stronghold::{expand_strongholds, highway_deposit_type, spawn_random_stronghold},
-    worldgen::{RoomKind, SplitMix64, classify_room, mix64},
+    worldgen::{SplitMix64, mix64},
 };
 
 /// Configuration for the deterministic world ecosystem spawner (`WorldDirectorMod`).
@@ -111,10 +111,6 @@ pub fn invader_body(
         .collect()
 }
 
-const fn is_center_room(room: RoomName) -> bool {
-    matches!(classify_room(room), RoomKind::SourceKeeper | RoomKind::Center)
-}
-
 /// Official `createRaid` squad roll; `controller_level` is `0` unless the controller is owned.
 #[must_use]
 pub fn plan_invader_squad(
@@ -124,7 +120,7 @@ pub fn plan_invader_squad(
     seed: u64,
 ) -> Vec<Vec<BodyPart>> {
     let mut rng = SplitMix64::new(seed);
-    let center = is_center_room(room);
+    let center = room.is_keeper_room() || room.is_center_room();
     let size = if controller_level >= 4 { InvaderSize::Big } else { InvaderSize::Small };
     let (count, boost_chance) = roll_squad_size(&mut rng, center, controller_level, exit_tiles);
     (0..count)
@@ -391,7 +387,7 @@ fn invader_core_sectors(world: &World) -> BTreeSet<(i16, i16)> {
                 .iter()
                 .any(|s| matches!(s.data, StructureData::InvaderCore { level, .. } if level > 0))
         })
-        .map(|(&name, _)| room_sector_key(name))
+        .map(|(&name, _)| name.sector())
         .collect()
 }
 
@@ -404,7 +400,7 @@ fn trigger_harvest_invader_raids(world: &mut World, seed: u64, time: u32) {
             world.room_status_of(name).status != RoomStatusKind::Closed
                 && !room.creeps.iter().any(|c| c.owner == UserId::INVADER)
                 && raid_due(world, name, room.sources.iter().map(|s| s.invader_harvested).sum())
-                && core_sectors.contains(&room_sector_key(name))
+                && core_sectors.contains(&name.sector())
         })
         .map(|(&name, _)| name)
         .collect();
@@ -491,8 +487,7 @@ fn pick_candidate_room(
 }
 
 fn is_open_highway(world: &World, name: RoomName) -> bool {
-    classify_room(name) == RoomKind::Highway
-        && world.room_status_of(name).status != RoomStatusKind::Closed
+    name.is_highway() && world.room_status_of(name).status != RoomStatusKind::Closed
 }
 
 fn spawn_highway_power_bank(world: &mut World, seed: u64, time: u32) {
@@ -593,10 +588,6 @@ fn find_wall_spot(room: &RoomState, rng: &mut SplitMix64, deposit: bool) -> Opti
     None
 }
 
-fn room_sector_key(room: RoomName) -> (i16, i16) {
-    (room.wx.div_euclid(10), room.wy.div_euclid(10))
-}
-
 /// Official `genStrongholds`: one stronghold for each sector whose centre room is in borders and
 /// holds no core, in a keeper room of it nobody owns, reserves or brings a CLAIM part into.
 fn spawn_sk_stronghold(world: &mut World, seed: u64, time: u32) {
@@ -607,24 +598,24 @@ fn spawn_sk_stronghold(world: &mut World, seed: u64, time: u32) {
             r.structures.iter().any(|s| s.structure_type() == StructureType::InvaderCore)
                 || r.ruins.iter().any(|s| s.structure_type == StructureType::InvaderCore)
         })
-        .map(|(&name, _)| room_sector_key(name))
+        .map(|(&name, _)| name.sector())
         .collect();
     let centres: Vec<RoomName> = world
         .rooms
         .keys()
         .copied()
         .filter(|&name| {
-            classify_room(name) == RoomKind::Center
+            name.is_center_room()
                 && world.room_status_of(name).status != RoomStatusKind::Closed
-                && !busy_sectors.contains(&room_sector_key(name))
+                && !busy_sectors.contains(&name.sector())
         })
         .collect();
     for centre in centres {
-        let sector = room_sector_key(centre);
+        let sector = centre.sector();
         let Some(rname) =
             pick_candidate_room(world, seed ^ 0x3333 ^ room_key(centre), time, |name, room| {
-                classify_room(name) == RoomKind::SourceKeeper
-                    && room_sector_key(name) == sector
+                name.is_keeper_room()
+                    && name.sector() == sector
                     && room.controller().is_none_or(|c| {
                         c.owner.is_none()
                             && !matches!(
@@ -651,7 +642,7 @@ mod tests {
     use overtick_types::{Creep, ObjId, Pos, StructureType, UserId};
 
     use super::*;
-    use crate::worldgen::{SectorConfig, generate_sector_world};
+    use crate::worldgen::{RoomKind, SectorConfig, classify_room, generate_sector_world};
 
     const OFF: DirectorConfig = DirectorConfig {
         seed: 99,

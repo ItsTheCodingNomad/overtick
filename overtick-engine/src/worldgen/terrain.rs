@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use overtick_types::{Pos, ROOM_SIZE, RoomName, Terrain, TileTerrain};
 
-use super::{RoomKind, SplitMix64, classify_room, mix64, room_axis_abs, room_seed};
+use super::{RoomKind, SplitMix64, classify_room, mix64, room_seed};
 
 const SIZE: usize = ROOM_SIZE as usize;
 const LAST: usize = SIZE - 1;
@@ -220,8 +220,8 @@ struct Lane {
 
 impl Lane {
     const fn of(name: RoomName) -> Option<Self> {
-        let vertical = room_axis_abs(name.wx).is_multiple_of(10);
-        let horizontal = room_axis_abs(name.wy).is_multiple_of(10);
+        let (x, y) = name.in_sector();
+        let (vertical, horizontal) = (x == 0, y == 0);
         if vertical || horizontal { Some(Self { vertical, horizontal }) } else { None }
     }
 

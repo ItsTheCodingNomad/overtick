@@ -25,8 +25,8 @@ pub use constants::{
     POWER_LEVEL_POW, ResourceType, StructureType, TOMBSTONE_DECAY_POWER_CREEP,
 };
 pub use coords::{
-    Direction, Pos, ROOM_SIZE, RoomName, RoomNameParseError, TERRAIN_BYTES, TILE_COUNT,
-    TILE_MASK_WORDS, Terrain, TerrainParseError, TileTerrain,
+    Direction, Pos, ROOM_SIZE, RoomName, RoomNameParseError, TERRAIN_BYTES, TILE_COUNT, Terrain,
+    TerrainParseError, TileTerrain,
 };
 pub use effect::{Effect, EffectId};
 pub use entities::{
@@ -49,8 +49,8 @@ pub use power::{
     PowerState, power_creep_delete_cost, power_level,
 };
 pub use snapshot::{
-    BotOutput, CpuInfo, ForeignSegment, IntentEnvelope, IntentRefusal, NpcMoveMemory, NpcPath,
-    NpcRoute, RoomState, RoomStatusInfo, RoomStatusKind, ServerRules, TickSnapshot, UserState,
+    BotOutput, CpuInfo, ForeignSegment, IntentRefusal, NpcMoveMemory, NpcPath, NpcRoute, RoomState,
+    RoomStatusInfo, RoomStatusKind, ServerRules, TickSnapshot, UserState,
 };
 pub use store::{Store, StoreCapacity};
 pub use terminal_network::TerminalNetwork;

@@ -182,11 +182,6 @@ impl<'a, 'b> NativeWriteBackend<'a, 'b> {
     pub fn new(sink: &'a mut IntentSink<'b>) -> Self {
         Self { sink, pending_refusals: Vec::new(), pushed_count: 0, logs: Vec::new() }
     }
-
-    #[must_use]
-    pub fn logs(&self) -> &[String] {
-        &self.logs
-    }
 }
 
 impl WriteBackend for NativeWriteBackend<'_, '_> {
@@ -265,23 +260,12 @@ impl WriteBackend for NativeWriteBackend<'_, '_> {
 #[derive(Debug)]
 pub struct NativeBotAdapter<B> {
     bot: B,
-    last_logs: Vec<String>,
 }
 
 impl<B> NativeBotAdapter<B> {
     #[must_use]
     pub const fn new(bot: B) -> Self {
-        Self { bot, last_logs: Vec::new() }
-    }
-
-    #[must_use]
-    pub const fn inner(&self) -> &B {
-        &self.bot
-    }
-
-    #[must_use]
-    pub fn last_logs(&self) -> &[String] {
-        &self.last_logs
+        Self { bot }
     }
 }
 
@@ -294,6 +278,5 @@ impl<B: ScreepsBot> Bot for NativeBotAdapter<B> {
             let mut out = TickOut::new(&mut write_be);
             self.bot.tick(&world, &mut out);
         }
-        self.last_logs = write_be.logs;
     }
 }

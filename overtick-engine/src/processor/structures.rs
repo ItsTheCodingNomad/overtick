@@ -20,18 +20,6 @@ use crate::{
     state::{RoomIdGen, RoomState},
 };
 
-/// Public helper for external harnesses/mods to destroy a structure using official
-/// ruin, controller-reset, and `ObjectDestroyed` event semantics.
-pub fn destroy_structure_in_room(
-    room: &mut RoomState,
-    target_id: ObjId,
-    time: u32,
-    emit_event: bool,
-) {
-    let mut id_gen = RoomIdGen::new(room.name, time);
-    destroy_structure(room, &mut id_gen, target_id, time, emit_event);
-}
-
 /// Official `structures/_destroy.js`: removes structure, clears spawning creep if spawn,
 /// and spawns a `Ruin` holding the structure's store. Only damage-driven destruction emits `ObjectDestroyed`.
 pub(crate) fn destroy_structure(

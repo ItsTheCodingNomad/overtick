@@ -28,7 +28,7 @@ use crate::{
         structures::{destroy_structure, reset_controller_after_core},
     },
     state::{RoomIdGen, RoomState, World, creation_order},
-    worldgen::{RoomKind, SplitMix64, classify_room, mix64},
+    worldgen::{SplitMix64, mix64},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1932,7 +1932,7 @@ fn find_expansion_room(world: &World, from: RoomName, rng: &mut SplitMix64) -> O
             let Some(room) = world.rooms.get(&next) else {
                 continue;
             };
-            if classify_room(next) == RoomKind::Highway
+            if next.is_highway()
                 || world.room_status_of(next).status == RoomStatusKind::Closed
                 || world.room_status_of(next).is_protected(world.time)
             {
