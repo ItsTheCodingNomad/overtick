@@ -8,8 +8,8 @@ pub struct BlackboxConfig {
     pub keyframe_segments: Vec<(u8, Vec<u8>)>,
 }
 
-#[cfg(feature = "blackbox")]
-pub mod capture {
+#[cfg(all(feature = "blackbox", target_arch = "wasm32"))]
+pub(crate) mod capture {
     use std::io::Write;
 
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -26,13 +26,13 @@ pub mod capture {
     use super::BlackboxConfig;
 
     #[derive(Debug, Default)]
-    pub struct CaptureState {
+    pub(crate) struct CaptureState {
         pub active: bool,
         pub last_written_memory: Option<Vec<u8>>,
     }
 
     #[derive(Debug, Default)]
-    pub struct TickCapture {
+    pub(crate) struct TickCapture {
         pub channels: Vec<(ChannelId, Vec<u8>)>,
         pub host_exts: Vec<HostExtRecord>,
         pub out_hash: u64,
@@ -41,14 +41,18 @@ pub mod capture {
     }
 
     impl TickCapture {
-        pub fn record_flush(&mut self, batch: &overtick_wire::TickBatch, refusal_bytes: &[u8]) {
+        pub(crate) fn record_flush(
+            &mut self,
+            batch: &overtick_wire::TickBatch,
+            refusal_bytes: &[u8],
+        ) {
             self.out_hash = combine_hash(self.out_hash, hash_batch_decisions(batch));
             self.refusals.push(refusal_bytes.to_vec());
         }
     }
 
     #[must_use]
-    pub fn encode_control_payload(keyframe_every: u32, request_next_kf: bool) -> Vec<u8> {
+    pub(crate) fn encode_control_payload(keyframe_every: u32, request_next_kf: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(16);
         let mut w = Writer::new(&mut out);
         w.u32(keyframe_every);
@@ -59,7 +63,7 @@ pub mod capture {
     }
 
     #[must_use]
-    pub fn encode_emit_payload(
+    pub(crate) fn encode_emit_payload(
         cfg: BlackboxConfig,
         tick: u32,
         kf_flags: KeyframeFlags,

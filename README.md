@@ -55,6 +55,10 @@ overtick_sdk::export_bot!(MyBot);
 
 [`colony-bot`](overtick-runtime-wasm/fixtures/colony-bot) is a fuller example.
 
+`overtick-sdk` is the only crate a bot needs: game types are in its root and in
+`types`, path search in `pathfinder`. A panic is logged and costs the tick and
+the heap; override `ScreepsBot::on_panic` to save something first.
+
 ## Test it
 
 Start from a world in JSON: an official `db.json`, or a small scenario of your

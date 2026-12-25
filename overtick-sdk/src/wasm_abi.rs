@@ -1,10 +1,3 @@
-pub use overtick_wire::{
-    ABI_MODULE, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED, FN_FETCH_CHANNEL,
-    FN_FLUSH_BATCH, FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG,
-    HOST_EXT_KEYFRAME_FLAG, HOST_EXT_RECORD_EMIT, HOST_EXT_ROOM_STATUS, HOST_EXT_TERMINAL_CONN,
-    TICK_ERR_DECODE, TICK_ERR_INVALID_PTR, TICK_OK,
-};
-
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]
 pub(crate) mod guest {
@@ -34,7 +27,7 @@ pub(crate) mod guest {
     use overtick_wire::record::HostExtRecord;
     use overtick_wire::{
         CHANNEL_COUNT, ChannelId, FrameCache, HOST_EXT_KEYFRAME_FLAG, HOST_EXT_ROOM_STATUS,
-        TickBatch, TickFrame,
+        TICK_ERR_DECODE, TICK_ERR_INVALID_PTR, TICK_OK, TickBatch, TickFrame,
         codec::Writer,
         frame::{
             decode_custom_resources, decode_flags, decode_market_history, decode_market_orders,
@@ -50,7 +43,6 @@ pub(crate) mod guest {
     use overtick_wire::{HOST_EXT_RECORD_EMIT, HOST_EXT_TERMINAL_CONN};
     use smol_str::SmolStr;
 
-    use super::{TICK_ERR_DECODE, TICK_ERR_INVALID_PTR, TICK_OK};
     #[cfg(feature = "blackbox")]
     use crate::blackbox::capture::{
         CaptureState, TickCapture, encode_control_payload, encode_emit_payload,

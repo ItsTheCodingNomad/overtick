@@ -47,6 +47,15 @@ adds only `screeps-game-api` to `overtick-pathfinder`; `overtick-engine`
 depends only on those core crates; `overtick-sdk`, runtimes, and server depend
 downward, never the reverse.
 
+What outside code may lean on, by reader:
+
+- **Bots** use `overtick-sdk` alone. Its root names and `types`, `pathfinder`,
+  `rules` and `host` are the whole promise; `types` lists each game type by
+  name, so an addition to `overtick-types` is not published by accident.
+- **Simulators and rigs** add `overtick-engine` and the SDK's `native` feature.
+  These may change, with the replacement named in the commit.
+- Every other crate, and the SDK's hidden `wire` and `wasm_abi`, is internal.
+
 ## 2. Core Data Model
 
 - **Typed SoA/table layout per room**: `RoomState` stores entities in typed

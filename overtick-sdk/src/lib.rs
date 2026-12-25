@@ -1,12 +1,14 @@
 #![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]
 
-pub mod blackbox;
+mod blackbox;
 #[cfg(target_arch = "wasm32")]
 pub mod host;
 #[cfg(feature = "native")]
-pub mod native;
-pub mod out;
-pub mod view;
+mod native;
+mod out;
+pub mod types;
+mod view;
+#[doc(hidden)]
 pub mod wasm_abi;
 
 pub use blackbox::BlackboxConfig;
@@ -17,11 +19,16 @@ pub use overtick_pathfinder::{
     self as pathfinder, CostMatrix, Goal, PathFinder, RoomDecision, SearchOpts, SearchResult,
     TerrainProvider, WorldPos,
 };
-#[cfg(feature = "local-validate")]
-pub use overtick_rules as rules;
-pub use overtick_types::{self as types, *};
+#[doc(hidden)]
 pub use overtick_wire as wire;
-pub use view::{CreepView, ReadBackend, RoomView, WorldView};
+pub use types::*;
+pub use view::{CreepView, ReadBackend, RoomView, VisibleRoomsIter, VisibleRoomsRef, WorldView};
+
+/// Official rules a bot can ask ahead of an intent.
+#[cfg(feature = "local-validate")]
+pub mod rules {
+    pub use overtick_rules::can_place_construction_site;
+}
 
 /// Tri-target Rust bot trait: write once, run zero-copy on Native `SimRunner`,
 /// inside `overtick-server` (Wasmtime), or on Official Screeps (`overtick-bridge-js`).

@@ -18,6 +18,7 @@ pub use director::{
     restock_npc_market_orders, spawn_invader_wave,
 };
 pub use meter::{ChainedMod, CpuMeter, NoopMod, RuleMod, UnlimitedMeter};
+pub use overtick_types::BotOutput;
 pub use runtime::{Bot, IntentSink, SimRunner, SinkOutput, WorldSnapshot};
 pub use screeps_json::{
     LoadedScreepsWorld, WorldLoadError, action_log_entry, load_screeps_world_json,
