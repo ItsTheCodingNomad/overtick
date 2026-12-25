@@ -22,9 +22,9 @@ use overtick_runtime_wasm::{SandboxConfig, WasmEngine, WasmError};
 use overtick_sdk::NativeBotAdapter;
 use overtick_server::{
     JsModule, MemoryEdit, ServerConfig, ServerError, ServerState, SteamConfig, StorageError,
-    WorldStore,
+    WorldStore, auth::generate_token,
 };
-use overtick_types::{StructureData, UserId, constants::CPU_DEFAULT_LIMIT};
+use overtick_types::{StructureData, UserId, UserState, constants::CPU_DEFAULT_LIMIT};
 use thiserror::Error;
 
 use crate::{bot::MultiRoomBot, scenario::build_colony_world};
@@ -56,8 +56,10 @@ enum CliError {
     },
     #[error("--db already holds a world, which would replace the one from --load")]
     LoadOverSavedWorld,
-    #[error("--load-user `{0}` is not a user of the world")]
-    UnknownLoadUser(String),
+    #[error("`{0}` is not a user of the world")]
+    UnknownUser(String),
+    #[error("{0} is in use; stop the server first")]
+    DatabaseInUse(PathBuf),
     #[error("--load-code expects a .js file or a directory of .js/.wasm modules: {0}")]
     BadLoadCode(PathBuf),
 }
@@ -77,6 +79,8 @@ enum Command {
     Bench(BenchArgs),
     /// Run the Screeps-compatible HTTP + WebSocket/SockJS server.
     Serve(ServeArgs),
+    /// Print a new `X-Token` for a player, saved in the database of a stopped server.
+    Token(TokenArgs),
 }
 
 #[derive(Args)]
@@ -140,6 +144,14 @@ struct ServeArgs {
     heap_mb: u32,
 }
 
+#[derive(Args)]
+struct TokenArgs {
+    #[arg(value_name = "NAME")]
+    user: String,
+    #[arg(long = "db")]
+    db_path: PathBuf,
+}
+
 fn parse_sectors(val: &str) -> Result<(u8, u8), String> {
     let (w, h) = val.split_once('x').ok_or_else(|| format!("expected WxH, got `{val}`"))?;
     let sx = w.parse::<u8>().map_err(|_| format!("invalid sectors width `{w}`"))?;
@@ -156,6 +168,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Command::Serve(cfg) => try_run_serve(cfg),
+        Command::Token(cfg) => issue_token(&cfg),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -239,6 +252,29 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+fn issue_token(cfg: &TokenArgs) -> Result<(), CliError> {
+    let path = &cfg.db_path;
+    // `WorldStore::open` would create a missing file.
+    fs::metadata(path).map_err(|source| CliError::ReadFile { path: path.clone(), source })?;
+    let store = WorldStore::open(path).map_err(|e| {
+        if e.is_in_use() { CliError::DatabaseInUse(path.clone()) } else { e.into() }
+    })?;
+    let user = store
+        .load_world()?
+        .and_then(|w| find_user(&w, &cfg.user))
+        .ok_or_else(|| CliError::UnknownUser(cfg.user.clone()))?;
+    let token = generate_token();
+    store.save_token(&token, user)?;
+    println!("{token}");
+    Ok(())
+}
+
+/// A Steam account has an empty name until its player picks one, so `""` finds nobody.
+fn find_user(world: &World, name: &str) -> Option<UserId> {
+    let named = |u: &&UserState| !name.is_empty() && u.username.eq_ignore_ascii_case(name);
+    world.users.values().find(named).map(|u| u.id)
+}
+
 fn generate_serve_world(cfg: &ServeArgs, terminal_nodes: bool) -> World {
     if cfg.sector || cfg.sectors.is_some() {
         let mut sc = match cfg.sectors {
@@ -285,11 +321,9 @@ fn seed_load_user(state: &ServerState, cfg: &ServeArgs) -> Result<(), CliError> 
         return Ok(());
     };
     let user = state
-        .with_world(|w| {
-            w.users.iter().find(|(_, u)| u.username.eq_ignore_ascii_case(name)).map(|(&id, _)| id)
-        })
+        .with_world(|w| find_user(w, name))
         .flatten()
-        .ok_or_else(|| CliError::UnknownLoadUser(name.clone()))?;
+        .ok_or_else(|| CliError::UnknownUser(name.clone()))?;
     if let Some(password) = &cfg.load_password {
         state.set_user_password(user, password)?;
     }

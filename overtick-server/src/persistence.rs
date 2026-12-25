@@ -147,6 +147,14 @@ pub enum StorageError {
     LockPoisoned,
 }
 
+impl StorageError {
+    /// Whether another process, such as a running server, holds the database.
+    #[must_use]
+    pub const fn is_in_use(&self) -> bool {
+        matches!(self, Self::Database(redb::DatabaseError::DatabaseAlreadyOpen))
+    }
+}
+
 /// ACID embedded `redb` store persisting per-room `World` snapshots (only rewriting dirty rooms),
 /// auth tokens, and user Wasm / JS bot bundles.
 pub struct WorldStore {

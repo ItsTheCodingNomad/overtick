@@ -82,6 +82,9 @@ unsafe_code = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
 [workspace.lints.clippy]
 bool_to_int_with_if = "warn"
 cast_lossless = "warn"
