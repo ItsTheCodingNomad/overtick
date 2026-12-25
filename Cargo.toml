@@ -54,7 +54,7 @@ futures-util = "0.3"
 getrandom = "0.4"
 hex = "0.4"
 libc = "0.2"
-mimalloc = "0.1"
+mimalloc = "3"
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 rayon = "1"
@@ -74,8 +74,8 @@ tower-http = { version = "0.7", features = ["cors"] }
 v8 = "158"
 wasm-bindgen = "0.2"
 # Pinned to the `wasm-bindgen` of `overtick-screeps/fixtures/pathfinder-bot`.
-wasm-bindgen-cli-support = "=0.2.130"
-wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasm-bindgen-cli-support = "=0.2.131"
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
