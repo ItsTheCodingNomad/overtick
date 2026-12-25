@@ -7,11 +7,12 @@ pub use overtick_wire::{
 
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]
-mod guest {
+pub(crate) mod guest {
     use std::{
         borrow::Cow,
         cell::{OnceCell, RefCell},
         collections::BTreeMap,
+        sync::Once,
     };
 
     #[cfg(feature = "local-validate")]
@@ -69,6 +70,15 @@ mod guest {
         fn log(ptr: i32, len: i32);
         fn has_terminal_connection(fx: i32, fy: i32, tx: i32, ty: i32) -> i32;
         fn host_ext(tag: i32, ptr: i32, len: i32, out_ptr: i32, out_cap: i32) -> i32;
+    }
+
+    pub(crate) fn host_cpu_used() -> f64 {
+        unsafe { cpu_used() }
+    }
+
+    pub(crate) fn host_has_terminal_connection(from: RoomName, to: RoomName) -> bool {
+        let (fx, fy) = (i32::from(from.wx), i32::from(from.wy));
+        unsafe { has_terminal_connection(fx, fy, i32::from(to.wx), i32::from(to.wy)) != 0 }
     }
 
     #[derive(Default)]
@@ -332,7 +342,7 @@ mod guest {
         }
 
         fn cpu_used(&self) -> f64 {
-            unsafe { cpu_used() }
+            host_cpu_used()
         }
 
         fn rules(&self) -> &ServerRules {
@@ -367,14 +377,7 @@ mod guest {
         }
 
         fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
-            let ans = unsafe {
-                has_terminal_connection(
-                    i32::from(from.wx),
-                    i32::from(from.wy),
-                    i32::from(to.wx),
-                    i32::from(to.wy),
-                ) != 0
-            };
+            let ans = host_has_terminal_connection(from, to);
             #[cfg(feature = "blackbox")]
             if self.capturing {
                 let mut inp = [0u8; 8];
@@ -554,7 +557,8 @@ mod guest {
     }
 
     struct WasmWriteBackend<'a> {
-        read: &'a WasmReadBackend,
+        /// `None` in the panic hook: the tick that owned it is dead.
+        read: Option<&'a WasmReadBackend>,
         batch: TickBatch,
         room_slots: Vec<u32>,
         global_slots: Vec<u32>,
@@ -571,7 +575,7 @@ mod guest {
     }
 
     impl<'a> WasmWriteBackend<'a> {
-        fn new(read: &'a WasmReadBackend, out_buf: Vec<u8>, refusal_buf: Vec<u8>) -> Self {
+        fn new(read: Option<&'a WasmReadBackend>, out_buf: Vec<u8>, refusal_buf: Vec<u8>) -> Self {
             Self {
                 read,
                 batch: TickBatch::default(),
@@ -591,16 +595,16 @@ mod guest {
         }
 
         #[cfg(feature = "local-validate")]
-        fn init_validation_ctx(&mut self) -> &mut IntentValidationCtx {
+        fn init_validation_ctx(&mut self, read: &WasmReadBackend) -> &mut IntentValidationCtx {
             self.val_ctx.get_or_insert_with(|| {
                 IntentValidationCtx::from_parts(
-                    self.read.time(),
-                    self.read.user_id(),
-                    self.read.user().map_or(0, |u| u.gcl),
-                    self.read.user_site_count(),
-                    &self.read.frame.rooms,
-                    self.read.my_construction_sites(),
-                    self.read.room_statuses().clone(),
+                    read.time(),
+                    read.user_id(),
+                    read.user().map_or(0, |u| u.gcl),
+                    read.user_site_count(),
+                    &read.frame.rooms,
+                    read.my_construction_sites(),
+                    read.room_statuses().clone(),
                 )
             })
         }
@@ -633,7 +637,7 @@ mod guest {
             self.pushed_count = 0;
             let refusal_slice = usize::try_from(n).ok().and_then(|n| self.refusal_buf.get(..n));
             #[cfg(feature = "blackbox")]
-            if self.read.capturing {
+            if self.read.is_some_and(|r| r.capturing) {
                 self.capture.record_flush(&self.batch, refusal_slice.unwrap_or(&[]));
             }
             self.batch.clear();
@@ -676,17 +680,17 @@ mod guest {
 
         fn try_submit(&mut self, room_name: RoomName, intent: Intent) -> Result<(), ErrorCode> {
             #[cfg(feature = "local-validate")]
-            {
-                let user = self.read.user_id();
-                let time = self.read.time();
-                let rooms = &self.read.frame.rooms;
+            if let Some(read) = self.read {
+                let user = read.user_id();
+                let time = read.time();
+                let rooms = &read.frame.rooms;
                 if let Some(room) = rooms.get(&room_name) {
-                    let net = self.read.terminal_network();
-                    let ctx = self.init_validation_ctx();
+                    let net = read.terminal_network();
+                    let ctx = self.init_validation_ctx(read);
                     validate_visible_intent(room, rooms, time, user, &intent, ctx, net)?;
                     ctx.record_accepted_intent(room, user, &intent);
                 } else {
-                    let sites = self.read.my_construction_sites().iter();
+                    let sites = read.my_construction_sites().iter();
                     let sites = sites.filter(|(r, _)| *r == room_name).map(|(_, s)| s);
                     overtick_rules::validate_blind_intent(user, &intent, sites)?;
                 }
@@ -697,8 +701,7 @@ mod guest {
 
         fn try_submit_global(&mut self, intent: GlobalIntent) -> Result<(), ErrorCode> {
             #[cfg(feature = "local-validate")]
-            {
-                let read = self.read;
+            if let Some(read) = self.read {
                 let view = GlobalView {
                     time: read.time(),
                     user: read.user_id(),
@@ -710,7 +713,7 @@ mod guest {
                     terminal_network: read.terminal_network(),
                 };
                 validate_global_intent_view(&view, &intent, &self.global_ctx)?;
-                self.global_ctx.record(self.read.user_id(), &intent);
+                self.global_ctx.record(read.user_id(), &intent);
             }
             self.push_global(intent);
             Ok(())
@@ -723,7 +726,7 @@ mod guest {
         fn set_raw_memory(&mut self, bytes: &[u8]) -> Result<(), ErrorCode> {
             validate_raw_memory(bytes)?;
             #[cfg(feature = "blackbox")]
-            if self.read.capturing {
+            if self.read.is_some_and(|r| r.capturing) {
                 self.capture.written_mem = Some(bytes.to_vec());
             }
             self.batch.updated_raw_memory = Some(bytes.to_vec());
@@ -731,7 +734,8 @@ mod guest {
         }
 
         fn write_segment(&mut self, id: u8, data: &str) -> Result<(), ErrorCode> {
-            let loaded = self.read.frame.loaded_segment_ids.iter().copied();
+            let loaded =
+                self.read.into_iter().flat_map(|r| r.frame.loaded_segment_ids.iter().copied());
             let queued = self.batch.updated_segments.iter().map(|(i, _)| *i);
             validate_segment_write(id, data, loaded.chain(queued))?;
             if let Some(slot) = self.batch.updated_segments.iter_mut().find(|(i, _)| *i == id) {
@@ -873,6 +877,20 @@ mod guest {
         }
     }
 
+    /// Runs before the bot is built, so a panic in its `Default` is reported and a hook of its
+    /// own comes later and wins.
+    pub fn wasm_begin_tick<B: ScreepsBot + 'static>() {
+        static HOOK: Once = Once::new();
+        HOOK.call_once(|| {
+            std::panic::set_hook(Box::new(|info| {
+                let mut write_be = WasmWriteBackend::new(None, Vec::new(), Vec::new());
+                B::on_panic(info, &mut TickOut::new(&mut write_be));
+                let _ = write_be.flush_now();
+            }));
+        });
+        B::before_decode();
+    }
+
     /// Decodes the `overtick-wire` frame from guest memory, runs `bot.tick`, and flushes outputs.
     pub fn wasm_run_tick<B: ScreepsBot>(bot: &mut B, ptr: i32, len: i32) -> i32 {
         let (Ok(addr), Ok(byte_len)) = (usize::try_from(ptr), usize::try_from(len)) else {
@@ -935,7 +953,7 @@ mod guest {
             capturing,
         );
         let (out_buf, refusal_buf, bb_cfg, _bb_cap) = {
-            let mut write_be = WasmWriteBackend::new(&read_be, out_buf, refusal_buf);
+            let mut write_be = WasmWriteBackend::new(Some(&read_be), out_buf, refusal_buf);
             {
                 let world = WorldView::new(&read_be);
                 let mut out = TickOut::new(&mut write_be);
@@ -972,7 +990,7 @@ mod guest {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use guest::{wasm_alloc, wasm_run_tick};
+pub use guest::{wasm_alloc, wasm_begin_tick, wasm_run_tick};
 
 /// Exports a `ScreepsBot + Default` as a unified `overtick-wire` guest module on `wasm32`,
 /// runnable natively in `overtick-server` (Wasmtime) AND on Official Screeps via `overtick-bridge-js`.
@@ -997,6 +1015,7 @@ macro_rules! export_bot {
 
             #[unsafe(no_mangle)]
             pub extern "C" fn overtick_tick(ptr: i32, len: i32) -> i32 {
+                $crate::wasm_abi::wasm_begin_tick::<$bot_ty>();
                 BOT_INSTANCE.with(|cell| {
                     let mut slot = cell.borrow_mut();
                     let bot = slot.get_or_insert_with(<$bot_ty as Default>::default);

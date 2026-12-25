@@ -13,7 +13,10 @@ const raw = execFileSync('rustqual', ['--no-fail', '--json', '.'], {
 });
 const report = JSON.parse(raw);
 
-const isShipped = (file) => file.includes('/src/') && !file.includes('/tests/') && !file.endsWith('_tests.rs');
+// A test guest whose whole job is to panic.
+const PANIC_BOT = 'overtick-runtime-wasm/fixtures/panic-bot/';
+const isShipped = (file) =>
+  file.includes('/src/') && !file.includes('/tests/') && !file.endsWith('_tests.rs') && !file.startsWith(PANIC_BOT);
 // Only extern "C" FFI glue is allowed localized unsafe blocks.
 const ALLOW_FFI_UNSAFE = new Set([
   'overtick-sdk/src/wasm_abi.rs',

@@ -18,6 +18,7 @@ exclude = [
   "oracle",
   ".scratch",
   "overtick-runtime-wasm/fixtures/colony-bot",
+  "overtick-runtime-wasm/fixtures/panic-bot",
   "overtick-screeps/fixtures/pathfinder-bot",
 ]
 

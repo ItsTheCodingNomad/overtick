@@ -4,11 +4,7 @@
 #[path = "../fixtures/colony-bot/src/lib.rs"]
 mod colony_bot;
 
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-    sync::OnceLock,
-};
+use std::{path::Path, process::Command, sync::OnceLock};
 
 use colony_bot::ColonyBot;
 use overtick_engine::{RoomState, SimRunner, World, WorldSnapshot};
@@ -21,35 +17,24 @@ use overtick_types::{
 };
 use overtick_wire::{TickBatch, codec::Writer, intent::encode_tick_batch};
 
+fn build_fixture(name: &str) -> Vec<u8> {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let target_dir = crate_dir.join("../target/wasm-fixtures");
+    let status = Command::new("cargo")
+        .args(["build", "--release", "--target", "wasm32-unknown-unknown", "--manifest-path"])
+        .arg(crate_dir.join("fixtures").join(name).join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .status()
+        .expect("cargo build wasm32 fixture failed to spawn");
+    assert!(status.success(), "cargo build wasm32 {name} failed");
+    let file = format!("wasm32-unknown-unknown/release/{}.wasm", name.replace('-', "_"));
+    std::fs::read(target_dir.join(file)).unwrap()
+}
+
 fn build_colony_bot_wasm() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES.get_or_init(|| {
-        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let manifest = crate_dir.join("fixtures/colony-bot/Cargo.toml");
-        let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("target/wasm-fixtures");
-
-        let status = Command::new("cargo")
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().unwrap(),
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-                "--target-dir",
-                target_dir.to_str().unwrap(),
-            ])
-            .status()
-            .expect("cargo build wasm32 fixture failed to spawn");
-        assert!(status.success(), "cargo build wasm32 colony-bot failed");
-
-        let wasm_path = target_dir.join("wasm32-unknown-unknown/release/colony_bot.wasm");
-        std::fs::read(&wasm_path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", wasm_path.display()))
-    })
+    BYTES.get_or_init(|| build_fixture("colony-bot"))
 }
 
 fn make_test_world() -> (World, RoomName, RoomName, UserId) {
@@ -472,6 +457,21 @@ fn guest_trap_keeps_the_intents_it_flushed() {
     assert!(matches!(res.outcome, TickOutcome::Trapped(_)));
     assert_eq!(res.accepted_intents, 1);
     assert_eq!(res.intents.values().map(Vec::len).sum::<usize>(), 1);
+}
+
+#[test]
+fn panic_hook_reports_and_saves_what_the_bot_chooses() {
+    let engine = WasmEngine::new().unwrap();
+    let module = engine.compile(&build_fixture("panic-bot")).unwrap();
+    let (world, _home, _hidden, user) = make_test_world();
+    let mut bot = module.instantiate(SandboxConfig::default()).unwrap();
+
+    let res = bot.run_tick(&world, user).unwrap();
+    assert!(matches!(res.outcome, TickOutcome::Trapped(_)));
+    let [log] = &res.output.logs[..] else { panic!("one line, got {:?}", res.output.logs) };
+    assert!(log.contains("src/lib.rs") && log.ends_with("boom at 100"), "{log}");
+    let segments: Vec<_> = res.output.segments.iter().map(|(id, s)| (*id, s.as_str())).collect();
+    assert_eq!(segments, [(1, "flushed"), (3, "saved")]);
 }
 
 #[test]
