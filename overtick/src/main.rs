@@ -9,7 +9,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use base64::Engine as _;
@@ -136,6 +136,10 @@ struct ServeArgs {
     /// `.js` and `.wasm` files become modules named by their stems.
     #[arg(long, value_name = "PATH", requires = "load_user")]
     load_code: Option<PathBuf>,
+    /// Hold the world still until this time, such as `2026-12-31T20:00+11:00`. Players can
+    /// already sign in, place a spawn and upload code.
+    #[arg(long, value_parser = parse_start, value_name = "TIME")]
+    start_at: Option<StartTime>,
     /// `Game.cpu.limit` for every player.
     #[arg(long, default_value_t = CPU_DEFAULT_LIMIT)]
     cpu_limit: f64,
@@ -150,6 +154,21 @@ struct TokenArgs {
     user: String,
     #[arg(long = "db")]
     db_path: PathBuf,
+}
+
+#[derive(Clone)]
+struct StartTime {
+    /// As typed, for players to read in the host's own time zone.
+    text: String,
+    at: SystemTime,
+}
+
+fn parse_start(val: &str) -> Result<StartTime, String> {
+    let at = val
+        .parse::<jiff::Timestamp>()
+        .and_then(SystemTime::try_from)
+        .map_err(|e| format!("expected a time with its UTC offset: {e}"))?;
+    Ok(StartTime { text: val.to_owned(), at })
 }
 
 fn parse_sectors(val: &str) -> Result<(u8, u8), String> {
@@ -230,6 +249,10 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
         steam: std::env::var("STEAM_KEY").ok().filter(|k| !k.is_empty()).map(SteamConfig::new),
         ..ServerConfig::default()
     };
+    if let Some(start) = &cfg.start_at {
+        server_cfg.start_at = Some(start.at);
+        server_cfg.welcome_text.push_str(&format!(". World start: {}", start.text));
+    }
     server_cfg.sandbox.cpu_limit = cfg.cpu_limit;
     server_cfg.v8_sandbox.cpu_limit = cfg.cpu_limit;
     server_cfg.v8_sandbox.max_heap_bytes = cfg.heap_mb as usize * 1024 * 1024;
@@ -243,6 +266,9 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
         "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, terminal_nodes={}, season12={}, steam={steam})",
         cfg.bind, cfg.tick_ms, room_count, cfg.director, terminal_nodes, cfg.season12
     );
+    if let Some(start) = cfg.start_at.filter(|s| s.at > SystemTime::now()) {
+        println!("the world stands still until {}", start.text);
+    }
     let rt = compio::runtime::Runtime::new().map_err(CliError::RuntimeInit)?;
     rt.block_on(overtick_server::serve(
         state,

@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{OnceLock, mpsc as mpsc_std},
+    time::{Duration, SystemTime},
 };
 
 use axum::{
@@ -3409,4 +3410,61 @@ fn bots_outside_v8_overlap() {
     }
     state.step_once();
     assert_eq!(met.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+#[test]
+fn world_stands_still_until_its_start() {
+    let alice = UserId(1);
+    let (world, room, _) = make_server_world(alice);
+    let db = std::env::temp_dir().join(format!("overtick-start-{}.redb", std::process::id()));
+    let start = SystemTime::now() + Duration::from_secs(3);
+    let config = ServerConfig { start_at: Some(start), ..ServerConfig::default() };
+    let state = ServerState::new(world, Some(WorldStore::open(&db).unwrap()), config).unwrap();
+    let serving = state.clone();
+    std::thread::spawn(move || {
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let tick = Duration::from_millis(10);
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(overtick_server::serve(serving, bind, tick))
+            .unwrap();
+    });
+    let (tx, mut rx) = mpsc::unbounded();
+    state.subscribe_room(state.alloc_client_id(), room, tx).unwrap();
+
+    for x in [30, 31, 32] {
+        state.respawn_user(alice).unwrap();
+        state.place_spawn(alice, room, Pos::new(x, 30).unwrap(), Some("Moved")).unwrap();
+    }
+    let ruins = || state.with_world(|w| w.rooms[&room].ruins.len()).unwrap();
+    assert_eq!(ruins(), 0, "a move before the start must not leave energy behind");
+    let mut shown = false;
+    while start
+        .duration_since(SystemTime::now())
+        .is_ok_and(|left| left > Duration::from_millis(500))
+    {
+        while let Ok(frame) = rx.try_recv() {
+            shown |= frame.contains("Moved");
+        }
+        assert_eq!(state.time(), 10);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(shown, "watchers must see a spawn placed before the start");
+    // A copy opens while the server holds the original.
+    let copy = db.with_extension("copy");
+    std::fs::copy(&db, &copy).unwrap();
+    let saved = WorldStore::open(&copy).unwrap().load_world().unwrap().unwrap();
+    assert!(saved.rooms[&room].structures.iter().any(|s| s.pos == Pos::new(32, 30).unwrap()));
+
+    let deadline = start + Duration::from_secs(20);
+    while state.time() < 13 {
+        assert!(SystemTime::now() < deadline, "the world never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(SystemTime::now() >= start);
+    state.respawn_user(alice).unwrap();
+    assert_eq!(ruins(), 1);
+    for path in [db, copy] {
+        std::fs::remove_file(path).unwrap();
+    }
 }

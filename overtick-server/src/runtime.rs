@@ -5,7 +5,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant, SystemTime},
 };
 
 use overtick_engine::{
@@ -145,6 +145,8 @@ pub struct ServerConfig {
     pub welcome_text: String,
     /// Steam sign-in; `None` leaves only passwords.
     pub steam: Option<SteamConfig>,
+    /// `serve` runs no tick before this moment, while players sign up, place spawns and upload code.
+    pub start_at: Option<SystemTime>,
 }
 
 impl Default for ServerConfig {
@@ -157,6 +159,7 @@ impl Default for ServerConfig {
             enable_season12: false,
             welcome_text: "Welcome to overtick Screeps server".to_owned(),
             steam: None,
+            start_at: None,
         }
     }
 }
@@ -1763,13 +1766,15 @@ impl ServerState {
 
     /// Official `utils.js` `respawnUser`; market orders are left to expire.
     pub fn respawn_user(&self, user: UserId) -> Result<(), ServerError> {
+        // Else moving a spawn again and again before the start would pile up its energy in ruins.
+        let leaves_ruins = self.time_to_start().is_none();
         let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
         let time = world.time;
         world.power_creeps.retain(|_, pc| pc.owner != user);
         let names: Vec<RoomName> = world.rooms.keys().copied().collect();
         let mut touched = Vec::new();
         for rname in names {
-            let ruined = world.rooms.get(&rname).map_or(0, |r| {
+            let ruined = world.rooms.get(&rname).filter(|_| leaves_ruins).map_or(0, |r| {
                 r.structures.iter().filter(|s| leaves_respawn_ruin(s, user)).count()
             });
             let ruin_ids: Vec<ObjId> = (0..ruined).map(|_| world.alloc_global_id(time)).collect();
@@ -2208,14 +2213,36 @@ impl ServerState {
         new_time
     }
 
+    /// How long the world still stands still, by the system clock.
+    pub(crate) fn time_to_start(&self) -> Option<Duration> {
+        let left = self.config().start_at?.duration_since(SystemTime::now()).ok()?;
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// Shows and saves what players change before `ServerConfig::start_at`, as no tick does it.
+    pub(crate) fn refresh_frozen(&self) {
+        let time = self.time();
+        self.publish_observed_room_diffs(time);
+        if self.has_unsaved_changes() {
+            self.save_periodically(time);
+        }
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        !self.inner.persisted_once.load(Ordering::Relaxed)
+            || self.inner.extras_dirty.load(Ordering::Relaxed)
+            || self.inner.dirty_rooms.lock().is_ok_and(|d| !d.is_empty())
+            || self.inner.dirty_memories.lock().is_ok_and(|d| !d.is_empty())
+            || self.inner.dirty_segments.lock().is_ok_and(|d| !d.is_empty())
+    }
+
     /// Reports the first failure and the recovery; what a failed save left out stays queued.
     fn save_periodically(&self, time: u32) {
         let result = self.flush_snapshot();
         let was_failing = self.inner.save_failing.swap(result.is_err(), Ordering::Relaxed);
         match result {
             Err(e) if !was_failing => eprintln!(
-                "SAVE FAILED at tick {time}: {e}. Progress since the last save is lost if the server stops; retrying every {} ticks.",
-                self.inner.config.snapshot_interval
+                "SAVE FAILED at tick {time}: {e}. Progress since the last save is lost if the server stops; retrying."
             ),
             Ok(()) if was_failing => eprintln!("Saving works again at tick {time}."),
             _ => {}

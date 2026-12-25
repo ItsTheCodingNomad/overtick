@@ -9,6 +9,7 @@ publish.workspace = true
 base64.workspace = true
 clap.workspace = true
 compio.workspace = true
+jiff.workspace = true
 mimalloc.workspace = true
 overtick-engine.workspace = true
 overtick-runtime-wasm.workspace = true

@@ -70,9 +70,18 @@ any replaces the module's defaults, `sector`, `director` and `tick-ms = 1000`.
 | `--director` | Adds invaders, power banks and deposits |
 | `--tick-ms N` | Milliseconds per tick; the default is 200 |
 | `--season12` | Season 12 rules |
+| `--start-at TIME` | Holds the world still until then; see below |
 
 The map flags only apply to a new world: once the `--db` file holds one, that
 one continues.
+
+**A common start.** With `--start-at 2026-12-31T20:00+11:00` (the offset from UTC
+is required) a new world stays at tick 1 until that moment, so nobody gets a
+head start. Until then players can sign in, place a spawn, move it by
+respawning, and upload code. Construction sites, flags and console commands
+wait for the first tick, and are lost if the server restarts before it.
+Restarting is otherwise safe: the server waits again, or runs at once if the
+time has passed.
 
 ### 4. Let your friends in
 

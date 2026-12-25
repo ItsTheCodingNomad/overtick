@@ -49,6 +49,7 @@ pub async fn serve(
     let stop_flag = Arc::clone(&stop);
     let tick_state = state.clone();
     let tick_thread = std::thread::spawn(move || {
+        hold_until_start(&tick_state, &stop_flag);
         let mut next_deadline = std::time::Instant::now() + tick_interval;
         while !stop_flag.load(Ordering::Relaxed) {
             let now = std::time::Instant::now();
@@ -70,6 +71,16 @@ pub async fn serve(
     let _ = tick_thread.join();
     state.flush_snapshot()?;
     Ok(())
+}
+
+fn hold_until_start(state: &ServerState, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed)
+        && let Some(left) = state.time_to_start()
+    {
+        // The system clock may be set meanwhile, so it is read again every second.
+        std::thread::sleep(left.min(Duration::from_secs(1)));
+        state.refresh_frozen();
+    }
 }
 
 /// Runs the HTTP/SockJS server without an internal tick loop (driven externally via
