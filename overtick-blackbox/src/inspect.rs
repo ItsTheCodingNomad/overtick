@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 use overtick_types::{
     BodyPart, BodyPartType, Creep, CreepAction, EventKind, GlobalIntent, Intent, LabAction, ObjId,
     Pos, PowerCreepAction, PowerCreepGlobalAction, ResourceType, RoomAction, RoomEvent, RoomName,
-    RoomState, SpawnAction, StructureData, StructureType, TowerAction, UserId,
+    RoomState, SpawnAction, StructureData, StructureType, Terrain, TowerAction, UserId,
 };
 use overtick_wire::{
     ChannelId, FrameCache, TickFrame,
@@ -149,6 +149,8 @@ pub(crate) struct FrameDecoder {
     pool: Vec<RoomState>,
     users: BTreeMap<UserId, String>,
     labels: EntityLabels,
+    /// Kept across frames: a recording has a room's terrain only where the bot first saw it.
+    pub(crate) terrains: BTreeMap<RoomName, Terrain>,
 }
 
 impl FrameDecoder {
@@ -170,8 +172,13 @@ impl FrameDecoder {
                 _ => {}
             }
         }
-        let (frame, _) =
+        let (frame, no_terrain) =
             decode_tick_frame_cached(&pkt.tick_frame, &mut self.pool, Some(&mut self.cache))?;
+        for (name, room) in &frame.rooms {
+            if !no_terrain.contains(name) {
+                self.terrains.insert(*name, room.terrain.clone());
+            }
+        }
         self.labels.update_from_frame(&frame, &self.users);
         let out = f(&frame, &self.labels);
         self.pool.extend(frame.rooms.into_values());

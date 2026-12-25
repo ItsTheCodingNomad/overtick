@@ -23,7 +23,7 @@ use crate::{
         EntityLabels, FrameDecoder, TickFilter, format_global_intent, format_intent,
         intent_mentions_creep,
     },
-    store::load_tick_rows,
+    store::{load_tick_rows, read_terrain},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,10 +198,7 @@ impl ReplayHost {
         if self.terrains.contains_key(&room) {
             return self.terrains.get(&room);
         }
-        let dir = self.terrain_dir.as_ref()?;
-        let path = dir.join(room.to_string());
-        let text = std::fs::read_to_string(path).ok()?;
-        let terrain = Terrain::from_screeps_str(text.trim()).ok()?;
+        let terrain = read_terrain(self.terrain_dir.as_ref()?, room)?;
         self.terrains.insert(room, terrain);
         self.terrains.get(&room)
     }

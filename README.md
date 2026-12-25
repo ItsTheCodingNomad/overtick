@@ -150,6 +150,10 @@ cargo run --release -p overtick-blackbox -- collect --sink-room E13N26 \
 cargo run --release -p overtick-blackbox -- inspect --input slice.parquet \
     --from 100 --to 120 --room E13N26
 
+# Take one tick as a world a simulator can start from (no Memory, no segments)
+cargo run --release -p overtick-blackbox -- export --input slice.parquet \
+    --tick 110 --rooms E13N26 --terrain-dir terrain --out world.json
+
 # What would the new build have done differently?
 cargo run --release -p overtick-blackbox --features replay -- diff \
     --base old.wasm --head new.wasm --input slice.parquet

@@ -2556,6 +2556,7 @@ dependencies = [
  "cyper-axum",
  "flate2",
  "futures-util",
+ "overtick-engine",
  "overtick-types",
  "overtick-wire",
  "parquet",

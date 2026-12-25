@@ -10,7 +10,7 @@ use compio::{
     fs::{OpenOptions, create_dir_all, read, remove_file, rename, write},
     io::AsyncWriteAtExt,
 };
-use overtick_types::RoomName;
+use overtick_types::{RoomName, Terrain};
 use overtick_wire::codec::{Reader, Writer};
 
 use crate::{
@@ -492,6 +492,12 @@ pub fn load_tick_rows(
     rows.sort_by_key(|r| r.meta.tick);
     rows.dedup_by_key(|r| r.meta.tick);
     Ok(rows)
+}
+
+/// A room's terrain as the collector and official `encoded` answers keep it: one file per room.
+pub(crate) fn read_terrain(dir: &Path, room: RoomName) -> Option<Terrain> {
+    let text = std::fs::read_to_string(dir.join(room.to_string())).ok()?;
+    Terrain::from_screeps_str(text.trim()).ok()
 }
 
 pub fn list_tick_parquet_files(root: &Path) -> Result<Vec<(PathBuf, u32, u32)>, BlackboxError> {

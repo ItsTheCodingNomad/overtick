@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod export;
 pub mod http;
 pub mod inspect;
 pub mod reassemble;

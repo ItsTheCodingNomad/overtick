@@ -35,8 +35,9 @@ Screeps server via `overtick-bridge-js` (zero `wasm-bindgen`).
 - `overtick-server` — Official HTTP/SockJS client protocol, on-demand JSON room
   diffs for observed rooms only, ACID `redb` per-room snapshots (dirty rooms only).
 - `overtick-blackbox` — `compio`/`compio-ws`/`cyper` 24/7 Screeps WebSocket
-  blackbox collector, WAL + ZSTD Parquet archive, timeline inspector, and
-  Wasmtime single/two-wasm wire replayer (`replay` / `diff`).
+  blackbox collector, WAL + ZSTD Parquet archive, timeline inspector,
+  one-tick world `export`, and Wasmtime single/two-wasm wire replayer
+  (`replay` / `diff`).
 - `overtick` — Top-level CLI (`sim` / `bench` / `serve`).
 - `oracle/` — Node `@screeps/engine` differential testing harness.
 

@@ -1,10 +1,17 @@
 #![forbid(unsafe_code)]
 
-use std::{cell::Cell, net::SocketAddr, path::PathBuf, rc::Rc};
+use std::{
+    cell::Cell,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 use overtick_blackbox::{
-    BlackboxError, http,
+    BlackboxError,
+    export::{ExportOptions, export_parquet},
+    http,
     inspect::{InspectFilter, TickFilter, inspect_parquet, render_inspection},
     schema::QueryFilter,
     screeps::{CollectorConfig, run_collector},
@@ -110,6 +117,21 @@ enum Cmd {
         memory: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Writes one tick as a world a simulator can start from, without Memory or segments.
+    Export {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        tick: u32,
+        /// One file per room, named after it, with 2500 digits.
+        #[arg(long)]
+        terrain_dir: Option<PathBuf>,
+        /// Default: every room in sight. One out of sight goes out as terrain only.
+        #[arg(long, value_delimiter = ',')]
+        rooms: Vec<RoomName>,
+        #[arg(long)]
+        out: PathBuf,
     },
     #[cfg(feature = "replay")]
     Replay {
@@ -250,6 +272,9 @@ async fn run() -> Result<(), BlackboxError> {
             }
             Ok(())
         }
+        Cmd::Export { input, tick, terrain_dir, rooms, out } => {
+            run_export(&input, &ExportOptions { tick, rooms, terrain_dir }, &out)
+        }
         #[cfg(feature = "replay")]
         Cmd::Replay {
             wasm,
@@ -285,10 +310,31 @@ async fn run() -> Result<(), BlackboxError> {
     }
 }
 
+fn run_export(input: &Path, opts: &ExportOptions, out: &Path) -> Result<(), BlackboxError> {
+    let export = export_parquet(input, opts)?;
+    std::fs::write(out, serde_json::to_vec(&export.world)?)?;
+    println!("t{}: {} rooms with objects into {}", opts.tick, export.rooms, out.display());
+    let names =
+        |rooms: &[RoomName]| rooms.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+    if !export.terrain_only.is_empty() {
+        println!("terrain only, out of sight: {}", names(&export.terrain_only));
+    }
+    if !export.without_terrain.is_empty() {
+        println!("terrain not known, try --terrain-dir: {}", names(&export.without_terrain));
+    }
+    for (key, n) in &export.left_out {
+        println!("not recorded: {key} of {n} objects");
+    }
+    for (room, n) in &export.unknown_obstacles {
+        println!("left out: {n} obstacles of an unknown type in {room}");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "replay")]
 fn run_replay(
-    wasm: &std::path::Path,
-    input: &std::path::Path,
+    wasm: &Path,
+    input: &Path,
     opts: overtick_blackbox::replay::ReplayOptions,
     allow_mismatch: bool,
 ) -> Result<(), BlackboxError> {
@@ -338,9 +384,9 @@ fn print_replay_detail(
 
 #[cfg(feature = "replay")]
 fn run_diff(
-    base: &std::path::Path,
-    head: &std::path::Path,
-    input: &std::path::Path,
+    base: &Path,
+    head: &Path,
+    input: &Path,
     opts: overtick_blackbox::replay::DiffOptions,
     max_diffs: usize,
 ) -> Result<(), BlackboxError> {
