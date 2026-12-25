@@ -19,6 +19,7 @@ use crate::{
     config::{ForeignSegment, JsModule, V8Error, V8SandboxConfig, V8TickOutcome, V8TickResult},
     constants_bridge::screeps_constants_json,
     heap::{HeapGuard, near_heap_limit},
+    memory::{WASM_PAGE_BYTES, buffer_allocator, check_memory},
     watchdog::Watchdog,
 };
 
@@ -26,9 +27,12 @@ const LODASH_SOURCE: &str = include_str!("lodash-3.10.1.min.js");
 const SHIM_SOURCE: &str = include_str!("shim.js");
 
 /// Initializes the global V8 platform once per process.
-pub fn init_v8_platform() {
+fn init_v8_platform(max_memory_bytes: usize) {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
+        // One `memory.fill` cannot be stopped, so no memory may be much larger than the limit.
+        let max = max_memory_bytes.max(V8SandboxConfig::default().max_heap_bytes);
+        v8::V8::set_flags_from_string(&format!("--wasm-max-mem-pages={}", max / WASM_PAGE_BYTES));
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
@@ -41,6 +45,15 @@ struct V8IsolateState {
     run_tick: v8::Global<v8::Function>,
     finish_tick: v8::Global<v8::Function>,
     isolate: v8::OwnedIsolate,
+}
+
+impl Drop for V8IsolateState {
+    fn drop(&mut self) {
+        // The last GC of an isolate still visits weak handles, freed by then if left in the slot.
+        if let Some(slot) = self.isolate.get_slot_mut::<V8HostSlot>() {
+            slot.wasm_memories.clear();
+        }
+    }
 }
 
 /// Persistent V8 Isolate executing a legacy JavaScript Screeps bot with single-source
@@ -244,14 +257,19 @@ impl V8BotInstance {
                 invoke_shim(st, &finish_tick, &[])
             })
         };
+        if !heap.exhausted() {
+            check_memory_after_tick(state);
+        }
         let exhausted = heap.exhausted();
         drop(heap);
+        let uncounted =
+            state.isolate.get_slot::<V8HostSlot>().is_some_and(|slot| slot.uncounted_instance);
         if exhausted {
             finish = V8TickOutcome::Exception(V8Error::HeapExhausted.to_string());
         }
 
         let result = self.extract_tick_result(outcome, &finish, halt);
-        if halt || exhausted {
+        if halt || exhausted || uncounted {
             // Drop the old isolate BEFORE creating the new one (V8 enforces strict LIFO isolate exit).
             self.state = None;
             if let Ok(fresh) = build_isolate_state(&self.modules, self.config) {
@@ -347,14 +365,30 @@ fn run_guarded(
     outcome
 }
 
+fn check_memory_after_tick(state: &mut V8IsolateState) {
+    {
+        v8::scope!(let handle_scope, &mut state.isolate);
+        let ctx = v8::Local::new(handle_scope, &state.context);
+        check_memory(&mut v8::ContextScope::new(handle_scope, ctx));
+    }
+    state.isolate.cancel_terminate_execution();
+}
+
 fn build_isolate_state(
     modules: &BTreeMap<String, JsModule>,
     config: V8SandboxConfig,
 ) -> Result<V8IsolateState, V8Error> {
-    init_v8_platform();
-    let params = v8::CreateParams::default().heap_limits(0, config.max_heap_bytes);
+    init_v8_platform(config.max_heap_bytes);
+    let params = v8::CreateParams::default()
+        .heap_limits(0, config.max_heap_bytes)
+        .array_buffer_allocator(buffer_allocator(config.max_heap_bytes).make_shared());
     let mut isolate = v8::Isolate::new(params);
-    isolate.set_slot(V8HostSlot { config, active: None });
+    isolate.set_slot(V8HostSlot {
+        config,
+        active: None,
+        wasm_memories: Vec::new(),
+        uncounted_instance: false,
+    });
     isolate.add_near_heap_limit_callback(near_heap_limit, std::ptr::null_mut());
 
     let heap = HeapGuard::enter(&isolate);
@@ -555,7 +589,7 @@ type TickReq = (
 );
 
 /// Thread-safe (`Send`) handle owning a `V8BotInstance` pinned to its own OS thread,
-/// avoiding cross-thread V8 isolate migration and keeping `#![forbid(unsafe_code)]`.
+/// avoiding cross-thread V8 isolate migration.
 pub struct V8BotWorker {
     tx: Option<mpsc::SyncSender<WorkerCmd>>,
     thread: Option<thread::JoinHandle<()>>,

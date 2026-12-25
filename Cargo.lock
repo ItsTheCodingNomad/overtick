@@ -2616,6 +2616,7 @@ dependencies = [
  "smol_str",
  "thiserror",
  "v8",
+ "wasmparser 0.264.0",
 ]
 
 [[package]]

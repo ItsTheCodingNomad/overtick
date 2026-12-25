@@ -224,6 +224,10 @@ fn js_heap_exhaustion_restarts_the_isolate() {
     world.insert_room(make_colony_room(home, 100, user));
     let cfg = V8SandboxConfig { max_heap_bytes: 32 << 20, ..V8SandboxConfig::default() };
 
+    let grown_export = format!(
+        "const m = new WebAssembly.Module(new Uint8Array([{WASM_MEMORY}]));
+         global.kept = new WebAssembly.Instance(m).exports; kept.m.grow(600); while (true);"
+    );
     for hog in [
         "const a = []; while (true) a.push({ i: a.length, s: [1, 2, 3] });",
         "const a = []; while (true) a.push(new Array(1e6).fill(1.5));",
@@ -233,6 +237,12 @@ fn js_heap_exhaustion_restarts_the_isolate() {
         "JSON.parse('[' + '{\"a\":[1]},'.repeat(5e5) + '1]');",
         "const m = new Map(); while (true) m.set(m.size, [m.size]);",
         "const a = []; while (true) { try { while (true) a.push([a]); } catch (e) {} }",
+        "const a = []; while (true) a.push(new Uint8Array(1e6).fill(1));",
+        "global.kept = new ArrayBuffer(0, { maxByteLength: 32 << 20 }); kept.resize(32 << 20); while (true);",
+        "const a = []; while (true) a.push(new WebAssembly.Memory({ initial: 16 }));",
+        "global.kept = new WebAssembly.Memory({ initial: 0 }); while (true) { try { kept.grow(1); } catch (e) {} }",
+        "global.kept = new WebAssembly.Memory({ initial: 600 });",
+        &grown_export,
         "Memory.big = { toJSON() { const a = []; while (true) a.push([a]); } };",
     ] {
         let src = format!(
@@ -262,24 +272,65 @@ fn js_heap_exhaustion_restarts_the_isolate() {
 }
 
 #[test]
-fn cpu_time_leaves_out_waiting_and_bots_cannot_reach_the_host() {
+fn bots_cannot_reach_the_host() {
     let (world, user) = runtime_parity_world(1);
     let src = r#"
-    const pause = new Int32Array(new SharedArrayBuffer(4));
     module.exports.loop = function() {
-      const before = Game.cpu.getUsed();
-      Atomics.wait(pause, 0, 0, 60);
-      console.log(Game.cpu.getUsed() - before < 20);
       const own = Object.getOwnPropertyNames(globalThis);
       console.log(own.filter((name) => /overtick/.test(name)).length);
       console.log(typeof host, typeof runTick);
     };
     "#;
     let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
-    bot.set_cpu_bucket(0.0);
     let res = bot.run_tick(&world, user).unwrap();
-    assert_eq!(res.outcome, V8TickOutcome::Ok, "60 ms of waiting fits a 30 ms CPU timeout");
-    assert_eq!(res.output.logs, ["true", "0", "undefined undefined"]);
+    assert_eq!(res.output.logs, ["0", "undefined undefined"]);
+}
+
+/// `(module (memory (export "m") 1))`, as JS bytes to append more sections to.
+const WASM_MEMORY: &str = "0,97,115,109,1,0,0,0, 5,3,1,0,1, 7,5,1,1,109,2,0";
+
+#[test]
+fn memory_outside_the_heap_is_reusable_and_always_counted() {
+    let (mut world, user) = runtime_parity_world(1);
+    let src = format!(
+        r#"
+    const attempt = (f) => {{ try {{ return f(); }} catch (e) {{ return e.constructor.name; }} }};
+    const load = (...bytes) => new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes)));
+    global.age = 0;
+    module.exports.loop = function() {{
+      console.log(++global.age);
+      if (Game.time === 1) {{
+        for (let i = 0; i < 200; i++) {{
+          new Uint8Array(1 << 20).fill(1);
+          new Uint8Array(new WebAssembly.Memory({{ initial: 16 }}).buffer).fill(1);
+        }}
+        console.log(attempt(() => new Uint8Array(1e9)));
+        console.log(typeof SharedArrayBuffer);
+        console.log(attempt(() => new WebAssembly.Memory({{ initial: 1, maximum: 2, shared: true }})));
+        console.log(attempt(() => load(0,97,115,109,1,0,0,0, 5,3,1,0,1)));
+        const instance = load({WASM_MEMORY});
+        console.log(instance instanceof WebAssembly.Instance, instance.exports.m.buffer.byteLength);
+        console.log(Game.cpu.getHeapStatistics().externally_allocated_size >= 65536);
+      }} else if (Game.time === 2) {{
+        // Its data segment does not fit, so nobody can tell whether the memory lives on.
+        console.log(attempt(() => load({WASM_MEMORY}, 11,9,1,0,65,128,128,8,11,1,0)));
+        console.log(attempt(() => load({WASM_MEMORY})));
+      }}
+    }};
+    "#
+    );
+    let config = V8SandboxConfig { max_heap_bytes: 64 << 20, ..V8SandboxConfig::default() };
+    let mut bot = V8BotInstance::from_main_js(&src, config).unwrap();
+    let mut run = |time| {
+        world.time = time;
+        let res = bot.run_tick(&world, user).unwrap();
+        assert_eq!(res.outcome, V8TickOutcome::Ok, "tick {time}");
+        res.output.logs
+    };
+    let expected = ["1", "RangeError", "undefined", "Error", "Error", "true 65536", "true"];
+    assert_eq!(run(1), expected);
+    assert_eq!(run(2), ["2", "RuntimeError", "Error"]);
+    assert_eq!(run(3), ["1"], "a fresh global");
 }
 
 #[test]

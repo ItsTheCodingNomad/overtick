@@ -22,7 +22,7 @@ pub struct V8SandboxConfig {
     /// Hard wall-clock cap in milliseconds on top of the official `tickLimit + 5` loop
     /// timeout, which counts CPU time; also bounds end-of-tick Memory/segment work.
     pub timeout_ms: u64,
-    /// Maximum V8 old-space heap size in bytes.
+    /// Memory limit in bytes: the V8 heap, `ArrayBuffer`s and WASM memories together.
     pub max_heap_bytes: usize,
     /// Maximum `console.log` lines captured per tick.
     pub max_logs_per_tick: usize,

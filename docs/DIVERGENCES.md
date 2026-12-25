@@ -132,6 +132,8 @@ ordering:
 | Console | `console.log` only; command errors abort output | Also `console.warn`/`console.error`; command errors reported separately | `overtick-runtime-v8/src/shim.js` |
 | Over-limit segment save or visual (Rust SDK / Wasmtime) | `RawMemory.segments` past 10 (loaded active segments included) or a visual past 500 KB room / 1000 KB map throws, failing the tick | Only that write is refused (`ERR_FULL`); the tick's other output stands | `overtick-types/src/constants.rs` |
 | Wasm bots on official servers (`bridge.js`) | Room status `timestamp`, `PowerCreep.spawnCooldownTime`/`deleteTime` are epoch ms | Converted to ticks with the observed tick rate; expired values read as the current tick | `overtick-bridge-js/bridge.js` |
+| JS memory limit | V8 heap plus fixed-size `ArrayBuffer`s; a buffer over it throws `RangeError` | Heap, every `ArrayBuffer` and WASM memory; over it the bot loses the tick and its global | `overtick-runtime-v8/src/memory.rs` |
+| `SharedArrayBuffer`, shared WASM memory, WASM modules that do not export their memory | Available | Refused: their size cannot be counted | `overtick-runtime-v8/src/memory.rs` |
 | Console output | Unbounded per tick | Capped at 64 lines × 1024 bytes per tick | `overtick-runtime-v8/src/config.rs` |
 | Object constructors | `new Creep(id)` etc. build a new object on each call | Return the tick's own object (`new Creep(id) === Game.getObjectById(id)`) | `overtick-runtime-v8/src/shim.js` |
 | `PowerCreep.usePower` at a non-object (a `RoomPosition`, an id string) | Accepted as a target: range-checked, then an intent naming no object | `ERR_INVALID_TARGET` (an intent names objects only) | `overtick-runtime-v8/src/shim.js` |

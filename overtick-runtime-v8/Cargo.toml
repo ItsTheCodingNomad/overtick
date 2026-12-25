@@ -15,6 +15,7 @@ serde.workspace = true
 simd-json.workspace = true
 thiserror.workspace = true
 v8.workspace = true
+wasmparser.workspace = true
 
 [dev-dependencies]
 overtick-runtime-wasm.workspace = true

@@ -75,6 +75,7 @@ thiserror = "2"
 tower-http = { version = "0.7", features = ["cors"] }
 v8 = "158"
 wasm-bindgen = "0.2"
+wasmparser = "0.264"
 # Pinned to the `wasm-bindgen` of `overtick-screeps/fixtures/pathfinder-bot`.
 wasm-bindgen-cli-support = "=0.2.131"
 wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime", "std"] }

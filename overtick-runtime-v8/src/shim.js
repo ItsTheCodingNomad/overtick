@@ -11,6 +11,46 @@ globalThis.global = globalThis;
 // Node 26's V8 (14.6) predates `Math.sumPrecise`: a bot that runs here must run on the official server.
 delete Math.sumPrecise;
 
+// Bots run no threads, and V8 does not count shared buffers.
+delete globalThis.SharedArrayBuffer;
+
+// V8 does not count WASM memories either, so each one is reported to the host.
+{
+  const { Memory: NativeMemory, Instance: NativeInstance, Module } = WebAssembly;
+  const { construct, apply } = Reflect;
+  const getExports = Object.getOwnPropertyDescriptor(NativeInstance.prototype, 'exports').get;
+
+  function Memory(descriptor) {
+    if (!new.target) throw new TypeError("WebAssembly.Memory must be invoked with 'new'");
+    const memory = construct(NativeMemory, [descriptor], new.target);
+    host.track_memory(memory);
+    return memory;
+  }
+
+  function Instance(module, imports) {
+    if (!new.target) throw new TypeError("WebAssembly.Instance must be invoked with 'new'");
+    const counted = host.begin_instance(module);
+    const instance = construct(NativeInstance, [module, imports], new.target);
+    if (counted) host.end_instance(apply(getExports, instance, []));
+    return instance;
+  }
+
+  for (const [name, wrapper, native] of [
+    ['Memory', Memory, NativeMemory],
+    ['Instance', Instance, NativeInstance],
+  ]) {
+    wrapper.prototype = native.prototype;
+    native.prototype.constructor = wrapper;
+    WebAssembly[name] = wrapper;
+  }
+
+  WebAssembly.instantiate = async (source, imports) => {
+    if (source instanceof Module) return new Instance(source, imports);
+    const module = new Module(source);
+    return { module, instance: new Instance(module, imports) };
+  };
+}
+
 const RESOURCES_SET = new Set(globalThis.RESOURCES_ALL);
 
 // Official Screeps prototype class hierarchy (enables `instanceof` & `Creep.prototype.xxx` extensions)

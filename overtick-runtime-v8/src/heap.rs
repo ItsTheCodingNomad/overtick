@@ -33,7 +33,8 @@ impl Drop for HeapGuard {
     }
 }
 
-pub(crate) fn terminate_running() {
+pub(crate) fn exhaust() {
+    EXHAUSTED.set(true);
     RUNNING.with_borrow(|running| {
         if let Some(isolate) = running {
             isolate.terminate_execution();
@@ -46,7 +47,6 @@ pub(crate) extern "C" fn near_heap_limit(
     current_limit: usize,
     _initial_limit: usize,
 ) -> usize {
-    EXHAUSTED.set(true);
-    terminate_running();
+    exhaust();
     current_limit.saturating_add(UNWIND_HEADROOM_BYTES)
 }

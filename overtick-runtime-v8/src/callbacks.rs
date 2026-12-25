@@ -18,7 +18,10 @@ use overtick_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ForeignSegment, V8SandboxConfig};
+use crate::{
+    config::{ForeignSegment, V8SandboxConfig},
+    memory::{cb_begin_instance, cb_end_instance, cb_track_memory, wasm_bytes},
+};
 
 pub(crate) struct ActiveV8Tick {
     pub snapshot: TickSnapshot,
@@ -63,6 +66,10 @@ impl ActiveV8Tick {
 pub(crate) struct V8HostSlot {
     pub config: V8SandboxConfig,
     pub active: Option<ActiveV8Tick>,
+    pub wasm_memories: Vec<v8::Weak<v8::WasmMemoryObject>>,
+    /// An instance whose memory is not in `wasm_memories`: it still starts, or it failed to
+    /// and may live on through an imported table.
+    pub uncounted_instance: bool,
 }
 
 pub(crate) fn install_host_callbacks(
@@ -101,6 +108,9 @@ pub(crate) fn install_host_callbacks(
     bind_fn(scope, host, "console_error", cb_console_error);
     bind_fn(scope, host, "save_visuals", cb_save_visuals);
     bind_fn(scope, host, "save_map_visual", cb_save_map_visual);
+    bind_fn(scope, host, "begin_instance", cb_begin_instance);
+    bind_fn(scope, host, "end_instance", cb_end_instance);
+    bind_fn(scope, host, "track_memory", cb_track_memory);
 }
 
 fn bind_fn(
@@ -625,6 +635,7 @@ fn cb_heap_stats(
     _args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
 ) {
+    let external = scope.get_heap_statistics().external_memory() + wasm_bytes(scope);
     let stats = scope.get_heap_statistics();
     let json = format!(
         r#"{{"total_heap_size":{},"total_heap_size_executable":{},"total_physical_size":{},"total_available_size":{},"used_heap_size":{},"heap_size_limit":{},"malloced_memory":{},"peak_malloced_memory":{},"does_zap_garbage":{},"external_memory":{},"externally_allocated_size":{}}}"#,
@@ -637,8 +648,8 @@ fn cb_heap_stats(
         stats.malloced_memory(),
         stats.peak_malloced_memory(),
         stats.does_zap_garbage(),
-        stats.external_memory(),
-        stats.external_memory(),
+        external,
+        external,
     );
     if let Some(s) = v8::String::new(scope, &json) {
         rv.set(s.into());

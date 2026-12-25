@@ -143,7 +143,7 @@ struct ServeArgs {
     /// `Game.cpu.limit` for every player.
     #[arg(long, default_value_t = CPU_DEFAULT_LIMIT)]
     cpu_limit: f64,
-    /// Heap limit of each JavaScript bot in MiB; a bot over it restarts with a fresh global.
+    /// Memory limit of each JavaScript bot in MiB (heap, `ArrayBuffer`s, WASM); a bot over it restarts with a fresh global.
     #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(16..))]
     heap_mb: u32,
 }
