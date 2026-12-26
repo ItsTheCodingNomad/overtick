@@ -3079,6 +3079,9 @@ const BRIDGE_BY_ID_PROBE: &str = r"function() {
   const wasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
   const describe = Object.getOwnPropertyDescriptor;
   let calls = {};
+  // Lab getters that answer 0, not an error, for whatever is no structure.
+  const structuresOnly = (v, k, n, id) =>
+    (k === 'energy' || k === 'mineralAmount') && !(Game.getObjectById(id) instanceof Structure) ? 0 : v;
   const pack = (change) => {
     frames.length = 0;
     calls = {};
@@ -3087,7 +3090,13 @@ const BRIDGE_BY_ID_PROBE: &str = r"function() {
       if (!desc || !desc.get || !change) return change ? desc : undefined;
       return { ...desc, get() {
         calls[k] = (calls[k] || 0) + 1;
-        return change(desc.get.call(this), k, calls[k]);
+        let value = 0;
+        try {
+          value = desc.get.call(this);
+        } catch (e) {
+          if (change !== structuresOnly) throw e;
+        }
+        return change(value, k, calls[k], this.id);
       } };
     };
     const module = { exports: {} };
@@ -3110,6 +3119,7 @@ const BRIDGE_BY_ID_PROBE: &str = r"function() {
     ageless: (v, k) => (k === 'ticksToLive' ? undefined : v),
     mineralBlind: (v, k) => (k === 'mineralAmount' ? 0 : v),
     energyBlind: (v, k) => (k === 'energy' ? 0 : v),
+    structuresOnly,
   };
   const alike = {};
   for (const way of Object.keys(broken)) alike[way] = pack(broken[way]) === plain;
@@ -3149,7 +3159,11 @@ const BRIDGE_BY_ID_OBJECTS: &str = r#"[
   { "type": "tombstone", "user": "u2", "store": { "energy": 25 } },
   { "type": "tombstone", "user": "u2", "store": {} },
   { "type": "tombstone", "user": "u2", "store": { "energy": 25, "Z": 6 } },
-  { "type": "tombstone", "user": "u2", "store": { "L": 6 } }
+  { "type": "tombstone", "user": "u2", "store": { "L": 6 } },
+  { "type": "ruin", "store": { "energy": 25 } },
+  { "type": "ruin", "store": {} },
+  { "type": "ruin", "store": { "energy": 25, "Z": 6 } },
+  { "type": "ruin", "store": { "L": 6 } }
 ]"#;
 
 #[test]
@@ -3177,6 +3191,11 @@ fn bridge_js_reads_by_id_what_official_properties_say() {
             json!({
                 "creepId": "00000000000000005a00ffff", "creepName": "gone", "creepTicksToLive": 12,
                 "creepBody": ["carry", "move"], "deathTime": 95,
+            })
+        } else if o["type"] == "ruin" {
+            json!({
+                "structure": { "id": "00000000000000005a00fffe", "type": "tower", "hits": 0, "hitsMax": 3000, "user": "u2" },
+                "destroyTime": 95,
             })
         } else {
             json!({})

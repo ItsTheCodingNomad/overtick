@@ -894,28 +894,32 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     return answersById(creepHitsGet, id, c.hits) && answersById(creepTtlGet, id, c.ticksToLive);
   }
 
-  // Whether a lab's getters, which sum the store of any `this.id`, agree with this object's Store;
-  // undefined for an empty one. Only a store of energy and more shows that they see everything.
-  function storeReadsById(obj) {
-    if (labEnergyGet === null || labMineralGet === null || !obj.store) return false;
-    const raw = rawStore(obj.store);
-    const energy = raw.energy | 0;
+  // A lab's getters sum the store of any `this.id`. They are proven on a store of energy and more,
+  // and by throwing on an unknown id: then a 0 is an empty store, never an object they cannot see.
+  function proveLabGetters(s) {
+    if (labEnergyGet === null || labMineralGet === null || !s.store) return;
+    const raw = rawStore(s.store);
     let others = 0;
     for (const k of Object.keys(raw)) if (k !== "energy") others += raw[k];
-    if (energy === 0 && others === 0) return undefined;
-    const agrees = answersById(labMineralGet, obj.id, others) &&
-      (energy === 0 || answersById(labEnergyGet, obj.id, energy));
-    if (agrees && energy > 0 && others > 0) labGettersProven = true;
-    return agrees;
+    if (!(raw.energy > 0 && others > 0)) return;
+    if (!answersById(labMineralGet, s.id, others) || !answersById(labEnergyGet, s.id, raw.energy)) return;
+    try {
+      labMineralGet.call({ id: "" });
+    } catch {
+      labGettersProven = true;
+    }
   }
 
   // The energy of an object holding nothing else, without building its Store; else -1.
-  function energyAlone(obj, kept) {
-    if (kept.storeById === undefined) kept.storeById = storeReadsById(obj);
-    if (!labGettersProven || kept.storeById !== true) return -1;
+  function energyAlone(obj) {
+    if (!labGettersProven) return -1;
     const id = obj.id;
-    if (labMineralGet.call({ id, _mineralAmount: undefined }) !== 0) return -1;
-    return labEnergyGet.call({ id, _energy: undefined }) | 0;
+    try {
+      if (labMineralGet.call({ id, _mineralAmount: undefined }) !== 0) return -1;
+      return labEnergyGet.call({ id, _energy: undefined }) | 0;
+    } catch {
+      return -1;
+    }
   }
 
   function writeEnergyAlone(w, energy, cap) {
@@ -946,7 +950,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         nameBytes: utf8Bytes(c.name || ""), owner: ownerId(c), hitsMax: c.hitsMax | 0,
         prevX: -1, prevY: -1, prevRoom: "", prevFatigue: -1, prevTick: -2,
         types, carryCap: carry * 50, spawned: false, bodyBytes: null, bodySentTick: -2,
-        bodyAgeTime: undefined, boostedCarry: false, nearLab: true, pass, byId: undefined, storeById: undefined,
+        bodyAgeTime: undefined, boostedCarry: false, nearLab: true, pass, byId: undefined,
       };
       if (id) fixedCreep.set(id, f);
     } else f.pass = pass;
@@ -1052,7 +1056,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.u8(0);
       w.u32(f.carryCap);
     } else if (full && !boostedCarry) {
-      const energy = energyAlone(c, f);
+      const energy = energyAlone(c);
       const st = energy >= 0 ? undefined : c.store;
       if (energy >= 0) writeEnergyAlone(w, energy, f.carryCap);
       else if (!st) {
@@ -1098,7 +1102,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (kept !== undefined) {
       kept.pass = pass;
       w.raw(kept.bytes);
-      return kept;
+      return;
     }
     const start = w.at;
     const c = t.creep || {};
@@ -1117,9 +1121,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.u8(0);
     } else w.u8(0);
     w.u32(skipTombMeta && coid !== 1 ? 0 : (t.deathTime | 0));
-    const fresh = { bytes: w.buf.slice(start, w.at), pass, storeById: undefined };
-    if (id) fixedTomb.set(id, fresh);
-    return fresh;
+    if (id) fixedTomb.set(id, { bytes: w.buf.slice(start, w.at), pass });
   }
 
   function structHits(id, byId, s) {
@@ -1184,7 +1186,6 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       hitsMax,
       byId: typeof hits === "number" && answersById(structHitsGet, id, hits),
       bareHdr,
-      storeById: undefined,
       owner: unowned ? 0 : stId === ST_CONTROLLER ? -1 : ownerId(s),
       energyFast: ENERGY_ONLY_ST.has(stName),
       hasStore: STORED_ST.has(stName),
@@ -1392,8 +1393,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           w.u8(0); w.u32(f.fixedEnergyCap);
           w.resource("G"); w.u32(f.fixedExtraCap);
         } else {
-          if (!labGettersProven && stId !== ST_LAB) storeReadsById(s);
-          const energy = stId === ST_CONTAINER && f.fixedGenCap > 0 ? energyAlone(s, f) : -1;
+          if (!labGettersProven && stId !== ST_LAB) proveLabGetters(s);
+          const energy = stId === ST_CONTAINER && f.fixedGenCap > 0 ? energyAlone(s) : -1;
           if (energy >= 0) writeEnergyAlone(w, energy, f.fixedGenCap);
           else writeStore(w, s.store, undefined, stId, f);
         }
@@ -1965,9 +1966,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.objIdWords(w0, w1, w2);
         const tp = t.pos;
         w.pos(tp.x, tp.y);
-        const kept = packDeadCreep(w, t);
+        packDeadCreep(w, t);
         w.u32(skipDecayTimers ? 0 : (now + (t.ticksToDecay | 0)));
-        const energy = energyAlone(t, kept);
+        const energy = energyAlone(t);
         if (energy >= 0) writeEnergyAlone(w, energy, 0);
         else writeStore(w, t.store, undefined, -1, undefined, true);
       }
@@ -1997,7 +1998,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.u32(st.hitsMax | 0);
         w.u32(skipRuinStructures ? 0 : (rn.destroyTime | 0));
         w.u32(skipDecayTimers ? 0 : (now + (rn.ticksToDecay | 0)));
-        writeStore(w, rn.store, undefined, -1, undefined, true);
+        const energy = energyAlone(rn);
+        if (energy >= 0) writeEnergyAlone(w, energy, 0);
+        else writeStore(w, rn.store, undefined, -1, undefined, true);
       }
     }
 
