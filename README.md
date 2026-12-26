@@ -27,11 +27,11 @@ with the same results in 1.5–2.3× less time.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-overtick-sdk = { git = "https://github.com/Xerxes-2/overtick", tag = "v0.1.0" }
+overtick-sdk = { git = "https://github.com/Xerxes-2/overtick", tag = "v0.1.1" }
 
 [dev-dependencies]
-overtick-engine = { git = "https://github.com/Xerxes-2/overtick", tag = "v0.1.0" }
-overtick-sdk = { git = "https://github.com/Xerxes-2/overtick", tag = "v0.1.0", features = ["native"] }
+overtick-engine = { git = "https://github.com/Xerxes-2/overtick", tag = "v0.1.1" }
+overtick-sdk = { git = "https://github.com/Xerxes-2/overtick", tag = "v0.1.1", features = ["native"] }
 ```
 
 ```rust

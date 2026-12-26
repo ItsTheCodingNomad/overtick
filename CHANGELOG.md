@@ -2,6 +2,11 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.1.1 — 2026-12-27
+
+Nothing to change. `overtick-blackbox export` writes a recorded tick as a world to
+simulate from, and the bridge costs less for empty creeps, tombstones and ruins.
+
 ## 0.1.0 — 2026-12-25
 
 The first tagged release. Coming from a pinned commit (`94497fc0` or later):

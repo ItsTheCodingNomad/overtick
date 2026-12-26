@@ -2525,7 +2525,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "overtick"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-blackbox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2568,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "overtick-pathfinder",
  "overtick-rules",
@@ -2585,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-pathfinder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "overtick-types",
  "rustc-hash",
@@ -2593,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-rules"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "overtick-types",
  "smallvec",
@@ -2602,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-runtime-v8"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "overtick-engine",
@@ -2622,7 +2622,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-runtime-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "overtick-engine",
  "overtick-rules",
@@ -2635,7 +2635,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-screeps"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "overtick-engine",
@@ -2651,7 +2651,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -2666,7 +2666,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "axum",
@@ -2699,7 +2699,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "smallvec",
@@ -2710,7 +2710,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-wire"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "overtick-types",
  "smallvec",
