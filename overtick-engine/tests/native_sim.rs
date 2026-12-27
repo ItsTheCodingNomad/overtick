@@ -256,6 +256,37 @@ fn build_starter_world() -> World {
 }
 
 #[test]
+fn step_report_includes_processor_rejections() {
+    use overtick_types::{FlagAction, GlobalIntent};
+
+    struct Sandbox;
+
+    impl Bot for Sandbox {
+        fn tick(&mut self, snapshot: &WorldSnapshot<'_>, sink: &mut IntentSink<'_>) {
+            let (room, spawn) = snapshot.my_spawns().next().unwrap();
+            let cancel = Intent::Spawn { actor: spawn.id, action: SpawnAction::CancelSpawning };
+            let remove = GlobalIntent::Flag(FlagAction::Remove { name: "missing".into() });
+            assert_eq!(sink.submit_global(remove.clone()), Err(ErrorCode::NotFound));
+            ColonyBot::default().tick(snapshot, sink);
+            sink.accept_prevalidated(
+                BTreeMap::from([(room, vec![(U1, cancel)])]),
+                vec![(U1, remove)],
+            );
+            sink.set_raw_memory(vec![1]).unwrap();
+        }
+    }
+
+    let mut sim = SimRunner::new(build_starter_world());
+    sim.seat_bot(U1, "alice", Box::new(Sandbox));
+    let report = sim.step_tick();
+    let room = "W1N1".parse().unwrap();
+    assert_eq!(report.codes[&room], [ErrorCode::Ok, ErrorCode::InvalidTarget]);
+    assert_eq!(report.global_codes, [ErrorCode::NotFound]);
+    assert_eq!(sim.raw_memory(U1), &[1]);
+    assert_eq!(sim.world().time, 1);
+}
+
+#[test]
 fn restored_segments_are_visible_on_the_first_tick() {
     struct Reader;
 
