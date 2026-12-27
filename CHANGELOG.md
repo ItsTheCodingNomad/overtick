@@ -2,6 +2,13 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Bots**
+
+- On the official or a vanilla server, bundle the new `bridge.js`: with the old
+  one, every frame fails to decode while a power creep's tombstone is in sight.
+
 ## 0.1.1 — 2026-12-27
 
 Nothing to change. `overtick-blackbox export` writes a recorded tick as a world to

@@ -3111,6 +3111,8 @@ function runTick(snapshotJson, consoleJson) {
   }
 
   host.tick_start();
+  // Terminating a tick skips the `finally` that unmarks a loading module.
+  __loadingModules.clear();
   const mainMod = globalThis.require('main');
   if (mainMod && typeof mainMod.loop === 'function') {
     mainMod.loop();

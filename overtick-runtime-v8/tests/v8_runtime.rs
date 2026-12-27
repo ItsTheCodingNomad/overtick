@@ -18,8 +18,8 @@ use overtick_sdk::{
     },
 };
 use overtick_types::{
-    Creep, Intent, MarketOrder, OrderType, Source, SpawnAction, Store, Structure, Terrain,
-    TileTerrain, Tombstone, UserId,
+    Creep, Intent, MarketOrder, OrderType, PowerClass, PowerCreepTombstone, Source, SpawnAction,
+    Store, Structure, Terrain, TileTerrain, Tombstone, UserId,
     constants::{
         CONTAINER_HITS, CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY,
         SPAWN_HITS, TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
@@ -212,6 +212,32 @@ fn js_infinite_loop_halted_by_terminate_execution_and_recovers() {
     let r2 = bot.run_tick(&world, user).unwrap();
     assert_eq!(r2.outcome, V8TickOutcome::Ok);
     assert_eq!(r2.output.logs, vec!["recovered at 101"]);
+}
+
+/// V8 skips `finally` when it terminates a script.
+#[test]
+fn js_module_cut_off_while_loading_loads_again_next_tick() {
+    let user = UserId(1);
+    let home: RoomName = "W0N0".parse().unwrap();
+    let mut world = World::new(100);
+    world.register_user(user, "slow");
+    world.insert_room(make_colony_room(home, 100, user));
+    let modules = BTreeMap::from([
+        ("main".to_owned(), "module.exports.loop = require('worker').run;".to_owned()),
+        (
+            "worker".to_owned(),
+            "if (Game.time === 100) while (true) {}
+             module.exports.run = () => console.log('loaded at ' + Game.time);"
+                .to_owned(),
+        ),
+    ]);
+    let cfg = V8SandboxConfig { timeout_ms: 40, ..V8SandboxConfig::default() };
+    let mut bot = V8BotInstance::new(&modules, cfg).unwrap();
+    assert_eq!(bot.run_tick(&world, user).unwrap().outcome, V8TickOutcome::TimedOut);
+    world.time = 101;
+    let next = bot.run_tick(&world, user).unwrap();
+    assert_eq!(next.outcome, V8TickOutcome::Ok);
+    assert_eq!(next.output.logs, vec!["loaded at 101"]);
 }
 
 /// A bot over its heap limit loses the tick and its global, not the process.
@@ -771,7 +797,18 @@ fn bridge_js_packs_each_tombstone_alike_every_tick() {
         match tick {
             2 => tombs[0].store = Store::with_general_capacity(0),
             3 => tombs.insert(0, grave(731, 31, rival, "theirs")),
-            4 => tombs.retain(|t| t.creep_name != "ours"),
+            4 => {
+                tombs.retain(|t| t.creep_name != "ours");
+                tombs.push(Tombstone {
+                    creep_body: vec![],
+                    power_creep: Some(PowerCreepTombstone {
+                        class: PowerClass::Operator,
+                        level: 7,
+                        powers: BTreeMap::new(),
+                    }),
+                    ..grave(732, 32, rival, "operator")
+                });
+            }
             _ => {}
         }
         let logs = bot.run_tick(&world, user).unwrap().output.logs;
@@ -783,7 +820,10 @@ fn bridge_js_packs_each_tombstone_alike_every_tick() {
             let mut all: Vec<_> = room
                 .tombstones
                 .iter()
-                .map(|t| (key(t), t.death_time, t.creep_owner == user, t.store.clone()))
+                .map(|t| {
+                    let ours = t.creep_owner == user;
+                    (key(t), t.power_creep.clone(), t.death_time, ours, t.store.clone())
+                })
                 .collect();
             all.sort_by_key(|t| t.0.0);
             all

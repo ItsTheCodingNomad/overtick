@@ -1119,6 +1119,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (c.className) {
       w.u8(1);
       w.u8(0);
+      w.u8(c.level | 0);
+      w.u32(0); // powers: the engine gives a dead power creep none
     } else w.u8(0);
     w.u32(skipTombMeta && coid !== 1 ? 0 : (t.deathTime | 0));
     if (id) fixedTomb.set(id, { bytes: w.buf.slice(start, w.at), pass });
