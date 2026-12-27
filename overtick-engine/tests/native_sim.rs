@@ -278,31 +278,12 @@ fn step_report_includes_processor_rejections() {
 
     let mut sim = SimRunner::new(build_starter_world());
     sim.seat_bot(U1, "alice", Box::new(Sandbox));
-    let report = sim.step_tick_with_report();
+    let report = sim.step_tick();
     let room = "W1N1".parse().unwrap();
     assert_eq!(report.codes[&room], [ErrorCode::Ok, ErrorCode::InvalidTarget]);
     assert_eq!(report.global_codes, [ErrorCode::NotFound]);
     assert_eq!(sim.raw_memory(U1), &[1]);
     assert_eq!(sim.world().time, 1);
-}
-
-#[test]
-fn reporting_and_plain_steps_advance_the_same_world() {
-    let mut plain = SimRunner::new(build_starter_world());
-    let mut reporting = SimRunner::new(build_starter_world());
-    for sim in [&mut plain, &mut reporting] {
-        sim.seat_bot(U1, "alice", Box::new(ColonyBot::default()));
-    }
-
-    plain.step_tick();
-    let report = reporting.step_tick_with_report();
-    let room = "W1N1".parse().unwrap();
-    assert_eq!(report.codes[&room], [ErrorCode::Ok]);
-    assert_eq!(plain.world(), reporting.world());
-
-    plain.step_tick();
-    assert!(reporting.step_tick_with_report().codes.is_empty());
-    assert_eq!(plain.world(), reporting.world());
 }
 
 #[test]

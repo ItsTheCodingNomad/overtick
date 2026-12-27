@@ -753,12 +753,8 @@ impl SimRunner {
         st.last_visuals = out.visuals;
     }
 
-    pub fn step_tick(&mut self) {
-        self.step_tick_with_report();
-    }
-
     /// Returns the processor codes for queued intents, excluding calls rejected by [`IntentSink`].
-    pub fn step_tick_with_report(&mut self) -> TickReport {
+    pub fn step_tick(&mut self) -> TickReport {
         let mut combined: BTreeMap<RoomName, Vec<(UserId, Intent)>> = BTreeMap::new();
         let mut combined_global: Vec<(UserId, GlobalIntent)> = Vec::new();
         let users: Vec<UserId> = self.bots.keys().copied().collect();
