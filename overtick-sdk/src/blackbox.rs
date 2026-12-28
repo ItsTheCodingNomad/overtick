@@ -14,6 +14,7 @@ pub(crate) mod capture {
 
     use base64::{Engine, engine::general_purpose::STANDARD};
     use flate2::{Compression, write::DeflateEncoder};
+    use overtick_types::constants::ROOM_VISUAL_MAX_LENGTH;
     use overtick_wire::{
         ChannelId,
         codec::Writer,
@@ -62,6 +63,7 @@ pub(crate) mod capture {
         out
     }
 
+    /// `None` for a record over what one room's visuals hold.
     #[must_use]
     pub(crate) fn encode_emit_payload(
         cfg: BlackboxConfig,
@@ -71,7 +73,7 @@ pub(crate) mod capture {
         mut cap: TickCapture,
         raw_mem: &[u8],
         prev_written: Option<&[u8]>,
-    ) -> (Vec<u8>, Option<Vec<u8>>) {
+    ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
         let mut mem_elided = false;
         if !kf_flags.keyframe
             && let Some(prev) = prev_written
@@ -102,13 +104,16 @@ pub(crate) mod capture {
         let compressed = deflate_fast(&raw_pkt);
         let b64 = STANDARD.encode(compressed);
         let visual = format_visual_lines(tick, flags, &b64);
+        if visual.len() > ROOM_VISUAL_MAX_LENGTH {
+            return None;
+        }
         let mut out = Vec::with_capacity(visual.len() + 32);
         let mut w = Writer::new(&mut out);
         w.u32(cfg.keyframe_every);
         w.u8(0);
         w.str(&cfg.sink_room.to_string());
         w.str(&visual);
-        (out, next_written)
+        Some((out, next_written))
     }
 
     fn deflate_fast(data: &[u8]) -> Vec<u8> {

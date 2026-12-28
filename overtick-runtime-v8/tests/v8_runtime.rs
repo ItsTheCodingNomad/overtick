@@ -3259,6 +3259,121 @@ fn bridge_js_reads_by_id_what_official_properties_say() {
     assert_eq!(report["unseen"], json!([]), "control: a wrong value went unseen");
 }
 
+/// Runs the bridge around a guest that flushes `__BATCH__` once, with what the driver refuses.
+const BRIDGE_LIMITS_PROBE: &str = r"function() {
+  const logs = [], visuals = [];
+  let raw = 'v1;not json';
+  const segments = {};
+  Object.assign(globalThis, {
+    Game, CONTROLLER_STRUCTURES, EXTENSION_ENERGY_CAPACITY,
+    RawMemory: { get: () => raw, set: (v) => { raw = v; }, segments },
+    console: {
+      log: (m) => logs.push(m),
+      error: globalThis.console.error,
+      addVisual(room, data) {
+        if (data.length > 500 * 1024) throw new Error('RoomVisual size');
+        visuals.push(data);
+      },
+    },
+  });
+  Object.defineProperty(globals, 'Memory', { get: () => globalThis.Memory });
+  for (let i = 0; i < 9; i++) segments[i] = '';
+  const structure = (type) => Game.rooms.W0N0.find(FIND_STRUCTURES).find((s) => s.structureType === type);
+  const batch = Uint8Array.from(__BATCH__);
+  const frames = [], refusals = [];
+  WebAssembly.Instance = function (_, { overtick }) {
+    const memory = new WebAssembly.Memory({ initial: 64 });
+    const bytes = (at, len) => Array.from(new Uint8Array(memory.buffer, at, len));
+    const overtick_tick = (ptr, len) => {
+      frames.push(bytes(ptr, len));
+      if (frames.length > 1) return 0;
+      new Uint8Array(memory.buffer).set(batch, 1 << 20);
+      refusals.push(...bytes(16, overtick.flush_batch(1 << 20, batch.length, 16, 1024)));
+      return 0;
+    };
+    return { exports: { memory, overtick_alloc: () => 0, overtick_tick } };
+  };
+  const module = { exports: {} };
+  new Function('module', __BRIDGE__)(module);
+  const loop = module.exports.createBridge(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]), { eventMask: 0 });
+  loop();
+  // A claim and OPERATE_STORAGE, as the next tick shows them.
+  Object.defineProperty(Game.rooms.W0N0.controller, 'level', { value: 2 });
+  Object.defineProperty(structure('constructedWall'), 'hitsMax', { value: 300000000 });
+  const store = Object.create(structure('storage').store, { getCapacity: { value: () => 8000000 } });
+  Object.defineProperty(structure('storage'), 'store', { value: store });
+  Game.time++;
+  loop();
+  return { frames, refusals, logs, visuals, raw, segments: Object.keys(segments).length };
+}";
+
+#[test]
+fn bridge_js_survives_driver_limits_and_rereads_what_changes() {
+    use simd_json::{json, prelude::*};
+
+    let id = |n: u64| format!("{:024x}", 0x5a00_0000 + n);
+    let scenario = json!({
+        "time": 100, "flags": [],
+        "users": [{ "_id": "u1", "username": "alice" }],
+        "rooms": [{ "name": "W0N0", "terrain": "0".repeat(2500), "objects": [
+            { "_id": id(1), "type": "controller", "user": "u1", "level": 1, "progress": 0, "x": 5, "y": 5 },
+            { "_id": id(2), "type": "spawn", "name": "S", "user": "u1", "x": 9, "y": 9, "off": false,
+              "store": { "energy": 300 }, "storeCapacityResource": { "energy": 300 }, "hits": 5000, "hitsMax": 5000 },
+            { "_id": id(3), "type": "constructedWall", "x": 11, "y": 9, "hits": 1000, "hitsMax": 0 },
+            { "_id": id(4), "type": "storage", "user": "u1", "x": 13, "y": 9, "hits": 10000, "hitsMax": 10000,
+              "store": { "energy": 5 }, "storeCapacity": 1_000_000 },
+            { "_id": id(5), "type": "portal", "x": 15, "y": 9, "destination": { "shard": "shard1", "room": "W1N1" } },
+        ] }]
+    });
+    let home: RoomName = "W0N0".parse().unwrap();
+    let spawn = Intent::Spawn {
+        actor: id(2).parse().unwrap(),
+        action: SpawnAction::SpawnCreep {
+            name: "n1".into(),
+            body: vec![BodyPartType::Move],
+            directions: None,
+            energy_structures: None,
+        },
+    };
+    let batch = TickBatch {
+        intents: vec![(home, spawn)],
+        updated_segments: vec![(20, "tenth".into()), (21, "eleventh".into())],
+        visuals: vec![(home.to_string(), "v".repeat(600 * 1024)), (home.to_string(), "ok".into())],
+        ..TickBatch::default()
+    };
+    let mut bytes = Vec::new();
+    encode_tick_batch(&mut Writer::new(&mut bytes), &batch);
+    let source = json!(include_str!("../../overtick-bridge-js/bridge.js")).encode();
+    let probe = BRIDGE_LIMITS_PROBE
+        .replace("__BRIDGE__", &source)
+        .replace("__BATCH__", &format!("{bytes:?}"));
+    let report = oracle_report(&scenario, "u1", &probe);
+
+    assert_eq!(report["refusals"], json!([0, 0, 0, 0]), "the spawn is refused");
+    assert_eq!(report["raw"], json!("v1;not json"));
+    assert_eq!(report["segments"], json!(10));
+    assert_eq!(report["visuals"], json!(["ok"]));
+    assert_eq!(report["logs"].as_array().unwrap().len(), 2, "{:?}", report["logs"]);
+
+    let mut cache = FrameCache::default();
+    let seen: Vec<_> = report["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|frame| {
+            let frame: Vec<u8> =
+                frame.as_array().unwrap().iter().map(|b| b.as_u8().unwrap()).collect();
+            let (frame, _) =
+                decode_tick_frame_cached(&frame, &mut Vec::new(), Some(&mut cache)).unwrap();
+            let room = &frame.rooms[&home];
+            let of = |n| room.structures.iter().find(|s| s.id == id(n).parse().unwrap());
+            let capacity = of(4).unwrap().store.capacity_for(ResourceType::Energy);
+            (of(3).unwrap().hits_max, capacity, of(5).is_none())
+        })
+        .collect();
+    assert_eq!(seen, [(0, Some(1_000_000), true), (300_000_000, Some(8_000_000), true)]);
+}
+
 #[test]
 fn spawn_tick_store_matches_official_engine() {
     use simd_json::json;

@@ -1013,7 +1013,7 @@ fn cb_console_result(
     push_capped_message(scope, args.get(0).to_rust_string_lossy(scope), true);
 }
 
-fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, msg: String, is_result: bool) {
+fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, mut msg: String, is_result: bool) {
     let Some(slot) = scope.get_slot_mut::<V8HostSlot>() else {
         return;
     };
@@ -1026,16 +1026,8 @@ fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, msg: String, is_result:
     if dest.len() >= max_logs {
         return;
     }
-    let truncated = if msg.len() > max_bytes {
-        let mut end = max_bytes;
-        while end > 0 && !msg.is_char_boundary(end) {
-            end -= 1;
-        }
-        msg[..end].to_owned()
-    } else {
-        msg
-    };
-    dest.push(truncated);
+    msg.truncate(msg.floor_char_boundary(max_bytes));
+    dest.push(msg);
 }
 
 fn cb_room_exists(

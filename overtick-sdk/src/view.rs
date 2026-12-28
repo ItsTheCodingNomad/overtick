@@ -299,6 +299,7 @@ impl<'a> WorldView<'a> {
         self.backend.room_status(room)
     }
 
+    /// On the official server, only of rooms [`Self::room_status`] was asked about.
     #[must_use]
     pub fn room_statuses(&self) -> &BTreeMap<RoomName, RoomStatusInfo> {
         self.backend.room_statuses()
@@ -451,8 +452,9 @@ impl<'a> RoomView<'a> {
         self.creeps_where(true)
     }
 
+    /// Without those still in a spawn, as `FIND_HOSTILE_CREEPS`.
     pub fn hostile_creeps(&self) -> impl Iterator<Item = CreepView<'a>> + '_ {
-        self.creeps_where(false)
+        self.creeps_where(false).filter(|c| !c.creep.spawning)
     }
 
     fn creeps_where(&self, is_mine: bool) -> impl Iterator<Item = CreepView<'a>> + '_ {

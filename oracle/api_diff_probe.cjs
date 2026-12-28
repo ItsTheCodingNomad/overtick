@@ -76,6 +76,7 @@ async function runGameApi(req) {
     cpu: 0,
   };
   const globals = { RoomVisual: function () {} };
+  globals.globals = globals;
   const memory = { get() { return '{}'; }, set() {} };
   const silentConsole = { log() {}, warn() {}, error() {} };
   const cache = gameMod.init(

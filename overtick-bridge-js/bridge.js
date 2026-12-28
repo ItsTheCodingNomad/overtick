@@ -1130,6 +1130,11 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     return byId ? structHitsGet.call({ id, _hits: undefined }) : s.hits;
   }
 
+  // Its destination is on another shard, which the wire has no field for.
+  function isShardPortal(s) {
+    return s.structureType === "portal" && !(s.destination && s.destination.roomName);
+  }
+
   function resolveFixedStruct(s) {
     const id = s.id;
     let f = id ? fixedStruct.get(id) : undefined;
@@ -1140,7 +1145,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const words = parseHexId(id);
     const stName = s.structureType;
     const stId = STRUCTURE_ID[stName];
-    if (stId === undefined) return null;
+    if (stId === undefined || isShardPortal(s)) return null;
     const unowned =
       stId === ST_ROAD || stId === ST_WALL || stId === ST_CONTAINER ||
       stId === ST_KEEPER_LAIR || stId === ST_PORTAL || stId === ST_POWER_BANK;
@@ -1155,7 +1160,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (stId === ST_SPAWN || stId === ST_TOWER || stId === ST_LINK) {
       const cap = s.energyCapacity;
       if (typeof cap === "number" && cap > 0) fixedEnergyCap = cap;
-    } else if (stId === ST_CONTAINER || stId === ST_STORAGE || stId === ST_TERMINAL || stId === ST_FACTORY) {
+    } else if (stId === ST_CONTAINER) {
       const st = s.store;
       const gen = st && st.getCapacity ? st.getCapacity() : null;
       if (typeof gen === "number" && gen > 0) fixedGenCap = gen;
@@ -1178,8 +1183,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
     const pos = s.pos;
     const hits = stId === ST_CONTROLLER ? undefined : s.hits;
-    const hitsMax = stId === ST_RAMPART ? -1 : s.hitsMax | 0;
-    const bareHdr = skipDecayTimers ? (stId === ST_ROAD ? ST_HDR_BARE_ROAD : (stId === ST_WALL && hitsMax > 0 ? ST_HDR_BARE_WALL : 0)) : 0;
+    const hitsMax = s.hitsMax | 0;
+    const bareHdr = skipDecayTimers && stId === ST_ROAD ? ST_HDR_BARE_ROAD : 0;
     f = {
       w0: words[0], w1: words[1], w2: words[2],
       stName, stId, x: pos.x, y: pos.y, posIdx: pos.y * 50 + pos.x,
@@ -1193,6 +1198,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       hasStore: STORED_ST.has(stName),
       fixedEnergyCap,
       capLevel: -1,
+      hitsMaxReads: 0,
       fixedGenCap,
       fixedExtraCap,
       labCaps,
@@ -1203,8 +1209,21 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     return f;
   }
 
+  // The level sets it, but the engine may write it a tick after the level.
+  function readHitsMax(s, f, level) {
+    if (f.capLevel !== level) {
+      f.capLevel = level;
+      f.hitsMaxReads = 3;
+    }
+    if (f.hitsMaxReads === 0) return;
+    f.hitsMaxReads--;
+    f.hitsMax = s.hitsMax | 0;
+    if (f.stId === ST_WALL) f.bareHdr = skipDecayTimers && f.hitsMax > 0 ? ST_HDR_BARE_WALL : 0;
+  }
+
   function packStructure(w, s, f, now, ctx) {
     if (!f.skipReg) regTickObj(f.w0, f.w1, f.w2, s);
+    if (f.stId === ST_WALL || f.stId === ST_RAMPART) readHitsMax(s, f, ctx.level);
     const bareHdr = f.bareHdr;
     if (bareHdr !== 0) {
       w.ensure(23);
@@ -1317,16 +1336,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     // The engine's controller has no hits; reading it re-runs an unmemoized getter every tick.
     const hitsRaw = isCtrl ? undefined : structHits(s.id, f.byId, s);
     const hits = hitsRaw | 0;
-    let hMax = f.hitsMax;
-    if (stId === ST_RAMPART) {
-      if (f.capLevel !== ctx.level || hMax < 0) {
-        hMax = s.hitsMax | 0;
-        f.hitsMax = hMax;
-        f.capLevel = ctx.level;
-      }
-    } else if (hMax < 0) {
-      hMax = s.hitsMax | 0;
-    }
+    const hMax = f.hitsMax;
     b[a] = hits & 0xff; b[a + 1] = (hits >>> 8) & 0xff; b[a + 2] = (hits >>> 16) & 0xff; b[a + 3] = (hits >>> 24) & 0xff;
     b[a + 4] = hMax & 0xff; b[a + 5] = (hMax >>> 8) & 0xff; b[a + 6] = (hMax >>> 16) & 0xff; b[a + 7] = (hMax >>> 24) & 0xff;
     a += 8;
@@ -1447,14 +1457,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
       case ST_PORTAL: {
         const dest = s.destination;
-        if (dest && dest.roomName) {
-          const [wx, wy] = parseRoomName(dest.roomName);
-          w.roomCoords(wx, wy);
-          w.pos(dest.x | 0, dest.y | 0);
-        } else {
-          w.roomCoords(0, 0);
-          w.pos(25, 25);
-        }
+        const [wx, wy] = parseRoomName(dest.roomName);
+        w.roomCoords(wx, wy);
+        w.pos(dest.x | 0, dest.y | 0);
         const ttd = s.ticksToDecay;
         w.optU32(ttd != null ? now + ttd : undefined);
         w.u8(0);
@@ -1567,7 +1572,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     return out;
   }
 
-  function packRoom(w, r, now, myCreepsByRoom, myPcsByRoom) {
+  function packRoom(w, r, now, myCreepsByRoom) {
     const rname = r.name;
     const [wx, wy] = parseRoomName(rname);
     w.roomCoords(wx, wy);
@@ -1750,7 +1755,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         }
       } else {
         const p = st.pos;
-        if (p) unknownObstacles.push(p);
+        if (p && !isShardPortal(st)) unknownObstacles.push(p);
       }
     }
     if (nextLabs !== null) roomLabCache.set(rname, nextLabs);
@@ -2430,6 +2435,18 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     return chanWriter.buf.subarray(0, chanWriter.at);
   }
 
+  // A spawn writes `Memory.creeps`: it would throw on a bot's own memory format, or change it.
+  function withScratchMemory(run) {
+    const own = Object.getOwnPropertyDescriptor(globalThis, "Memory");
+    Object.defineProperty(globalThis, "Memory", { configurable: true, value: { creeps: {}, powerCreeps: {} } });
+    try {
+      return run();
+    } finally {
+      if (own) Object.defineProperty(globalThis, "Memory", own);
+      else delete globalThis.Memory;
+    }
+  }
+
   function execRoomIntent(rd) {
     const rwx = rd.i16(), rwy = rd.i16();
     const tag = rd.u8();
@@ -2534,7 +2551,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         const opts = {};
         if (dirs !== undefined) opts.directions = dirs;
         if (es !== undefined) opts.energyStructures = es;
-        return actor ? actor.spawnCreep(body, name, opts) | 0 : -5;
+        return actor ? withScratchMemory(() => actor.spawnCreep(body, name, opts)) | 0 : -5;
       }
       if (act === 1) {
         const t = resolveObjRd(rd);
@@ -2662,7 +2679,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const act = rd.u8();
       if (act === 0) { const name = rd.str(); rd.u8(); return PowerCreep.create(name, POWER_CLASS.OPERATOR) | 0; }
       if (act === 1) { const pc = resolvePowerCreepRd(rd), p = rd.u16(); return pc ? pc.upgrade(p) | 0 : -5; }
-      if (act === 2) { const name = rd.str(), ps = resolveObjRd(rd); rd.roomName(); const pc = Game.powerCreeps && Game.powerCreeps[name]; return pc && ps ? pc.spawn(ps) | 0 : -5; }
+      if (act === 2) { const name = rd.str(), ps = resolveObjRd(rd); rd.roomName(); const pc = Game.powerCreeps && Game.powerCreeps[name]; return pc && ps ? withScratchMemory(() => pc.spawn(ps)) | 0 : -5; }
       if (act === 6) { const pc = resolvePowerCreepRd(rd), name = rd.str(); return pc ? pc.rename(name) | 0 : -5; }
       const pc = resolvePowerCreepRd(rd);
       if (!pc) return -5;
@@ -2704,8 +2721,28 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     });
   }
 
+  // An error thrown into the guest would cost the bot its heap.
+  function addVisual(room, data) {
+    try {
+      if (console.addVisual) console.addVisual(room, data);
+    } catch (e) {
+      console.log(String(e));
+    }
+  }
+
+  function saveSegment(id, data) {
+    const segments = RawMemory.segments;
+    if (segments[id] === undefined && Object.keys(segments).length >= 10) {
+      // The driver would drop the whole tick.
+      console.log(`Segment ${id} is not saved: it is over the 10 a tick may load and save`);
+      return;
+    }
+    segments[id] = data;
+  }
+
   let wasm = null;
   let running = false;
+  let unfetched = -1;
   let wasmBuf = null;
   let wasmU8 = null;
   let wasmDv = null;
@@ -2731,8 +2768,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         }
       },
       fetch_channel(chId, outPtr, outCap) {
-        const bytes = encodeChannel(chId);
-        if (bytes.length > outCap) return -bytes.length;
+        // The guest asks again with room for all of it.
+        const bytes = chId === unfetched ? chanWriter.buf.subarray(0, chanWriter.at) : encodeChannel(chId);
+        unfetched = bytes.length > outCap ? chId : -1;
+        if (unfetched === chId) return -bytes.length;
         wasmMem().set(bytes, outPtr);
         return bytes.length;
       },
@@ -2770,7 +2809,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         const nSegs = rd.u32();
         for (let i = 0; i < nSegs; i++) {
           const id = rd.u8(), data = rd.str();
-          RawMemory.segments[id] = data;
+          saveSegment(id, data);
         }
         const activeSegs = rd.opt(() => Array.from(rd.bytes()));
         if (activeSegs !== undefined) RawMemory.setActiveSegments(activeSegs);
@@ -2787,10 +2826,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         const nVis = rd.u32();
         for (let i = 0; i < nVis; i++) {
           const rn = rd.str(), data = rd.str();
-          if (console.addVisual) console.addVisual(rn, data);
+          addVisual(rn, data);
         }
         const mapVis = rd.opt(() => rd.str());
-        if (mapVis !== undefined && console.addVisual) console.addVisual("map", mapVis);
+        if (mapVis !== undefined) addVisual("map", mapVis);
 
         const nLogs = rd.u32();
         for (let i = 0; i < nLogs; i++) console.log(rd.str());
@@ -2855,7 +2894,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           if (rd.u8() !== 0) requestNextKeyframe = true;
           const sinkRoom = rd.str();
           const visualText = rd.str();
-          if (console.addVisual && sinkRoom && visualText) console.addVisual(sinkRoom, visualText);
+          if (sinkRoom && visualText) addVisual(sinkRoom, visualText);
           return 0;
         }
         if (typeof opts.hostExt === "function") return opts.hostExt(wasm, tag, ptr, len, outPtr, outCap);
@@ -2884,6 +2923,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   return function loop() {
     if (running) instantiate();
     running = true;
+    unfetched = -1;
     tickByLo.clear();
     if (tickDup.size > 0) tickDup.clear();
     if (++pass % 100 === 0) {
@@ -2919,13 +2959,6 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (pass % 100 === 0) refreshRoomStatuses();
     const roomNames = Object.keys(Game.rooms).sort();
     const myCreepsByRoom = new Map();
-    const myPcsByRoom = new Map();
-    if (Game.powerCreeps) {
-      for (const k in Game.powerCreeps) {
-        const pc = Game.powerCreeps[k];
-        if (pc && pc.room) myPcsByRoom.set(pc.room.name, true);
-      }
-    }
     const allMyCreeps = Game.creeps ? Object.values(Game.creeps) : [];
     for (let i = 0; i < allMyCreeps.length; i++) {
       const c = allMyCreeps[i];
@@ -3053,7 +3086,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
     // Visible rooms
     writer.u32(roomNames.length);
-    for (let i = 0; i < roomNames.length; i++) packRoom(writer, Game.rooms[roomNames[i]], now, myCreepsByRoom, myPcsByRoom);
+    for (let i = 0; i < roomNames.length; i++) packRoom(writer, Game.rooms[roomNames[i]], now, myCreepsByRoom);
     writer.dv.setUint32(usernamesRevPos, usernamesRev >>> 0, true);
     writer.dv.setUint32(usernamesRevPos + 4, Math.floor(usernamesRev / 4294967296) >>> 0, true);
     // The name table only grows, so its length is a revision that moves with every new name.

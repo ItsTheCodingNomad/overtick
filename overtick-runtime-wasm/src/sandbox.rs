@@ -726,9 +726,14 @@ fn apply_batch_visuals_and_logs(
         let _ = append_visual(entry, &mv, MAP_VISUAL_MAX_LENGTH);
     }
     for msg in logs {
-        if active.out.logs.len() < config.max_logs_per_tick && msg.len() <= config.max_log_bytes {
-            active.out.logs.push(msg);
-        }
+        push_log(active, config, msg);
+    }
+}
+
+fn push_log(active: &mut ActiveTick, config: SandboxConfig, mut msg: String) {
+    if active.out.logs.len() < config.max_logs_per_tick {
+        msg.truncate(msg.floor_char_boundary(config.max_log_bytes));
+        active.out.logs.push(msg);
     }
 }
 
@@ -806,12 +811,15 @@ fn host_log(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) {
     if !under_cap {
         return;
     }
-    let Some(bytes) = read_guest_bytes(&mut caller, ptr, len, config.max_log_bytes) else {
+    // Three more bytes complete a character cut at the limit, for `push_log` to drop whole.
+    let cap = config.max_log_bytes + 3;
+    let len = len.min(i32::try_from(cap).unwrap_or(i32::MAX));
+    let Some(bytes) = read_guest_bytes(&mut caller, ptr, len, cap) else {
         return;
     };
     let msg = String::from_utf8_lossy(&bytes).into_owned();
     if let Some(active) = caller.data_mut().active.as_mut() {
-        active.out.logs.push(msg);
+        push_log(active, config, msg);
     }
 }
 
@@ -852,10 +860,16 @@ fn emit_record(state: &mut HostState, bytes: &[u8]) -> Result<(), WireError> {
     let mut r = Reader::new(bytes);
     state.keyframes.every = r.u32()?;
     state.keyframes.requested |= r.u8()? != 0;
-    let visuals = vec![(r.string()?, r.string()?)];
+    let (sink, record) = (r.string()?, r.string()?);
     let config = state.config;
-    if let Some(active) = state.active.as_mut() {
-        apply_batch_visuals_and_logs(active, config, visuals, None, Vec::new());
+    if let Some(active) = state.active.as_mut()
+        && sink.parse::<RoomName>().is_ok()
+    {
+        let entry = active.out.visuals.entry(sink).or_default();
+        if append_visual(entry, &record, ROOM_VISUAL_MAX_LENGTH).is_err() {
+            let msg = "blackbox: this tick is not recorded, as the sink room is out of visuals";
+            push_log(active, config, msg.to_owned());
+        }
     }
     Ok(())
 }

@@ -18,6 +18,19 @@ What a bot or a server owner has to change, newest first.
   and their result stays within 2 MB; a player's own oldest messages go after 1000 or 2 MB; a
   connection that leaves 16 MB unread is closed.
 
+**Bots**
+
+- On the official server, with the new `bridge.js`:
+  - a spawn works with a Memory that is not JSON, and no longer adds `creeps` to one that is;
+  - `OPERATE_STORAGE` shows in the capacity of a storage, and a claim in the `hits_max` of a wall;
+  - visuals over 500 KB are left out with a line in the console. They cost the bot its heap, so a
+    blackbox record that large meant a cold start every tick;
+  - an 11th segment, as after `flush()` or in `on_panic`, is left out instead of the whole tick;
+  - a portal to another shard is left out. It led to E0S0;
+  - only market calls read the market. Placing a flag did too.
+- A log line over 1 KB is cut on `overtick` servers, as it is for JS bots. It was dropped.
+- `hostile_creeps()` leaves out those still in a spawn, as `FIND_HOSTILE_CREEPS` does.
+
 ## 0.2.6 — 2026-12-28
 
 **Servers**

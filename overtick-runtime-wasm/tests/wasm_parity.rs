@@ -477,6 +477,10 @@ fn panic_hook_reports_and_saves_what_the_bot_chooses() {
     assert!(log.contains("src/lib.rs") && log.ends_with("boom at 100"), "{log}");
     let segments: Vec<_> = res.output.segments.iter().map(|(id, s)| (*id, s.as_str())).collect();
     assert_eq!(segments, [(1, "flushed"), (3, "saved")]);
+
+    let short = SandboxConfig { max_log_bytes: 10, ..SandboxConfig::default() };
+    let cut = module.instantiate(short).unwrap().run_tick(&world, user).unwrap();
+    assert_eq!(cut.output.logs, [&log[..10]]);
 }
 
 #[test]

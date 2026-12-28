@@ -143,34 +143,17 @@ pub fn decode_record_packet(bytes: &[u8]) -> Result<RecordPacket, WireError> {
     let tick = r.u32()?;
     let flags = r.u8()?;
     let tick_frame = r.bytes()?.to_vec();
-    let n_ch = r.u32()? as usize;
-    let mut channels = Vec::with_capacity(n_ch);
-    for _ in 0..n_ch {
+    let channels = r.vec(|r| {
         let raw_id = r.u8()?;
         let ch = ChannelId::from_i32(i32::from(raw_id))
             .ok_or_else(|| WireError::InvalidTag("ChannelId", u32::from(raw_id)))?;
-        channels.push((ch, r.bytes()?.to_vec()));
-    }
-    let n_ext = r.u32()? as usize;
-    let mut host_exts = Vec::with_capacity(n_ext);
-    for _ in 0..n_ext {
-        let tag = r.i32()?;
-        let inp = r.bytes()?.to_vec();
-        let resp = r.bytes()?.to_vec();
-        host_exts.push((tag, inp, resp));
-    }
-    let n_seg = r.u32()? as usize;
-    let mut extra_segments = Vec::with_capacity(n_seg);
-    for _ in 0..n_seg {
-        extra_segments.push((r.u8()?, r.bytes()?.to_vec()));
-    }
+        Ok((ch, r.bytes()?.to_vec()))
+    })?;
+    let host_exts = r.vec(|r| Ok((r.i32()?, r.bytes()?.to_vec(), r.bytes()?.to_vec())))?;
+    let extra_segments = r.vec(|r| Ok((r.u8()?, r.bytes()?.to_vec())))?;
     let out_hash = r.u64()?;
     let mem_hash = r.u64()?;
-    let n_ref = r.u32()? as usize;
-    let mut refusals = Vec::with_capacity(n_ref);
-    for _ in 0..n_ref {
-        refusals.push(r.bytes()?.to_vec());
-    }
+    let refusals = r.vec(|r| Ok(r.bytes()?.to_vec()))?;
     let obs_json = r.str()?.to_owned();
     Ok(RecordPacket {
         tick,

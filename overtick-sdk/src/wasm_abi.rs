@@ -555,6 +555,8 @@ pub(crate) mod guest {
         room_slots: Vec<u32>,
         global_slots: Vec<u32>,
         pushed_count: u32,
+        /// Of the whole tick, past what is flushed.
+        written_segments: Vec<u8>,
         #[cfg(feature = "local-validate")]
         val_ctx: Option<IntentValidationCtx>,
         #[cfg(feature = "local-validate")]
@@ -574,6 +576,7 @@ pub(crate) mod guest {
                 room_slots: Vec::new(),
                 global_slots: Vec::new(),
                 pushed_count: 0,
+                written_segments: Vec::new(),
                 #[cfg(feature = "local-validate")]
                 val_ctx: None,
                 #[cfg(feature = "local-validate")]
@@ -699,7 +702,11 @@ pub(crate) mod guest {
                     user: read.user_id(),
                     account: read.user(),
                     room_in: |rn| read.frame.rooms.get(&rn),
-                    orders: read.orders().iter().collect(),
+                    // The host encodes the whole market for it.
+                    orders: match intent {
+                        GlobalIntent::Market(_) => read.orders().iter().collect(),
+                        _ => Vec::new(),
+                    },
                     power_creeps: read.power_creeps().iter().collect(),
                     flags: read.flags().iter().collect(),
                     terminal_network: read.terminal_network(),
@@ -728,8 +735,9 @@ pub(crate) mod guest {
         fn write_segment(&mut self, id: u8, data: &str) -> Result<(), ErrorCode> {
             let loaded =
                 self.read.into_iter().flat_map(|r| r.frame.loaded_segment_ids.iter().copied());
-            let queued = self.batch.updated_segments.iter().map(|(i, _)| *i);
-            validate_segment_write(id, data, loaded.chain(queued))?;
+            let written = self.written_segments.iter().copied();
+            validate_segment_write(id, data, loaded.chain(written))?;
+            self.written_segments.push(id);
             if let Some(slot) = self.batch.updated_segments.iter_mut().find(|(i, _)| *i == id) {
                 slot.1 = data.to_owned();
             } else {
@@ -836,7 +844,8 @@ pub(crate) mod guest {
                 cap.channels
                     .push((ChannelId::RoomStatus, fetch_channel_bytes(ChannelId::RoomStatus)));
             }
-            let (out, next_mem) = encode_emit_payload(
+            let keyframe_every = cfg.keyframe_every;
+            let record = encode_emit_payload(
                 cfg,
                 tick,
                 kf_flags,
@@ -845,10 +854,17 @@ pub(crate) mod guest {
                 raw_mem,
                 st.blackbox.last_written_memory.as_deref(),
             );
-            if let Some(m) = next_mem {
-                st.blackbox.last_written_memory = Some(m);
+            if let Some((out, next_mem)) = record {
+                if let Some(m) = next_mem {
+                    st.blackbox.last_written_memory = Some(m);
+                }
+                out
+            } else {
+                log_str(&format!("blackbox: tick {tick} is too large to record"));
+                // What follows cannot build on it.
+                st.blackbox.last_written_memory = None;
+                encode_control_payload(keyframe_every, !kf_flags.keyframe)
             }
-            out
         } else {
             encode_control_payload(cfg.keyframe_every, true)
         };
