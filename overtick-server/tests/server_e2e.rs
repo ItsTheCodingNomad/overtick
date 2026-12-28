@@ -436,7 +436,6 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
         origin_wy: -4,
         width: 4,
         height: 4,
-        enable_terminal_nodes: true,
         ..overtick_engine::SectorConfig::default()
     });
     let state = ServerState::new(world, None, ServerConfig::default()).unwrap();

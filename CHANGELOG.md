@@ -2,6 +2,25 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.2.0 — Unreleased
+
+Terminal nodes are a fixed rule, as in the official engine: every room grows one, and
+`Terminal.send` and market deals need a connection (`Game.map.hasTerminalConnection`).
+
+**Servers**
+
+- Drop `--terminal-nodes`; `serve` no longer takes it.
+- A world saved without nodes grows them after the upgrade. They work after 5,000 ticks;
+  until then terminals reach only their own and adjacent rooms.
+
+**Tests and simulators**
+
+- Drop `World::enable_terminal_nodes`, `World::terminal_nodes_enabled` and
+  `SectorConfig::enable_terminal_nodes`. Generated worlds start with active nodes.
+- `World::terminal_network` is no longer an `Option`.
+- In a world of your own, put an active `terminalNode` in the rooms between two terminals
+  that trade over more than one room.
+
 ## 0.1.3 — 2026-12-28
 
 Nothing to change. `SimRunner::step_tick` returns the `TickReport` of the tick, so

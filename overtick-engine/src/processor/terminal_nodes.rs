@@ -6,7 +6,10 @@ use overtick_types::{
     },
 };
 
-use crate::state::{RoomIdGen, RoomState, World};
+use crate::{
+    state::{RoomIdGen, RoomState, World},
+    worldgen::SplitMix64,
+};
 
 /// Official `@screeps/common/lib/terminal-nodes.js` placement predicate:
 /// interior natural wall tile (`1..=48`) with an adjacent non-wall tile and
@@ -67,50 +70,41 @@ pub fn collect_terminal_node_blockers(room: &RoomState) -> Vec<Pos> {
 /// Deterministically selects a valid `TerminalNode` placement tile if one exists.
 #[must_use]
 pub fn find_terminal_node_position(room: &RoomState, time: u32) -> Option<Pos> {
+    // A room with no place for a node asks again every tick.
+    let mut walls = room.terrain.walls().peekable();
+    walls.peek()?;
     let blockers = collect_terminal_node_blockers(room);
-    let mut candidates = Vec::new();
-    for y in 1..(ROOM_SIZE - 1) {
-        for x in 1..(ROOM_SIZE - 1) {
-            if let Some(pos) = Pos::new(x, y)
-                && is_valid_terminal_node_pos(room, pos, &blockers)
-            {
-                candidates.push(pos);
-            }
-        }
-    }
+    let candidates: Vec<Pos> =
+        walls.filter(|&pos| is_valid_terminal_node_pos(room, pos, &blockers)).collect();
     if candidates.is_empty() {
         return None;
     }
-    let idx = deterministic_index(room.name, time, candidates.len());
-    Some(candidates[idx])
+    let roll = SplitMix64::new(
+        u64::from(room.name.wx.cast_unsigned()) << 48
+            | u64::from(room.name.wy.cast_unsigned()) << 32
+            | u64::from(time),
+    )
+    .next_f64();
+    Some(candidates[(roll * candidates.len() as f64) as usize])
 }
 
-fn deterministic_index(room: RoomName, time: u32, len: usize) -> usize {
-    let mut x = (u64::from(room.wx.cast_unsigned()) << 48)
-        | (u64::from(room.wy.cast_unsigned()) << 32)
-        | u64::from(time);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^= x >> 31;
-    (x as usize) % len
+/// Where a new node goes in a room that has neither a `TerminalNode` nor the ruin of one.
+pub(crate) fn respawn_position(room: &RoomState, time: u32) -> Option<Pos> {
+    let has_node =
+        room.structures.iter().any(|s| s.structure_type() == StructureType::TerminalNode);
+    let has_ruin = room.ruins.iter().any(|r| r.structure_type == StructureType::TerminalNode);
+    if has_node || has_ruin { None } else { find_terminal_node_position(room, time) }
 }
 
-/// Official `terminal-nodes/respawn.js`: queues a fresh inactive node via `pending`
-/// if the room currently has neither a `TerminalNode` nor a `TerminalNode` ruin.
-pub(crate) fn maybe_respawn_terminal_node(
+/// Official `terminal-nodes/respawn.js`: queues a fresh inactive node via `pending`.
+pub(crate) fn respawn_terminal_node(
     room: &RoomState,
     id_gen: &mut RoomIdGen,
     pending: &mut Vec<Structure>,
     time: u32,
-) -> bool {
-    let has_node =
-        room.structures.iter().any(|s| s.structure_type() == StructureType::TerminalNode);
-    let has_ruin = room.ruins.iter().any(|r| r.structure_type == StructureType::TerminalNode);
-    if has_node || has_ruin {
-        return false;
-    }
-    let Some(pos) = find_terminal_node_position(room, time) else {
-        return false;
+) {
+    let Some(pos) = respawn_position(room, time) else {
+        return;
     };
     pending.push(Structure {
         id: id_gen.alloc(),
@@ -122,7 +116,6 @@ pub(crate) fn maybe_respawn_terminal_node(
         off: false,
         data: StructureData::TerminalNode { active: false },
     });
-    true
 }
 
 /// Official `terminal-nodes/tick.js`: repairs surviving pre-tick nodes by
@@ -155,26 +148,12 @@ pub(crate) fn room_has_active_terminal_node(room: &RoomState) -> bool {
         .any(|s| s.hits > 0 && matches!(s.data, StructureData::TerminalNode { active: true }))
 }
 
-pub(crate) fn room_has_any_terminal_node_state(room: &RoomState) -> bool {
-    room.structures.iter().any(|s| s.structure_type() == StructureType::TerminalNode)
-        || room.ruins.iter().any(|r| r.structure_type == StructureType::TerminalNode)
-}
-
-/// Recomputes `world.terminal_network` from all rooms' active `TerminalNode`s when
-/// terminal-node enforcement is enabled (or any room holds terminal-node state).
 pub fn rebuild_terminal_network(world: &mut World) {
-    let any_node = world.terminal_nodes_enabled
-        || world.rooms.values().any(|r| room_has_any_terminal_node_state(r));
-    if !any_node {
-        world.terminal_network = None;
-        return;
-    }
     let active_rooms: Vec<RoomName> = world
         .rooms
         .iter()
         .filter(|(_, r)| room_has_active_terminal_node(r))
         .map(|(&name, _)| name)
         .collect();
-    world.terminal_network =
-        Some(TerminalNetwork::build(world.rooms.keys().copied(), active_rooms));
+    world.terminal_network = TerminalNetwork::build(world.rooms.keys().copied(), active_rooms);
 }

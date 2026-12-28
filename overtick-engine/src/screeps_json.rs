@@ -25,6 +25,7 @@ use thiserror::Error;
 
 use crate::{
     LoggedActionKind,
+    processor::terminal_nodes::rebuild_terminal_network,
     state::{RoomState, World, imported_id},
     worldgen::mix64,
 };
@@ -209,15 +210,13 @@ fn load_scenario(
     load_users(root, &mut world, &mut mapper);
 
     let mut closed_rooms = load_closed_rooms(root);
-    let mut has_terminal_nodes = false;
     let rooms = root.get("rooms").and_then(Value::as_array).ok_or(WorldLoadError::MissingRooms)?;
     for room_doc in rooms {
-        let (room, is_all_wall, room_has_nodes) =
+        let (room, is_all_wall) =
             parse_room(room_doc, time, ref_epoch_ms, &mut world, &mut mapper)?;
         if is_all_wall {
             closed_rooms.insert(room.name);
         }
-        has_terminal_nodes |= room_has_nodes;
         let name = room.name;
         world.rooms.insert(name, room.into());
         world.active_rooms.insert(name);
@@ -229,9 +228,7 @@ fn load_scenario(
     for &closed in &closed_rooms {
         world.set_room_status(closed, overtick_types::RoomStatusKind::Closed, None);
     }
-    if has_terminal_nodes {
-        world.enable_terminal_nodes();
-    }
+    rebuild_terminal_network(&mut world);
 
     let raw_memory = extract_raw_memory(root);
     let segments = extract_segments(root);
@@ -406,14 +403,13 @@ fn parse_room(
     ref_epoch_ms: Option<u64>,
     world: &mut World,
     mapper: &mut UserMapper,
-) -> Result<(RoomState, bool, bool), WorldLoadError> {
+) -> Result<(RoomState, bool), WorldLoadError> {
     let name_str =
         doc.get("name").and_then(Value::as_str).ok_or(WorldLoadError::MissingRoomName)?;
     let name: RoomName =
         name_str.parse().map_err(|_| WorldLoadError::InvalidRoomName(name_str.to_owned()))?;
     let (terrain, is_all_wall) = parse_terrain(doc.get("terrain"), name_str)?;
     let mut room = RoomState::empty(name, terrain);
-    let mut has_terminal_nodes = false;
     if let Some(goal) = doc.get("invaderGoal").and_then(json_u64) {
         world.invader_goal.insert(name, goal as u32);
     }
@@ -422,9 +418,7 @@ fn parse_room(
         let mut core_strongholds: BTreeMap<ObjId, ObjId> = BTreeMap::new();
         for obj in objs {
             let prev_struct_len = room.structures.len();
-            if insert_room_object(&mut room, obj, time, ref_epoch_ms, world, mapper) {
-                has_terminal_nodes = true;
-            }
+            insert_room_object(&mut room, obj, time, ref_epoch_ms, world, mapper);
             if room.structures.len() > prev_struct_len {
                 record_core_stronghold_mapping(
                     &room,
@@ -438,7 +432,7 @@ fn parse_room(
         }
         remap_stronghold_defenders(&mut room, &core_strongholds);
     }
-    Ok((room, is_all_wall, has_terminal_nodes))
+    Ok((room, is_all_wall))
 }
 
 fn record_core_stronghold_mapping(
@@ -496,19 +490,19 @@ fn insert_room_object(
     ref_epoch_ms: Option<u64>,
     world: &mut World,
     mapper: &mut UserMapper,
-) -> bool {
+) {
     let Some(kind) = obj.get("type").and_then(Value::as_str) else {
-        return false;
+        return;
     };
     let Some(pos) = parse_pos(obj) else {
-        return false;
+        return;
     };
     let id = mapper.map_obj_id(obj.get("_id"), world, time);
     if let Some(effects) = parse_effects(obj.get("effects")) {
         room.effects.insert(id, effects);
     }
     if insert_non_structure(room, kind, id, pos, obj, time, world, mapper) {
-        return false;
+        return;
     }
     insert_structure_object(room, kind, id, pos, obj, time, ref_epoch_ms, mapper)
 }
@@ -568,16 +562,14 @@ fn insert_structure_object(
     time: u32,
     ref_epoch_ms: Option<u64>,
     mapper: &mut UserMapper,
-) -> bool {
+) {
     let Some(s) = parse_structure(id, pos, kind, obj, time, ref_epoch_ms, mapper) else {
-        return false;
+        return;
     };
     if kind == "controller" && obj.get("isPowerEnabled").and_then(Value::as_bool).unwrap_or(false) {
         room.power_enabled = true;
     }
-    let is_node = s.structure_type() == StructureType::TerminalNode;
     room.structures.push(s);
-    is_node
 }
 
 fn parse_pos(obj: &Value) -> Option<Pos> {
@@ -1623,7 +1615,6 @@ mod tests {
 
         let loaded = load_screeps_world_json(&doc).expect("load json");
         assert_eq!(loaded.world.time, 1234);
-        assert!(loaded.world.terminal_nodes_enabled);
         let r1: RoomName = "E1N1".parse().unwrap();
         let r2: RoomName = "E2N1".parse().unwrap();
         assert!(loaded.closed_rooms.contains(&r2));

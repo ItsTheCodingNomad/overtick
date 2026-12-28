@@ -10,15 +10,13 @@ const { open, insert, find, usersById, runRoom, runGlobal, setTerminalConnectivi
 
 const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/package.json')), 'src');
 const gameMod = require(path.join(engineSrc, 'game/game'));
-const terminalNetwork = require(path.join(engineSrc, 'terminal-network'));
 const utils = require(path.join(engineSrc, 'utils'));
-const { invokeIntent, cleanObject, buildFullGrid } = require('./common.cjs');
+const { invokeIntent, cleanObject, buildTerminalGrid } = require('./common.cjs');
 
 // stdout carries the result; official `deletePowerCreep` logs to the console.
 console.log = (...args) => console.error(...args);
 
-// Several rooms ticking through processRoom and then global.js. With `fullGrid`, the shard has
-// no terminal nodes and every room is connected, as overtick's default network.
+// Several rooms ticking through processRoom and then global.js.
 
 function terrainStringToUint8(terrainStr) {
   const arr = new Uint8Array(2500);
@@ -26,23 +24,6 @@ function terrainStringToUint8(terrainStr) {
     arr[i] = terrainStr.charCodeAt(i) - 48;
   }
   return arr;
-}
-
-function buildTerminalGrid(roomNames, objects) {
-  const pos = roomNames.map(terminalNetwork.parseRoomName);
-  const xs = pos.map((p) => p.x);
-  const ys = pos.map((p) => p.y);
-  const x = Math.min(...xs);
-  const y = Math.min(...ys);
-  const activeRooms = objects
-    .filter((o) => o.type === C.STRUCTURE_TERMINAL_NODE && o.active && o.hits > 0)
-    .map((o) => o.room);
-  return terminalNetwork.buildGrid(activeRooms, {
-    x,
-    y,
-    width: Math.max(...xs) - x + 1,
-    height: Math.max(...ys) - y + 1,
-  });
 }
 
 // Mirrors driver runtime/data.js `market` and runtime.js `intents`.
@@ -188,7 +169,7 @@ function runQueries(ctx, queries) {
   };
 }
 
-async function stepTick(time, rooms, spec, fullGrid) {
+async function stepTick(time, rooms, spec) {
   const objects = await find('rooms.objects', {});
   const ctx = {
     time,
@@ -198,7 +179,7 @@ async function stepTick(time, rooms, spec, fullGrid) {
     orders: await find('market.orders', {}),
     powerCreeps: await find('users.power_creeps', {}),
     flags: await find('rooms.flags', {}),
-    grid: fullGrid ? buildFullGrid() : buildTerminalGrid(Object.keys(rooms), objects),
+    grid: buildTerminalGrid(Object.keys(rooms), objects),
   };
   setTerminalConnectivity(ctx.grid);
   const result = runQueries(ctx, spec.queries || {});
@@ -235,13 +216,18 @@ async function stepTick(time, rooms, spec, fullGrid) {
   const firstOk = (room, user) =>
     _.findIndex(spec.roomIntents[room] || [], (intent, i) => intent.user === user && result.roomCodes[room][i] === 0);
   const roomIntents = {};
+  const globalIntents = {};
   for (const [user, rt] of runtimes) {
     const stored = utils.storeIntents(user, rt.intents.list, rt.runtimeData);
-    if (stored.global) await insert('users.intents', [{ user, intents: stored.global }]);
+    if (stored.global) globalIntents[user] = stored.global;
     delete stored.global;
     for (const [room, objs] of Object.entries(stored)) {
       (roomIntents[room] = roomIntents[room] || []).push([firstOk(room, user), user, objs]);
     }
+  }
+  // Deals at equal distance run in the order the users' global intents came in.
+  for (const user of _.uniq((spec.globalIntents || []).map((intent) => intent.user))) {
+    if (globalIntents[user]) await insert('users.intents', [{ user, intents: globalIntents[user] }]);
   }
   for (const room of Object.keys(roomIntents)) {
     const ranked = _.sortBy(roomIntents[room], ([rank]) => (rank < 0 ? Infinity : rank));
@@ -265,9 +251,6 @@ function isNodePosition(terrain, objects, x, y) {
 
 async function run(input) {
   const rooms = input.rooms || {};
-  if (input.fullGrid) {
-    driver.terminalNodes.findNodePosition = () => null;
-  }
   await open({
     rooms: Object.entries(rooms).map(([room, terrain]) => ({ room, terrain })),
     objects: input.objects || [],
@@ -282,7 +265,7 @@ async function run(input) {
   let time = input.time;
   const ticks = [];
   for (const spec of input.ticks || []) {
-    ticks.push(await stepTick(time, rooms, spec, input.fullGrid));
+    ticks.push(await stepTick(time, rooms, spec));
     time += 1;
   }
 

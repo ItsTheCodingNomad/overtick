@@ -1413,7 +1413,7 @@ impl ServerState {
                 user,
                 &intent,
                 &ctx,
-                world.terminal_network.as_ref(),
+                Some(&world.terminal_network),
             )
             .map_err(ServerError::InvalidIntent)?;
         }

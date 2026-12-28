@@ -318,8 +318,6 @@ fn diff_terminal_network_connectivity_send_deal_and_bridge_destruction() {
     let mut world = World::new(100);
     world.register_user(U1, "alice");
     world.register_user(U2, "bob");
-    // Official rooms always respawn nodes (overtick's opt-in is a documented divergence).
-    world.enable_terminal_nodes();
     world.users.get_mut(&U1).unwrap().credits_milli = 10_000_000;
     world.users.get_mut(&U2).unwrap().credits_milli = 10_000_000;
 
@@ -603,7 +601,6 @@ fn diff_terminal_network_connectivity_send_deal_and_bridge_destruction() {
 fn diff_terminal_node_repair_activation_nuke_and_respawn() {
     let mut world = World::new(100);
     world.register_user(U1, "alice");
-    world.enable_terminal_nodes();
 
     let r0: RoomName = "E0N0".parse().unwrap();
     let r1: RoomName = "E1N0".parse().unwrap();

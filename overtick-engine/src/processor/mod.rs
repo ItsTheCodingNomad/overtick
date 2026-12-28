@@ -78,7 +78,7 @@ use crate::{
             run_invader_core_intents, tick_ruins, tick_structures_decay, tick_tombstones,
         },
         terminal_nodes::{
-            maybe_respawn_terminal_node, rebuild_terminal_network, tick_terminal_nodes,
+            rebuild_terminal_network, respawn_position, respawn_terminal_node, tick_terminal_nodes,
         },
         work::{exec_build, exec_dismantle, exec_repair},
     },
@@ -100,7 +100,6 @@ pub(crate) fn step_world(
     let time = world.time;
     rebuild_terminal_network(world);
     let terminal_network = world.terminal_network.clone();
-    let respawn_nodes = world.terminal_nodes_enabled;
     let safe_mode_users = world.users_with_active_safe_mode();
     let last_safe_mode_room = find_last_safe_mode_rooms(world, time, intents, &safe_mode_users);
     let mut remaining_gcl_slots = world.user_remaining_gcl_slots();
@@ -193,8 +192,7 @@ pub(crate) fn step_world(
                 time,
                 &room_intents,
                 &extra,
-                terminal_network.as_ref(),
-                respawn_nodes,
+                Some(&terminal_network),
                 &limits,
             );
             rule_mod.post_room_tick(&mut room, time);
@@ -346,7 +344,6 @@ fn install_room_results(
     rule_mod: &dyn RuleMod,
 ) -> (TickReport, std::collections::BTreeSet<ObjId>) {
     world.observed_rooms.clear();
-    let nodes_enabled = world.terminal_nodes_enabled;
     let mut report = TickReport::default();
     let mut nuked_pcs = std::collections::BTreeSet::new();
     let mut outboxes: Vec<(RoomName, Outbox)> = Vec::with_capacity(results.len());
@@ -354,7 +351,7 @@ fn install_room_results(
         let next_wake = if outbox.needs_follow_up_tick {
             Some(time + 1)
         } else {
-            next_room_wake_time(&room, time, nodes_enabled)
+            next_room_wake_time(&room, time)
         };
         world.rooms.insert(name, room);
         match next_wake {
@@ -424,8 +421,8 @@ fn can_enter_room(world: &World, from: RoomName, dest: RoomName, time: u32) -> b
     true
 }
 
-fn next_room_wake_time(room: &Room, time: u32, terminal_nodes_enabled: bool) -> Option<u32> {
-    if room_needs_immediate_next_tick(room, terminal_nodes_enabled) {
+fn next_room_wake_time(room: &Room, time: u32) -> Option<u32> {
+    if room_needs_immediate_next_tick(room) {
         return Some(time + 1);
     }
     let mut earliest: Option<u32> = None;
@@ -438,7 +435,7 @@ fn next_room_wake_time(room: &Room, time: u32, terminal_nodes_enabled: bool) -> 
     earliest
 }
 
-fn room_needs_immediate_next_tick(room: &Room, terminal_nodes_enabled: bool) -> bool {
+fn room_needs_immediate_next_tick(room: &Room) -> bool {
     if !room.events.is_empty()
         || !room.actions.is_empty()
         || !room.creeps.is_empty()
@@ -449,8 +446,8 @@ fn room_needs_immediate_next_tick(room: &Room, terminal_nodes_enabled: bool) -> 
     {
         return true;
     }
-    terminal_nodes_enabled
-        && !room.structures.iter().any(|s| s.structure_type() == StructureType::TerminalNode)
+    // Official also keeps a room awake that has no place for a node; there it changes nothing.
+    respawn_position(room, 0).is_some()
 }
 
 fn collect_ephemeral_wakes(room: &RoomState, schedule: &mut impl FnMut(u32)) {
@@ -804,7 +801,7 @@ pub fn process_room(
     time: u32,
     intents: &[(UserId, Intent)],
 ) -> (Vec<ErrorCode>, Outbox) {
-    process_room_with_network(room, time, intents, None, false)
+    process_room_with_context(room, time, intents, &[], None, &RoomWorldLimits::default())
 }
 
 #[derive(Default)]
@@ -822,32 +819,12 @@ struct RoomWorldLimits {
     is_protected_area: bool,
 }
 
-pub fn process_room_with_network(
-    room: &mut Room,
-    time: u32,
-    intents: &[(UserId, Intent)],
-    terminal_network: Option<&TerminalNetwork>,
-    respawn_terminal_node: bool,
-) -> (Vec<ErrorCode>, Outbox) {
-    let limits = RoomWorldLimits::default();
-    process_room_with_context(
-        room,
-        time,
-        intents,
-        &[],
-        terminal_network,
-        respawn_terminal_node,
-        &limits,
-    )
-}
-
 fn process_room_with_context(
     room: &mut Room,
     time: u32,
     intents: &[(UserId, Intent)],
     extra_intents: &[(UserId, Intent)],
     terminal_network: Option<&TerminalNetwork>,
-    respawn_terminal_node: bool,
     limits: &RoomWorldLimits,
 ) -> (Vec<ErrorCode>, Outbox) {
     room.events.clear();
@@ -882,9 +859,7 @@ fn process_room_with_context(
         .filter(|s| s.structure_type() == StructureType::TerminalNode)
         .map(|s| s.id)
         .collect();
-    if respawn_terminal_node {
-        maybe_respawn_terminal_node(room, &mut exec.id_gen, &mut exec.pending_structures, time);
-    }
+    respawn_terminal_node(room, &mut exec.id_gen, &mut exec.pending_structures, time);
 
     exec.ledger.record_start_ttl(room, time);
     exec.fatigue.init(room);

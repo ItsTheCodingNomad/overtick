@@ -149,7 +149,7 @@ impl<'a> WorldSnapshot<'a> {
 
     #[must_use]
     pub fn terminal_network(&self) -> Option<&'a overtick_types::TerminalNetwork> {
-        self.world.terminal_network.as_ref()
+        Some(&self.world.terminal_network)
     }
 
     #[must_use]
@@ -314,7 +314,7 @@ impl<'a> WorldSnapshot<'a> {
             transactions,
             power_creeps,
             flags: self.my_flags(),
-            terminal_network: self.world.terminal_network.clone(),
+            terminal_network: Some(self.world.terminal_network.clone()),
             room_status: self.world.room_status.clone(),
             season12_score: self.world.season12_scores.get(&self.user).copied().unwrap_or(0),
             usernames,
@@ -560,7 +560,7 @@ impl<'a> IntentSink<'a> {
                 user,
                 &intent,
                 &self.ctx,
-                self.snapshot.world.terminal_network.as_ref(),
+                Some(&self.snapshot.world.terminal_network),
             )?;
             self.ctx.record_accepted_intent(room, user, &intent);
         } else {

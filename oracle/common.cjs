@@ -170,16 +170,22 @@ function buildGridData(rooms) {
   return gridData;
 }
 
-// The driver builds the terminal grid outside the official packages. With terminal nodes off,
-// as overtick's default, every room is connected: active nodes everywhere around the scenarios.
-function buildFullGrid() {
-  const rooms = [];
-  for (let x = -10; x < 10; x++) {
-    for (let y = -10; y < 10; y++) {
-      rooms.push(`${x < 0 ? `W${-x - 1}` : `E${x}`}${y < 0 ? `N${-y - 1}` : `S${y}`}`);
-    }
-  }
-  return terminalNetwork.buildGrid(rooms, { x: -10, y: -10, width: 20, height: 20 });
+// The driver builds the terminal grid outside the official packages.
+function buildTerminalGrid(roomNames, objects) {
+  const pos = roomNames.map(terminalNetwork.parseRoomName);
+  const xs = pos.map((p) => p.x);
+  const ys = pos.map((p) => p.y);
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  const activeRooms = objects
+    .filter((o) => o.type === C.STRUCTURE_TERMINAL_NODE && o.active && o.hits > 0)
+    .map((o) => o.room);
+  return terminalNetwork.buildGrid(activeRooms, {
+    x,
+    y,
+    width: Math.max(...xs) - x + 1,
+    height: Math.max(...ys) - y + 1,
+  });
 }
 
 // Each object's non-null `actionLog` entries, by id.
@@ -193,4 +199,4 @@ function actionLogs(objects) {
   return out;
 }
 
-module.exports = { invokeIntent, cleanObject, buildGridData, buildFullGrid, actionLogs };
+module.exports = { invokeIntent, cleanObject, buildGridData, buildTerminalGrid, actionLogs };

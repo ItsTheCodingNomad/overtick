@@ -33,7 +33,6 @@ pub struct SectorConfig {
     pub origin_wy: i16,
     pub width: u16,
     pub height: u16,
-    pub enable_terminal_nodes: bool,
     /// Link Center rooms (`x%10==5, y%10==5`) across sectors with bidirectional `Portal`s.
     pub enable_portals: bool,
     /// Spawn a `KeeperLair` on non-crossroads Highway rooms (Season 12 highway keepers).
@@ -57,7 +56,6 @@ impl SectorConfig {
             origin_wy,
             width,
             height,
-            enable_terminal_nodes: false,
             enable_portals: true,
             enable_highway_lairs: false,
         }
@@ -72,7 +70,6 @@ impl Default for SectorConfig {
             origin_wy: -10,
             width: 10,
             height: 10,
-            enable_terminal_nodes: false,
             enable_portals: true,
             enable_highway_lairs: false,
         }
@@ -106,7 +103,7 @@ pub const fn classify_room(room: RoomName) -> RoomKind {
 
 /// Generates a deterministic Screeps world covering `width × height` rooms starting at
 /// `(origin_wx, origin_wy)`, with matching inter-room exits, natural terrain, Sources,
-/// Minerals, Controllers, KeeperLairs, and optional active S12 `TerminalNode`s.
+/// Minerals, Controllers, KeeperLairs, and active `TerminalNode`s.
 #[must_use]
 pub fn generate_sector_world(cfg: SectorConfig) -> World {
     let mut world = World::new(1);
@@ -125,9 +122,6 @@ pub fn generate_sector_world(cfg: SectorConfig) -> World {
         names.into_iter().filter(|&n| classify_room(n) == RoomKind::Center).collect();
     if cfg.enable_portals && centers.len() >= 2 {
         wire_center_portals(&mut world, &centers, cfg.seed);
-    }
-    if cfg.enable_terminal_nodes {
-        world.enable_terminal_nodes();
     }
     world
 }
@@ -191,9 +185,7 @@ fn generate_room(name: RoomName, exits: Exits, cfg: SectorConfig) -> RoomState {
         populate_room(&mut room, kind, layout, &mut id_gen, &mut rng);
         room
     };
-    if cfg.enable_terminal_nodes
-        && let Some(pos) = find_terminal_node_position(&room, 0)
-    {
+    if let Some(pos) = find_terminal_node_position(&room, 0) {
         let data = StructureData::TerminalNode { active: true };
         room.structures.push(Structure {
             hits: TERMINAL_NODE_HITS,
@@ -516,7 +508,7 @@ mod tests {
 
     #[test]
     fn generates_deterministic_10x10_sector_with_matching_exits_and_nodes() {
-        let cfg = SectorConfig { enable_terminal_nodes: true, ..SectorConfig::default() };
+        let cfg = SectorConfig::default();
         let w1 = generate_sector_world(cfg);
         let w2 = generate_sector_world(cfg);
         assert_eq!(w1, w2, "sector generation must be bit-exact deterministic");

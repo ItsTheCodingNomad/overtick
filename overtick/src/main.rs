@@ -121,8 +121,6 @@ struct ServeArgs {
     #[arg(long)]
     director: bool,
     #[arg(long)]
-    terminal_nodes: bool,
-    #[arg(long)]
     season12: bool,
     /// Start from a saved world: an official `db.json` or an overtick scenario JSON.
     #[arg(long, value_name = "FILE")]
@@ -230,7 +228,6 @@ fn run_bench_command(cfg: BenchArgs) {
 }
 
 fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
-    let terminal_nodes = cfg.terminal_nodes || cfg.season12;
     let store = cfg.db_path.as_ref().map(WorldStore::open).transpose()?;
     let loaded = cfg.load.as_ref().map(|path| load_world_file(path)).transpose()?;
     if loaded.is_some()
@@ -240,7 +237,7 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
     }
     let world = match &loaded {
         Some(l) => l.world.clone(),
-        None => generate_serve_world(&cfg, terminal_nodes),
+        None => generate_serve_world(&cfg),
     };
     let room_count = world.rooms.len();
     let mut server_cfg = ServerConfig {
@@ -263,8 +260,8 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
     }
     seed_load_user(&state, &cfg)?;
     println!(
-        "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, terminal_nodes={}, season12={}, steam={steam})",
-        cfg.bind, cfg.tick_ms, room_count, cfg.director, terminal_nodes, cfg.season12
+        "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, season12={}, steam={steam})",
+        cfg.bind, cfg.tick_ms, room_count, cfg.director, cfg.season12
     );
     if let Some(start) = cfg.start_at.filter(|s| s.at > SystemTime::now()) {
         println!("the world stands still until {}", start.text);
@@ -301,22 +298,17 @@ fn find_user(world: &World, name: &str) -> Option<UserId> {
     world.users.values().find(named).map(|u| u.id)
 }
 
-fn generate_serve_world(cfg: &ServeArgs, terminal_nodes: bool) -> World {
+fn generate_serve_world(cfg: &ServeArgs) -> World {
     if cfg.sector || cfg.sectors.is_some() {
         let mut sc = match cfg.sectors {
             Some((sx, sy)) => SectorConfig::multi_sector(sx, sy, cfg.seed),
             None => SectorConfig { seed: cfg.seed, ..SectorConfig::default() },
         };
-        sc.enable_terminal_nodes = terminal_nodes;
         sc.enable_highway_lairs = cfg.season12;
         sc.enable_portals = !cfg.season12;
         return generate_sector_world(sc);
     }
-    let mut w = build_colony_world(cfg.rooms, UserId(1));
-    if terminal_nodes {
-        w.enable_terminal_nodes();
-    }
-    w
+    build_colony_world(cfg.rooms, UserId(1))
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, CliError> {

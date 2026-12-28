@@ -70,9 +70,27 @@ for (const name of COLLECTIONS) {
 const saved = { eventLog: [], roomInfo: null };
 const world = { gameTime: 0, terrain: {}, terminalConnectivity: null };
 
+// overtick's roll for a respawned node (`find_terminal_node_position`), over the official choices.
+function nodeRoll() {
+  const [, h, x, v, y] = /^([WE])(\d+)([NS])(\d+)$/.exec(world.roomName);
+  const u64 = (n) => BigInt.asUintN(64, n);
+  const wx = BigInt.asUintN(16, BigInt(h === 'W' ? -x - 1 : +x));
+  const wy = BigInt.asUintN(16, BigInt(v === 'N' ? -y - 1 : +y));
+  let r = u64(((wx << 48n) | (wy << 32n) | BigInt(world.gameTime)) + 2n * 0x9e3779b97f4a7c15n);
+  r = u64((r ^ (r >> 30n)) * 0xbf58476d1ce4e5b9n);
+  r = u64((r ^ (r >> 27n)) * 0x94d049bb133111ebn);
+  return Number((r ^ (r >> 31n)) >> 11n) / 2 ** 53;
+}
+
+const officialNodes = require('@screeps/common/lib/terminal-nodes');
+
 const driver = {
   constants: require('@screeps/common/lib/constants'),
-  terminalNodes: require('@screeps/common/lib/terminal-nodes'),
+  terminalNodes: {
+    ...officialNodes,
+    findNodePosition: (terrain, blockers, options = { attempts: 0, random: nodeRoll }) =>
+      officialNodes.findNodePosition(terrain, blockers, options),
+  },
   strongholds: require('@screeps/common/lib/strongholds'),
   system: require('@screeps/common/lib/system'),
   config: Object.assign(new EventEmitter(), { historyChunkSize: 20 }),
@@ -200,6 +218,7 @@ let processRoom = null;
 async function runRoom(roomName, gameTime, intents, objects = null) {
   processRoom = processRoom || loadProcessRoom();
   world.gameTime = gameTime;
+  world.roomName = roomName;
   saved.eventLog = [];
   const users = {};
   for (const [user, objs] of Object.entries(intents)) users[user] = { objects: objs };

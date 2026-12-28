@@ -426,6 +426,15 @@ impl Terrain {
         &self.0
     }
 
+    /// In `Pos::index` order.
+    pub fn walls(&self) -> impl Iterator<Item = Pos> {
+        (0u16..)
+            .zip(&self.0)
+            .filter(|&(_, four)| four & 0b0101_0101 != 0)
+            .flat_map(|(i, _)| (i * 4..i * 4 + 4).filter_map(Pos::from_index))
+            .filter(|&p| self.get(p) == TileTerrain::Wall)
+    }
+
     #[must_use]
     pub const fn raw_bits(&self, pos: Pos) -> u8 {
         let idx = pos.index();

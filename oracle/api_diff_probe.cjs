@@ -10,7 +10,7 @@ const engineSrc = path.join(engineRoot, 'src');
 const gameMod = require(path.join(engineSrc, 'game/game'));
 const utils = require(path.join(engineSrc, 'utils'));
 const { open } = require('./real_driver.cjs')._oracle;
-const { buildGridData, buildFullGrid } = require('./common.cjs');
+const { buildGridData, buildTerminalGrid } = require('./common.cjs');
 
 function terrainStringToUint8(terrainStr) {
   const arr = new Uint8Array(2500);
@@ -57,7 +57,7 @@ async function runGameApi(req) {
     staticTerrainData: byRoom((r) => terrainStringToUint8(r.terrain)),
     flags: req.flags || [],
     mapGrid: { gridData: buildGridData(allRooms) },
-    terminalConnectivity: buildFullGrid(),
+    terminalConnectivity: buildTerminalGrid(allRooms.map((r) => r.name), _.values(req.roomObjects)),
     accessibleRooms: JSON.stringify(allRooms.map((r) => r.name)),
     roomStatusData: { novice: {}, respawn: {} },
     transactions: { incoming: [], outgoing: [] },

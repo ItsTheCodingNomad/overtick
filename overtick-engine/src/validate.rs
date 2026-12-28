@@ -36,7 +36,7 @@ pub fn validate_global_intent(
         orders: world.orders.values().collect(),
         power_creeps: world.power_creeps.values().collect(),
         flags: world.flags.values().collect(),
-        terminal_network: world.terminal_network.as_ref(),
+        terminal_network: Some(&world.terminal_network),
     };
     validate_global_intent_view(&view, intent, ctx)
 }

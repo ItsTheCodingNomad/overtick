@@ -59,7 +59,7 @@ fn make_terminal(id: u64, pos: Pos, owner: UserId, energy: u32, hydrogen: u32) -
 #[test]
 fn terminal_inter_room_send_and_observer_vision() {
     let w1n1: RoomName = "W1N1".parse().unwrap();
-    let w4n1: RoomName = "W4N1".parse().unwrap();
+    let w2n1: RoomName = "W2N1".parse().unwrap();
 
     let mut world = World::new(100);
     world.register_user(U1, "alice");
@@ -79,15 +79,15 @@ fn terminal_inter_room_send_and_observer_vision() {
         data: StructureData::Observer,
     });
 
-    // W4N1 is owned by U2: U1 has zero vision until Observer scans it.
-    let mut r2 = RoomState::empty(w4n1, Terrain::plain());
+    // W2N1 is owned by U2: U1 has zero vision until Observer scans it.
+    let mut r2 = RoomState::empty(w2n1, Terrain::plain());
     r2.structures.push(make_controller(10, Pos::new(5, 5).unwrap(), U2, 6));
     r2.structures.push(make_terminal(11, Pos::new(20, 20).unwrap(), U2, 1000, 0));
 
     world.insert_room(r1);
     world.insert_room(r2);
 
-    assert!(WorldSnapshot::for_user(&world, U1).room(w4n1).is_none());
+    assert!(WorldSnapshot::for_user(&world, U1).room(w2n1).is_none());
 
     let mut intents = BTreeMap::new();
     intents.insert(
@@ -99,18 +99,18 @@ fn terminal_inter_room_send_and_observer_vision() {
                     actor: ObjId::from_u64(2),
                     resource: ResourceType::Hydrogen,
                     amount: 1000,
-                    target_room: w4n1,
+                    target_room: w2n1,
                     description: None,
                 },
             ),
-            (U1, Intent::ObserveRoom { actor: ObjId::from_u64(3), target_room: w4n1 }),
+            (U1, Intent::ObserveRoom { actor: ObjId::from_u64(3), target_room: w2n1 }),
         ],
     );
 
     let report = world.step(&intents);
     assert_eq!(report.codes[&w1n1], vec![ErrorCode::Ok, ErrorCode::Ok]);
 
-    let expected_cost = terminal_energy_cost(1000, w1n1.distance_to(w4n1));
+    let expected_cost = terminal_energy_cost(1000, w1n1.distance_to(w2n1));
     let src_term = world.rooms[&w1n1].structure(ObjId::from_u64(2)).unwrap();
     assert_eq!(src_term.store.amount(ResourceType::Hydrogen), 0);
     assert_eq!(src_term.store.amount(ResourceType::Energy), 5000 - expected_cost);
@@ -119,11 +119,11 @@ fn terminal_inter_room_send_and_observer_vision() {
         StructureData::Terminal { cooldown_time } if cooldown_time == 100 + TERMINAL_COOLDOWN
     ));
 
-    let dst_term = world.rooms[&w4n1].structure(ObjId::from_u64(11)).unwrap();
+    let dst_term = world.rooms[&w2n1].structure(ObjId::from_u64(11)).unwrap();
     assert_eq!(dst_term.store.amount(ResourceType::Hydrogen), 1000);
 
-    // Next tick: U1 now sees W4N1 via Observer!
-    assert!(WorldSnapshot::for_user(&world, U1).room(w4n1).is_some());
+    // Next tick: U1 now sees W2N1 via Observer!
+    assert!(WorldSnapshot::for_user(&world, U1).room(w2n1).is_some());
 
     // Sending again while on cooldown returns ERR_TIRED; Observer vision expires when not refreshed.
     let mut tick2 = BTreeMap::new();
@@ -135,14 +135,14 @@ fn terminal_inter_room_send_and_observer_vision() {
                 actor: ObjId::from_u64(2),
                 resource: ResourceType::Energy,
                 amount: 100,
-                target_room: w4n1,
+                target_room: w2n1,
                 description: None,
             },
         )],
     );
     let report2 = world.step(&tick2);
     assert_eq!(report2.codes[&w1n1], vec![ErrorCode::Tired]);
-    assert!(WorldSnapshot::for_user(&world, U1).room(w4n1).is_none());
+    assert!(WorldSnapshot::for_user(&world, U1).room(w2n1).is_none());
 }
 
 #[derive(Default)]

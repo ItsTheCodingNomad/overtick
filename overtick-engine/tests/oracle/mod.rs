@@ -29,8 +29,8 @@ pub(crate) use overtick_types::{
         LAB_ENERGY_CAPACITY, LAB_HITS, LAB_MINERAL_CAPACITY, LINK_CAPACITY, LINK_HITS,
         NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS, POWER_BANK_HITS,
         POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_HITS, POWER_SPAWN_POWER_CAPACITY,
-        SPAWN_ENERGY_CAPACITY, SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS, TOWER_CAPACITY,
-        TOWER_HITS,
+        SPAWN_ENERGY_CAPACITY, SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS, TERMINAL_NODE_HITS,
+        TOWER_CAPACITY, TOWER_HITS,
     },
 };
 pub(crate) use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
@@ -1390,7 +1390,7 @@ enum LateKind {
     Tombstone,
     Ruin,
     Pile,
-    /// Anything that can be built: what a site or a stronghold leaves behind.
+    /// Anything that can be built (what a site or a stronghold leaves behind) or a terminal node.
     Structure,
     Site,
 }
@@ -1404,7 +1404,10 @@ fn late_objects(room: &RoomState, kind: LateKind) -> Vec<(ObjId, Pos)> {
         LateKind::Structure => room
             .structures
             .iter()
-            .filter(|o| o.structure_type().is_constructible())
+            .filter(|o| {
+                let t = o.structure_type();
+                t.is_constructible() || t == StructureType::TerminalNode
+            })
             .map(|o| (o.id, o.pos))
             .collect(),
         LateKind::Site => room.sites.iter().map(|o| (o.id, o.pos)).collect(),
@@ -1707,6 +1710,34 @@ pub(crate) fn full_state_diffs(
     }
     diffs.extend(oracle_left.into_iter().map(|o| format!("oracle-only {}", canonical_json(o))));
     diffs
+}
+
+/// Fills the world's bounding box with rooms and gives every room an active terminal node, so
+/// that all of them are connected.
+pub(crate) fn connect_all_rooms(world: &mut World) {
+    let span = |axis: fn(&RoomName) -> i16| {
+        let coords = world.rooms.keys().map(axis);
+        coords.clone().min().unwrap()..=coords.max().unwrap()
+    };
+    let (xs, ys) = (span(|r| r.wx), span(|r| r.wy));
+    let names = ys.flat_map(|y| xs.clone().map(move |x| RoomName::from_coords(x, y)));
+    for (i, name) in names.enumerate() {
+        let mut room = world
+            .rooms
+            .remove(&name)
+            .unwrap_or_else(|| RoomState::empty(name, Terrain::plain()).into());
+        room.structures.push(Structure {
+            id: ObjId::from_u64(900_000_000 + i as u64),
+            pos: Pos::new(40, 40).unwrap(),
+            owner: None,
+            hits: TERMINAL_NODE_HITS,
+            hits_max: TERMINAL_NODE_HITS,
+            store: Store::default(),
+            off: false,
+            data: StructureData::TerminalNode { active: true },
+        });
+        world.insert_room(room);
+    }
 }
 
 pub(crate) fn make_controller(
@@ -2158,15 +2189,6 @@ fn flag_states(docs: &[Value]) -> Vec<String> {
     out
 }
 
-fn nodes_in_play(world: &World) -> bool {
-    let node = StructureType::TerminalNode;
-    world.terminal_nodes_enabled
-        || world.rooms.values().any(|r| {
-            r.structures.iter().any(|s| s.structure_type() == node)
-                || r.ruins.iter().any(|ruin| ruin.structure_type == node)
-        })
-}
-
 fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
     let mut users = Map::new();
     for (&uid, u) in &world.users {
@@ -2189,8 +2211,6 @@ fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
         "userPowerCreeps": power_creeps,
         "flags": flags_to_oracle(world),
         "time": world.time,
-        // Without terminal nodes overtick connects every room, as the full grid does.
-        "fullGrid": !nodes_in_play(world),
         "rooms": world
             .rooms
             .iter()

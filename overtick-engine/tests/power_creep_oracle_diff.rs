@@ -1681,7 +1681,7 @@ fn diff_remaining_eight_operator_powers_downstream_effects() {
 #[test]
 fn operate_terminal_send_cross_room_safemode_and_flags() {
     let r0: RoomName = "E0N0".parse().unwrap();
-    let r1: RoomName = "E10N0".parse().unwrap();
+    let r1: RoomName = "E1N0".parse().unwrap();
     let mut world = World::new(100);
     world.register_user(U1, "alice");
 

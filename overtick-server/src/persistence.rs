@@ -111,8 +111,9 @@ struct WorldMeta {
     power_creeps: BTreeMap<ObjId, PowerCreepAccount>,
     #[serde(default)]
     flags: Vec<Flag>,
+    /// False in a save from before every room had a terminal node.
     #[serde(default)]
-    terminal_nodes_enabled: bool,
+    terminal_nodes: bool,
     #[serde(default)]
     room_status: BTreeMap<RoomName, RoomStatusInfo>,
     #[serde(default)]
@@ -340,11 +341,11 @@ impl WorldStore {
         world.season12_scores = meta.season12_scores;
         world.invader_goal = meta.invader_goal;
         world.set_next_global_seq(meta.next_global_seq);
-        if meta.terminal_nodes_enabled {
-            world.enable_terminal_nodes();
-        } else {
-            overtick_engine::processor::terminal_nodes::rebuild_terminal_network(&mut world);
+        if !meta.terminal_nodes {
+            // Rooms asleep would never grow theirs.
+            world.active_rooms.extend(world.rooms.keys());
         }
+        overtick_engine::processor::terminal_nodes::rebuild_terminal_network(&mut world);
         Ok(Some(world))
     }
 
@@ -626,7 +627,7 @@ fn encode_world_meta(world: &World) -> Result<Vec<u8>, StorageError> {
         market_history: world.market_history.clone(),
         power_creeps: world.power_creeps.clone(),
         flags: world.flags.values().cloned().collect(),
-        terminal_nodes_enabled: world.terminal_nodes_enabled,
+        terminal_nodes: true,
         room_status: world.room_status.clone(),
         season12_scores: world.season12_scores.clone(),
         next_global_seq: world.next_global_seq(),
@@ -670,6 +671,35 @@ mod tests {
         let tail = (&room.actions, &room.npc_move, &room.unknown_obstacles);
         assert!(bytes.ends_with(&postcard::to_allocvec(&tail).unwrap()));
         assert_eq!(postcard::from_bytes::<Room>(&bytes).unwrap(), room);
+    }
+
+    #[test]
+    fn a_save_from_before_terminal_nodes_wakes_every_room() {
+        use overtick_engine::RoomState;
+        use overtick_types::Terrain;
+
+        let dir = std::env::temp_dir().join(format!("overtick-nodes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::open(dir.join("world.redb")).unwrap();
+        let name: RoomName = "W1N1".parse().unwrap();
+        let mut world = World::new(5);
+        world.insert_room(RoomState::empty(name, Terrain::plain()));
+        world.active_rooms.clear();
+        let save = |terminal_nodes| {
+            let bytes = encode_world_meta(&world).unwrap();
+            let mut meta: WorldMeta = postcard::from_bytes(&bytes).unwrap();
+            meta.terminal_nodes = terminal_nodes;
+            let bytes = postcard::to_allocvec(&meta).unwrap();
+            store.put_entry(META_TABLE, META_KEY, bytes.as_slice()).unwrap();
+            store.load_world().unwrap().unwrap().active_rooms
+        };
+        let rooms = encode_selected_rooms(&world, std::iter::once(name)).unwrap();
+        for (key, bytes) in &rooms {
+            store.put_entry(ROOMS_TABLE, *key, bytes.as_slice()).unwrap();
+        }
+        assert!(save(true).is_empty());
+        assert!(save(false).contains(&name));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

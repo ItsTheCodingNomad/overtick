@@ -142,12 +142,9 @@ pub struct World {
     pub power_creeps: BTreeMap<ObjId, PowerCreepAccount>,
     #[serde(default)]
     pub flags: BTreeMap<(UserId, SmolStr), Flag>,
-    /// When true, rooms automatically respawn missing `TerminalNode`s and enforce connectivity.
+    /// Cached 4-connected active `TerminalNode` grid.
     #[serde(default)]
-    pub terminal_nodes_enabled: bool,
-    /// Cached 4-connected active `TerminalNode` grid (`None` = classic unrestricted connectivity).
-    #[serde(default)]
-    pub terminal_network: Option<TerminalNetwork>,
+    pub terminal_network: TerminalNetwork,
     /// Non-normal room statuses (`closed`, `novice`, `respawn`).
     #[serde(default)]
     pub room_status: BTreeMap<RoomName, RoomStatusInfo>,
@@ -176,8 +173,7 @@ impl World {
             market_history: Vec::new(),
             power_creeps: BTreeMap::new(),
             flags: BTreeMap::new(),
-            terminal_nodes_enabled: false,
-            terminal_network: None,
+            terminal_network: TerminalNetwork::default(),
             room_status: BTreeMap::new(),
             season12_scores: BTreeMap::new(),
             invader_goal: BTreeMap::new(),
@@ -204,14 +200,9 @@ impl World {
         }
     }
 
-    pub fn enable_terminal_nodes(&mut self) {
-        self.terminal_nodes_enabled = true;
-        crate::processor::terminal_nodes::rebuild_terminal_network(self);
-    }
-
     #[must_use]
     pub fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
-        self.terminal_network.as_ref().is_none_or(|net| net.is_connected(from, to))
+        self.terminal_network.is_connected(from, to)
     }
 
     #[must_use]

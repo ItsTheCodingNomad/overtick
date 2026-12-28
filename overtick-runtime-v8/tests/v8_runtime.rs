@@ -993,7 +993,6 @@ fn js_terminal_node_api_and_connectivity_filter() {
 
     let mut world = World::new(100);
     world.register_user(user, "p1");
-    world.enable_terminal_nodes();
 
     let mut room0 = RoomState::empty(r0, Terrain::plain());
     let mut store = Store::with_general_capacity(TERMINAL_CAPACITY);
@@ -1125,7 +1124,6 @@ fn js_power_creep_flag_visual_look_and_map_apis_end_to_end() {
         origin_wy: -2,
         width: 3,
         height: 1,
-        enable_terminal_nodes: false,
         ..overtick_engine::SectorConfig::default()
     });
     world.register_user(user, "p1");

@@ -51,7 +51,7 @@ ordering:
 | `MovementPlanner` pull-chain deadlock tie-break | JS object insertion order | Sorted `Pos` order (identical on all valid moves; only affects rare simultaneous pull-chain deadlocks) | `overtick-engine/src/processor/movement.rs` |
 | Cross-user Market stage order | Single user loop (allows tick-order `changeOrderPrice` front-running against `deal`) | Stage-ordered across all users (`create` -> `changePrice` -> `extend` -> `cancel` -> `deal`) to prevent order-dependent front-running | `overtick-engine/src/processor/market.rs` |
 | Inter-shard `directDeals` order | `_.shuffle(directDeals)` | Deterministic user/intent submission order | `overtick-engine/src/processor/market.rs` |
-| `TerminalNode` placement & `Mineral` density roll | `Math.random()` sampling | Deterministic seeded selection (`deterministic_index`, `next_mineral_density`) | `overtick-engine/src/processor/terminal_nodes.rs`, `overtick-engine/src/processor/harvest.rs` |
+| `TerminalNode` placement & `Mineral` density roll | `Math.random()` sampling | Deterministic seeded selection (`find_terminal_node_position`, `next_mineral_density`) | `overtick-engine/src/processor/terminal_nodes.rs`, `overtick-engine/src/processor/harvest.rs` |
 | Room tick phase ordering | Single pass over `roomObjects` in DB insertion order | Fixed type-grouped SoA phases (controller -> sources -> deposits -> minerals -> structure decay -> keeper lairs -> spawns -> nukes -> ruins -> creeps -> power creeps -> links -> tombstones), with each dropped pile decaying in its creation slot among creeps and power creeps; matches the dominant worldgen-before-creeps ordering while preserving typed SoA throughput, differing by 1 tick only when a newly created structure/nuke interacts with an older entity, or a structure, ruin or tombstone feeds a pile ticking on the other side of it | `overtick-engine/src/processor/mod.rs` |
 | Store resource order (corpse store into a container, a store spilling into piles) | Store key insertion order | `RESOURCES_ALL` order; decides what overflows into a tombstone, and which of several piles spilled on one tile at once is newer (their ids, and `find`/`lookFor` order) | `overtick-types/src/store.rs`, `overtick-engine/src/processor/combat.rs` |
 
@@ -98,7 +98,6 @@ ordering:
 
 ## 5. Opt-In & Private-Server Extensions
 
-- **Terminal Nodes (`StructureTerminalNode`)**: Disabled by default (`World::terminal_nodes_enabled == false`) for classic MMO parity; opt-in via `World::enable_terminal_nodes()`.
 - **Season 12 (`Season12Mod`)**: Optional `RuleMod` (`--season12` / `ServerConfig::enable_season12`), keeping classic rules untouched when off.
 - **CPU Metering (`CpuMeter`)**: Native headless simulation uses `UnlimitedMeter`; Wasmtime and V8 meter thread CPU time under the official bucket/`tickLimit`/intent-cost rules, so a `--wasm` run whose bot reads its CPU or times out is not reproducible; the loop timeout counts that CPU time too (official: wall clock), with a 5 s wall-clock cap; V8's timeout also covers building the game snapshot.
 - **Single-Shard Scope**: Single shard (`shard0`) only — inter-shard `Portal` destinations (`{ shard, room }`), system `Controller.hardSign`, `Game.cpu.generatePixel()`, and `Game.cpu.unlock()` are intentionally omitted.

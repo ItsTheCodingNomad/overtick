@@ -780,6 +780,7 @@ fn market_history_counts_only_user_seller_deals() {
             }),
         )
     };
+    connect_all_rooms(&mut world);
     world.step_with_global(&BTreeMap::new(), &[deal(10, r0), deal(11, r0b)]);
     assert_eq!(world.users[&U1].credits_milli, 9_800_000, "both deals executed");
     let traded: Vec<_> = world.market_history.iter().map(|h| h.resource_type).collect();
@@ -832,6 +833,7 @@ fn market_history_rounds_exact_weighted_stats_like_calc_market_stats() {
             }),
         ));
     }
+    connect_all_rooms(&mut world);
     world.step_with_global(&BTreeMap::new(), &globals);
     let [h] = world.market_history.as_slice() else { panic!("one bucket") };
     assert_eq!(

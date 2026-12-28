@@ -1924,7 +1924,7 @@ const TERMINAL_POWERS: [PowerId; 4] = [
     PowerId::OperateExtension,
     PowerId::GenerateOps,
 ];
-const MARKET_ROOMS: [&str; 6] = ["W1N1", "W2N1", "W1N3", "W6N4", "E2S3", "W9N9"];
+const MARKET_ROOMS: [&str; 6] = ["W1N1", "W2N1", "W1N3", "W4N2", "E2S1", "E0N0"];
 const TRADED: [ResourceType; 4] =
     [ResourceType::Energy, ResourceType::Hydrogen, ResourceType::Utrium, ResourceType::Hydroxide];
 
@@ -2245,7 +2245,8 @@ impl FuzzCase for MarketCase {
             for room in world.rooms.values_mut() {
                 gen_terminal_node(&mut g, &mut n, room);
             }
-            world.enable_terminal_nodes();
+        } else {
+            connect_all_rooms(&mut world);
         }
 
         let all_rooms: Vec<RoomName> = MARKET_ROOMS.iter().map(|n| n.parse().unwrap()).collect();
