@@ -11,11 +11,13 @@ What a bot or a server owner has to change, newest first.
   of one sector.
 - The world map of the official client reaches every room of a world of more than 3×3 sectors,
   and shows owners and minerals of all of them when zoomed out.
+- New worlds have no portals. Those of a saved world stay.
 
 **Tests and simulators**
 
 - `SectorConfig::multi_sector` with more than one sector gives other rooms, by the same rule. Do
   not set `origin_wx` or `origin_wy` of its result: `width` and `height` now go with them.
+- Generated worlds have portals only with `SectorConfig::enable_portals` set.
 
 ## 0.2.0 — 2026-12-28
 

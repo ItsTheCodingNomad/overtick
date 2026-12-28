@@ -33,7 +33,8 @@ pub struct SectorConfig {
     pub origin_wy: i16,
     pub width: u16,
     pub height: u16,
-    /// Link Center rooms (`x%10==5, y%10==5`) across sectors with bidirectional `Portal`s.
+    /// Link Center rooms (`x%10==5, y%10==5`) across sectors with bidirectional `Portal`s; off by
+    /// default, for tests of a bot that uses them.
     pub enable_portals: bool,
     /// Spawn a `KeeperLair` on non-crossroads Highway rooms (Season 12 highway keepers).
     pub enable_highway_lairs: bool,
@@ -59,7 +60,7 @@ impl SectorConfig {
             origin_wy,
             width,
             height,
-            enable_portals: true,
+            enable_portals: false,
             enable_highway_lairs: false,
         }
     }
@@ -73,7 +74,7 @@ impl Default for SectorConfig {
             origin_wy: -10,
             width: 10,
             height: 10,
-            enable_portals: true,
+            enable_portals: false,
             enable_highway_lairs: false,
         }
     }
@@ -608,8 +609,13 @@ mod tests {
     }
 
     #[test]
-    fn multi_sector_generates_2x1_sectors_with_bidirectional_center_portals() {
+    fn center_portals_link_sectors_only_on_request() {
         let cfg = SectorConfig::multi_sector(2, 1, 77);
+        let is_portal = |s: &Structure| s.structure_type() == StructureType::Portal;
+        let plain = generate_sector_world(cfg);
+        assert!(!plain.rooms.values().any(|r| r.structures.iter().any(is_portal)));
+
+        let cfg = SectorConfig { enable_portals: true, ..cfg };
         let world = generate_sector_world(cfg);
         assert_eq!(world.rooms.len(), 22 * 11);
 

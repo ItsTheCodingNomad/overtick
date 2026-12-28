@@ -299,7 +299,6 @@ fn generate_serve_world(cfg: &ServeArgs) -> World {
             None => SectorConfig { seed: cfg.seed, ..SectorConfig::default() },
         };
         sc.enable_highway_lairs = cfg.season12;
-        sc.enable_portals = !cfg.season12;
         return generate_sector_world(sc);
     }
     build_colony_world(cfg.rooms, UserId(1))
