@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -8,14 +8,16 @@ use overtick_wire::{
     ABI_MODULE, ChannelId, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK, FN_CPU_USED, FN_FETCH_CHANNEL,
     FN_FLUSH_BATCH, FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG,
     HOST_EXT_KEYFRAME_FLAG, HOST_EXT_RECORD_EMIT, HOST_EXT_TERMINAL_CONN,
-    codec::Writer,
-    frame::decode_segments,
+    codec::{Reader, Writer},
+    frame::{decode_segments, decode_tick_header},
     record::{
         KeyframeFlags, RecordPacket, combine_hash, decode_record_packet, fnv1a64,
         hash_batch_decisions,
     },
 };
-use wasmtime::{Caller, Engine, Linker, Memory, Module, Store as WasmStore, TypedFunc};
+use wasmtime::{
+    Caller, Engine, InstancePre, Linker, Memory, Module, Store as WasmStore, TypedFunc,
+};
 
 use crate::{
     BlackboxError,
@@ -47,6 +49,8 @@ pub struct ReplayReport {
     pub ticks: usize,
     pub mismatches: Vec<TickHashes>,
     pub details: Vec<TickReplayDetail>,
+    /// The bot saw plains there.
+    pub without_terrain: Vec<RoomName>,
 }
 
 impl ReplayReport {
@@ -91,6 +95,8 @@ pub struct DiffReport {
     pub head_live_mem_matches: usize,
     pub first_diff_tick: Option<u32>,
     pub diffs: Vec<TickDiff>,
+    /// The bots saw plains there.
+    pub without_terrain: Vec<RoomName>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,8 +127,11 @@ struct ReplayHost {
     host_exts: BTreeMap<(i32, Vec<u8>), Vec<u8>>,
     terrains: BTreeMap<RoomName, Terrain>,
     terrain_dir: Option<PathBuf>,
+    without_terrain: BTreeSet<RoomName>,
     keyframe_flags: KeyframeFlags,
     last_written_mem: Vec<u8>,
+    /// What the guest holds of Memory and at which revision: it asks again only for a new one.
+    read_mem: Option<(u64, Vec<u8>)>,
     out_hash: u64,
     written_mem: Option<Vec<u8>>,
     refusals: Vec<Vec<u8>>,
@@ -139,8 +148,10 @@ impl ReplayHost {
             host_exts: BTreeMap::new(),
             terrains: BTreeMap::new(),
             terrain_dir,
+            without_terrain: BTreeSet::new(),
             keyframe_flags: KeyframeFlags::default(),
             last_written_mem: Vec::new(),
+            read_mem: None,
             out_hash: 0,
             written_mem: None,
             refusals: Vec::new(),
@@ -151,13 +162,19 @@ impl ReplayHost {
         }
     }
 
-    fn reset_tick(&mut self, pkt: &RecordPacket) {
+    fn reset_tick(&mut self, pkt: &RecordPacket) -> Result<(), BlackboxError> {
         self.channels.clear();
         for (ch, data) in &pkt.channels {
             self.channels.insert(*ch, data.clone());
         }
         if pkt.is_mem_elided() {
             self.channels.insert(ChannelId::RawMemory, self.last_written_mem.clone());
+        }
+        let header = decode_tick_header(&mut Reader::new(&pkt.tick_frame))?;
+        let rev = header.channel_revs[ChannelId::RawMemory.index()];
+        match self.channels.get(&ChannelId::RawMemory) {
+            Some(mem) => self.read_mem = Some((rev, mem.clone())),
+            None => self.read_mem = self.read_mem.take().filter(|(held, _)| *held == rev),
         }
         if pkt.is_keyframe() && !pkt.extra_segments.is_empty() {
             let mut merged = self
@@ -192,6 +209,7 @@ impl ReplayHost {
         self.intents.clear();
         self.global_intents.clear();
         self.logs.clear();
+        Ok(())
     }
 
     fn load_terrain(&mut self, room: RoomName) -> Option<&Terrain> {
@@ -205,6 +223,9 @@ impl ReplayHost {
 }
 
 struct WasmRunner {
+    pre: InstancePre<ReplayHost>,
+    terrain_dir: Option<PathBuf>,
+    without_terrain: BTreeSet<RoomName>,
     store: WasmStore<ReplayHost>,
     mem: Memory,
     alloc: TypedFunc<i32, i32>,
@@ -219,10 +240,19 @@ impl WasmRunner {
     ) -> Result<Self, BlackboxError> {
         let module = Module::from_file(engine, wasm_path)
             .map_err(|e| BlackboxError::Msg(format!("wasm load {}: {e}", wasm_path.display())))?;
-        let mut store = WasmStore::new(engine, ReplayHost::new(terrain_dir.map(Path::to_path_buf)));
-        let linker = build_linker(engine)?;
-        let instance = linker
-            .instantiate(&mut store, &module)
+        let pre = build_linker(engine)?
+            .instantiate_pre(&module)
+            .map_err(|e| BlackboxError::Msg(format!("wasm link: {e}")))?;
+        Self::start(pre, terrain_dir.map(Path::to_path_buf))
+    }
+
+    fn start(
+        pre: InstancePre<ReplayHost>,
+        terrain_dir: Option<PathBuf>,
+    ) -> Result<Self, BlackboxError> {
+        let mut store = WasmStore::new(pre.module().engine(), ReplayHost::new(terrain_dir.clone()));
+        let instance = pre
+            .instantiate(&mut store)
             .map_err(|e| BlackboxError::Msg(format!("wasm instantiate: {e}")))?;
         let mem = instance
             .get_memory(&mut store, EXPORT_MEMORY)
@@ -233,11 +263,17 @@ impl WasmRunner {
         let tick_fn = instance
             .get_typed_func(&mut store, EXPORT_TICK)
             .map_err(|e| BlackboxError::Msg(format!("missing {EXPORT_TICK}: {e}")))?;
-        Ok(Self { store, mem, alloc, tick_fn })
+        let without_terrain = BTreeSet::new();
+        Ok(Self { pre, terrain_dir, without_terrain, store, mem, alloc, tick_fn })
     }
 
     fn step_tick(&mut self, pkt: &RecordPacket) -> Result<TickRun, BlackboxError> {
-        self.store.data_mut().reset_tick(pkt);
+        if pkt.is_cold_start() {
+            let without_terrain = std::mem::take(&mut self.without_terrain);
+            *self = Self::start(self.pre.clone(), self.terrain_dir.clone())?;
+            self.without_terrain = without_terrain;
+        }
+        self.store.data_mut().reset_tick(pkt)?;
         let ptr = self
             .alloc
             .call(&mut self.store, pkt.tick_frame.len() as i32)
@@ -256,7 +292,7 @@ impl WasmRunner {
         let mem_bytes = host
             .written_mem
             .as_deref()
-            .or_else(|| host.channels.get(&ChannelId::RawMemory).map(Vec::as_slice))
+            .or_else(|| host.read_mem.as_ref().map(|(_, mem)| mem.as_slice()))
             .unwrap_or(&[]);
         let actual_mem = fnv1a64(mem_bytes);
         if let Some(m) = host.written_mem.take() {
@@ -266,6 +302,7 @@ impl WasmRunner {
         {
             host.last_written_mem = m.clone();
         }
+        self.without_terrain.append(&mut host.without_terrain);
         Ok(TickRun {
             hashes: TickHashes {
                 tick: pkt.tick,
@@ -309,6 +346,7 @@ pub fn replay_parquet(
             report.details.push(build_replay_detail(run, None, opts));
         }
     }
+    report.without_terrain = runner.without_terrain.into_iter().collect();
     Ok(report)
 }
 
@@ -358,6 +396,7 @@ pub fn diff_parquet(
         head_live_mem_matches: 0,
         first_diff_tick: None,
         diffs: Vec::new(),
+        without_terrain: Vec::new(),
     };
 
     for row in &rows {
@@ -382,6 +421,8 @@ pub fn diff_parquet(
             report.diffs.push(diff);
         }
     }
+    base.without_terrain.append(&mut head.without_terrain);
+    report.without_terrain = base.without_terrain.into_iter().collect();
     Ok(report)
 }
 
@@ -517,6 +558,7 @@ fn host_has_terminal_conn(
 fn host_get_terrain(mut caller: Caller<'_, ReplayHost>, wx: i32, wy: i32, out_ptr: i32) -> i32 {
     let room = RoomName { wx: wx as i16, wy: wy as i16 };
     let Some(bytes) = caller.data_mut().load_terrain(room).map(|t| *t.as_bytes()) else {
+        caller.data_mut().without_terrain.insert(room);
         return 0;
     };
     let Some(mem) = caller.get_export(EXPORT_MEMORY).and_then(wasmtime::Extern::into_memory) else {

@@ -146,7 +146,7 @@ work offline:
 cargo run --release -p overtick-blackbox -- collect --sink-room E13N26 \
     --api-url https://screeps.com --shard shard3
 
-# On a private server
+# On an overtick server (not on the official private server, which has no shards)
 cargo run --release -p overtick-blackbox -- collect --sink-room E1N1 \
     --api-url http://HOST:21025 --shard shard0
 
@@ -160,7 +160,8 @@ cargo run --release -p overtick-blackbox -- export --input slice.parquet \
 
 # What would the new build have done differently?
 cargo run --release -p overtick-blackbox --features replay -- diff \
-    --base old.wasm --head new.wasm --input slice.parquet
+    --base old.wasm --head new.wasm --input slice.parquet \
+    --terrain-dir blackbox-data/terrain/shard3
 ```
 
 ---

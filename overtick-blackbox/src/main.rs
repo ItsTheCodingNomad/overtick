@@ -53,7 +53,7 @@ enum Cmd {
         shard: String,
         #[arg(long, env = "OVERTICK_SINK_ROOM")]
         sink_room: String,
-        #[arg(long, env = "SCREEPS_TOKEN")]
+        #[arg(long, env = "SCREEPS_TOKEN", hide_env_values = true)]
         token: Option<String>,
         #[arg(long, env = "OVERTICK_TOKEN_FILE")]
         token_file: Option<PathBuf>,
@@ -314,14 +314,10 @@ fn run_export(input: &Path, opts: &ExportOptions, out: &Path) -> Result<(), Blac
     let export = export_parquet(input, opts)?;
     std::fs::write(out, serde_json::to_vec(&export.world)?)?;
     println!("t{}: {} rooms with objects into {}", opts.tick, export.rooms, out.display());
-    let names =
-        |rooms: &[RoomName]| rooms.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
     if !export.terrain_only.is_empty() {
-        println!("terrain only, out of sight: {}", names(&export.terrain_only));
+        println!("terrain only, out of sight: {}", join_names(&export.terrain_only));
     }
-    if !export.without_terrain.is_empty() {
-        println!("terrain not known, try --terrain-dir: {}", names(&export.without_terrain));
-    }
+    print_missing_terrain(&export.without_terrain);
     for (key, n) in &export.left_out {
         println!("not recorded: {key} of {n} objects");
     }
@@ -329,6 +325,16 @@ fn run_export(input: &Path, opts: &ExportOptions, out: &Path) -> Result<(), Blac
         println!("left out: {n} obstacles of an unknown type in {room}");
     }
     Ok(())
+}
+
+fn join_names(rooms: &[RoomName]) -> String {
+    rooms.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
+}
+
+fn print_missing_terrain(rooms: &[RoomName]) {
+    if !rooms.is_empty() {
+        println!("terrain not known, try --terrain-dir: {}", join_names(rooms));
+    }
 }
 
 #[cfg(feature = "replay")]
@@ -340,6 +346,7 @@ fn run_replay(
 ) -> Result<(), BlackboxError> {
     let report = overtick_blackbox::replay::replay_parquet(wasm, input, &opts)?;
     println!("replayed {} ticks: {} mismatches", report.ticks, report.mismatches.len());
+    print_missing_terrain(&report.without_terrain);
     for m in report.mismatches.iter().take(10) {
         println!(
             "  DIFFER t{}: out {:016x} != {:016x}, mem {:016x} != {:016x}",
@@ -406,6 +413,7 @@ fn run_diff(
         report.head_live_mem_matches,
         report.ticks_compared,
     );
+    print_missing_terrain(&report.without_terrain);
     for d in report.diffs.iter().take(max_diffs) {
         println!(
             "=== t{} out base={:016x} head={:016x} (live {:016x}) | mem base={:016x} head={:016x} (live {:016x}) ===",
@@ -445,6 +453,15 @@ fn resolve_token(
 }
 
 fn spawn_signal_watcher(stop: Rc<Cell<bool>>) {
+    #[cfg(unix)]
+    {
+        let stop = Rc::clone(&stop);
+        compio::runtime::spawn(async move {
+            let _ = compio::signal::unix::signal(libc::SIGTERM).await;
+            stop.set(true);
+        })
+        .detach();
+    }
     compio::runtime::spawn(async move {
         let _ = compio::signal::ctrl_c().await;
         stop.set(true);

@@ -31,6 +31,20 @@ What a bot or a server owner has to change, newest first.
 - A log line over 1 KB is cut on `overtick` servers, as it is for JS bots. It was dropped.
 - `hostile_creeps()` leaves out those still in a spawn, as `FIND_HOSTILE_CREEPS` does.
 
+**Blackbox**
+
+- Each shard has its own `ticks/SHARD` and `console/SHARD`, so collectors can share a data directory
+  and `query --shard` works. The first collector to start takes over what an older one left there.
+- A reset server starts a new recording; the old one moves to `ticks/SHARD-ended-TIME`. Its ticks
+  used to be dropped until they passed the old count.
+- Ticks that cannot be written to Parquet stay until they can. They were lost.
+- `inspect`, `export` and `replay` leave out the ticks between a gap and the next keyframe and say
+  so. The collector asks for that keyframe until it comes.
+- `replay` and `diff` restart the bot where it had restarted, name the rooms whose terrain they do
+  not know, and no longer report a bot that only reads its Memory as different.
+- `collect` saves on SIGTERM, as systemd sends, and its `--help` no longer prints the token.
+- A tick too large for the visuals of the sink room is reported in the console.
+
 ## 0.2.6 — 2026-12-28
 
 **Servers**

@@ -31,5 +31,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 wasmtime = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+overtick-runtime-wasm.workspace = true
+
 [lints]
 workspace = true

@@ -1077,8 +1077,8 @@ mod tests {
         };
 
         let pq = encode_ticks_parquet(&[
-            mk_row(469_418, &room1, true, false),
-            mk_row(469_419, &room2, false, true),
+            mk_row(469_418, &room1, true, false).into(),
+            mk_row(469_419, &room2, false, true).into(),
         ])
         .unwrap();
         let tmp = std::env::temp_dir().join("overtick_blackbox_inspect_test.parquet");

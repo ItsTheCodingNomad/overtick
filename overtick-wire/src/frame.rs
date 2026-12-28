@@ -61,24 +61,7 @@ pub fn decode_tick_frame_cached(
     mut cache: Option<&mut FrameCache>,
 ) -> Result<(TickFrame, Vec<RoomName>), WireError> {
     let mut r = Reader::new(bytes);
-    let magic = r.u32()?;
-    if magic != WIRE_MAGIC {
-        return Err(WireError::InvalidMagic(magic));
-    }
-    let time = r.u32()?;
-    let user = r.user_id()?;
-    let user_state = r.opt(decode_user_state)?;
-    let cpu = CpuInfo {
-        limit: f64::from(r.u32()?) / 1000.0,
-        tick_limit: f64::from(r.u32()?) / 1000.0,
-        bucket: r.i64()? as f64 / 1000.0,
-    };
-    let season12_score = r.u64()?;
-    let user_site_count = r.u32()?;
-    let mut channel_revs = [0u64; CHANNEL_COUNT];
-    for rev in &mut channel_revs {
-        *rev = r.u64()?;
-    }
+    let header = decode_tick_header(&mut r)?;
     let seg_n = r.u32()? as usize;
     let mut loaded_segment_ids =
         Vec::with_capacity(seg_n.min(overtick_types::constants::MEMORY_SEGMENT_COUNT));
@@ -103,14 +86,35 @@ pub fn decode_tick_frame_cached(
     if let Some(c) = cache {
         // Pooled rooms are taken by name: those left over are out of sight.
         pool.clear();
-        if time % 64 == 0 {
+        if header.time % 64 == 0 {
             c.bodies
                 .retain(|id, _| rooms.values().any(|rm| rm.creeps.iter().any(|cr| cr.id == *id)));
         }
     }
-    let header =
-        TickHeader { time, user, user_state, cpu, season12_score, user_site_count, channel_revs };
     Ok((TickFrame { header, loaded_segment_ids, foreign_segment, rooms }, missing_terrain))
+}
+
+/// The start of a frame.
+pub fn decode_tick_header(r: &mut Reader<'_>) -> Result<TickHeader, WireError> {
+    let magic = r.u32()?;
+    if magic != WIRE_MAGIC {
+        return Err(WireError::InvalidMagic(magic));
+    }
+    let time = r.u32()?;
+    let user = r.user_id()?;
+    let user_state = r.opt(decode_user_state)?;
+    let cpu = CpuInfo {
+        limit: f64::from(r.u32()?) / 1000.0,
+        tick_limit: f64::from(r.u32()?) / 1000.0,
+        bucket: r.i64()? as f64 / 1000.0,
+    };
+    let season12_score = r.u64()?;
+    let user_site_count = r.u32()?;
+    let mut channel_revs = [0u64; CHANNEL_COUNT];
+    for rev in &mut channel_revs {
+        *rev = r.u64()?;
+    }
+    Ok(TickHeader { time, user, user_state, cpu, season12_score, user_site_count, channel_revs })
 }
 
 fn encode_user_state(w: &mut Writer<'_>, u: &UserState) {

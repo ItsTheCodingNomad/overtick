@@ -23,7 +23,7 @@ use crate::{
     BlackboxError,
     reassemble::Reassembler,
     schema::ConsoleRow,
-    store::{Store, now_ms},
+    store::{Pushed, Store, now_ms},
 };
 
 const KEYFRAME_TRIGGER_COOLDOWN: Duration = Duration::from_secs(300);
@@ -42,7 +42,8 @@ pub struct CollectorConfig {
 #[derive(Debug)]
 struct SessionState {
     last_trigger: Option<Instant>,
-    last_tick: Option<u32>,
+    /// Nothing can be read from the recording until one comes.
+    needs_keyframe: bool,
     in_flight_terrains: Rc<RefCell<BTreeSet<String>>>,
 }
 
@@ -55,7 +56,7 @@ pub async fn run_collector(
     let mut backoff = Duration::from_secs(2);
     let mut session = SessionState {
         last_trigger: None,
-        last_tick: None,
+        needs_keyframe: true,
         in_flight_terrains: Rc::new(RefCell::new(BTreeSet::new())),
     };
 
@@ -96,9 +97,15 @@ async fn run_once(
     session: &mut SessionState,
     stop: &Rc<Cell<bool>>,
 ) -> Result<(), BlackboxError> {
-    let user_id = fetch_user_id(client, cfg).await?;
     let ws_url = build_ws_url(&cfg.api_url);
-    let (mut ws, _) = connect_async(&ws_url).await.map_err(|e| BlackboxError::Ws(e.to_string()))?;
+    let connect = async {
+        let user_id = fetch_user_id(client, cfg).await?;
+        let (ws, _) = connect_async(&ws_url).await.map_err(|e| BlackboxError::Ws(e.to_string()))?;
+        Ok::<_, BlackboxError>((user_id, ws))
+    };
+    let (user_id, mut ws) = compio::time::timeout(WS_READ_TIMEOUT, connect)
+        .await
+        .map_err(|_| BlackboxError::Ws("connect timeout".into()))??;
 
     ws.send(Message::Text(format!("auth {}", cfg.token).into()))
         .await
@@ -115,9 +122,8 @@ async fn run_once(
         .map_err(|e| BlackboxError::Ws(e.to_string()))?;
 
     eprintln!("blackbox: connected to {ws_url} ({room_ch})");
-    if cfg.trigger_keyframe_on_connect {
-        maybe_trigger_keyframe(client, cfg, session).await;
-    }
+    session.needs_keyframe = true;
+    maybe_trigger_keyframe(client, cfg, session).await;
 
     let mut reassembler = Reassembler::new();
     let mut last_visual = Instant::now();
@@ -223,19 +229,15 @@ async fn handle_room_event(
         }
     };
     for row in rows {
-        if session.last_tick.is_some_and(|prev| row.meta.tick <= prev) {
-            continue;
+        let is_keyframe = row.meta.is_keyframe;
+        let rooms = if is_keyframe { extract_packet_rooms(&row.packet) } else { BTreeSet::new() };
+        match store.push_tick(row).await? {
+            Pushed::Repeat => continue,
+            Pushed::Next => session.needs_keyframe &= !is_keyframe,
+            Pushed::AfterGap => session.needs_keyframe = !is_keyframe,
         }
-        let gap = session.last_tick.is_some_and(|prev| row.meta.tick > prev + 1);
-        session.last_tick = Some(row.meta.tick);
-        if cfg.trigger_keyframe_on_connect && gap && !row.meta.is_keyframe {
-            maybe_trigger_keyframe(client, cfg, session).await;
-        }
-        if row.meta.is_keyframe {
-            cache_missing_terrains(client, cfg, store, &row.packet, &session.in_flight_terrains)
-                .await;
-        }
-        store.push_tick(row).await?;
+        maybe_trigger_keyframe(client, cfg, session).await;
+        cache_missing_terrains(client, cfg, store, rooms, &session.in_flight_terrains).await;
     }
     Ok(true)
 }
@@ -294,10 +296,9 @@ async fn cache_missing_terrains(
     client: &Client,
     cfg: &CollectorConfig,
     store: &Store,
-    raw_packet: &[u8],
+    rooms: BTreeSet<String>,
     in_flight: &Rc<RefCell<BTreeSet<String>>>,
 ) {
-    let rooms = extract_packet_rooms(raw_packet);
     let mut missing = Vec::new();
     for name in rooms {
         if in_flight.borrow().contains(&name) || store.has_terrain(&name).await {
@@ -390,7 +391,8 @@ async fn maybe_trigger_keyframe(
     cfg: &CollectorConfig,
     session: &mut SessionState,
 ) {
-    if session.last_trigger.is_some_and(|t| t.elapsed() < KEYFRAME_TRIGGER_COOLDOWN) {
+    let is_cooling = session.last_trigger.is_some_and(|t| t.elapsed() < KEYFRAME_TRIGGER_COOLDOWN);
+    if !cfg.trigger_keyframe_on_connect || !session.needs_keyframe || is_cooling {
         return;
     }
     session.last_trigger = Some(Instant::now());

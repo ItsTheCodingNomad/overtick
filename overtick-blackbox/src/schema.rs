@@ -115,7 +115,7 @@ fn writer_props() -> WriterProperties {
         .build()
 }
 
-pub fn encode_ticks_parquet(rows: &[TickRow]) -> Result<Vec<u8>, BlackboxError> {
+pub fn encode_ticks_parquet(rows: &[Arc<TickRow>]) -> Result<Vec<u8>, BlackboxError> {
     let schema = tick_schema();
     let batch = build_tick_batch(&schema, rows)?;
     write_parquet_batch(schema, &batch)
@@ -147,7 +147,10 @@ fn write_parquet_batch(schema: Arc<Schema>, batch: &RecordBatch) -> Result<Vec<u
     Ok(buf)
 }
 
-fn build_tick_batch(schema: &Arc<Schema>, rows: &[TickRow]) -> Result<RecordBatch, BlackboxError> {
+fn build_tick_batch(
+    schema: &Arc<Schema>,
+    rows: &[Arc<TickRow>],
+) -> Result<RecordBatch, BlackboxError> {
     let mut cpu_b = Float64Builder::with_capacity(rows.len());
     let mut bucket_b = Int32Builder::with_capacity(rows.len());
     let mut obs_b = StringBuilder::with_capacity(rows.len(), rows.len() * 128);
@@ -340,16 +343,17 @@ mod tests {
 
     #[test]
     fn parquet_roundtrip_and_projection() {
-        let rows = vec![
+        let rows = [
             sample_row(100, true, 12.5, 0),
             sample_row(101, false, 4.2, 2),
             sample_row(102, false, 35.0, 0),
-        ];
+        ]
+        .map(Arc::new);
         let buf = encode_ticks_parquet(&rows).unwrap();
         let bytes = Bytes::from(buf);
 
         let all = read_tick_rows(bytes.clone(), 100, 102).unwrap();
-        assert_eq!(all, rows);
+        assert!(all.iter().eq(rows.iter().map(|r| &**r)));
 
         let faults = read_tick_summaries(
             bytes.clone(),
