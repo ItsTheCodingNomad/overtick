@@ -51,6 +51,7 @@ compio-ws = { version = "0.4", features = ["rustls", "webpki-roots", "ring"] }
 cyper = { version = "0.9", default-features = false, features = ["rustls", "json"] }
 cyper-axum = { version = "0.9", features = ["ws"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+fs4 = { version = "1", default-features = false }
 futures-channel = "0.3"
 futures-util = "0.3"
 getrandom = "0.4"

@@ -5,6 +5,7 @@ mod badge;
 pub mod diff;
 pub mod gzip;
 mod history;
+mod history_archive;
 pub mod http;
 mod http_extra;
 mod http_game;
@@ -28,6 +29,7 @@ pub use overtick_runtime_v8::JsModule;
 
 pub use crate::{
     diff::{RoomDiffTracker, compute_object_diff, serialize_room_objects},
+    history_archive::HistoryConfig,
     http::build_router,
     persistence::{StorageError, WorldStore},
     runtime::{
@@ -59,7 +61,9 @@ pub async fn serve(
     stop.store(true, Ordering::Relaxed);
     let _ = tick_thread.join();
     state.settle_memory_edits();
-    state.flush_snapshot()?;
+    let saved = state.flush_snapshot();
+    state.finish_room_history();
+    saved?;
     Ok(())
 }
 

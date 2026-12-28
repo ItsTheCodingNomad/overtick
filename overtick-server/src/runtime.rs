@@ -40,6 +40,7 @@ use crate::{
         serialize_room_flags_for_user, serialize_room_map2, serialize_room_objects_for_viewer,
     },
     history::{HISTORY_CHUNK_SIZE, RoomHistory},
+    history_archive::HistoryConfig,
     hub::{ClientTx, SubscriptionHub, UserRoomOverlay},
     persistence::{
         NewAccount, PersistedUserExtras, PersistedUserSegments, StorageError, UserCodeBranches,
@@ -159,6 +160,8 @@ pub struct ServerConfig {
     pub closed_registration: bool,
     /// Runs no JavaScript: uploads and console commands are refused, and saved scripts stay idle.
     pub wasm_only: bool,
+    /// Keeps room replays on disk.
+    pub history: Option<HistoryConfig>,
 }
 
 impl Default for ServerConfig {
@@ -174,6 +177,7 @@ impl Default for ServerConfig {
             start_at: None,
             closed_registration: false,
             wasm_only: false,
+            history: None,
         }
     }
 }
@@ -519,6 +523,7 @@ impl ServerState {
             seed_all_v8_segments(&bots, &user_segments, &user_active_segments);
         }
 
+        let room_history = RoomHistory::start(config.history.clone())?;
         Ok(Self {
             inner: Arc::new(ServerInner {
                 registration_open: AtomicBool::new(!config.closed_registration),
@@ -556,7 +561,7 @@ impl ServerState {
                 messages: Mutex::new(extras.messages),
                 next_message_seq: AtomicU64::new(extras.next_message_seq.max(1)),
                 extras_dirty: AtomicBool::new(false),
-                room_history: RoomHistory::start()?,
+                room_history,
                 hub: Mutex::new(SubscriptionHub::default()),
                 diffs: Mutex::new(RoomDiffTracker::default()),
                 recent_logs: Mutex::new(BTreeMap::new()),
@@ -2248,6 +2253,10 @@ impl ServerState {
             self.save_periodically(new_time);
         }
         new_time
+    }
+
+    pub(crate) fn finish_room_history(&self) {
+        self.inner.room_history.finish();
     }
 
     /// Shows and saves what players change while the world stands still, as no tick does it.

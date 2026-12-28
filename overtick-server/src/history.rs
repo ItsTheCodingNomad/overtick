@@ -1,11 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         mpsc::{Receiver, SyncSender, sync_channel},
     },
-    thread,
+    thread::{self, JoinHandle},
 };
 
 use overtick_engine::{Room, World};
@@ -15,6 +16,7 @@ use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::Writable};
 use crate::{
     diff::{ObjectMap, compute_object_diff, serialize_room_objects_public},
     gzip::{gunzip, gzip},
+    history_archive::{self, HistoryArchive, HistoryConfig},
 };
 
 /// Official `historyChunkSize`.
@@ -30,7 +32,13 @@ type Snapshots = Vec<Option<Room>>;
 /// JSON, which costs many times as much.
 pub(crate) struct RoomHistory {
     chunks: Arc<Mutex<Chunks>>,
+    packer: Mutex<Option<Packer>>,
+    dir: Option<PathBuf>,
+}
+
+struct Packer {
     finished: SyncSender<Vec<ChunkKey>>,
+    thread: JoinHandle<()>,
 }
 
 #[derive(Default)]
@@ -41,15 +49,17 @@ struct Chunks {
 }
 
 impl RoomHistory {
-    pub(crate) fn start() -> io::Result<Self> {
+    pub(crate) fn start(config: Option<HistoryConfig>) -> io::Result<Self> {
+        let dir = config.as_ref().map(|c| c.dir.clone());
+        let archive = config.map(HistoryArchive::open).transpose()?;
         let chunks = Arc::new(Mutex::new(Chunks::default()));
         // Ticks faster than the packing wait for it instead of piling up snapshots.
         let (finished, inbox) = sync_channel(1);
         let shared = Arc::clone(&chunks);
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("room-history".to_owned())
-            .spawn(move || pack_finished(&shared, &inbox))?;
-        Ok(Self { chunks, finished })
+            .spawn(move || pack_finished(&shared, archive, &inbox))?;
+        Ok(Self { chunks, packer: Mutex::new(Some(Packer { finished, thread })), dir })
     }
 
     /// Official `history.upload` needs the full snapshot at the base and stops at the first
@@ -67,7 +77,27 @@ impl RoomHistory {
             if offset == 0 { chunks.recorded_before(base) } else { Vec::new() }
         };
         if !finished.is_empty() {
-            let _ = self.finished.send(finished);
+            self.pack(finished);
+        }
+    }
+
+    fn pack(&self, finished: Vec<ChunkKey>) {
+        if let Ok(packer) = self.packer.lock()
+            && let Some(packer) = packer.as_ref()
+        {
+            let _ = packer.finished.send(finished);
+        }
+    }
+
+    /// Packs what is left, the chunk still growing included, as the server stops.
+    pub(crate) fn finish(&self) {
+        let left = self.chunks.lock().map_or_default(|c| c.recorded_before(u32::MAX));
+        self.pack(left);
+        if let Ok(mut packer) = self.packer.lock()
+            && let Some(Packer { finished, thread }) = packer.take()
+        {
+            drop(finished);
+            let _ = thread.join();
         }
     }
 
@@ -81,7 +111,8 @@ impl RoomHistory {
         if let Some(snapshots) = recorded {
             return Some(render(base, &snapshots));
         }
-        simd_json::to_owned_value(&mut gunzip(&packed?).ok()?).ok()
+        let packed = packed.or_else(|| history_archive::load(self.dir.as_deref()?, base, room))?;
+        simd_json::to_owned_value(&mut gunzip(&packed).ok()?).ok()
     }
 }
 
@@ -114,17 +145,29 @@ impl Chunks {
     }
 }
 
-fn pack_finished(chunks: &Mutex<Chunks>, inbox: &Receiver<Vec<ChunkKey>>) {
-    for key in inbox.iter().flatten() {
-        let snapshots = chunks.lock().ok().and_then(|c| c.recorded.get(&key).cloned());
-        let Some(snapshots) = snapshots else {
-            continue;
-        };
-        let bytes = gzip(render(key.0, &snapshots).encode().as_bytes());
-        if let Ok(mut chunks) = chunks.lock() {
-            chunks.pack(key, bytes);
+fn pack_finished(
+    chunks: &Mutex<Chunks>,
+    mut archive: Option<HistoryArchive>,
+    inbox: &Receiver<Vec<ChunkKey>>,
+) {
+    for batch in inbox {
+        for keys in batch.chunk_by(|a, b| a.0 == b.0) {
+            let packed: Vec<_> = keys.iter().filter_map(|&key| pack_chunk(chunks, key)).collect();
+            if let Some(archive) = archive.as_mut()
+                && !packed.is_empty()
+            {
+                archive.save(keys[0].0, &packed);
+            }
         }
     }
+}
+
+/// `None` when an earlier batch already named the chunk.
+fn pack_chunk(chunks: &Mutex<Chunks>, key: ChunkKey) -> Option<(RoomName, Vec<u8>)> {
+    let snapshots = chunks.lock().ok()?.recorded.get(&key).cloned()?;
+    let bytes = gzip(render(key.0, &snapshots).encode().as_bytes());
+    chunks.lock().ok()?.pack(key, bytes.clone());
+    Some((key.1, bytes))
 }
 
 fn render(base: u32, snapshots: &Snapshots) -> Value {
@@ -169,7 +212,7 @@ mod tests {
 
     #[test]
     fn a_large_world_keeps_finished_chunks_of_every_room() {
-        let history = RoomHistory::start().unwrap();
+        let history = RoomHistory::start(None).unwrap();
         let rooms: BTreeSet<RoomName> = (0..ROOMS).map(|x| RoomName::from_coords(x, 0)).collect();
         let (first, last) = (*rooms.first().unwrap(), *rooms.last().unwrap());
         history.record(&world_at(19), &rooms);
@@ -195,12 +238,51 @@ mod tests {
 
     #[test]
     fn a_chunk_ends_at_the_first_missing_tick() {
-        let history = RoomHistory::start().unwrap();
+        let history = RoomHistory::start(None).unwrap();
         let room = RoomName::from_coords(0, 0);
         let rooms = BTreeSet::from([room]);
         for time in [20, 21, 23, 24] {
             history.record(&world_at(time), &rooms);
         }
         assert_eq!(history.ticks(room, 20).unwrap().as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_restarted_server_serves_old_replays_from_disk() {
+        let dir = std::env::temp_dir().join(format!("overtick-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = |keep_ticks| Some(HistoryConfig { dir: dir.clone(), keep_ticks });
+        let rooms: BTreeSet<RoomName> = (0..3).map(|x| RoomName::from_coords(x, -1)).collect();
+        let mut expected = Vec::new();
+        let first = RoomHistory::start(config(None)).unwrap();
+        for time in 20..=45 {
+            let mut world = world_at(time);
+            for x in 0..3 {
+                let mut room = world.rooms[&RoomName::from_coords(x, 0)].clone();
+                room.state.name = RoomName::from_coords(x, -1);
+                world.rooms.insert(room.name, room);
+            }
+            first.record(&world, &rooms);
+        }
+        for &room in &rooms {
+            expected.push((first.ticks(room, 20).unwrap(), first.ticks(room, 40).unwrap()));
+        }
+        first.finish();
+
+        let second = RoomHistory::start(config(None)).unwrap();
+        for (&room, (whole, cut_short)) in rooms.iter().zip(&expected) {
+            assert_eq!(second.ticks(room, 20).as_ref(), Some(whole));
+            assert_eq!(second.ticks(room, 40).as_ref(), Some(cut_short));
+        }
+        assert!(second.ticks(RoomName::from_coords(9, 9), 20).is_none());
+        assert!(second.ticks(RoomName::from_coords(0, -1), 60).is_none());
+
+        let pruning = RoomHistory::start(config(Some(20))).unwrap();
+        pruning.record(&world_at(60), &BTreeSet::from([RoomName::from_coords(0, 0)]));
+        pruning.finish();
+        assert!(second.ticks(RoomName::from_coords(0, -1), 20).is_none());
+        assert!(second.ticks(RoomName::from_coords(0, -1), 40).is_some());
+        assert!(second.ticks(RoomName::from_coords(0, 0), 60).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

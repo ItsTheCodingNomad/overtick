@@ -22,8 +22,8 @@ use overtick_engine::{
 use overtick_runtime_wasm::{SandboxConfig, WasmEngine, WasmError};
 use overtick_sdk::NativeBotAdapter;
 use overtick_server::{
-    JsModule, MemoryEdit, ServerConfig, ServerError, ServerState, SteamConfig, StorageError,
-    WorldStore,
+    HistoryConfig, JsModule, MemoryEdit, ServerConfig, ServerError, ServerState, SteamConfig,
+    StorageError, WorldStore,
 };
 use overtick_types::{
     StructureData, UserId,
@@ -158,6 +158,13 @@ struct ServeArgs {
     /// Run only bots uploaded as a raw `.wasm`, and no JavaScript.
     #[arg(long)]
     wasm_only: bool,
+    /// Keep room replays in this directory, one directory for each world. Without it the server
+    /// remembers only the latest, and forgets them when it stops.
+    #[arg(long, value_name = "DIR")]
+    history_dir: Option<PathBuf>,
+    /// Delete replays from more than this many ticks ago; without it they all stay.
+    #[arg(long, value_name = "N", requires = "history_dir", value_parser = clap::value_parser!(u32).range(1..))]
+    history_ticks: Option<u32>,
     /// `Game.cpu.limit` for every player.
     #[arg(long, default_value_t = CPU_DEFAULT_LIMIT)]
     cpu_limit: f64,
@@ -258,6 +265,10 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
         enable_season12: cfg.season12,
         closed_registration: cfg.closed_registration,
         wasm_only: cfg.wasm_only,
+        history: cfg
+            .history_dir
+            .clone()
+            .map(|dir| HistoryConfig { dir, keep_ticks: cfg.history_ticks }),
         steam: std::env::var("STEAM_KEY").ok().filter(|k| !k.is_empty()).map(SteamConfig::new),
         ..ServerConfig::default()
     };

@@ -73,6 +73,7 @@ any replaces the module's defaults, `sector`, `director` and `tick-ms = 1000`.
 | `--closed-registration` | Nobody new can make an account; see step 4 |
 | `--wasm-only` | Runs only bots uploaded as a raw `.wasm`. JavaScript uploads and console commands are refused; saved scripts stay, but do not run |
 | `--start-at TIME` | Holds the world still until then; see below |
+| `--history-dir DIR`, `--history-ticks N` | Keeps room replays on disk, all of them or the last `N` ticks; see below |
 
 The map flags only apply to a new world: once the `--db` file holds one, that
 one continues.
@@ -84,6 +85,14 @@ respawning, upload code and edit Memory. Construction sites, flags and console
 commands wait for the first tick, and are lost if the server restarts before
 it. Restarting is otherwise safe: the server waits again, or runs at once if
 the time has passed.
+
+**Replays.** The server remembers the last 64 MiB of room replays and forgets
+them when it stops. With `--history-dir` it keeps them all: expect about 1 GB a
+day on a 4x4 map with 20 player rooms at a tick a second, or limit them with
+`--history-ticks`: a day is 86400 ticks at that speed. It stops writing them
+while less than 1 GiB of the disk is free, and says so in the log. Give each
+world its own directory; `backup` does not copy it. On NixOS use one under
+`/var/lib/overtick`, such as `settings.history-dir = "/var/lib/overtick/history"`.
 
 ### 4. Let your friends in
 
