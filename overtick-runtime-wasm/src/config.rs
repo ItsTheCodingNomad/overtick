@@ -20,7 +20,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             cpu_limit: overtick_types::constants::CPU_DEFAULT_LIMIT,
-            max_memory_bytes: 64 * 1024 * 1024,
+            max_memory_bytes: overtick_types::constants::BOT_MEMORY_MB as usize * 1024 * 1024,
             max_logs_per_tick: 64,
             max_log_bytes: 1024,
         }

@@ -25,7 +25,10 @@ use overtick_server::{
     JsModule, MemoryEdit, ServerConfig, ServerError, ServerState, SteamConfig, StorageError,
     WorldStore,
 };
-use overtick_types::{StructureData, UserId, constants::CPU_DEFAULT_LIMIT};
+use overtick_types::{
+    StructureData, UserId,
+    constants::{BOT_MEMORY_MB, CPU_DEFAULT_LIMIT},
+};
 use thiserror::Error;
 
 use crate::{bot::MultiRoomBot, scenario::build_colony_world};
@@ -158,8 +161,9 @@ struct ServeArgs {
     /// `Game.cpu.limit` for every player.
     #[arg(long, default_value_t = CPU_DEFAULT_LIMIT)]
     cpu_limit: f64,
-    /// Memory limit of each JavaScript bot in MiB (heap, `ArrayBuffer`s, WASM); a bot over it restarts with a fresh global.
-    #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(16..))]
+    /// Memory limit of each bot in MiB: the linear memory of a raw `.wasm`, or the heap,
+    /// `ArrayBuffer`s and WASM of a JavaScript bot. A bot over it starts afresh.
+    #[arg(long, default_value_t = BOT_MEMORY_MB, value_parser = clap::value_parser!(u32).range(16..))]
     heap_mb: u32,
 }
 
@@ -263,7 +267,9 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
     }
     server_cfg.sandbox.cpu_limit = cfg.cpu_limit;
     server_cfg.v8_sandbox.cpu_limit = cfg.cpu_limit;
-    server_cfg.v8_sandbox.max_heap_bytes = cfg.heap_mb as usize * 1024 * 1024;
+    let memory = cfg.heap_mb as usize * 1024 * 1024;
+    server_cfg.sandbox.max_memory_bytes = memory;
+    server_cfg.v8_sandbox.max_heap_bytes = memory;
     let steam = server_cfg.steam.is_some();
     let state = ServerState::new(world, store, server_cfg)?;
     if let Some(l) = &loaded {

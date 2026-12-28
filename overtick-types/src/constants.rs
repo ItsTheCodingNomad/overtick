@@ -9,6 +9,8 @@ pub const MEMORY_SEGMENT_MAX_LENGTH: usize = 100 * 1024;
 pub const MEMORY_SEGMENTS_PER_TICK: usize = 10;
 /// Official per-tick `Game.cpu.limit` of a fresh account.
 pub const CPU_DEFAULT_LIMIT: f64 = 20.0;
+/// Official driver's `memoryLimit` of a player's isolate, which holds JS and WASM memory alike.
+pub const BOT_MEMORY_MB: u32 = 256;
 pub const CPU_BUCKET_SIZE: f64 = 10_000.0;
 pub const CPU_MAX_PER_TICK: f64 = 500.0;
 

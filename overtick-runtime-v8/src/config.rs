@@ -35,7 +35,7 @@ impl Default for V8SandboxConfig {
         Self {
             cpu_limit: overtick_types::constants::CPU_DEFAULT_LIMIT,
             timeout_ms: overtick_engine::BOT_WALL_LIMIT_MS,
-            max_heap_bytes: 256 * 1024 * 1024,
+            max_heap_bytes: overtick_types::constants::BOT_MEMORY_MB as usize * 1024 * 1024,
             max_logs_per_tick: 64,
             max_log_bytes: 1024,
         }

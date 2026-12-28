@@ -2,6 +2,13 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.2.2 — Unreleased
+
+**Servers**
+
+- A raw `.wasm` bot may use 256 MB, as on the official server, not 64 MB. `--heap-mb` sets the
+  limit for it as well as for a JavaScript bot.
+
 ## 0.2.1 — 2026-12-28
 
 The crates are on crates.io: `overtick-sdk = "0.2"` replaces the Git dependency.
