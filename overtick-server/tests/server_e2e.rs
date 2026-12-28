@@ -3322,8 +3322,11 @@ async fn steam_ticket_creates_an_account_once_and_survives_a_restart() {
     for bad in ["cc", "", "aa&steamid=1", "zz"] {
         assert_eq!(sign_in(&state, bad).await["error"], "could not authenticate", "{bad}");
     }
+    state.set_registration_open(false);
+    assert_eq!(sign_in(&state, "aa").await["error"], "registration is closed");
     assert_eq!(state.with_world(|w| w.users.len()), Some(0));
 
+    state.set_registration_open(true);
     let first = sign_in(&state, "aa").await;
     assert_eq!(first["steamid"], "76561198000000001");
     let token = first["token"].as_str().unwrap();
@@ -3341,6 +3344,7 @@ async fn steam_ticket_creates_an_account_once_and_survives_a_restart() {
     drop((app, state));
 
     let state = start("secret");
+    state.set_registration_open(false);
     let again = sign_in(&state, "aa").await;
     let me = get_json_auth(
         &build_router(state.clone()),

@@ -148,14 +148,6 @@ pub enum StorageError {
     LockPoisoned,
 }
 
-impl StorageError {
-    /// Whether another process, such as a running server, holds the database.
-    #[must_use]
-    pub const fn is_in_use(&self) -> bool {
-        matches!(self, Self::Database(redb::DatabaseError::DatabaseAlreadyOpen))
-    }
-}
-
 /// ACID embedded `redb` store persisting per-room `World` snapshots (only rewriting dirty rooms),
 /// auth tokens, and user Wasm / JS bot bundles.
 pub struct WorldStore {
@@ -562,6 +554,34 @@ impl WorldStore {
 
     pub fn save_token(&self, token: &str, user: UserId) -> Result<(), StorageError> {
         self.put_entry(TOKEN_TABLE, token, user.0)
+    }
+
+    /// Removes `tokens`, and the password of `password_of`, in one transaction.
+    pub(crate) fn remove_credentials(
+        &self,
+        tokens: &[String],
+        password_of: Option<UserId>,
+    ) -> Result<(), StorageError> {
+        let tx = self.db()?.begin_write()?;
+        {
+            let mut tbl = tx.open_table(TOKEN_TABLE)?;
+            for token in tokens {
+                tbl.remove(token.as_str())?;
+            }
+            if let Some(user) = password_of {
+                tx.open_table(PASSWORD_TABLE)?.remove(user.0)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Copies the file. Every write needs the `WorldStore`, so the caller holding it means none
+    /// runs, and `redb` has flushed each committed one.
+    pub(crate) fn copy_file(&self, to: &Path) -> Result<(), StorageError> {
+        std::fs::copy(&self.path, to)
+            .map(drop)
+            .map_err(|e| StorageError::Storage(redb::StorageError::Io(e)))
     }
 
     pub fn load_tokens(&self) -> Result<Vec<(String, UserId)>, StorageError> {

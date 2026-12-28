@@ -2537,6 +2537,8 @@ dependencies = [
  "overtick-sdk",
  "overtick-server",
  "overtick-types",
+ "serde",
+ "simd-json",
  "thiserror",
 ]
 

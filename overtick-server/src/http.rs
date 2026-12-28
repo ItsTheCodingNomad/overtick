@@ -1264,6 +1264,7 @@ fn format_outbound(msg: &str, sockjs: bool, gzip: bool) -> String {
 #[derive(Default)]
 struct WsConnState {
     authed_user: Option<UserId>,
+    token: String,
     gzip_enabled: bool,
 }
 
@@ -1302,6 +1303,10 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
             outbound = rx.next().fuse() => WsEvent::Outbound(outbound),
             () = hb => WsEvent::Heartbeat,
         };
+        if conn.authed_user.is_some() && state.authenticate(&conn.token).is_none() {
+            // The token was revoked.
+            break;
+        }
         let keep_open = match event {
             WsEvent::Outbound(Some(outbound)) => {
                 let framed = format_outbound(&outbound, sockjs, conn.gzip_enabled);
@@ -1363,6 +1368,7 @@ fn handle_ws_command(
                 state.clear_client_user_subs(client_id);
             }
             conn.authed_user = Some(uid);
+            token.clone_into(&mut conn.token);
             state.set_client_user(client_id, Some(uid));
             let _ = tx.unbounded_send(format!("auth ok {token}"));
         } else {

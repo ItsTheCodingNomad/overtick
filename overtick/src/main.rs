@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod admin;
 mod bot;
 mod scenario;
 
@@ -22,9 +23,9 @@ use overtick_runtime_wasm::{SandboxConfig, WasmEngine, WasmError};
 use overtick_sdk::NativeBotAdapter;
 use overtick_server::{
     JsModule, MemoryEdit, ServerConfig, ServerError, ServerState, SteamConfig, StorageError,
-    WorldStore, auth::generate_token,
+    WorldStore,
 };
-use overtick_types::{StructureData, UserId, UserState, constants::CPU_DEFAULT_LIMIT};
+use overtick_types::{StructureData, UserId, constants::CPU_DEFAULT_LIMIT};
 use thiserror::Error;
 
 use crate::{bot::MultiRoomBot, scenario::build_colony_world};
@@ -58,8 +59,18 @@ enum CliError {
     LoadOverSavedWorld,
     #[error("`{0}` is not a user of the world")]
     UnknownUser(String),
-    #[error("{0} is in use; stop the server first")]
-    DatabaseInUse(PathBuf),
+    #[error("no server is running on {0}: {1}")]
+    NoServer(PathBuf, #[source] std::io::Error),
+    #[error("lost the server: {0}")]
+    Connection(#[source] std::io::Error),
+    #[error("{0}")]
+    Refused(String),
+    #[error("failed to write {path}: {source}")]
+    WriteFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("--load-code expects a .js file or a directory of .js/.wasm modules: {0}")]
     BadLoadCode(PathBuf),
 }
@@ -79,8 +90,8 @@ enum Command {
     Bench(BenchArgs),
     /// Run the Screeps-compatible HTTP + WebSocket/SockJS server.
     Serve(ServeArgs),
-    /// Print a new `X-Token` for a player, saved in the database of a stopped server.
-    Token(TokenArgs),
+    /// Manage a running server, from the machine it runs on.
+    Admin(admin::AdminArgs),
 }
 
 #[derive(Args)]
@@ -138,20 +149,15 @@ struct ServeArgs {
     /// already sign in, place a spawn and upload code.
     #[arg(long, value_parser = parse_start, value_name = "TIME")]
     start_at: Option<StartTime>,
+    /// Let nobody make an account; `overtick admin registration open` lets them.
+    #[arg(long)]
+    closed_registration: bool,
     /// `Game.cpu.limit` for every player.
     #[arg(long, default_value_t = CPU_DEFAULT_LIMIT)]
     cpu_limit: f64,
     /// Memory limit of each JavaScript bot in MiB (heap, `ArrayBuffer`s, WASM); a bot over it restarts with a fresh global.
     #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(16..))]
     heap_mb: u32,
-}
-
-#[derive(Args)]
-struct TokenArgs {
-    #[arg(value_name = "NAME")]
-    user: String,
-    #[arg(long = "db")]
-    db_path: PathBuf,
 }
 
 #[derive(Clone)]
@@ -185,7 +191,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Command::Serve(cfg) => try_run_serve(cfg),
-        Command::Token(cfg) => issue_token(&cfg),
+        Command::Admin(cfg) => admin::run(&cfg),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -243,6 +249,7 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
     let mut server_cfg = ServerConfig {
         enable_director: cfg.director,
         enable_season12: cfg.season12,
+        closed_registration: cfg.closed_registration,
         steam: std::env::var("STEAM_KEY").ok().filter(|k| !k.is_empty()).map(SteamConfig::new),
         ..ServerConfig::default()
     };
@@ -267,35 +274,18 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
         println!("the world stands still until {}", start.text);
     }
     let rt = compio::runtime::Runtime::new().map_err(CliError::RuntimeInit)?;
-    rt.block_on(overtick_server::serve(
-        state,
-        cfg.bind,
-        Duration::from_millis(cfg.tick_ms.max(1)),
-    ))?;
-    Ok(())
-}
-
-fn issue_token(cfg: &TokenArgs) -> Result<(), CliError> {
-    let path = &cfg.db_path;
-    // `WorldStore::open` would create a missing file.
-    fs::metadata(path).map_err(|source| CliError::ReadFile { path: path.clone(), source })?;
-    let store = WorldStore::open(path).map_err(|e| {
-        if e.is_in_use() { CliError::DatabaseInUse(path.clone()) } else { e.into() }
+    rt.block_on(async {
+        if let Some(db) = &cfg.db_path {
+            match admin::listen(db).await {
+                Ok(listener) => {
+                    compio::runtime::spawn(admin::answer_all(listener, state.clone())).detach();
+                }
+                Err(e) => eprintln!("`overtick admin` will not work: {e}"),
+            }
+        }
+        overtick_server::serve(state, cfg.bind, Duration::from_millis(cfg.tick_ms.max(1))).await
     })?;
-    let user = store
-        .load_world()?
-        .and_then(|w| find_user(&w, &cfg.user))
-        .ok_or_else(|| CliError::UnknownUser(cfg.user.clone()))?;
-    let token = generate_token();
-    store.save_token(&token, user)?;
-    println!("{token}");
     Ok(())
-}
-
-/// A Steam account has an empty name until its player picks one, so `""` finds nobody.
-fn find_user(world: &World, name: &str) -> Option<UserId> {
-    let named = |u: &&UserState| !name.is_empty() && u.username.eq_ignore_ascii_case(name);
-    world.users.values().find(named).map(|u| u.id)
 }
 
 fn generate_serve_world(cfg: &ServeArgs) -> World {
@@ -338,10 +328,7 @@ fn seed_load_user(state: &ServerState, cfg: &ServeArgs) -> Result<(), CliError> 
     let Some(name) = &cfg.load_user else {
         return Ok(());
     };
-    let user = state
-        .with_world(|w| find_user(w, name))
-        .flatten()
-        .ok_or_else(|| CliError::UnknownUser(name.clone()))?;
+    let user = state.find_user(name).ok_or_else(|| CliError::UnknownUser(name.clone()))?;
     if let Some(password) = &cfg.load_password {
         state.set_user_password(user, password)?;
     }

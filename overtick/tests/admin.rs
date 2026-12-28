@@ -1,0 +1,231 @@
+#![cfg(unix)]
+#![allow(clippy::expect_used)]
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use overtick_engine::{RoomState, World};
+use overtick_server::{ServerConfig, ServerState, WorldStore};
+use overtick_types::{Terrain, UserId};
+
+const FRIEND: UserId = UserId(7);
+
+struct Server {
+    child: Child,
+    dir: PathBuf,
+    addr: SocketAddr,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn saved_state(db: &Path, world: World) -> ServerState {
+    let store = WorldStore::open(db).expect("the store opens");
+    ServerState::new(world, Some(store), ServerConfig::default()).expect("a server state")
+}
+
+fn serve(test: &str) -> Server {
+    let dir = std::env::temp_dir().join(format!("overtick-{test}-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("a directory");
+    let mut world = World::new(1);
+    let room = "W1N1".parse().expect("a room name");
+    world.insert_room(RoomState::empty(room, Terrain::plain()));
+    world.register_user(FRIEND, "friend");
+    world.register_user(UserId(8), "");
+    let state = saved_state(&dir.join("world.redb"), world);
+    state.set_user_password(FRIEND, "secret").expect("a password");
+    state.flush_snapshot().expect("a saved world");
+    drop(state);
+
+    let addr = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).expect("a free port");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_overtick"))
+        .args(["serve", "--tick-ms", "20", "--bind", &addr.to_string(), "--db"])
+        .arg(dir.join("world.redb"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("overtick serve starts");
+    let mut banner = String::new();
+    BufReader::new(child.stdout.take().expect("piped stdout"))
+        .read_line(&mut banner)
+        .expect("a banner");
+    let server = Server { child, dir, addr };
+    let up = Instant::now();
+    while !server.admin(&["status"]).status.success() {
+        assert!(up.elapsed() < Duration::from_secs(20), "the server never answered");
+        thread::sleep(Duration::from_millis(20));
+    }
+    server
+}
+
+impl Server {
+    fn admin(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_overtick"))
+            .args(["admin", "--db"])
+            .arg(self.dir.join("world.redb"))
+            .args(args)
+            .output()
+            .expect("overtick runs")
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.admin(args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).expect("text").trim_end().to_owned()
+    }
+
+    fn refused(&self, args: &[&str]) -> String {
+        let out = self.admin(args);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    fn connect(&self, request: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(self.addr).expect("the server listens");
+        stream.set_read_timeout(Some(Duration::from_secs(10))).expect("a timeout");
+        stream.write_all(request.as_bytes()).expect("a request");
+        stream
+    }
+
+    fn http(&self, method: &str, path: &str, headers: &str, body: &str) -> String {
+        let mut answer = String::new();
+        self.connect(&format!(
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+            body.len()
+        ))
+        .read_to_string(&mut answer)
+        .expect("an answer");
+        answer
+    }
+
+    fn signs_in(&self, token: &str) -> bool {
+        self.http("GET", "/api/auth/me", &format!("X-Token: {token}\r\n"), "").contains("friend")
+    }
+
+    fn password_works(&self) -> bool {
+        let body = r#"{"email":"friend","password":"secret"}"#;
+        self.http("POST", "/api/auth/signin", "", body).contains("\"token\"")
+    }
+
+    fn tick(&self) -> u32 {
+        let status = self.ok(&["status"]);
+        let tick = status.strip_prefix("tick ").and_then(|s| s.split(':').next());
+        tick.and_then(|t| t.parse().ok()).expect(&status)
+    }
+}
+
+fn send_ws(stream: &mut TcpStream, text: &str) {
+    let len = u8::try_from(text.len()).ok().filter(|&l| l < 126).expect("a short message");
+    // A client has to mask its frames; a zero mask leaves the text readable.
+    let mut frame = vec![0x81, 0x80 | len, 0, 0, 0, 0];
+    frame.extend_from_slice(text.as_bytes());
+    stream.write_all(&frame).expect("a frame is sent");
+}
+
+fn read_until(stream: &mut TcpStream, wanted: &str) {
+    let (mut seen, mut chunk) = (Vec::new(), [0; 4096]);
+    while !String::from_utf8_lossy(&seen).contains(wanted) {
+        let n = stream.read(&mut chunk).expect("a frame");
+        assert!(n > 0, "closed before {wanted}: {}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&chunk[..n]);
+    }
+}
+
+#[test]
+fn tokens_come_and_go_while_the_server_runs() {
+    let server = serve("admin-tokens");
+    for nobody in ["nobody", ""] {
+        assert!(server.refused(&["token", nobody]).contains("not a user"));
+    }
+    let [first, second] = ["Friend", "friend"].map(|name| server.ok(&["token", name]));
+    assert!(server.signs_in(&first) && server.signs_in(&second));
+    assert!(server.ok(&["players"]).contains(&first[..8]));
+
+    let mut socket = server.connect(
+        "GET /socket/websocket HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    );
+    send_ws(&mut socket, &format!("auth {first}"));
+    read_until(&mut socket, "auth ok");
+    send_ws(&mut socket, "subscribe room:W1N1");
+    read_until(&mut socket, "[\"room:W1N1\"");
+
+    server.refused(&["revoke", "friend", "no-such-token"]);
+    server.ok(&["revoke", "friend", &first[..8]]);
+    assert!(!server.signs_in(&first) && server.signs_in(&second));
+    let mut rest = Vec::new();
+    socket.read_to_end(&mut rest).expect("the revoked connection closes");
+
+    assert!(server.password_works());
+    server.ok(&["revoke", "friend"]);
+    assert!(!server.signs_in(&second) && !server.password_works());
+    let last = server.ok(&["token", "friend"]);
+
+    let backup = server.dir.join("backup.redb");
+    server.ok(&["backup", backup.to_str().expect("a printable path")]);
+    let state = saved_state(&backup, World::new(1));
+    assert_eq!([&first, &second, &last].map(|t| state.authenticate(t)), [None, None, Some(FRIEND)]);
+    assert_eq!(state.authenticate_basic("friend", "secret"), None);
+}
+
+#[test]
+fn the_world_is_managed_while_the_server_runs() {
+    let server = serve("admin-world");
+    let mode = fs::metadata(server.dir.join("world.redb.admin")).expect("a socket").permissions();
+    assert_eq!(mode.mode() & 0o777, 0o700);
+
+    server.ok(&["pause"]);
+    // One tick may still be running.
+    thread::sleep(Duration::from_millis(100));
+    let paused_at = server.tick();
+    assert!(server.ok(&["status"]).contains("paused"));
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(server.tick(), paused_at);
+
+    let backup = server.dir.join("backup.redb");
+    let path = backup.to_str().expect("a printable path");
+    server.ok(&["backup", path]);
+    assert!(server.refused(&["backup", path]).contains("exists"));
+    assert_eq!(fs::metadata(&backup).expect("a backup").permissions().mode() & 0o777, 0o600);
+    assert_eq!(saved_state(&backup, World::new(1)).time(), paused_at);
+    let left = fs::read_dir(server.dir.join("world.redb.admin")).expect("a directory").count();
+    assert_eq!(left, 1, "only the socket stays");
+
+    server.ok(&["tick-ms", "1"]);
+    server.ok(&["resume"]);
+    let resumed = Instant::now();
+    while server.tick() < paused_at + 100 {
+        assert!(resumed.elapsed() < Duration::from_secs(20), "the world stands still");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let register = |name: &str| {
+        let body = format!(r#"{{"username":"{name}","password":"secret"}}"#);
+        server.http("POST", "/api/register/submit", "", &body)
+    };
+    server.ok(&["registration", "closed"]);
+    assert!(register("stranger").contains("registration is closed"));
+    server.ok(&["registration", "open"]);
+    assert!(register("guest").contains("\"token\""));
+}
+
+#[test]
+fn a_stopped_server_is_reported() {
+    let mut server = serve("admin-stopped");
+    server.child.kill().expect("the server stops");
+    server.child.wait().expect("the server exits");
+    assert!(server.refused(&["status"]).contains("no server is running"));
+}

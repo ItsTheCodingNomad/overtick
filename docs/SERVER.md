@@ -70,6 +70,7 @@ any replaces the module's defaults, `sector`, `director` and `tick-ms = 1000`.
 | `--director` | Adds invaders, power banks and deposits |
 | `--tick-ms N` | Milliseconds per tick; the default is 200 |
 | `--season12` | Season 12 rules |
+| `--closed-registration` | Nobody new can make an account; see step 4 |
 | `--start-at TIME` | Holds the world still until then; see below |
 
 The map flags only apply to a new world: once the `--db` file holds one, that
@@ -85,37 +86,61 @@ time has passed.
 
 ### 4. Let your friends in
 
-Anyone who can reach the port can register, and the connection is not
-encrypted. Do not open it to the internet. Share a local network, or a private
-one such as [Tailscale](https://tailscale.com), and give your friends your
-address there and the port, 21025.
+The connection is not encrypted, so do not open the port to the internet. Share
+a local network, or a private one such as [Tailscale](https://tailscale.com),
+and give your friends your address there and the port, 21025.
 
-### 5. Give out tokens
+Anyone who can reach the port can register. Once everybody has signed in, run
+`registration closed` as in step 5, and add `--closed-registration` so that it
+stays closed after a restart.
 
-A player who uploads code from outside the game needs a token. They must have
-signed in once and picked a name. Stop the server first, because it locks the
-database:
+### 5. Manage it while it runs
+
+`overtick admin` talks to the running server, so nothing has to stop. Run it on
+the same machine, as the user who runs the server, with the same `--db`:
 
 ```bash
-cargo run --release -p overtick -- token NAME --db world.redb
+cargo run --release -p overtick -- admin --db world.redb status
 ```
 
 On NixOS:
 
 ```bash
-sudo systemctl stop overtick
-sudo overtick token NAME --db /var/lib/overtick/world.redb
-sudo systemctl start overtick
+sudo overtick admin --db /var/lib/overtick/world.redb status
 ```
 
-Send it privately. It controls the account, does not expire, and cannot be
-revoked yet.
+| Command | Effect |
+| :--- | :--- |
+| `status` | The tick, its speed, and whether saving works |
+| `players` | Each player's rooms, code, and how their tokens start |
+| `token NAME` | Prints a new token |
+| `revoke NAME` | Ends all of a player's tokens and their password |
+| `revoke NAME PREFIX` | Ends only the token that starts with `PREFIX` |
+| `pause`, `resume` | Holds the world still, and lets it go on |
+| `tick-ms N` | Another speed |
+| `registration closed`, `registration open` | Whether anyone new can make an account |
+| `respawn NAME` | Takes everything a player has out of the world |
+| `backup FILE` | Copies the world to a new file |
+
+A pause, a speed and the registration setting last until the server restarts;
+the flags of `serve` decide what it starts with.
+
+**Tokens.** A player who uploads code from outside the game needs one. They must
+have signed in once and picked a name. Send it privately: it controls the
+account and does not expire. If one leaks, `revoke` it and give out another. It
+stops working at once, and so do the connections that use it. The player's bot
+keeps running, and they can still sign in through Steam, which gives the game a
+new token.
 
 ### Back up and update
 
-Stop the server before you copy the `--db` file; a copy of a running one may be
-damaged. Before an update, take a backup. Bots uploaded as a raw `.wasm` may
-need a rebuild from the same overtick commit.
+`backup` works while the server runs. Do not copy the `--db` file of a running
+server yourself. The backup holds every token, so keep it private. To go back
+to one, stop the server and put it in place of the `--db` file.
+
+Before an update, take a backup. Stopping the server saves the world, so an
+update only needs a restart. Bots uploaded as a raw `.wasm` may need a rebuild
+from the same overtick commit.
 
 ## Play on a server
 

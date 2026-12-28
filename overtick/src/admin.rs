@@ -1,0 +1,281 @@
+//! `overtick admin`: commands to a running server, over a local socket beside its `--db` file.
+
+use std::{
+    fmt::Write as _,
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use clap::{Args, Subcommand, ValueEnum};
+use compio::{
+    BufResult,
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+};
+use overtick_server::{PlayerSummary, ServerError, ServerState, auth::generate_token};
+use overtick_types::UserId;
+use serde::{Deserialize, Serialize};
+
+use crate::CliError;
+
+const SOCKET: &str = "socket";
+const BACKUP_PREFIX: &str = "backup-";
+
+#[derive(Args)]
+pub(crate) struct AdminArgs {
+    /// The `--db` file of the running server
+    #[arg(long = "db", value_name = "FILE")]
+    db_path: PathBuf,
+    #[command(subcommand)]
+    command: AdminCommand,
+}
+
+#[derive(Subcommand, Serialize, Deserialize)]
+enum AdminCommand {
+    /// Show the tick, its speed, and whether saving works
+    Status,
+    /// List the players, their rooms and how their tokens start
+    Players,
+    /// Print a new token for a player
+    Token { name: String },
+    /// Revoke a player's tokens and password, or only the token that starts with PREFIX
+    Revoke { name: String, prefix: Option<String> },
+    /// Take everything a player has out of the world; the account and its code stay
+    Respawn { name: String },
+    /// Hold the world still, until `resume` or a restart
+    Pause,
+    /// Let a paused world go on
+    Resume,
+    /// Change the milliseconds per tick, until a restart
+    TickMs {
+        #[arg(value_parser = clap::value_parser!(u64).range(1..))]
+        ms: u64,
+    },
+    /// Let new players make an account or not, until a restart
+    Registration { state: Registration },
+    /// Save the world and copy it to a new FILE
+    Backup { file: PathBuf },
+}
+
+#[derive(Clone, Copy, ValueEnum, Serialize, Deserialize)]
+enum Registration {
+    Open,
+    Closed,
+}
+
+/// What to print, or for `Backup` the copy to fetch; `Err` is the reason for a refusal.
+type Reply = Result<String, String>;
+
+/// A directory, as its mode can be set before the socket exists: whoever gets in is the owner.
+fn admin_dir(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".admin");
+    name.into()
+}
+
+/// The caller holds the database, so whatever is in the directory is from a server that is gone.
+pub(crate) async fn listen(db: &Path) -> io::Result<AdminListener> {
+    let dir = admin_dir(db);
+    if dir.exists() {
+        for entry in fs::read_dir(&dir)? {
+            let name = entry?.file_name();
+            if name == SOCKET || name.to_string_lossy().starts_with(BACKUP_PREFIX) {
+                fs::remove_file(dir.join(name))?;
+            }
+        }
+    } else {
+        create_private_dir(&dir)?;
+    }
+    Ok(AdminListener { socket: UnixListener::bind(dir.join(SOCKET)).await?, dir })
+}
+
+pub(crate) struct AdminListener {
+    socket: UnixListener,
+    dir: PathBuf,
+}
+
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+pub(crate) async fn answer_all(listener: AdminListener, state: ServerState) {
+    loop {
+        match listener.socket.accept().await {
+            Ok((stream, _)) => {
+                let (state, dir) = (state.clone(), listener.dir.clone());
+                compio::runtime::spawn(async move {
+                    // The client reports a lost connection; there is no one else to tell.
+                    let _ = answer(stream, state, dir).await;
+                })
+                .detach();
+            }
+            Err(e) => {
+                eprintln!("`overtick admin` failed to connect: {e}");
+                compio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+async fn answer(mut stream: UnixStream, state: ServerState, dir: PathBuf) -> io::Result<()> {
+    let mut request = receive(&mut stream).await?;
+    let reply: Reply = match simd_json::serde::from_slice(&mut request) {
+        // Off the network thread: commands wait for a running tick, and a backup for the disk.
+        Ok(command) => compio::runtime::spawn_blocking(move || execute(command, &state, &dir))
+            .await
+            .unwrap_or_else(|_| Err("the command crashed".to_owned())),
+        Err(_) => Err("the server is of another version; restart it".to_owned()),
+    };
+    send(&mut stream, &reply).await
+}
+
+async fn receive(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
+    let BufResult(read, bytes) = stream.read_to_end(Vec::new()).await;
+    read.map(|_| bytes)
+}
+
+async fn send(stream: &mut UnixStream, message: &impl Serialize) -> io::Result<()> {
+    let bytes = simd_json::serde::to_vec(message).map_err(io::Error::other)?;
+    stream.write_all(bytes).await.0?;
+    stream.shutdown().await
+}
+
+fn execute(command: AdminCommand, state: &ServerState, dir: &Path) -> Reply {
+    let user = |name: &str| {
+        state.find_user(name).ok_or_else(|| CliError::UnknownUser(name.to_owned()).to_string())
+    };
+    let refused = |e: ServerError| e.to_string();
+    Ok(match command {
+        AdminCommand::Status => status(state),
+        AdminCommand::Players => players(&state.players()),
+        AdminCommand::Token { name } => state.issue_token(user(&name)?).map_err(refused)?,
+        AdminCommand::Revoke { name, prefix } => {
+            revoke(state, user(&name)?, prefix.as_deref()).map_err(refused)?
+        }
+        AdminCommand::Respawn { name } => {
+            state.respawn_user(user(&name)?).map_err(refused)?;
+            format!("{name} has nothing left in the world")
+        }
+        AdminCommand::Pause => {
+            state.set_paused(true);
+            "paused".to_owned()
+        }
+        AdminCommand::Resume => {
+            state.set_paused(false);
+            "resumed".to_owned()
+        }
+        AdminCommand::TickMs { ms } => {
+            state.set_tick_interval(Duration::from_millis(ms));
+            format!("one tick every {ms} ms")
+        }
+        AdminCommand::Registration { state: wanted } => {
+            state.set_registration_open(matches!(wanted, Registration::Open));
+            registration(state).to_owned()
+        }
+        AdminCommand::Backup { .. } => {
+            let copy = dir.join(format!("{BACKUP_PREFIX}{}", generate_token()));
+            state.backup(&copy).map_err(|e| {
+                let _ = fs::remove_file(&copy);
+                refused(e)
+            })?;
+            copy.file_name().map_or_default(|n| n.to_string_lossy().into_owned())
+        }
+    })
+}
+
+fn revoke(state: &ServerState, user: UserId, prefix: Option<&str>) -> Result<String, ServerError> {
+    if let Some(prefix) = prefix {
+        state.revoke_token(user, prefix)?;
+        return Ok("revoked 1 token".to_owned());
+    }
+    let tokens = state.revoke_credentials(user)?;
+    let steam = if state.user_steam_id(user).is_some() {
+        "; the linked Steam account can still sign in"
+    } else {
+        ""
+    };
+    Ok(format!("revoked {tokens} tokens and any password{steam}"))
+}
+
+fn registration(state: &ServerState) -> &'static str {
+    if state.is_registration_open() { "registration is open" } else { "registration is closed" }
+}
+
+fn status(state: &ServerState) -> String {
+    let world = if state.is_paused() {
+        "paused".to_owned()
+    } else if let Some(left) = state.time_to_start() {
+        format!("starts in {} s", left.as_secs())
+    } else {
+        format!(
+            "running, one tick every {} ms (last took {} ms)",
+            state.tick_interval().as_millis(),
+            state.last_tick_duration_ms()
+        )
+    };
+    let saving = if state.is_save_failing() { "SAVING FAILS, see the log" } else { "saving works" };
+    format!("tick {}: {world}\n{}\n{saving}", state.time(), registration(state))
+}
+
+fn players(players: &[PlayerSummary]) -> String {
+    let mut out = String::new();
+    for p in players {
+        let name = if p.name.is_empty() { "(no name yet)" } else { &p.name };
+        let rooms: Vec<String> = p.rooms.iter().map(ToString::to_string).collect();
+        let _ = writeln!(
+            out,
+            "{name}: GCL {}, code {}, rooms [{}], tokens [{}]",
+            p.gcl,
+            p.bot.unwrap_or("none"),
+            rooms.join(" "),
+            p.tokens.join(" ")
+        );
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+pub(crate) fn run(args: &AdminArgs) -> Result<(), CliError> {
+    let rt = compio::runtime::Runtime::new().map_err(CliError::RuntimeInit)?;
+    let dir = admin_dir(&args.db_path);
+    let reply = rt.block_on(async {
+        let mut stream = UnixStream::connect(dir.join(SOCKET))
+            .await
+            .map_err(|e| CliError::NoServer(args.db_path.clone(), e))?;
+        send(&mut stream, &args.command).await.map_err(CliError::Connection)?;
+        let mut bytes = receive(&mut stream).await.map_err(CliError::Connection)?;
+        simd_json::serde::from_slice::<Reply>(&mut bytes)
+            .map_err(|e| CliError::Connection(io::Error::other(e)))
+    })?;
+    let text = reply.map_err(CliError::Refused)?;
+    if let AdminCommand::Backup { file } = &args.command {
+        let copy = dir.join(text);
+        let fetched = fetch_backup(&copy, file);
+        let _ = fs::remove_file(&copy);
+        fetched.map_err(|source| CliError::WriteFile { path: file.clone(), source })?;
+        println!("saved {}", file.display());
+    } else {
+        println!("{text}");
+    }
+    Ok(())
+}
+
+/// Never replaces a file. Only its owner can read the new one, since it holds every token.
+fn fetch_backup(copy: &Path, file: &Path) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut to = options.open(file)?;
+    let copied = fs::File::open(copy)
+        .and_then(|mut from| io::copy(&mut from, &mut to))
+        .and_then(|_| to.sync_all());
+    if copied.is_err() {
+        let _ = fs::remove_file(file);
+    }
+    copied
+}

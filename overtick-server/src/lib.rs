@@ -19,7 +19,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use compio::net::TcpListener;
@@ -29,7 +29,9 @@ pub use crate::{
     diff::{RoomDiffTracker, compute_object_diff, serialize_room_objects},
     http::build_router,
     persistence::{StorageError, WorldStore},
-    runtime::{MemoryEdit, SeatedBot, ServerConfig, ServerError, ServerState, WasmDigest},
+    runtime::{
+        MemoryEdit, PlayerSummary, SeatedBot, ServerConfig, ServerError, ServerState, WasmDigest,
+    },
     steam::SteamConfig,
 };
 
@@ -48,22 +50,8 @@ pub async fn serve(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
     let tick_state = state.clone();
-    let tick_thread = std::thread::spawn(move || {
-        hold_until_start(&tick_state, &stop_flag);
-        let mut next_deadline = std::time::Instant::now() + tick_interval;
-        while !stop_flag.load(Ordering::Relaxed) {
-            let now = std::time::Instant::now();
-            if next_deadline > now {
-                std::thread::sleep(next_deadline - now);
-            }
-            if stop_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            tick_state.step_once();
-            let after = std::time::Instant::now();
-            next_deadline = (next_deadline + tick_interval).max(after);
-        }
-    });
+    state.set_tick_interval(tick_interval);
+    let tick_thread = std::thread::spawn(move || run_ticks(&tick_state, &stop_flag));
 
     cyper_axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
 
@@ -73,13 +61,27 @@ pub async fn serve(
     Ok(())
 }
 
-fn hold_until_start(state: &ServerState, stop: &AtomicBool) {
-    while !stop.load(Ordering::Relaxed)
-        && let Some(left) = state.time_to_start()
-    {
-        // The system clock may be set meanwhile, so it is read again every second.
-        std::thread::sleep(left.min(Duration::from_secs(1)));
-        state.refresh_frozen();
+fn run_ticks(state: &ServerState, stop: &AtomicBool) {
+    // Sleeping no longer than this lets a new interval, a pause or a stop take effect soon.
+    const MAX_SLEEP: Duration = Duration::from_millis(250);
+    let mut last = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(wait) = state.frozen_for() {
+            std::thread::sleep(wait);
+            state.refresh_frozen();
+            last = Instant::now();
+            continue;
+        }
+        let interval = state.tick_interval();
+        let left = interval.saturating_sub(last.elapsed());
+        if !left.is_zero() {
+            std::thread::sleep(left.min(MAX_SLEEP));
+            continue;
+        }
+        state.step_once();
+        // After a late or slow tick the next one starts at once, but missed ones are not made up.
+        last += interval;
+        last = Instant::now().checked_sub(interval).map_or(last, |i| i.max(last));
     }
 }
 

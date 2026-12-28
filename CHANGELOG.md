@@ -12,11 +12,15 @@ Terminal nodes are a fixed rule, as in the official engine: every room grows one
 - Drop `--terminal-nodes`; `serve` no longer takes it.
 - A world saved without nodes grows them after the upgrade. They work after 5,000 ticks;
   until then terminals reach only their own and adjacent rooms.
+- `overtick token NAME --db FILE` is now `overtick admin --db FILE token NAME`, and the server
+  has to be running. `overtick admin` also revokes tokens, pauses, backs up and more; see
+  [`docs/SERVER.md`](docs/SERVER.md#5-manage-it-while-it-runs).
 
 **Tests and simulators**
 
 - Drop `World::enable_terminal_nodes`, `World::terminal_nodes_enabled` and
   `SectorConfig::enable_terminal_nodes`. Generated worlds start with active nodes.
+- `ServerConfig` has a new field, `closed_registration`; `StorageError::is_in_use` is gone.
 - `World::terminal_network` is no longer an `Option`.
 - In a world of your own, put an active `terminalNode` in the rooms between two terminals
   that trade over more than one room.

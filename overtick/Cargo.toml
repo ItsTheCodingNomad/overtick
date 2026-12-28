@@ -18,6 +18,8 @@ overtick-runtime-wasm.workspace = true
 overtick-sdk = { workspace = true, features = ["native"] }
 overtick-server.workspace = true
 overtick-types.workspace = true
+serde.workspace = true
+simd-json.workspace = true
 thiserror.workspace = true
 
 [lints]

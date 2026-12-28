@@ -69,7 +69,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    # For `overtick token`.
+    # For `overtick admin`.
     environment.systemPackages = [ cfg.package ];
 
     networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall [ cfg.port ];

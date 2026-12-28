@@ -1,3 +1,5 @@
+mod admin;
+
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
@@ -5,9 +7,10 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Instant, SystemTime},
 };
 
+pub use admin::PlayerSummary;
 use overtick_engine::{
     ChainedMod, GlobalValidationCtx, IntentSink, RuleMod, Season12Mod, UnlimitedMeter, World,
     WorldDirectorMod, WorldSnapshot, validate_global_intent, validate_visible_intent,
@@ -72,6 +75,8 @@ pub enum ServerError {
     InvalidUsername,
     #[error("user already exists")]
     UserAlreadyExists,
+    #[error("registration is closed")]
+    RegistrationClosed,
     #[error("invalid username or password")]
     InvalidCredentials,
     #[error("password must not be empty")]
@@ -147,6 +152,8 @@ pub struct ServerConfig {
     pub steam: Option<SteamConfig>,
     /// `serve` runs no tick before this moment, while players sign up, place spawns and upload code.
     pub start_at: Option<SystemTime>,
+    /// Lets no one make an account until [`ServerState::set_registration_open`].
+    pub closed_registration: bool,
 }
 
 impl Default for ServerConfig {
@@ -160,6 +167,7 @@ impl Default for ServerConfig {
             welcome_text: "Welcome to overtick Screeps server".to_owned(),
             steam: None,
             start_at: None,
+            closed_registration: false,
         }
     }
 }
@@ -435,6 +443,9 @@ struct ServerInner {
     last_tick_at: Mutex<Option<Instant>>,
     persisted_once: AtomicBool,
     save_failing: AtomicBool,
+    registration_open: AtomicBool,
+    paused: AtomicBool,
+    tick_interval_us: AtomicU64,
     store: Option<Mutex<WorldStore>>,
 }
 
@@ -509,6 +520,9 @@ impl ServerState {
 
         Ok(Self {
             inner: Arc::new(ServerInner {
+                registration_open: AtomicBool::new(!config.closed_registration),
+                paused: AtomicBool::new(false),
+                tick_interval_us: AtomicU64::new(200_000),
                 config,
                 wasm_engine,
                 compile_pool,
@@ -999,7 +1013,7 @@ impl ServerState {
         }
     }
 
-    fn issue_token(&self, user_id: UserId) -> Result<String, ServerError> {
+    pub fn issue_token(&self, user_id: UserId) -> Result<String, ServerError> {
         let token = auth::generate_token();
         self.grant_token(&token, user_id)?;
         Ok(token)
@@ -1007,9 +1021,9 @@ impl ServerState {
 
     /// Makes `token` sign in as `user_id`: a tool seating its own world can hand a viewer a fixed one.
     pub fn grant_token(&self, token: &str, user_id: UserId) -> Result<(), ServerError> {
-        if let Ok(mut tokens) = self.inner.tokens.write() {
-            tokens.insert(token.to_owned(), user_id);
-        }
+        // Locked until it is saved, or a revocation in between would miss the saved one.
+        let mut tokens = self.inner.tokens.write().map_err(|_| ServerError::LockPoisoned)?;
+        tokens.insert(token.to_owned(), user_id);
         if let Some(ref db_lock) = self.inner.store
             && let Ok(db) = db_lock.lock()
         {
@@ -1026,6 +1040,9 @@ impl ServerState {
         email: Option<&str>,
         password: &str,
     ) -> Result<(UserId, String), ServerError> {
+        if !self.is_registration_open() {
+            return Err(ServerError::RegistrationClosed);
+        }
         let trimmed = username.trim();
         if trimmed.is_empty() || trimmed.len() > 32 {
             return Err(ServerError::InvalidUsername);
@@ -1122,6 +1139,11 @@ impl ServerState {
     ) -> Result<(UserId, String), ServerError> {
         let uid =
             self.authenticate_basic(username, password).ok_or(ServerError::InvalidCredentials)?;
+        // Checking a password is slow, and it may have been revoked meanwhile.
+        let passwords = self.inner.passwords.read().map_err(|_| ServerError::LockPoisoned)?;
+        if !passwords.contains_key(&uid) {
+            return Err(ServerError::InvalidCredentials);
+        }
         let token = self.issue_token(uid)?;
         Ok((uid, token))
     }
@@ -1132,6 +1154,9 @@ impl ServerState {
         let mut steam_ids = self.inner.steam_ids.write().map_err(|_| ServerError::LockPoisoned)?;
         if let Some(&user) = steam_ids.get(&steam_id) {
             return self.issue_token(user);
+        }
+        if !self.is_registration_open() {
+            return Err(ServerError::RegistrationClosed);
         }
         let (user, world_snap) = {
             let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
@@ -1766,8 +1791,8 @@ impl ServerState {
 
     /// Official `utils.js` `respawnUser`; market orders are left to expire.
     pub fn respawn_user(&self, user: UserId) -> Result<(), ServerError> {
-        // Else moving a spawn again and again before the start would pile up its energy in ruins.
-        let leaves_ruins = self.time_to_start().is_none();
+        // Else moving a spawn again and again in a still world would pile up its energy in ruins.
+        let leaves_ruins = self.frozen_for().is_none();
         let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
         let time = world.time;
         world.power_creeps.retain(|_, pc| pc.owner != user);
@@ -2213,13 +2238,7 @@ impl ServerState {
         new_time
     }
 
-    /// How long the world still stands still, by the system clock.
-    pub(crate) fn time_to_start(&self) -> Option<Duration> {
-        let left = self.config().start_at?.duration_since(SystemTime::now()).ok()?;
-        (!left.is_zero()).then_some(left)
-    }
-
-    /// Shows and saves what players change before `ServerConfig::start_at`, as no tick does it.
+    /// Shows and saves what players change while the world stands still, as no tick does it.
     pub(crate) fn refresh_frozen(&self) {
         let time = self.time();
         self.publish_observed_room_diffs(time);
