@@ -14,7 +14,9 @@ use axum::{
 use compio::io::{AsyncReadExt, AsyncWriteExt};
 use futures_channel::mpsc;
 use overtick_engine::{RoomState, World};
-use overtick_server::{ServerConfig, ServerState, SteamConfig, WorldStore, build_router};
+use overtick_server::{
+    MemoryEdit, ServerConfig, ServerState, SteamConfig, WorldStore, build_router,
+};
 use overtick_types::{
     ObjId, Pos, ResourceType, RoomName, Source, Store, Structure, StructureData, Terrain, UserId,
     constants::{CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS},
@@ -3476,6 +3478,8 @@ fn world_stands_still_until_its_start() {
         state.respawn_user(alice).unwrap();
         state.place_spawn(alice, room, Pos::new(x, 30).unwrap(), Some("Moved")).unwrap();
     }
+    let edit = MemoryEdit::Set("plan".into(), Value::from("rush"));
+    state.queue_memory_edit(alice, edit).unwrap();
     let ruins = || state.with_world(|w| w.rooms[&room].ruins.len()).unwrap();
     assert_eq!(ruins(), 0, "a move before the start must not leave energy behind");
     let mut shown = false;
@@ -3493,7 +3497,9 @@ fn world_stands_still_until_its_start() {
     // A copy opens while the server holds the original.
     let copy = db.with_extension("copy");
     std::fs::copy(&db, &copy).unwrap();
-    let saved = WorldStore::open(&copy).unwrap().load_world().unwrap().unwrap();
+    let saved = WorldStore::open(&copy).unwrap();
+    assert_eq!(saved.list_user_memories().unwrap(), [(alice, br#"{"plan":"rush"}"#.to_vec())]);
+    let saved = saved.load_world().unwrap().unwrap();
     assert!(saved.rooms[&room].structures.iter().any(|s| s.pos == Pos::new(32, 30).unwrap()));
 
     let deadline = start + Duration::from_secs(20);

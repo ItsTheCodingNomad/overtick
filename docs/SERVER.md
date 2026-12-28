@@ -80,10 +80,10 @@ one continues.
 **A common start.** With `--start-at 2026-12-31T20:00+11:00` (the offset from UTC
 is required) a new world stays at tick 1 until that moment, so nobody gets a
 head start. Until then players can sign in, place a spawn, move it by
-respawning, and upload code. Construction sites, flags and console commands
-wait for the first tick, and are lost if the server restarts before it.
-Restarting is otherwise safe: the server waits again, or runs at once if the
-time has passed.
+respawning, upload code and edit Memory. Construction sites, flags and console
+commands wait for the first tick, and are lost if the server restarts before
+it. Restarting is otherwise safe: the server waits again, or runs at once if
+the time has passed.
 
 ### 4. Let your friends in
 

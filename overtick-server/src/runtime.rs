@@ -1372,6 +1372,13 @@ impl ServerState {
         errors
     }
 
+    /// Applies queued edits while no tick runs, which would overwrite them.
+    pub(crate) fn settle_memory_edits(&self) {
+        let errors = self.apply_pending_memory_edits().into_iter();
+        let logs = |(user, errors)| (user, UserTickLogs { errors, ..UserTickLogs::default() });
+        self.publish_logs(errors.map(logs).collect());
+    }
+
     #[must_use]
     pub fn get_user_segment(&self, user: UserId, segment: u8) -> Option<String> {
         self.inner.user_segments.read().ok()?.get(&user)?.get(&segment).cloned()
@@ -2251,6 +2258,7 @@ impl ServerState {
     /// Shows and saves what players change while the world stands still, as no tick does it.
     pub(crate) fn refresh_frozen(&self) {
         let time = self.time();
+        self.settle_memory_edits();
         self.publish_observed_room_diffs(time);
         if self.has_unsaved_changes() {
             self.save_periodically(time);

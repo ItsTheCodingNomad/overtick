@@ -2,6 +2,13 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.2.5 — Unreleased
+
+**Servers**
+
+- A Memory edit made before `--start-at` or during a pause is saved within a second, and one made
+  as the server stops is saved too. A restart used to lose them.
+
 ## 0.2.4 — 2026-12-28
 
 **Servers**

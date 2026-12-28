@@ -57,6 +57,7 @@ pub async fn serve(
 
     stop.store(true, Ordering::Relaxed);
     let _ = tick_thread.join();
+    state.settle_memory_edits();
     state.flush_snapshot()?;
     Ok(())
 }
