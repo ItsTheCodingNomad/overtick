@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use overtick_sdk::{
-    BodyPartType, CreepView, ErrorCode, ObjId, ResourceType, RoomView, ScreepsBot, StructureData,
-    TickOut, WorldView,
+    BlackboxConfig, BodyPartType, CreepView, ErrorCode, ObjId, ResourceType, RoomView, ScreepsBot,
+    StructureData, TickOut, WorldView,
 };
 
 #[derive(Debug, Default)]
@@ -10,6 +10,7 @@ pub struct ColonyBot {
     pub ticks_run: u32,
     pub spawn_seq: u32,
     working: BTreeMap<ObjId, bool>,
+    recording: bool,
 }
 
 impl ColonyBot {
@@ -74,6 +75,7 @@ impl ScreepsBot for ColonyBot {
     fn tick(&mut self, world: &WorldView<'_>, out: &mut TickOut<'_>) {
         if self.ticks_run == 0 {
             let saved = world.raw_memory();
+            self.recording = saved == b"record";
             if saved.len() == 4 {
                 self.ticks_run = u32::from_le_bytes([saved[0], saved[1], saved[2], saved[3]]);
             }
@@ -84,6 +86,15 @@ impl ScreepsBot for ColonyBot {
         let Some(home) = world.rooms().next() else {
             return;
         };
+
+        if self.recording {
+            out.set_blackbox(BlackboxConfig {
+                sink_room: home.name,
+                keyframe_every: 10,
+                obs_json: String::new(),
+                keyframe_segments: Vec::new(),
+            });
+        }
 
         if self.ticks_run == 1 {
             out.log("colony online");

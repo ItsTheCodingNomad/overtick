@@ -2,6 +2,15 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.2.3 — Unreleased
+
+**Servers**
+
+- `overtick-blackbox collect` records a raw `.wasm` bot. Before, the server dropped the recording.
+- `POST /api/user/badge` accepts an integer `type`.
+- `POST /api/game/add-global-intent` takes market prices in credits, as the official one does. It
+  took them in thousandths of a credit.
+
 ## 0.2.2 — 2026-12-28
 
 **Servers**

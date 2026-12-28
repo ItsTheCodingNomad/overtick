@@ -146,6 +146,10 @@ work offline:
 cargo run --release -p overtick-blackbox -- collect --sink-room E13N26 \
     --api-url https://screeps.com --shard shard3
 
+# On a private server
+cargo run --release -p overtick-blackbox -- collect --sink-room E1N1 \
+    --api-url http://HOST:21025 --shard shard0
+
 # What happened in this room?
 cargo run --release -p overtick-blackbox -- inspect --input slice.parquet \
     --from 100 --to 120 --room E13N26

@@ -9,6 +9,9 @@ pub const RECORD_FLAG_KEYFRAME: u8 = 1;
 pub const RECORD_FLAG_COLD_START: u8 = 2;
 pub const RECORD_FLAG_MEM_ELIDED: u8 = 4;
 
+/// Console expression that makes the next tick a keyframe.
+pub const KEYFRAME_EXPRESSION: &str = "globalThis.__otKeyframe = true;";
+
 pub const VISUAL_PREFIX: &str = "OT1|";
 pub const VISUAL_CHUNK_BYTES: usize = 380_000;
 

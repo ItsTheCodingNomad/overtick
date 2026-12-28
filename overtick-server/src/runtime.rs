@@ -28,6 +28,7 @@ use overtick_types::{
         RESPAWN_RUIN_DECAY, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
     },
 };
+use overtick_wire::record::KEYFRAME_EXPRESSION;
 use rayon::prelude::*;
 use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::*};
 use thiserror::Error;
@@ -2528,8 +2529,14 @@ impl ServerState {
         if let SeatedBot::Wasm(inst) = seated {
             inst.set_cpu_bucket(bucket);
         }
+        let mut console = self.take_console_queue(user);
+        if let SeatedBot::Wasm(inst) = seated
+            && console.extract_if(.., |cmd| cmd == KEYFRAME_EXPRESSION).count() > 0
+        {
+            inst.request_keyframe();
+        }
         let mut outcome = run_non_v8_bot(&snapshot, seated);
-        if !self.take_console_queue(user).is_empty() {
+        if !console.is_empty() {
             outcome
                 .console_results
                 .push("Console evaluation is only available for JS/V8 bots".to_owned());

@@ -15,7 +15,12 @@ use overtick_types::{
     Store, Structure, StructureData, Terrain, TileTerrain, UserId,
     constants::{CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS},
 };
-use overtick_wire::{TickBatch, codec::Writer, intent::encode_tick_batch};
+use overtick_wire::{
+    TickBatch,
+    codec::Writer,
+    intent::encode_tick_batch,
+    record::{RECORD_FLAG_COLD_START, RECORD_FLAG_KEYFRAME, parse_visual_line},
+};
 
 fn build_fixture(name: &str) -> Vec<u8> {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -472,6 +477,29 @@ fn panic_hook_reports_and_saves_what_the_bot_chooses() {
     assert!(log.contains("src/lib.rs") && log.ends_with("boom at 100"), "{log}");
     let segments: Vec<_> = res.output.segments.iter().map(|(id, s)| (*id, s.as_str())).collect();
     assert_eq!(segments, [(1, "flushed"), (3, "saved")]);
+}
+
+#[test]
+fn blackbox_records_every_tick_and_keyframes_when_due_or_asked() {
+    let module = WasmEngine::new().unwrap().compile(build_colony_bot_wasm()).unwrap();
+    let (mut world, home, _hidden, user) = make_test_world();
+    let mut bot = module.instantiate(SandboxConfig::default()).unwrap();
+    let mut keyframes = Vec::new();
+    for time in 101..=111 {
+        world.time = time;
+        if time == 105 {
+            bot.request_keyframe();
+        }
+        let snapshot = WorldSnapshot::for_user_with_memory(&world, user, b"record");
+        let res = bot.run_snapshot(&snapshot).unwrap();
+        let frame = parse_visual_line(&res.output.visuals[&home.to_string()]).unwrap();
+        assert_eq!(frame.tick, time);
+        assert_eq!(frame.flags & RECORD_FLAG_COLD_START != 0, time == 101);
+        if frame.flags & RECORD_FLAG_KEYFRAME != 0 {
+            keyframes.push(time);
+        }
+    }
+    assert_eq!(keyframes, [101, 105, 110]);
 }
 
 #[test]

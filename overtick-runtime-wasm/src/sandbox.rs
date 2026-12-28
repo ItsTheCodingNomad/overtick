@@ -22,9 +22,9 @@ use overtick_types::{
 use overtick_wire::{
     ABI_MODULE, CHANNEL_COUNT, ChannelId, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK,
     FLUSH_ERR_DECODE, FLUSH_ERR_REFUSAL_CAP, FN_CPU_USED, FN_FETCH_CHANNEL, FN_FLUSH_BATCH,
-    FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG, HOST_EXT_ROOM_STATUS, TICK_OK,
-    TickBatch, TickHeader,
-    codec::Writer,
+    FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG, HOST_EXT_KEYFRAME_FLAG,
+    HOST_EXT_RECORD_EMIT, HOST_EXT_ROOM_STATUS, TICK_OK, TickBatch, TickHeader, WireError,
+    codec::{Reader, Writer},
     frame::{
         encode_custom_resources, encode_flags, encode_market_history, encode_market_orders,
         encode_my_sites, encode_own_order, encode_power_creeps, encode_room_status, encode_rules,
@@ -32,6 +32,7 @@ use overtick_wire::{
         encode_usernames,
     },
     intent::{decode_tick_batch, encode_refusals},
+    record::KeyframeFlags,
     refusals_capacity,
 };
 use wasmtime::{
@@ -119,12 +120,31 @@ impl ActiveTick {
     }
 }
 
+/// When a recorded bot's tick must stand on its own, as in `overtick-bridge-js`.
+#[derive(Default)]
+struct Keyframes {
+    every: u32,
+    requested: bool,
+    ran: bool,
+    now: KeyframeFlags,
+}
+
+impl Keyframes {
+    fn begin_tick(&mut self, time: u32) {
+        let cold_start = !std::mem::replace(&mut self.ran, true);
+        let requested = std::mem::take(&mut self.requested);
+        let due = self.every > 0 && time.is_multiple_of(self.every);
+        self.now = KeyframeFlags { keyframe: cold_start || requested || due, cold_start };
+    }
+}
+
 struct HostState {
     config: SandboxConfig,
     limits: StoreLimits,
     terrains: BTreeMap<RoomName, Terrain>,
     sent_terrains: BTreeSet<RoomName>,
     active: Option<ActiveTick>,
+    keyframes: Keyframes,
     deadline: CpuDeadline,
 }
 
@@ -169,6 +189,7 @@ impl WasmBotInstance {
             terrains: BTreeMap::new(),
             sent_terrains: BTreeSet::new(),
             active: None,
+            keyframes: Keyframes::default(),
             deadline: CpuDeadline::start(cpu_loop_timeout_ms(CPU_MAX_PER_TICK), BOT_WALL_LIMIT_MS),
         };
         let mut store = Store::new(engine, state);
@@ -232,6 +253,11 @@ impl WasmBotInstance {
 
     pub fn set_cpu_bucket(&mut self, bucket: f64) {
         self.cpu_bucket = bucket.min(CPU_BUCKET_SIZE);
+    }
+
+    /// Makes the next tick a keyframe, from which a blackbox recording can be replayed.
+    pub fn request_keyframe(&mut self) {
+        self.store.data_mut().keyframes.requested = true;
     }
 
     pub fn run_tick(&mut self, world: &World, user: UserId) -> Result<WasmTickResult, WasmError> {
@@ -311,6 +337,11 @@ impl WasmBotInstance {
         let tick_snapshot = snapshot.to_tick_snapshot();
         self.sync_missing_terrains(snapshot);
         let tick_limit = cpu_tick_limit(self.cpu_bucket, config.cpu_limit);
+        let keyframes = &mut self.store.data_mut().keyframes;
+        keyframes.begin_tick(tick_snapshot.time);
+        if keyframes.now.keyframe {
+            self.last_revs = [0; CHANNEL_COUNT];
+        }
         let channel_revs = self.update_channel_revs(snapshot, &tick_snapshot);
 
         let header = TickHeader {
@@ -792,9 +823,33 @@ fn host_ext_dispatch(
     out_ptr: i32,
     out_cap: i32,
 ) -> i32 {
-    if tag != HOST_EXT_ROOM_STATUS || len < 4 || out_cap < 6 {
-        return -1;
+    match tag {
+        HOST_EXT_ROOM_STATUS if len >= 4 && out_cap >= 6 => ext_room_status(caller, ptr, out_ptr),
+        HOST_EXT_KEYFRAME_FLAG if out_cap >= 2 => {
+            let now = caller.data().keyframes.now;
+            let flags = [u8::from(now.keyframe), u8::from(now.cold_start)];
+            write_guest_bytes(&mut caller, out_ptr, &flags)
+        }
+        HOST_EXT_RECORD_EMIT => read_guest_bytes(&mut caller, ptr, len, MAX_FLUSH_BATCH_BYTES)
+            .and_then(|bytes| emit_record(caller.data_mut(), &bytes).ok())
+            .map_or(-1, |()| 0),
+        _ => -1,
     }
+}
+
+fn emit_record(state: &mut HostState, bytes: &[u8]) -> Result<(), WireError> {
+    let mut r = Reader::new(bytes);
+    state.keyframes.every = r.u32()?;
+    state.keyframes.requested |= r.u8()? != 0;
+    let visuals = vec![(r.string()?, r.string()?)];
+    let config = state.config;
+    if let Some(active) = state.active.as_mut() {
+        apply_batch_visuals_and_logs(active, config, visuals, None, Vec::new());
+    }
+    Ok(())
+}
+
+fn ext_room_status(mut caller: Caller<'_, HostState>, ptr: i32, out_ptr: i32) -> i32 {
     let Some(inp) = read_guest_bytes(&mut caller, ptr, 4, 4) else {
         return -1;
     };

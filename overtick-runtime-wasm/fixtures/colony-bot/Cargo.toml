@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-overtick-sdk = { path = "../../../overtick-sdk" }
+overtick-sdk = { path = "../../../overtick-sdk", features = ["blackbox"] }
 
 [profile.release]
 opt-level = "s"

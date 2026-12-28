@@ -2688,6 +2688,7 @@ dependencies = [
  "overtick-runtime-wasm",
  "overtick-sdk",
  "overtick-types",
+ "overtick-wire",
  "postcard",
  "rayon",
  "redb",

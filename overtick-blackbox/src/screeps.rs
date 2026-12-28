@@ -15,7 +15,7 @@ use futures_util::{
 use overtick_wire::{
     ChannelId,
     frame::{decode_room_status, decode_tick_frame_cached},
-    record::decode_record_packet,
+    record::{KEYFRAME_EXPRESSION, decode_record_packet},
 };
 use serde_json::Value;
 
@@ -397,7 +397,7 @@ async fn maybe_trigger_keyframe(
     let base = cfg.api_url.trim_end_matches('/');
     let url = format!("{base}/api/user/console");
     let body = serde_json::json!({
-        "expression": "globalThis.__otKeyframe = true;",
+        "expression": KEYFRAME_EXPRESSION,
         "shard": cfg.shard,
     });
     if let Ok(req) = client.post(&url)
