@@ -65,7 +65,7 @@ any replaces the module's defaults, `sector`, `director` and `tick-ms = 1000`.
 | Flag | Effect |
 | :--- | :--- |
 | `--db FILE` | Saves the world. Without it, stopping the server loses everything |
-| `--sector`, `--sectors WxH` | One 10×10 sector, or a grid of them |
+| `--sector`, `--sectors WxH` | One 10×10 sector, or a grid of them around the middle of the map |
 | `--seed N` | Another number gives another map |
 | `--director` | Adds invaders, power banks and deposits |
 | `--tick-ms N` | Milliseconds per tick; the default is 200 |

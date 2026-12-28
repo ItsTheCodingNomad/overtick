@@ -40,16 +40,19 @@ pub struct SectorConfig {
 }
 
 impl SectorConfig {
-    /// Builds a `sectors_x × sectors_y` multi-sector world bounded on all 4 sides by highways
-    /// (`(sectors_x * 10 + 1) × (sectors_y * 10 + 1)` rooms, e.g. `1×1 => 121`, `2×2 => 441`).
+    /// Builds a `sectors_x × sectors_y` world around the corner of `E0S0`, an odd sector lying
+    /// east or north, bounded on all 4 sides by highways.
+    ///
+    /// Each side of the axes has its own highway along them (`W0` beside `E0`), as in the official
+    /// world: 1 sector is 11 rooms wide, 2 are 22, 3 are 32 and 4 are 42.
     #[must_use]
     pub fn multi_sector(sectors_x: u8, sectors_y: u8, seed: u64) -> Self {
-        let sx = u16::from(sectors_x.max(1));
-        let sy = u16::from(sectors_y.max(1));
-        let width = sx * 10 + 1;
-        let height = sy * 10 + 1;
-        let origin_wx = 0;
-        let origin_wy = -i16::try_from(height).unwrap_or(11);
+        let rooms = |sectors: u8| if sectors == 0 { 0 } else { u16::from(sectors) * 10 + 1 };
+        let (east, west) = (rooms(sectors_x.max(1).div_ceil(2)), rooms(sectors_x / 2));
+        let (north, south) = (rooms(sectors_y.max(1).div_ceil(2)), rooms(sectors_y / 2));
+        let origin_wx = -west.cast_signed();
+        let origin_wy = -north.cast_signed();
+        let (width, height) = (west + east, north + south);
         Self {
             seed,
             origin_wx,
@@ -608,7 +611,7 @@ mod tests {
     fn multi_sector_generates_2x1_sectors_with_bidirectional_center_portals() {
         let cfg = SectorConfig::multi_sector(2, 1, 77);
         let world = generate_sector_world(cfg);
-        assert_eq!(world.rooms.len(), 21 * 11);
+        assert_eq!(world.rooms.len(), 22 * 11);
 
         let centers: Vec<RoomName> =
             world.rooms.keys().copied().filter(|&r| classify_room(r) == RoomKind::Center).collect();
@@ -633,6 +636,25 @@ mod tests {
         assert!(portals_a.iter().all(|&d| d == centers[1]));
         assert_eq!(portals_b.len(), 5);
         assert!(portals_b.iter().all(|&d| d == centers[0]));
+    }
+
+    #[test]
+    fn sectors_lie_around_the_origin() {
+        for (x, y, north_west, south_east) in [
+            (1, 1, "E0N10", "E10N0"),
+            (2, 1, "W10N10", "E10N0"),
+            (2, 2, "W10N10", "E10S10"),
+            (3, 3, "W10N20", "E20S10"),
+            (4, 4, "W20N20", "E20S20"),
+        ] {
+            let cfg = SectorConfig::multi_sector(x, y, 0);
+            let corner = |dx: u16, dy: u16| {
+                let (dx, dy) = (dx.cast_signed(), dy.cast_signed());
+                RoomName::from_coords(cfg.origin_wx + dx, cfg.origin_wy + dy).to_string()
+            };
+            assert_eq!(corner(0, 0), north_west, "{x}x{y}");
+            assert_eq!(corner(cfg.width - 1, cfg.height - 1), south_east, "{x}x{y}");
+        }
     }
 
     #[test]

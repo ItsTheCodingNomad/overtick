@@ -4,8 +4,18 @@ What a bot or a server owner has to change, newest first.
 
 ## 0.2.1 — Unreleased
 
-Nothing to change. The world map of the official client reaches every room of a world of more
-than 3×3 sectors, and shows owners and minerals of all of them when zoomed out.
+**Servers**
+
+- `--sectors` builds a new world around the corner of `E0S0`, as the official one is: `2x2` is
+  `W10N10` to `E10S10`, not `E0N20` to `E20N0`. Saved worlds stay as they are, and so do new ones
+  of one sector.
+- The world map of the official client reaches every room of a world of more than 3×3 sectors,
+  and shows owners and minerals of all of them when zoomed out.
+
+**Tests and simulators**
+
+- `SectorConfig::multi_sector` with more than one sector gives other rooms, by the same rule. Do
+  not set `origin_wx` or `origin_wy` of its result: `width` and `height` now go with them.
 
 ## 0.2.0 — 2026-12-28
 
