@@ -10,6 +10,9 @@ What a bot or a server owner has to change, newest first.
 - `POST /api/user/badge` accepts an integer `type`.
 - `POST /api/game/add-global-intent` takes market prices in credits, as the official one does. It
   took them in thousandths of a credit.
+- New maps follow the live server on highways: a crossroads terminal is sunk in rock and has no
+  hits, and a `--season12` keeper lair sits in a wall. Saved worlds stay as they are.
+- With Nix, an upgrade compiles only overtick's own crates, not its dependencies.
 
 ## 0.2.2 — 2026-12-28
 

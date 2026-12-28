@@ -6,7 +6,7 @@ use overtick_types::{
     constants::{
         EXTRACTOR_HITS, MINERAL_DENSITY, MINERAL_DENSITY_PROBABILITY,
         SOURCE_ENERGY_KEEPER_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY, TERMINAL_CAPACITY,
-        TERMINAL_HITS, TERMINAL_NODE_HITS,
+        TERMINAL_NODE_HITS,
     },
 };
 use rayon::prelude::*;
@@ -220,15 +220,14 @@ fn populate_highway(
     rng: &mut SplitMix64,
 ) {
     if is_highway_crossroads(room.name) {
-        if let Some(pos) = central_clearing(&room.terrain) {
-            room.structures.push(npc_terminal(id_gen.alloc(), pos));
+        if let Some(terminal) = npc_terminal(room, id_gen.alloc()) {
+            room.structures.push(terminal);
         }
-    } else if cfg.enable_highway_lairs {
-        let spots = clearings(&room.terrain);
-        if let Some(&pos) = spots.get(rng.below(spots.len() as u64) as usize) {
-            let data = StructureData::KeeperLair { next_spawn_time: None };
-            room.structures.push(natural_structure(id_gen.alloc(), pos, data));
-        }
+    } else if cfg.enable_highway_lairs
+        && let Some(pos) = pick(&wall_faces(&room.terrain), rng)
+    {
+        let data = StructureData::KeeperLair { next_spawn_time: None };
+        room.structures.push(natural_structure(id_gen.alloc(), pos, data));
     }
 }
 
@@ -243,17 +242,19 @@ fn central_clearing(terrain: &Terrain) -> Option<Pos> {
     clearings(terrain).into_iter().min_by_key(|p| p.range_to(center))
 }
 
-pub(crate) fn npc_terminal(id: ObjId, pos: Pos) -> Structure {
-    Structure {
-        id,
-        pos,
-        owner: None,
-        hits: TERMINAL_HITS,
-        hits_max: TERMINAL_HITS,
-        store: Store::with_general_capacity(TERMINAL_CAPACITY),
-        off: false,
-        data: StructureData::Terminal { cooldown_time: 0 },
-    }
+/// Live crossroads terminals have no hits and are sunk in solid rock, out of every creep's reach.
+pub(crate) fn npc_terminal(room: &RoomState, id: ObjId) -> Option<Structure> {
+    let center = Pos::new(25, 25)?;
+    let is_wall = |p| room.terrain.get(p) == TileTerrain::Wall;
+    let pos = room
+        .terrain
+        .walls()
+        .filter(|p| p.x().min(p.y()) > 0 && p.x().max(p.y()) < 49)
+        .filter(|&p| neighbors_with_self(p).all(is_wall))
+        .min_by_key(|p| p.range_to(center))?;
+    let data = StructureData::Terminal { cooldown_time: 0 };
+    let store = Store::with_general_capacity(TERMINAL_CAPACITY);
+    Some(Structure { store, ..natural_structure(id, pos, data) })
 }
 
 fn new_source(id_gen: &mut RoomIdGen, pos: Pos, capacity: u32) -> Source {
@@ -606,6 +607,32 @@ mod tests {
         assert!(
             w1.has_terminal_connection(RoomName::from_coords(0, -10), RoomName::from_coords(9, -1))
         );
+    }
+
+    #[test]
+    fn every_crossroads_terminal_is_sunk_in_rock_without_hits() {
+        for seed in 0..50 {
+            let world = generate_sector_world(SectorConfig::multi_sector(1, 1, seed));
+            for room in world.rooms.values().filter(|r| is_highway_crossroads(r.name)) {
+                let is_terminal = |s: &&Structure| s.structure_type() == StructureType::Terminal;
+                let terminal = room.structures.iter().find(is_terminal).expect("NPC terminal");
+                assert_eq!(terminal.hits, 0);
+                let is_wall = |p| room.terrain.get(p) == TileTerrain::Wall;
+                assert!(neighbors_with_self(terminal.pos).all(is_wall), "{} of {seed}", room.name);
+            }
+        }
+    }
+
+    #[test]
+    fn highway_lairs_sit_on_wall_faces_of_corridors() {
+        let cfg = SectorConfig { enable_highway_lairs: true, ..SectorConfig::default() };
+        for room in generate_sector_world(cfg).rooms.values().filter(|r| r.name.is_highway()) {
+            let is_lair = |s: &&Structure| s.structure_type() == StructureType::KeeperLair;
+            let lairs: Vec<Pos> = room.structures.iter().filter(is_lair).map(|s| s.pos).collect();
+            assert_eq!(lairs.len(), usize::from(is_highway_corridor(room.name)), "{}", room.name);
+            let faces = wall_faces(&room.terrain);
+            assert!(lairs.iter().all(|p| faces.contains(p)), "{}", room.name);
+        }
     }
 
     #[test]

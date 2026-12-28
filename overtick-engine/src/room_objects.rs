@@ -319,7 +319,10 @@ fn serialize_structure(s: &Structure, room_str: &str, power_enabled: bool) -> Va
             overtick_types::StructureType::Controller
                 | overtick_types::StructureType::KeeperLair
                 | overtick_types::StructureType::Portal
-        ) || matches!(s.data, StructureData::ConstructedWall { newbie_wall: true, .. });
+        ) || matches!(s.data, StructureData::ConstructedWall { newbie_wall: true, .. })
+            || matches!(s.data, StructureData::Terminal { .. })
+                && s.owner.is_none()
+                && s.hits_max == 0;
     let mut obj = json!({
         "_id": s.id.to_string(),
         "type": stype.screeps_name(),
@@ -623,6 +626,7 @@ mod tests {
                 { "type": "extractor", "x": 10, "y": 1, "user": "u1", "hits": 9, "hitsMax": 500, "cooldown": 4 },
                 { "type": "lab", "x": 11, "y": 1, "user": "u1", "hits": 9, "hitsMax": 500, "cooldownTime": 1009, "store": { "energy": 7, "X": 30 }, "storeCapacityResource": { "energy": 2000, "X": 3000 } },
                 { "type": "terminal", "x": 12, "y": 1, "user": "u1", "hits": 9, "hitsMax": 3000, "cooldownTime": 1009, "store": { "energy": 7 }, "storeCapacity": 300000 },
+                { "type": "terminal", "x": 30, "y": 1, "store": {}, "storeCapacity": 300000 },
                 { "type": "factory", "x": 13, "y": 1, "user": "u1", "hits": 9, "hitsMax": 1000, "level": 2, "cooldownTime": 1009, "store": {}, "storeCapacity": 50000 },
                 { "type": "nuker", "x": 14, "y": 1, "user": "u1", "hits": 9, "hitsMax": 1000, "cooldownTime": 1009, "store": { "G": 5 }, "storeCapacityResource": { "energy": 300000, "G": 5000 } },
                 { "type": "keeperLair", "x": 15, "y": 1, "nextSpawnTime": 1009 },
@@ -654,6 +658,9 @@ mod tests {
                 if !matches!(key.as_str(), "user" | "sign" | "reservation" | "structure") {
                     assert_eq!(got.get(key.as_str()), Some(value), "{}.{key}", want["type"]);
                 }
+            }
+            if want["type"] == "terminal" {
+                assert_eq!(got.get("hits"), want.get("hits"), "an NPC terminal has none");
             }
         }
 

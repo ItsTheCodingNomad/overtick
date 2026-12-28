@@ -4,8 +4,8 @@ use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchOpts, TerrainProvider, WorldPos, search,
 };
 use overtick_types::{
-    BodyPartType, Creep, CreepAction, Direction, Intent, MarketOrder, OrderType, Pos, ResourceType,
-    RoomName, Store, StructureType, Terrain, TileTerrain, UserId,
+    BodyPartType, Creep, CreepAction, Direction, Intent, MarketOrder, ObjId, OrderType, Pos,
+    ResourceType, RoomName, Store, Structure, StructureType, Terrain, UserId,
 };
 
 use crate::{
@@ -234,10 +234,10 @@ fn rotate_season12_traders(world: &mut World, cfg: Season12Config) {
         {
             continue;
         }
-        let Some(pos) = free_center_tile(room) else { continue };
+        let Some(terminal) = npc_terminal(room, ObjId::from_u64(0)) else { continue };
         let id = world.alloc_global_id(time);
         if let Some(room) = world.rooms.get_mut(&rname) {
-            room.structures.push(npc_terminal(id, pos));
+            room.structures.push(Structure { id, ..terminal });
         }
     }
 
@@ -274,21 +274,6 @@ fn rotate_season12_traders(world: &mut World, cfg: Season12Config) {
             },
         );
     }
-}
-
-fn free_center_tile(room: &RoomState) -> Option<Pos> {
-    let taken: Vec<Pos> = crate::director::room_object_positions(room)
-        .chain(room.unknown_obstacles.iter().copied())
-        .collect();
-    (0i16..23).find_map(|r| {
-        (-r..=r).flat_map(|dy| (-r..=r).map(move |dx| (dx, dy))).find_map(|(dx, dy)| {
-            if dx.abs().max(dy.abs()) != r {
-                return None;
-            }
-            let pos = Pos::new(u8::try_from(25 + dx).ok()?, u8::try_from(25 + dy).ok()?)?;
-            (room.terrain.get(pos) != TileTerrain::Wall && !taken.contains(&pos)).then_some(pos)
-        })
-    })
 }
 
 /// Deterministic 27-mix Season 12 Highway Keeper boost tiers derived from `id`.
@@ -334,7 +319,7 @@ fn boost_highway_keepers(room: &mut RoomState) {
 fn push_highway_keeper_intents(
     room: &RoomState,
     creep: &Creep,
-    node_id: overtick_types::ObjId,
+    node_id: ObjId,
     node_pos: Pos,
     out: &mut Vec<(UserId, Intent)>,
 ) {
@@ -633,7 +618,7 @@ mod tests {
         for r in crossroads {
             let term = world.rooms[&r].structures.iter().find(|s| npc_terminal(s));
             let term = term.expect("NPC terminal placed");
-            assert_ne!(world.rooms[&r].terrain.get(term.pos), TileTerrain::Wall);
+            assert_eq!(world.rooms[&r].terrain.get(term.pos), TileTerrain::Wall);
             assert!(world.orders.values().any(|o| o.user.is_none() && o.room_name == Some(r)));
         }
     }

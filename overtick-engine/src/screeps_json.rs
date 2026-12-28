@@ -931,7 +931,12 @@ fn parse_structure(
     let stype = parse_structure_type(kind)?;
     let owner = mapper.optional_id(obj, "user");
     let (mut def_hits, mut def_hits_max, def_cap) = default_structure_stats(stype);
-    if stype == StructureType::InvaderCore && obj.get("deployTime").is_some_and(|v| !v.is_null()) {
+    let hitless = match stype {
+        StructureType::InvaderCore => obj.get("deployTime").is_some_and(|v| !v.is_null()),
+        StructureType::Terminal => owner.is_none(),
+        _ => false,
+    };
+    if hitless {
         def_hits = 0;
         def_hits_max = 0;
     }
