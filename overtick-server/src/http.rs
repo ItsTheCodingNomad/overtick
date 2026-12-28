@@ -903,7 +903,7 @@ pub(crate) fn parse_room_coordinate(raw: Option<&Value>) -> Option<u8> {
     let n = match raw.as_str() {
         Some(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
         Some(_) => return None,
-        None => raw.as_u64()?,
+        None => raw.cast_f64().filter(|n| n.fract() == 0.0 && *n >= 0.0)? as u64,
     };
     u8::try_from(n).ok()
 }
@@ -1147,14 +1147,19 @@ struct SegmentQuery {
     segment: Option<String>,
 }
 
+/// JS `parseInt(raw)` of a non-negative number or string.
+pub(crate) fn parse_uint(raw: &Value) -> Option<u64> {
+    let Some(s) = raw.as_str() else {
+        return raw.cast_f64().filter(|n| *n >= 0.0).map(|n| n as u64);
+    };
+    let s = s.trim_start();
+    let digits = s.find(|c: char| !c.is_ascii_digit()).map_or(s, |end| &s[..end]);
+    digits.parse().ok()
+}
+
 /// Official `parseInt(segment)` accepting `0..=99`.
 fn parse_segment_id(raw: &Value) -> Option<u8> {
-    let parsed = raw.as_u64().or_else(|| {
-        let s = raw.as_str()?.trim_start();
-        let digits = s.find(|c: char| !c.is_ascii_digit()).map_or(s, |end| &s[..end]);
-        digits.parse::<u64>().ok()
-    })?;
-    u8::try_from(parsed).ok().filter(|&id| id < 100)
+    parse_uint(raw).and_then(|n| u8::try_from(n).ok()).filter(|&id| id < 100)
 }
 
 async fn api_get_memory_segment(

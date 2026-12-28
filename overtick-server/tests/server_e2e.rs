@@ -2299,6 +2299,7 @@ async fn power_creep_leaderboard_invader_notify_and_global_intent_endpoints() {
     let alice = UserId(10);
     let (mut world, r1, _) = make_server_world(alice);
     world.users.get_mut(&alice).unwrap().power = 10_000_000;
+    world.users.get_mut(&alice).unwrap().credits_milli = 1_000_000;
     let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
     let app = build_router(state.clone());
     let (_, tok) = state.register_or_signin("alice").unwrap();
@@ -2367,6 +2368,27 @@ async fn power_creep_leaderboard_invader_notify_and_global_intent_endpoints() {
     state.step_once();
     assert!(state.world_clone().power_creeps.values().any(|p| p.name == "Pc2"));
 
+    let market = |name: &'static str, intent: Value| {
+        let (app, tok) = (app.clone(), tok.clone());
+        async move {
+            let body = json!({ "name": name, "intent": intent });
+            post_json(&app, &tok, "/api/game/add-global-intent", &body).await
+        }
+    };
+    let order =
+        json!({ "type": "sell", "resourceType": "pixel", "price": 1.5, "totalAmount": "7" });
+    assert_eq!(market("createOrder", order).await["ok"], 1);
+    state.step_once();
+    let only_order =
+        || state.world_clone().orders.values().find(|o| o.user == Some(alice)).cloned();
+    let order = only_order().unwrap();
+    assert_eq!((order.price_milli, order.total_amount), (1_500, 7), "a price is in credits");
+    let id = order.id.to_string();
+    let change = json!({ "orderId": id, "newPrice": "2" });
+    assert_eq!(market("changeOrderPrice", change).await["ok"], 1);
+    state.step_once();
+    assert_eq!(only_order().unwrap().price_milli, 2_000);
+
     let spawn_id = ObjId::from_u64(2).to_string();
     let notify = |id: String| {
         let (app, tok) = (app.clone(), tok.clone());
@@ -2399,6 +2421,16 @@ async fn power_creep_leaderboard_invader_notify_and_global_intent_endpoints() {
     };
     assert_eq!(remove(inv_id.clone()).await["ok"], 1);
     assert_eq!(remove(inv_id).await["error"], "invalid object");
+
+    for (kind, ok) in
+        [(json!(5), true), (json!(5.0), true), (json!(25), false), (json!("5"), false)]
+    {
+        let badge = json!({
+            "type": kind, "color1": "#ff0000", "color2": "#00ff00", "color3": "#0000ff", "param": 0,
+        });
+        let set = post_json(&app, &tok, "/api/user/badge", &json!({ "badge": badge })).await;
+        assert_eq!(set.get("ok").is_some(), ok, "{set}");
+    }
 
     let (st, _) = http_call(
         app.clone(),

@@ -14,8 +14,11 @@ use serde::Deserialize;
 use simd_json::{OwnedValue as Value, json, prelude::*};
 
 use crate::{
-    http::{Json, Query, extract_auth_user, js_truthy, parse_room_coordinate, parse_room_name},
-    http_extra::api_user_power_creeps,
+    http::{
+        Json, Query, extract_auth_user, js_truthy, parse_room_coordinate, parse_room_name,
+        parse_uint,
+    },
+    http_extra::{api_user_power_creeps, js_to_number},
     runtime::{ServerError, ServerState},
 };
 
@@ -342,7 +345,13 @@ fn field_id(i: &Value, key: &str) -> Option<ObjId> {
 }
 
 fn field_u32(i: &Value, key: &str) -> Option<u32> {
-    i.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+    i.get(key).and_then(parse_uint).and_then(|n| u32::try_from(n).ok())
+}
+
+/// Official `price` transform: credits in, millicredits out.
+fn field_price(i: &Value, key: &str) -> Option<u64> {
+    let milli = (js_to_number(i.get(key)?) * 1000.0).round();
+    (milli > 0.0).then_some(milli as u64)
 }
 
 fn field_room(i: &Value, key: &str) -> Option<RoomName> {
@@ -354,7 +363,7 @@ fn field_enum<T: serde::de::DeserializeOwned>(i: &Value, key: &str) -> Option<T>
 }
 
 /// Maps an official `users.intents` global entry (`market.js` / `power-creeps.js` intent
-/// shapes; prices in millicredits) onto a typed `GlobalIntent`.
+/// shapes; prices in credits) onto a typed `GlobalIntent`.
 fn parse_global_intent(state: &ServerState, name: &str, i: &Value) -> Option<GlobalIntent> {
     let market = |a| Some(GlobalIntent::Market(a));
     let power = |a| Some(GlobalIntent::PowerCreep(a));
@@ -362,14 +371,14 @@ fn parse_global_intent(state: &ServerState, name: &str, i: &Value) -> Option<Glo
         "createOrder" => market(MarketAction::CreateOrder {
             order_type: field_enum(i, "type")?,
             resource_type: field_enum(i, "resourceType")?,
-            price_milli: i.get("price").and_then(Value::as_u64)?,
+            price_milli: field_price(i, "price")?,
             total_amount: field_u32(i, "totalAmount")?,
             room_name: field_room(i, "roomName"),
         }),
         "cancelOrder" => market(MarketAction::CancelOrder(field_id(i, "orderId")?)),
         "changeOrderPrice" => market(MarketAction::ChangeOrderPrice {
             order_id: field_id(i, "orderId")?,
-            new_price_milli: i.get("newPrice").and_then(Value::as_u64)?,
+            new_price_milli: field_price(i, "newPrice")?,
         }),
         "extendOrder" => market(MarketAction::ExtendOrder {
             order_id: field_id(i, "orderId")?,
@@ -405,7 +414,7 @@ fn parse_power_global(
             id: field_id(i, "id")?,
             power: i
                 .get("power")
-                .and_then(Value::as_u64)
+                .and_then(parse_uint)
                 .and_then(|p| u16::try_from(p).ok())
                 .and_then(PowerId::from_u16)?,
         },

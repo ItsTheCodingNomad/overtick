@@ -517,7 +517,7 @@ fn flag_coord(raw: Option<&Value>) -> Option<u8> {
 }
 
 fn flag_color(raw: Option<&Value>) -> Option<Color> {
-    raw.and_then(Value::as_u64).and_then(|c| u8::try_from(c).ok()).and_then(Color::from_u8)
+    flag_coord(raw).and_then(Color::from_u8)
 }
 
 async fn api_create_flag(
@@ -567,9 +567,9 @@ async fn api_remove_flag(
 #[derive(Deserialize)]
 struct ChangeFlagColorReq {
     name: String,
-    color: u8,
+    color: Option<Value>,
     #[serde(rename = "secondaryColor")]
-    secondary_color: Option<u8>,
+    secondary_color: Option<Value>,
 }
 
 async fn api_change_flag_color(
@@ -580,10 +580,11 @@ async fn api_change_flag_color(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let (Some(c1), Some(c2)) =
-        (Color::from_u8(req.color), Color::from_u8(req.secondary_color.unwrap_or(req.color)))
-    else {
-        return (StatusCode::OK, Json(json!({ "error": "invalid color" })));
+    let (Some(c1), Some(c2)) = (
+        flag_color(req.color.as_ref()),
+        flag_color(req.secondary_color.as_ref().or(req.color.as_ref())),
+    ) else {
+        return (StatusCode::OK, Json(json!({ "error": "invalid params" })));
     };
     match state.change_flag_color_direct(uid, &req.name, c1, c2) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
@@ -933,7 +934,7 @@ async fn api_set_badge(
 }
 
 /// JS unary `+value` for the scalar JSON types (`NaN` for objects and unparsable strings).
-fn js_to_number(v: &Value) -> f64 {
+pub(crate) fn js_to_number(v: &Value) -> f64 {
     match v {
         Value::Static(simd_json::StaticNode::Null) => 0.0,
         Value::Static(simd_json::StaticNode::Bool(b)) => f64::from(u8::from(*b)),
@@ -961,7 +962,7 @@ fn normalize_badge(badge: &Value) -> Option<Value> {
         return None;
     }
     let ty = badge.get("type");
-    match ty.and_then(Value::as_f64) {
+    match ty.filter(|t| TypedScalarValue::is_number(*t)).and_then(ValueAsScalar::cast_f64) {
         Some(t) if !(1.0..=24.0).contains(&t) => return None,
         None if ty.is_some() => return None,
         _ => {}
