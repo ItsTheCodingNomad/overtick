@@ -2,6 +2,11 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.1.3 — 2026-12-28
+
+Nothing to change. `SimRunner::step_tick` returns the `TickReport` of the tick, so
+a simulation sees which queued intents were refused.
+
 ## 0.1.2 — 2026-12-27
 
 **Bots**
