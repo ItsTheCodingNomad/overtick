@@ -4,14 +4,15 @@ use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchOpts, TerrainProvider, WorldPos, search,
 };
 use overtick_types::{
-    BodyPartType, Creep, CreepAction, Direction, Intent, MarketOrder, ObjId, OrderType, Pos,
-    ResourceType, RoomName, Store, Structure, StructureType, Terrain, UserId,
+    BodyPartType, Creep, CreepAction, Direction, EffectId, Intent, MarketOrder, ObjId, OrderType,
+    Pos, ResourceType, RoomName, Store, Structure, StructureType, Terrain, UserId,
+    constants::STRONGHOLD_DECAY_TICKS,
 };
 
 use crate::{
     meter::RuleMod,
     state::{RoomState, TerminalTransfer, World},
-    worldgen::{is_highway_corridor, is_highway_crossroads, mix64, npc_terminal},
+    worldgen::{SplitMix64, is_highway_corridor, is_highway_crossroads, mix64, npc_terminal},
 };
 
 /// Official Season 12 live trader catalog: `(resource, price_milli, amount, commodity_tier)`.
@@ -62,7 +63,7 @@ pub struct Season12Config {
     pub rotating_traders: bool,
     pub trader_lifetime_min: u32,
     pub trader_lifetime_max: u32,
-    /// Season 12 score points awarded per commodity unit sold to NPC traders by tier `0..=5`.
+    /// Unused: a sale scores the price it was paid. Goes with the next breaking release.
     pub score_per_level: [u64; 6],
 }
 
@@ -122,7 +123,8 @@ impl RuleMod for Season12Mod {
         }
     }
 
-    fn post_room_tick(&self, room: &mut RoomState, _time: u32) {
+    fn post_room_tick(&self, room: &mut RoomState, time: u32) {
+        thin_stronghold_loot(room, time);
         if self.config.highway_keepers && is_highway_corridor(room.name) {
             boost_highway_keepers(room);
             for tomb in &mut room.tombstones {
@@ -173,8 +175,38 @@ impl RuleMod for Season12Mod {
             }
         }
         if self.config.rotating_traders {
-            score_season12_sales(world, self.config.score_per_level);
+            score_season12_sales(world);
             rotate_season12_traders(world, self.config);
+        }
+    }
+}
+
+/// Live Season 12 strongholds hold a fifth of the standard loot, in containers and core alike.
+fn thin_stronghold_loot(room: &mut RoomState, time: u32) {
+    const LOOT_DIVISOR: u32 = 5;
+    let RoomState { structures, ruins, effects, .. } = room;
+    let deployed = structures.iter().any(|s| {
+        s.structure_type() == StructureType::InvaderCore
+            && effects.get(&s.id).is_some_and(|list| {
+                list.iter().any(|e| {
+                    e.id == EffectId::COLLAPSE_TIMER && e.end_time == time + STRONGHOLD_DECAY_TICKS
+                })
+            })
+    });
+    let containers = structures.iter_mut().filter(|s| {
+        deployed && s.structure_type() == StructureType::Container && effects.contains_key(&s.id)
+    });
+    let cores = ruins
+        .iter_mut()
+        .filter(|r| r.structure_type == StructureType::InvaderCore && r.destroy_time == time);
+    for (id, store) in
+        containers.map(|s| (s.id, &mut s.store)).chain(cores.map(|r| (r.id, &mut r.store)))
+    {
+        let mut rng = SplitMix64::new(id.raw() as u64);
+        let loot: Vec<_> = store.iter().collect();
+        for (resource, amount) in loot {
+            let kept = (amount + rng.below(u64::from(LOOT_DIVISOR)) as u32) / LOOT_DIVISOR;
+            store.remove(resource, amount - kept);
         }
     }
 }
@@ -185,7 +217,7 @@ pub fn season12_commodity_tier(resource: ResourceType) -> Option<u8> {
     SEASON12_TRADER_CATALOG.iter().find(|&&(r, ..)| r == resource).map(|&(_, _, _, tier)| tier)
 }
 
-fn score_season12_sales(world: &mut World, per_level: [u64; 6]) {
+fn score_season12_sales(world: &mut World) {
     let last_tick = world.time.saturating_sub(1);
     for tx in world.transactions.iter().rev() {
         if tx.time < last_tick {
@@ -195,9 +227,10 @@ fn score_season12_sales(world: &mut World, per_level: [u64; 6]) {
             continue;
         }
         if let Some(seller) = tx.sender
-            && let Some(tier) = season12_commodity_tier(tx.resource_type)
+            && season12_commodity_tier(tx.resource_type).is_some()
+            && let Some(price) = tx.order_price_milli
         {
-            let pts = per_level[usize::from(tier.min(5))].saturating_mul(u64::from(tx.amount));
+            let pts = (price / 1000).saturating_mul(u64::from(tx.amount));
             *world.season12_scores.entry(seller).or_default() += pts;
         }
     }
@@ -323,8 +356,14 @@ fn push_highway_keeper_intents(
     node_pos: Pos,
     out: &mut Vec<(UserId, Intent)>,
 ) {
-    let melee_hostile = find_hostile_in_range(room, creep.pos, 1);
-    let ranged_hostile = find_hostile_in_range(room, creep.pos, 3);
+    // The engine's own keeper AI fights the hostiles in range; the node gets what is left.
+    let players = room.creeps.iter().map(|c| (c.owner, c.pos));
+    let hostile = players
+        .chain(room.power_creeps.iter().map(|p| (p.owner, p.pos)))
+        .filter(|(owner, _)| !owner.is_npc())
+        .map(|(_, pos)| creep.pos.range_to(pos))
+        .min()
+        .unwrap_or(u8::MAX);
     let dist = creep.pos.range_to(node_pos);
     if dist > 1
         && let Some(dir) = step_toward_node(room, creep.pos, node_pos)
@@ -334,38 +373,17 @@ fn push_highway_keeper_intents(
             Intent::Creep { actor: creep.id, action: CreepAction::Move(dir) },
         ));
     }
-    if let Some(target) = melee_hostile.or_else(|| (dist <= 1).then_some(node_id)) {
+    if dist <= 1 && hostile > 1 {
         out.push((
             UserId::SOURCE_KEEPER,
-            Intent::Creep { actor: creep.id, action: CreepAction::Attack(target) },
+            Intent::Creep { actor: creep.id, action: CreepAction::Attack(node_id) },
         ));
     }
-    if let Some(target) = ranged_hostile.or_else(|| (dist <= 3).then_some(node_id)) {
+    if dist <= 3 && hostile > 3 {
         out.push((
             UserId::SOURCE_KEEPER,
-            Intent::Creep { actor: creep.id, action: CreepAction::RangedAttack(target) },
+            Intent::Creep { actor: creep.id, action: CreepAction::RangedAttack(node_id) },
         ));
-    }
-}
-
-fn find_hostile_in_range(room: &RoomState, from: Pos, range: u8) -> Option<overtick_types::ObjId> {
-    let creep_target = room
-        .creeps
-        .iter()
-        .filter(|c| !c.owner.is_npc() && from.range_to(c.pos) <= range)
-        .min_by_key(|c| c.hits)
-        .map(|c| (c.hits, c.id));
-    let pc_target = room
-        .power_creeps
-        .iter()
-        .filter(|p| !p.owner.is_npc() && from.range_to(p.pos) <= range)
-        .min_by_key(|p| p.hits)
-        .map(|p| (p.hits, p.id));
-    match (creep_target, pc_target) {
-        (Some((ch, cid)), Some((ph, pid))) => Some(if ch <= ph { cid } else { pid }),
-        (Some((_, cid)), None) => Some(cid),
-        (None, Some((_, pid))) => Some(pid),
-        (None, None) => None,
     }
 }
 
@@ -410,6 +428,10 @@ mod tests {
     };
 
     use super::*;
+    use crate::{
+        stronghold::spawn_stronghold,
+        worldgen::{SectorConfig, generate_sector_world},
+    };
 
     #[test]
     fn season12_mod_enforces_no_portals_npc_market_own_terminals_and_highway_keepers() {
@@ -573,6 +595,45 @@ mod tests {
     }
 
     #[test]
+    fn season12_strongholds_hold_a_fifth_of_the_loot() {
+        let loot = |rule_mod: &dyn RuleMod| {
+            let mut world = generate_sector_world(SectorConfig::default());
+            let name: RoomName = "E4N4".parse().unwrap();
+            world.rooms.get_mut(&name).unwrap().structures.clear();
+            let core = spawn_stronghold(&mut world, name, 3, Some(2), 42).unwrap();
+            world.step_with_mod(&BTreeMap::new(), rule_mod);
+            world.step_with_mod(&BTreeMap::new(), rule_mod);
+            let count = |store: &Store| store.iter().map(|(_, n)| n).sum::<u32>();
+            let room = world.rooms.get_mut(&name).unwrap();
+            let containers: u32 = room
+                .structures
+                .iter()
+                .filter(|s| s.structure_type() == StructureType::Container)
+                .map(|s| count(&s.store))
+                .sum();
+
+            let hunter = ObjId::from_u64(777);
+            let target = room.structure_mut(core).unwrap();
+            target.hits = 1;
+            let beside = target.pos.step(Direction::Left).unwrap();
+            let body = [BodyPartType::Attack; 50];
+            room.effects.remove(&core);
+            room.structures.retain(|s| s.structure_type() != StructureType::Rampart);
+            room.creeps.push(Creep::new(hunter, "c", UserId(10), beside, &body));
+            let attack = Intent::Creep { actor: hunter, action: CreepAction::Attack(core) };
+            let intents = BTreeMap::from([(name, vec![(UserId(10), attack)])]);
+            world.step_with_mod(&intents, rule_mod);
+            let ruin = world.rooms[&name].ruins.iter().find(|r| r.structure_id == core).unwrap();
+            [containers, count(&ruin.store)]
+        };
+        let (full, thin) = (loot(&crate::NoopMod), loot(&Season12Mod::default()));
+        for (full, thin) in full.into_iter().zip(thin) {
+            // Each stack is rounded up or down on its own.
+            assert!(full > 25 && thin.abs_diff(full / 5) <= 9, "{full} became {thin}");
+        }
+    }
+
+    #[test]
     fn season12_highway_keepers_drop_nothing() {
         let tomb_is_empty = |room: &str, rule_mod: &dyn RuleMod| {
             let room: RoomName = room.parse().unwrap();
@@ -604,8 +665,7 @@ mod tests {
 
     #[test]
     fn season12_traders_place_missing_crossroads_terminal() {
-        let mut world =
-            crate::worldgen::generate_sector_world(crate::worldgen::SectorConfig::default());
+        let mut world = generate_sector_world(SectorConfig::default());
         let npc_terminal =
             |s: &Structure| s.structure_type() == StructureType::Terminal && s.owner.is_none();
         for room in world.rooms.values_mut() {
@@ -630,8 +690,7 @@ mod tests {
             constants::{TERMINAL_CAPACITY, TERMINAL_HITS, WALL_HITS},
         };
 
-        let mut world =
-            crate::worldgen::generate_sector_world(crate::worldgen::SectorConfig::default());
+        let mut world = generate_sector_world(SectorConfig::default());
         let u1 = UserId(10);
         world.register_user(u1, "seller");
 
@@ -692,7 +751,6 @@ mod tests {
             .find(|o| o.user.is_none() && o.order_type == OrderType::Buy)
             .cloned()
             .expect("S12 rotating trader buy order");
-        let tier = season12_commodity_tier(buy_order.resource_type).expect("catalog tier");
 
         // Step 2 (at time == 2): newbie wall expires AND player sells 1 unit to S12 trader for points!
         let deal = GlobalIntent::Market(MarketAction::Deal {
@@ -703,7 +761,7 @@ mod tests {
         world.step_with_global_and_mod(&BTreeMap::new(), &[(u1, deal)], &s12);
         assert_eq!(world.room_status_of(normal_room).status, RoomStatusKind::Normal);
         assert!(!world.rooms[&normal_room].structures.iter().any(|s| s.id == ObjId::from_u64(900)));
-        let expected_pts = s12.config.score_per_level[usize::from(tier)];
-        assert_eq!(world.season12_scores.get(&u1).copied(), Some(expected_pts));
+        let paid = buy_order.price_milli / 1000;
+        assert_eq!(world.season12_scores.get(&u1).copied(), Some(paid));
     }
 }

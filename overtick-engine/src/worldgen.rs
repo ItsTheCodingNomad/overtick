@@ -5,8 +5,7 @@ use overtick_types::{
     StructureData, Terrain, TileTerrain,
     constants::{
         EXTRACTOR_HITS, MINERAL_DENSITY, MINERAL_DENSITY_PROBABILITY,
-        SOURCE_ENERGY_KEEPER_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY, TERMINAL_CAPACITY,
-        TERMINAL_NODE_HITS,
+        SOURCE_ENERGY_KEEPER_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY, TERMINAL_NODE_HITS,
     },
 };
 use rayon::prelude::*;
@@ -252,9 +251,7 @@ pub(crate) fn npc_terminal(room: &RoomState, id: ObjId) -> Option<Structure> {
         .filter(|p| p.x().min(p.y()) > 0 && p.x().max(p.y()) < 49)
         .filter(|&p| neighbors_with_self(p).all(is_wall))
         .min_by_key(|p| p.range_to(center))?;
-    let data = StructureData::Terminal { cooldown_time: 0 };
-    let store = Store::with_general_capacity(TERMINAL_CAPACITY);
-    Some(Structure { store, ..natural_structure(id, pos, data) })
+    Some(natural_structure(id, pos, StructureData::Terminal { cooldown_time: 0 }))
 }
 
 fn new_source(id_gen: &mut RoomIdGen, pos: Pos, capacity: u32) -> Source {

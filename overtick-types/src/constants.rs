@@ -140,6 +140,8 @@ pub const TERMINAL_MIN_SEND: u32 = 100;
 pub const TERMINAL_NODE_HITS: u32 = 2_000_000;
 pub const TERMINAL_NODE_REPAIR_PER_TICK: u32 = 400;
 pub const TERMINAL_NODE_BLOCKER_CLEARANCE: u8 = 3;
+/// For a room with no spot at `TERMINAL_NODE_BLOCKER_CLEARANCE`.
+pub const TERMINAL_NODE_CRAMPED_CLEARANCE: u8 = 2;
 pub const OBSERVER_RANGE: u32 = 10;
 pub const GCL_MULTIPLY: u32 = 1_000_000;
 pub const GCL_POW: f64 = 2.4;

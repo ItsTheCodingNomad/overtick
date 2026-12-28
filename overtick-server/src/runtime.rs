@@ -12,9 +12,9 @@ use std::{
 
 pub use admin::PlayerSummary;
 use overtick_engine::{
-    ChainedMod, GlobalValidationCtx, IntentSink, RuleMod, Season12Mod, UnlimitedMeter, World,
-    WorldDirectorMod, WorldSnapshot, validate_global_intent, validate_visible_intent,
-    validation_ctx_for_world,
+    ChainedMod, DirectorConfig, GlobalValidationCtx, IntentSink, RuleMod, Season12Mod,
+    UnlimitedMeter, World, WorldDirectorMod, WorldSnapshot, validate_global_intent,
+    validate_visible_intent, validation_ctx_for_world,
 };
 use overtick_runtime_v8::{
     ForeignSegment, JsModule, RunningTick, V8BotWorker, V8Error, V8SandboxConfig, V8TickResult,
@@ -3616,7 +3616,11 @@ fn step_world_with_configured_mods(
     room_intents: &RoomIntentsMap,
     global_intents: &GlobalIntentsVec,
 ) {
-    let director = WorldDirectorMod::default();
+    // Season 12 traders have the crossroads terminals to themselves.
+    let director = WorldDirectorMod::new(DirectorConfig {
+        npc_market: !enable_season12,
+        ..DirectorConfig::default()
+    });
     let s12 = Season12Mod::default();
     let mut mods: Vec<&dyn RuleMod> = Vec::new();
     if enable_director {

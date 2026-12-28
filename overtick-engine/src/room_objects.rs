@@ -626,7 +626,7 @@ mod tests {
                 { "type": "extractor", "x": 10, "y": 1, "user": "u1", "hits": 9, "hitsMax": 500, "cooldown": 4 },
                 { "type": "lab", "x": 11, "y": 1, "user": "u1", "hits": 9, "hitsMax": 500, "cooldownTime": 1009, "store": { "energy": 7, "X": 30 }, "storeCapacityResource": { "energy": 2000, "X": 3000 } },
                 { "type": "terminal", "x": 12, "y": 1, "user": "u1", "hits": 9, "hitsMax": 3000, "cooldownTime": 1009, "store": { "energy": 7 }, "storeCapacity": 300000 },
-                { "type": "terminal", "x": 30, "y": 1, "store": {}, "storeCapacity": 300000 },
+                { "type": "terminal", "x": 30, "y": 1, "store": {}, "storeCapacity": 0 },
                 { "type": "factory", "x": 13, "y": 1, "user": "u1", "hits": 9, "hitsMax": 1000, "level": 2, "cooldownTime": 1009, "store": {}, "storeCapacity": 50000 },
                 { "type": "nuker", "x": 14, "y": 1, "user": "u1", "hits": 9, "hitsMax": 1000, "cooldownTime": 1009, "store": { "G": 5 }, "storeCapacityResource": { "energy": 300000, "G": 5000 } },
                 { "type": "keeperLair", "x": 15, "y": 1, "nextSpawnTime": 1009 },

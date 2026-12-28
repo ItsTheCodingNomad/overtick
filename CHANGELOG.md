@@ -2,6 +2,16 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.2.4 — Unreleased
+
+**Servers**
+
+- `--season12` follows the live season: a sale to a trader scores the price it was paid, not
+  1 to 243 points a unit; strongholds hold a fifth of the loot; `--director` no longer puts mineral
+  orders on the traders' terminals.
+- A room too cramped for a terminal node 3 tiles from everything gets one at 2, as in
+  `@screeps/common` 2.17.1.
+
 ## 0.2.3 — 2026-12-28
 
 **Servers**

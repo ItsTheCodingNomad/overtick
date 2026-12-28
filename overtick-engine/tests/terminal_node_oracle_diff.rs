@@ -651,6 +651,21 @@ fn diff_terminal_node_repair_activation_nuke_and_respawn() {
     });
     world.insert_room(room2);
 
+    // E4N0: its only wall is 2 tiles from a source, so the node settles for less clearance.
+    let r4: RoomName = "E4N0".parse().unwrap();
+    let mut terrain = Terrain::plain();
+    terrain.set(Pos::new(25, 25).unwrap(), TileTerrain::Wall);
+    let mut room4 = RoomState::empty(r4, terrain);
+    room4.sources.push(Source {
+        id: ObjId::from_u64(401),
+        pos: Pos::new(27, 25).unwrap(),
+        energy: SOURCE_ENERGY_CAPACITY,
+        energy_capacity: SOURCE_ENERGY_CAPACITY,
+        next_regeneration_time: None,
+        invader_harvested: 0,
+    });
+    world.insert_room(room4);
+
     let pairs = [(r0, r2), (r0, r1), (r1, r2)];
     let initial_oracle = world_to_oracle(&world);
     let empty_ticks: Vec<Value> = (0..4)
@@ -756,12 +771,18 @@ fn diff_terminal_node_repair_activation_nuke_and_respawn() {
     assert_eq!(r2_respawned.hits, 800);
     assert!(matches!(r2_respawned.data, StructureData::TerminalNode { active: false }));
 
-    // 5. Compare final oracle node counts, hits, and active flags in all 3 rooms!
+    // 5. Compare final oracle node counts, hits, and active flags in every room
+    let cramped = world.rooms[&r4]
+        .structures
+        .iter()
+        .find(|s| s.structure_type() == StructureType::TerminalNode)
+        .expect("E4N0 should have a node");
     let oracle_objs = oracle["objects"].as_array().unwrap();
     for (rname, expected_hits, expected_active) in [
         ("E0N0", 800u64, false),
         ("E1N0", u64::from(TERMINAL_NODE_HITS), true),
         ("E2N0", 800u64, false),
+        ("E4N0", u64::from(cramped.hits), false),
     ] {
         let nodes: Vec<&Value> = oracle_objs
             .iter()

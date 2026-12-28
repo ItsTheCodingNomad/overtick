@@ -2,7 +2,8 @@ use overtick_types::{
     ObjId, Pos, ROOM_SIZE, RoomName, Store, Structure, StructureData, StructureType,
     TerminalNetwork, TileTerrain,
     constants::{
-        TERMINAL_NODE_BLOCKER_CLEARANCE, TERMINAL_NODE_HITS, TERMINAL_NODE_REPAIR_PER_TICK,
+        TERMINAL_NODE_BLOCKER_CLEARANCE, TERMINAL_NODE_CRAMPED_CLEARANCE, TERMINAL_NODE_HITS,
+        TERMINAL_NODE_REPAIR_PER_TICK,
     },
 };
 
@@ -71,14 +72,17 @@ pub fn collect_terminal_node_blockers(room: &RoomState) -> Vec<Pos> {
 #[must_use]
 pub fn find_terminal_node_position(room: &RoomState, time: u32) -> Option<Pos> {
     // A room with no place for a node asks again every tick.
-    let mut walls = room.terrain.walls().peekable();
-    walls.peek()?;
+    room.terrain.walls().next()?;
     let blockers = collect_terminal_node_blockers(room);
-    let candidates: Vec<Pos> =
-        walls.filter(|&pos| is_valid_terminal_node_pos(room, pos, &blockers)).collect();
-    if candidates.is_empty() {
-        return None;
-    }
+    let faces: Vec<Pos> =
+        room.terrain.walls().filter(|&p| is_valid_terminal_node_pos(room, p, &[])).collect();
+    let candidates = [TERMINAL_NODE_BLOCKER_CLEARANCE, TERMINAL_NODE_CRAMPED_CLEARANCE]
+        .into_iter()
+        .map(|clearance| -> Vec<Pos> {
+            let clear = |p: &Pos| blockers.iter().all(|b| p.range_to(*b) >= clearance);
+            faces.iter().copied().filter(clear).collect()
+        })
+        .find(|spots| !spots.is_empty())?;
     let roll = SplitMix64::new(
         u64::from(room.name.wx.cast_unsigned()) << 48
             | u64::from(room.name.wy.cast_unsigned()) << 32

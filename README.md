@@ -6,7 +6,7 @@ Write your Screeps bot in Rust, test it in milliseconds, and ship the same
 - **5,000 ticks in 23 ms.** That is a one-room starter colony as native code, or
   111 ms as `.wasm` (Ryzen 9 9950X3D). Bot tests become ordinary `cargo test`s.
 - **The real rules.** The engine is a Rust port checked against the official
-  `@screeps/engine` 4.4.3 by differential tests and fuzzing. The same world and
+  `@screeps/engine` 4.4.4 by differential tests and fuzzing. The same world and
   bot always give the same result, and every intentional difference is
   [documented](docs/DIVERGENCES.md).
 - **One bot, three places.** The same code runs in the simulator, on your own
