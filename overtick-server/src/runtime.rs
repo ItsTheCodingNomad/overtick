@@ -65,6 +65,8 @@ pub enum ServerError {
     },
     #[error("JS modules bundle must contain a `main` module")]
     MissingMainModule,
+    #[error("this server runs only .wasm bots")]
+    WasmOnly,
     #[error("invalid branch name")]
     InvalidBranchName,
     #[error("no branch")]
@@ -154,6 +156,8 @@ pub struct ServerConfig {
     pub start_at: Option<SystemTime>,
     /// Lets no one make an account until [`ServerState::set_registration_open`].
     pub closed_registration: bool,
+    /// Runs no JavaScript: uploads and console commands are refused, and saved scripts stay idle.
+    pub wasm_only: bool,
 }
 
 impl Default for ServerConfig {
@@ -168,6 +172,7 @@ impl Default for ServerConfig {
             steam: None,
             start_at: None,
             closed_registration: false,
+            wasm_only: false,
         }
     }
 }
@@ -732,6 +737,7 @@ impl ServerState {
         patch: &BTreeMap<String, Option<JsModule>>,
         hash: Option<Value>,
     ) -> Result<u64, ServerError> {
+        self.require_js()?;
         let bname = validate_branch_name(branch)?;
         let _seat = self.claim_seat(user, self.next_seat_ticket())?;
         let merged: BTreeMap<String, JsModule> =
@@ -757,6 +763,10 @@ impl ServerState {
         self.persist_branches(user, &snapshot, is_active.then_some(&merged))?;
         self.publish_code_update(user, bname, &merged, ts_ms, hash);
         Ok(ts_ms)
+    }
+
+    fn require_js(&self) -> Result<(), ServerError> {
+        if self.inner.config.wasm_only { Err(ServerError::WasmOnly) } else { Ok(()) }
     }
 
     fn seat_active_js_branch(
@@ -965,6 +975,7 @@ impl ServerState {
         branch: &str,
         sim: bool,
     ) -> Result<(), ServerError> {
+        self.require_js()?;
         let _seat = self.claim_seat(user, self.next_seat_ticket())?;
         let (modules, snapshot) = {
             let mut map =
@@ -1295,17 +1306,15 @@ impl ServerState {
         self.inner.recent_logs.lock().ok().and_then(|m| m.get(&user).cloned()).unwrap_or_default()
     }
 
-    /// Returns `false` when the user's queue is full and `expression` was not queued.
-    pub fn queue_console(&self, user: UserId, expression: String) -> bool {
-        let Ok(mut q) = self.inner.pending_console.lock() else {
-            return false;
-        };
+    pub fn queue_console(&self, user: UserId, expression: String) -> Result<(), ServerError> {
+        self.require_js()?;
+        let mut q = self.inner.pending_console.lock().map_err(|_| ServerError::LockPoisoned)?;
         let entry = q.entry(user).or_default();
-        let fits = entry.len() < 32;
-        if fits {
-            entry.push(expression);
+        if entry.len() >= 32 {
+            return Err(ServerError::Rejected("too many console commands"));
         }
-        fits
+        entry.push(expression);
+        Ok(())
     }
 
     /// Official `/api/version` `users`: non-bot accounts with running code.
@@ -3397,9 +3406,15 @@ fn reload_persisted_bots(
     seated_wasm: &mut BTreeMap<UserId, WasmDigest>,
     user_branches: &mut BTreeMap<UserId, UserCodeBranches>,
 ) -> Result<(), ServerError> {
-    let seed_bucket = |uid: UserId, worker: &V8BotWorker| {
-        if let Some(u) = world.users.get(&uid) {
-            worker.set_cpu_bucket(u.cpu_bucket());
+    let seat_js = |uid: UserId, modules: BTreeMap<String, JsModule>, bots: &mut BTreeMap<_, _>| {
+        if config.wasm_only {
+            return;
+        }
+        if let Ok(inst) = V8BotWorker::spawn_bundle(modules, config.v8_sandbox) {
+            if let Some(u) = world.users.get(&uid) {
+                inst.set_cpu_bucket(u.cpu_bucket());
+            }
+            bots.insert(uid, SeatedBot::V8(inst));
         }
     };
     for (uid, wasm) in db.list_user_wasms()? {
@@ -3411,11 +3426,8 @@ fn reload_persisted_bots(
         }
     }
     for (uid, branch_state) in db.list_user_branches()? {
-        if let Some(active_mods) = branch_state.branches.get(&branch_state.active_branch)
-            && let Ok(inst) = V8BotWorker::spawn_bundle(active_mods.clone(), config.v8_sandbox)
-        {
-            seed_bucket(uid, &inst);
-            bots.insert(uid, SeatedBot::V8(inst));
+        if let Some(active_mods) = branch_state.branches.get(&branch_state.active_branch) {
+            seat_js(uid, active_mods.clone(), bots);
         }
         user_branches.insert(uid, branch_state);
     }
@@ -3426,10 +3438,7 @@ fn reload_persisted_bots(
         let mut branches = new_user_branches(DEFAULT_BRANCH);
         branches.branches.insert(DEFAULT_BRANCH.to_owned(), modules.clone());
         user_branches.insert(uid, branches);
-        if let Ok(inst) = V8BotWorker::spawn_bundle(modules, config.v8_sandbox) {
-            seed_bucket(uid, &inst);
-            bots.insert(uid, SeatedBot::V8(inst));
-        }
+        seat_js(uid, modules, bots);
     }
     Ok(())
 }

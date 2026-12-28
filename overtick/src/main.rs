@@ -152,6 +152,9 @@ struct ServeArgs {
     /// Let nobody make an account; `overtick admin registration open` lets them.
     #[arg(long)]
     closed_registration: bool,
+    /// Run only bots uploaded as a raw `.wasm`, and no JavaScript.
+    #[arg(long)]
+    wasm_only: bool,
     /// `Game.cpu.limit` for every player.
     #[arg(long, default_value_t = CPU_DEFAULT_LIMIT)]
     cpu_limit: f64,
@@ -250,6 +253,7 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
         enable_director: cfg.director,
         enable_season12: cfg.season12,
         closed_registration: cfg.closed_registration,
+        wasm_only: cfg.wasm_only,
         steam: std::env::var("STEAM_KEY").ok().filter(|k| !k.is_empty()).map(SteamConfig::new),
         ..ServerConfig::default()
     };

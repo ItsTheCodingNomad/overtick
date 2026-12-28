@@ -71,6 +71,7 @@ any replaces the module's defaults, `sector`, `director` and `tick-ms = 1000`.
 | `--tick-ms N` | Milliseconds per tick; the default is 200 |
 | `--season12` | Season 12 rules |
 | `--closed-registration` | Nobody new can make an account; see step 4 |
+| `--wasm-only` | Runs only bots uploaded as a raw `.wasm`. JavaScript uploads and console commands are refused; saved scripts stay, but do not run |
 | `--start-at TIME` | Holds the world still until then; see below |
 
 The map flags only apply to a new world: once the `--db` file holds one, that
@@ -168,7 +169,7 @@ This runs in Wasmtime and replaces your JavaScript branches on the server. The
 console shows its log but cannot run commands.
 
 **A JavaScript bot**, or a `.wasm` loaded by JavaScript, as on the official
-server: point your upload script at `http://HOST:21025` with the token. Or, for
+server, unless the host allows only raw `.wasm`: point your upload script at `http://HOST:21025` with the token. Or, for
 a single file:
 
 ```bash

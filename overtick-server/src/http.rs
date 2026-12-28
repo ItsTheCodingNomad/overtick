@@ -627,10 +627,10 @@ async fn api_post_console(
     if json!(req.expression.as_str()).encode().encode_utf16().count() > 1024 {
         return (StatusCode::OK, Json(json!({ "error": "expression size is too large" })));
     }
-    if !state.queue_console(uid, req.expression) {
-        return (StatusCode::OK, Json(json!({ "error": "too many console commands" })));
+    match state.queue_console(uid, req.expression) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
     }
-    (StatusCode::OK, Json(json!({ "ok": 1 })))
 }
 
 pub(crate) fn now_ms() -> u64 {

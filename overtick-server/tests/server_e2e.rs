@@ -3475,3 +3475,51 @@ fn world_stands_still_until_its_start() {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[compio::test]
+async fn wasm_only_runs_no_javascript_and_keeps_saved_scripts() {
+    let alice = UserId(1);
+    let db = std::env::temp_dir().join(format!("overtick-wasm-only-{}.redb", std::process::id()));
+    let start = |wasm_only| {
+        let config = ServerConfig { wasm_only, ..ServerConfig::default() };
+        let (world, ..) = make_server_world(alice);
+        ServerState::new(world, Some(WorldStore::open(&db).unwrap()), config).unwrap()
+    };
+    let script =
+        |text: &str| std::collections::BTreeMap::from([("main".to_owned(), text.to_owned())]);
+    let state = start(false);
+    state.upload_user_js(alice, &script("console.log('saved')")).unwrap();
+    state.flush_snapshot().unwrap();
+    drop(state);
+
+    let state = start(true);
+    assert_eq!(state.player_count(), 0);
+    let app = build_router(state.clone());
+    let token = state.issue_token(alice).unwrap();
+    for (uri, body) in [
+        ("/api/user/code", json!({ "branch": "default", "modules": { "main": "0" } })),
+        ("/api/user/console", json!({ "expression": "1" })),
+        (
+            "/api/user/set-active-branch",
+            json!({ "branch": "default", "activeName": "activeWorld" }),
+        ),
+    ] {
+        let answer = post_json(&app, &token, uri, &body).await;
+        assert_eq!(answer["error"], "this server runs only .wasm bots", "{uri}");
+    }
+    state.step_once();
+    assert_eq!(state.recent_logs(alice), Vec::<String>::new());
+    drop((app, state));
+
+    let state = start(false);
+    state.step_once();
+    assert!(state.recent_logs(alice).iter().any(|l| l.contains("saved")));
+    state.upload_user_wasm(alice, colony_wasm_bytes()).unwrap();
+    drop(state);
+    let state = start(true);
+    assert!(state.seated_wasm(alice).is_some());
+    state.upload_user_wasm(alice, colony_wasm_bytes()).unwrap();
+    assert_eq!(state.player_count(), 1);
+    drop(state);
+    std::fs::remove_file(&db).unwrap();
+}
