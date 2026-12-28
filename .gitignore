@@ -4,3 +4,6 @@ oracle/node_modules
 .env
 *.profraw
 *.profdata
+# Server worlds; they hold player tokens.
+*.redb
+*.redb.admin/

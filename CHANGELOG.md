@@ -2,7 +2,9 @@
 
 What a bot or a server owner has to change, newest first.
 
-## 0.2.1 — Unreleased
+## 0.2.1 — 2026-12-28
+
+The crates are on crates.io: `overtick-sdk = "0.2"` replaces the Git dependency.
 
 **Servers**
 
