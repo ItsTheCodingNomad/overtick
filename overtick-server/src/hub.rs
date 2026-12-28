@@ -1,12 +1,76 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+};
 
 use futures_channel::mpsc;
+use futures_util::{FutureExt, Stream, StreamExt};
 use overtick_types::{RoomName, UserId};
 use simd_json::{OwnedValue as Value, json, prelude::*};
 
 use crate::diff::format_user_id;
 
-pub type ClientTx = mpsc::UnboundedSender<String>;
+/// A client that leaves more than this unread is dropped.
+const MAX_UNREAD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MEMORY_SUBS_PER_CLIENT: usize = 100;
+
+/// The frames on their way to one client.
+#[must_use]
+pub fn client_channel() -> (ClientTx, ClientRx) {
+    let (tx, rx) = mpsc::unbounded();
+    let unread = Arc::new(AtomicUsize::new(0));
+    (ClientTx { tx, unread: Arc::clone(&unread) }, ClientRx { rx, unread })
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientTx {
+    tx: mpsc::UnboundedSender<String>,
+    unread: Arc<AtomicUsize>,
+}
+
+impl ClientTx {
+    /// Returns `false` once the client is gone or too far behind, which closes the channel.
+    pub fn send(&self, frame: String) -> bool {
+        if self.unread.fetch_add(frame.len(), Ordering::Relaxed) > MAX_UNREAD_BYTES {
+            self.tx.close_channel();
+        }
+        self.tx.unbounded_send(frame).is_ok()
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+#[derive(Debug)]
+pub struct ClientRx {
+    rx: mpsc::UnboundedReceiver<String>,
+    unread: Arc<AtomicUsize>,
+}
+
+impl ClientRx {
+    pub fn try_recv(&mut self) -> Option<String> {
+        self.next().now_or_never().flatten()
+    }
+}
+
+impl Stream for ClientRx {
+    type Item = String;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<String>> {
+        let frame = self.rx.poll_next_unpin(cx);
+        if let Poll::Ready(Some(frame)) = &frame {
+            self.unread.fetch_sub(frame.len(), Ordering::Relaxed);
+        }
+        frame
+    }
+}
 
 pub const MAX_ROOM_SUBS_PER_CLIENT: usize = 2;
 
@@ -215,7 +279,8 @@ impl SubscriptionHub {
         tx: ClientTx,
     ) {
         let list = self.memory_subs.entry(user).or_default();
-        if !list.iter().any(|s| s.client_id == client_id && s.channel == channel) {
+        let mut own = <[_]>::iter(list).filter(|s| s.client_id == client_id);
+        if own.clone().count() < MAX_MEMORY_SUBS_PER_CLIENT && !own.any(|s| s.channel == channel) {
             list.push(MemorySub { client_id, path, channel, tx });
         }
     }
@@ -297,13 +362,13 @@ impl SubscriptionHub {
 
     pub fn publish_map2(&mut self, room: RoomName, frame: &Value) {
         retain_subs(&mut self.map2_subs, room, |(_, channel, tx)| {
-            tx.unbounded_send(json!([channel, frame]).encode()).is_ok()
+            tx.send(json!([channel, frame]).encode())
         });
     }
 
     pub fn publish_map_visual(&mut self, user: UserId, visual: &str) {
         retain_subs(&mut self.map_visual_subs, user, |(_, channel, tx)| {
-            tx.unbounded_send(json!([channel, visual]).encode()).is_ok()
+            tx.send(json!([channel, visual]).encode())
         });
     }
 }
@@ -395,7 +460,7 @@ impl SubscriptionHub {
                 let overlay = sub.user.map_or_default(|uid| overlay_for_client(sub.client_id, uid));
                 json!([&sub.channel, overlay_frame(base_frame, time, overlay)]).encode()
             };
-            sub.tx.unbounded_send(msg).is_ok()
+            sub.tx.send(msg)
         });
         if list.is_empty() {
             self.room_subs.remove(&room);
@@ -548,7 +613,7 @@ impl SubscriptionHub {
             }
             let text = lookup_memory_path(&root, &sub.path)
                 .map_or_else(|()| "Incorrect memory path".to_owned(), js_display);
-            sub.tx.unbounded_send(json!([&sub.channel, text]).encode()).is_ok()
+            sub.tx.send(json!([&sub.channel, text]).encode())
         });
         if list.is_empty() {
             self.memory_subs.remove(&user);
@@ -644,5 +709,5 @@ fn remove_user_sub<K: Ord>(map: &mut BTreeMap<K, Vec<(u64, ClientTx)>>, client_i
 }
 
 fn broadcast_user_sub<K: Ord>(map: &mut BTreeMap<K, Vec<(u64, ClientTx)>>, user: K, msg: &str) {
-    retain_subs(map, user, |(_, tx)| tx.unbounded_send(msg.to_owned()).is_ok());
+    retain_subs(map, user, |(_, tx)| tx.send(msg.to_owned()));
 }

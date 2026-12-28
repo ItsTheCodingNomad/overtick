@@ -2,6 +2,22 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.2.7 — Unreleased
+
+**Servers**
+
+- A raw `.wasm` bot stays after a restart when its player has made a branch in the client. An empty
+  script used to take its place; such a bot comes back by itself.
+- A stalled connection no longer keeps the server from stopping: it saves after 3 seconds.
+- A room changed while someone signs up is saved as it is, not as it was before.
+- `--director` strongholds vary in level and loot. All were level 3 with Biomass goods.
+- Every 1000 ticks the transaction log drops all but the last 100 each player sent and received, as
+  the official server does hourly. It grew forever, and each save wrote it whole. The money history
+  gets shorter with it.
+- One player can no longer fill the server's memory: of Memory edits, 100 or 2 MB wait for a tick,
+  and their result stays within 2 MB; a player's own oldest messages go after 1000 or 2 MB; a
+  connection that leaves 16 MB unread is closed.
+
 ## 0.2.6 — 2026-12-28
 
 **Servers**

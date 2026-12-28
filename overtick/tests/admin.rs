@@ -223,6 +223,23 @@ fn the_world_is_managed_while_the_server_runs() {
 }
 
 #[test]
+fn a_stalled_request_does_not_hold_up_a_stop() {
+    let mut server = serve("admin-stalled");
+    let _stalled = server.connect("GET /api/version HTTP/1.1\r\nHost:");
+    let pid = server.child.id().to_string();
+    assert!(Command::new("kill").arg(&pid).status().expect("kill runs").success());
+    let stopping = Instant::now();
+    let status = loop {
+        if let Some(status) = server.child.try_wait().expect("a child") {
+            break status;
+        }
+        assert!(stopping.elapsed() < Duration::from_secs(20), "the server never stopped");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status}");
+}
+
+#[test]
 fn a_stopped_server_is_reported() {
     let mut server = serve("admin-stopped");
     server.child.kill().expect("the server stops");

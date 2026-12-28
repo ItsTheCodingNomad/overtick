@@ -16,7 +16,9 @@ pub mod runtime;
 mod steam;
 
 use std::{
+    future::IntoFuture,
     net::SocketAddr,
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,6 +27,7 @@ use std::{
 };
 
 use compio::net::TcpListener;
+use futures_util::future::{Either, select};
 pub use overtick_runtime_v8::JsModule;
 
 pub use crate::{
@@ -56,7 +59,7 @@ pub async fn serve(
     state.set_tick_interval(tick_interval);
     let tick_thread = std::thread::spawn(move || run_ticks(&tick_state, &stop_flag));
 
-    cyper_axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
+    serve_until_shutdown(listener, app).await?;
 
     stop.store(true, Ordering::Relaxed);
     let _ = tick_thread.join();
@@ -98,18 +101,39 @@ pub async fn serve_passive(state: ServerState, bind_addr: SocketAddr) -> Result<
         .await
         .map_err(|source| ServerError::Bind { addr: bind_addr, source })?;
     let app = build_router(state.clone());
-    cyper_axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
+    serve_until_shutdown(listener, app).await?;
     state.flush_snapshot()?;
     Ok(())
+}
+
+/// Open requests get a moment to finish: one that never does must not hold up the last save.
+async fn serve_until_shutdown(listener: TcpListener, app: axum::Router) -> std::io::Result<()> {
+    const DRAIN: Duration = Duration::from_secs(3);
+    let (stopping, stopped) = futures_channel::oneshot::channel();
+    let signal = async move {
+        shutdown().await;
+        let _ = stopping.send(());
+    };
+    let serving = cyper_axum::serve(listener, app).with_graceful_shutdown(signal).into_future();
+    let drained = async move {
+        if stopped.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        compio::time::sleep(DRAIN).await;
+    };
+    match select(pin!(serving), pin!(drained)).await {
+        Either::Left((served, _)) => served,
+        Either::Right(_) => Ok(()),
+    }
 }
 
 /// Ctrl-C, or SIGTERM as `systemctl stop`, `docker stop` and `kill` send it.
 async fn shutdown() {
     #[cfg(unix)]
     {
-        let ctrl_c = std::pin::pin!(compio::signal::ctrl_c());
-        let term = std::pin::pin!(compio::signal::unix::signal(libc::SIGTERM));
-        let _ = futures_util::future::select(ctrl_c, term).await;
+        let ctrl_c = pin!(compio::signal::ctrl_c());
+        let term = pin!(compio::signal::unix::signal(libc::SIGTERM));
+        let _ = select(ctrl_c, term).await;
     }
     #[cfg(not(unix))]
     let _ = compio::signal::ctrl_c().await;

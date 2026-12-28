@@ -72,6 +72,30 @@ pub(crate) fn process_global_market(
     for order in scratch.new_orders {
         world.orders.insert(order.id, order);
     }
+
+    if time.is_multiple_of(TRANSACTION_PURGE_INTERVAL) {
+        purge_transactions(&mut world.transactions);
+    }
+}
+
+/// The hour between official purges, at 3.6 s a tick.
+const TRANSACTION_PURGE_INTERVAL: u32 = 1000;
+
+/// Backend `purgeTransactions`: the last 100 of each sender and of each recipient stay.
+fn purge_transactions(transactions: &mut Vec<MarketTransaction>) {
+    const KEPT: u32 = 100;
+    let (mut sent, mut received) = (BTreeMap::new(), BTreeMap::new());
+    let mut counts = |t: &MarketTransaction| {
+        let sent: &mut u32 = sent.entry(t.sender).or_default();
+        let received: &mut u32 = received.entry(t.recipient).or_default();
+        let keep = *sent < KEPT || *received < KEPT;
+        *sent += 1;
+        *received += 1;
+        keep
+    };
+    transactions.reverse();
+    transactions.retain(|t| counts(t));
+    transactions.reverse();
 }
 
 fn market_action_stage(action: &MarketAction) -> u8 {
@@ -700,4 +724,36 @@ fn operate_terminal_multiplier(
             })
         })
         .map_or(1.0, |e| PowerId::OperateTerminal.info().effect_for(e.level))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_purge_keeps_the_last_hundred_each_way() {
+        let deal = |time, sender, recipient| MarketTransaction {
+            id: ObjId::from_u64(u64::from(time)),
+            time,
+            sender: Some(UserId(sender)),
+            recipient: Some(UserId(recipient)),
+            resource_type: ResourceType::Energy,
+            amount: 1,
+            from: None,
+            to: None,
+            order_id: None,
+            order_type: None,
+            order_price_milli: None,
+            description: None,
+        };
+        let mut world = World::new(1000);
+        world.transactions.push(deal(0, 1, 3));
+        world.transactions.extend((1..=150).map(|t| deal(t, 1, 2)));
+        process_global_market(&mut world, 999, &[]);
+        assert_eq!(world.transactions.len(), 151);
+        process_global_market(&mut world, 1000, &[]);
+        let times: Vec<u32> = world.transactions.iter().map(|t| t.time).collect();
+        // The first is the only one its recipient ever got.
+        assert_eq!(times, std::iter::once(0).chain(51..=150).collect::<Vec<_>>());
+    }
 }

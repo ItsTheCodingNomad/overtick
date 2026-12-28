@@ -3,7 +3,7 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::{OnceLock, mpsc as mpsc_std},
+    sync::{OnceLock, mpsc},
     time::{Duration, SystemTime},
 };
 
@@ -12,10 +12,10 @@ use axum::{
     http::{Request, StatusCode},
 };
 use compio::io::{AsyncReadExt, AsyncWriteExt};
-use futures_channel::mpsc;
 use overtick_engine::{RoomState, World};
 use overtick_server::{
     MemoryEdit, ServerConfig, ServerState, SteamConfig, WorldStore, build_router,
+    hub::{ClientRx, client_channel},
 };
 use overtick_types::{
     ObjId, Pos, ResourceType, RoomName, Source, Store, Structure, StructureData, Terrain, UserId,
@@ -270,7 +270,7 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
 
     // 5. Subscribe to W0N0 only -> W0N0 tracked, E0N0 untouched!
     let client_id = state.alloc_client_id();
-    let (tx, mut rx) = mpsc::unbounded();
+    let (tx, mut rx) = client_channel();
     let snap = state.subscribe_room(client_id, r1, tx).unwrap();
     assert!(snap["objects"].is_object());
     assert_eq!(state.tracked_diff_rooms(), 1);
@@ -280,7 +280,7 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
         state.step_once();
     }
     let mut frames = Vec::new();
-    while let Ok(msg) = rx.try_recv() {
+    while let Some(msg) = rx.try_recv() {
         frames.push(msg);
     }
     assert!(!frames.is_empty(), "expected incremental room diff frames for subscribed W0N0");
@@ -610,13 +610,13 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
 
     let rname: RoomName = room_str.parse().unwrap();
     let cid = state.alloc_client_id();
-    let (m_tx, mut m_rx) = mpsc::unbounded();
+    let (m_tx, mut m_rx) = client_channel();
     let map2_init = state.subscribe_map2(cid, rname, m_tx).unwrap();
     assert!(map2_init["c"].is_array());
 
     state.step_once();
     assert!(state.recent_logs(uid).iter().any(|l| l.starts_with("eval-ok:")));
-    assert!(m_rx.try_recv().is_ok());
+    assert!(m_rx.try_recv().is_some());
 
     let (st, _) = http_call(
         app.clone(),
@@ -872,11 +872,11 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
 
     // 5. Shard-prefixed room subscription echoes exact channel name, streams RoomVisuals, and publishes user/cpu
     let cid = state.alloc_client_id();
-    let (tx, mut rx) = mpsc::unbounded();
+    let (tx, mut rx) = client_channel();
     let _ = state
         .subscribe_room_for_user(cid, Some(uid), r_open, "room:shard0/E5N5".to_owned(), tx)
         .unwrap();
-    let (cpu_tx, mut cpu_rx) = mpsc::unbounded();
+    let (cpu_tx, mut cpu_rx) = client_channel();
     state.subscribe_cpu(cid, uid, cpu_tx);
     state.place_spawn(uid, r_open, Pos::new(25, 25).unwrap(), Some("Home")).unwrap();
     let mut seg_mods = std::collections::BTreeMap::new();
@@ -1200,9 +1200,9 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     let cid_alice = state.alloc_client_id();
     let cid_bob = state.alloc_client_id();
     let cid_anon = state.alloc_client_id();
-    let (tx_a, mut rx_a) = mpsc::unbounded();
-    let (tx_b, mut rx_b) = mpsc::unbounded();
-    let (tx_anon, mut rx_anon) = mpsc::unbounded();
+    let (tx_a, mut rx_a) = client_channel();
+    let (tx_b, mut rx_b) = client_channel();
+    let (tx_anon, mut rx_anon) = client_channel();
     let _ = state
         .subscribe_room_for_user(cid_alice, Some(alice), r1, "room:W0N0".to_owned(), tx_a)
         .unwrap();
@@ -1212,13 +1212,13 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     let _ =
         state.subscribe_room_for_user(cid_anon, None, r1, "room:W0N0".to_owned(), tx_anon).unwrap();
 
-    let (mv_tx, mut mv_rx) = mpsc::unbounded();
+    let (mv_tx, mut mv_rx) = client_channel();
     let mv_ch = format!("mapVisual:{:024x}", alice.0);
     let _ = state.subscribe_map_visual(cid_alice, alice, mv_ch.clone(), mv_tx);
 
     // 3. 2-room per-connection limit on cid_alice (already subscribed to r1)
-    let (tx_r2, _rx_r2) = mpsc::unbounded();
-    let (tx_r3, _rx_r3) = mpsc::unbounded();
+    let (tx_r2, _rx_r2) = client_channel();
+    let (tx_r3, _rx_r3) = client_channel();
     assert!(
         state
             .subscribe_room_for_user(cid_alice, Some(alice), r2, "room:W1N0".to_owned(), tx_r2)
@@ -1242,14 +1242,14 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     );
 
     // 4. user:<id>/code, user:<id>/set-active-branch, user:<id>/memory/<path>
-    let (code_tx, mut code_rx) = mpsc::unbounded();
-    let (br_tx, mut br_rx) = mpsc::unbounded();
-    let (mem_tx, mut mem_rx) = mpsc::unbounded();
+    let (code_tx, mut code_rx) = client_channel();
+    let (br_tx, mut br_rx) = client_channel();
+    let (mem_tx, mut mem_rx) = client_channel();
     state.subscribe_code(cid_alice, alice, code_tx);
     state.subscribe_branch(cid_alice, alice, br_tx);
     let mem_ch = format!("user:{:024x}/memory/stats.ticks", alice.0);
     state.subscribe_memory(cid_alice, alice, "stats.ticks".to_owned(), mem_ch.clone(), mem_tx);
-    assert!(mem_rx.try_recv().is_err(), "official watch sends nothing until the next tick");
+    assert!(mem_rx.try_recv().is_none(), "official watch sends nothing until the next tick");
 
     // Upload Alice & Bob bots drawing distinct visuals + Alice mutating Memory.stats.ticks
     let mut a_mods = std::collections::BTreeMap::new();
@@ -1280,7 +1280,7 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     let b_frame = rx_b.try_recv().unwrap();
     assert!(a_frame.contains("ALICE_ONLY") && !a_frame.contains("BOB_ONLY"), "a_frame={a_frame}");
     assert!(b_frame.contains("BOB_ONLY") && !b_frame.contains("ALICE_ONLY"), "b_frame={b_frame}");
-    if let Ok(anon_frame) = rx_anon.try_recv() {
+    if let Some(anon_frame) = rx_anon.try_recv() {
         assert!(!anon_frame.contains("ALICE_ONLY") && !anon_frame.contains("BOB_ONLY"));
     }
 
@@ -1303,7 +1303,7 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(mem_rx.try_recv().is_err());
+    assert!(mem_rx.try_recv().is_none());
     state.step_once();
     let mem_next = mem_rx.try_recv().unwrap();
     assert!(mem_next.contains(&mem_ch) && mem_next.contains(r#","2"]"#), "mem_next={mem_next}");
@@ -1395,8 +1395,8 @@ async fn phase1_and_phase3_isolation_persistence_and_extra_routes() {
     // 1. Per-viewer Flag isolation + `|`/`~` escaping + private `say` isolation
     let cid_a = state.alloc_client_id();
     let cid_b = state.alloc_client_id();
-    let (tx_a, _rx_a) = mpsc::unbounded();
-    let (tx_b, _rx_b) = mpsc::unbounded();
+    let (tx_a, _rx_a) = client_channel();
+    let (tx_b, _rx_b) = client_channel();
     let snap_a = state
         .subscribe_room_for_user(cid_a, Some(alice), r0, "room:W0N0".to_owned(), tx_a)
         .unwrap();
@@ -2794,9 +2794,9 @@ fn room_objects_carry_null_action_logs_decay_time_and_effect_durations() {
     assert!(patch["actionLog"]["say"].is_null());
 }
 
-fn drain_frames(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<Value> {
+fn drain_frames(rx: &mut ClientRx) -> Vec<Value> {
     let mut out = Vec::new();
-    while let Ok(msg) = rx.try_recv() {
+    while let Some(msg) = rx.try_recv() {
         let mut bytes = msg.into_bytes();
         out.push(simd_json::to_owned_value(&mut bytes).unwrap());
     }
@@ -2822,9 +2822,9 @@ fn room_frames_resend_flags_and_resume_limited_subscriptions() {
         )
         .unwrap();
     let cid = state.alloc_client_id();
-    let (tx1, mut rx1) = mpsc::unbounded();
-    let (tx2, _rx2) = mpsc::unbounded();
-    let (tx3, mut rx3) = mpsc::unbounded();
+    let (tx1, mut rx1) = client_channel();
+    let (tx2, _rx2) = client_channel();
+    let (tx3, mut rx3) = client_channel();
 
     let first =
         state.subscribe_room_for_user(cid, Some(alice), r1, "room:W0N0".into(), tx1).unwrap();
@@ -3422,8 +3422,8 @@ fn endless_loops_of_several_bots_overlap() {
 
 /// Its tick succeeds only while the other bot's tick is running too.
 struct Meeting {
-    tell: mpsc_std::Sender<()>,
-    hear: mpsc_std::Receiver<()>,
+    tell: mpsc::Sender<()>,
+    hear: mpsc::Receiver<()>,
     met: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -3444,8 +3444,8 @@ impl overtick_engine::Bot for Meeting {
 fn bots_outside_v8_overlap() {
     let state = ServerState::new(World::new(1), None, ServerConfig::default()).unwrap();
     let met = std::sync::Arc::default();
-    let (to_a, from_b) = mpsc_std::channel();
-    let (to_b, from_a) = mpsc_std::channel();
+    let (to_a, from_b) = mpsc::channel();
+    let (to_b, from_a) = mpsc::channel();
     for (id, tell, hear) in [(10, to_b, from_b), (11, to_a, from_a)] {
         let bot = Meeting { tell, hear, met: std::sync::Arc::clone(&met) };
         state.seat_native_bot(UserId(id), &format!("bot{id}"), Box::new(bot));
@@ -3471,7 +3471,7 @@ fn world_stands_still_until_its_start() {
             .block_on(overtick_server::serve(serving, bind, tick))
             .unwrap();
     });
-    let (tx, mut rx) = mpsc::unbounded();
+    let (tx, mut rx) = client_channel();
     state.subscribe_room(state.alloc_client_id(), room, tx).unwrap();
 
     for x in [30, 31, 32] {
@@ -3487,7 +3487,7 @@ fn world_stands_still_until_its_start() {
         .duration_since(SystemTime::now())
         .is_ok_and(|left| left > Duration::from_millis(500))
     {
-        while let Ok(frame) = rx.try_recv() {
+        while let Some(frame) = rx.try_recv() {
             shown |= frame.contains("Moved");
         }
         assert_eq!(state.time(), 10);
@@ -3561,4 +3561,129 @@ async fn wasm_only_runs_no_javascript_and_keeps_saved_scripts() {
     assert_eq!(state.player_count(), 1);
     drop(state);
     std::fs::remove_file(&db).unwrap();
+}
+
+#[test]
+fn a_new_branch_leaves_a_wasm_bot_seated_after_a_restart() {
+    let alice = UserId(1);
+    let db = std::env::temp_dir().join(format!("overtick-branch-{}.redb", std::process::id()));
+    let start = || {
+        let (world, ..) = make_server_world(alice);
+        let store = WorldStore::open(&db).unwrap();
+        ServerState::new(world, Some(store), ServerConfig::default()).unwrap()
+    };
+    let state = start();
+    state.upload_user_wasm(alice, colony_wasm_bytes()).unwrap();
+    state.clone_user_branch(alice, None, "notes", None).unwrap();
+    state.flush_snapshot().unwrap();
+    drop(state);
+    let state = start();
+    assert!(state.players().iter().any(|p| p.user == alice && p.bot == Some("wasm")));
+    drop(state);
+    std::fs::remove_file(&db).unwrap();
+}
+
+/// A room changed while another player signs up must not be saved as it was before.
+#[test]
+fn a_change_during_a_registration_is_saved() {
+    let bob = UserId(1);
+    let db = std::env::temp_dir().join(format!("overtick-signup-{}.redb", std::process::id()));
+    let (world, room, _) = make_server_world(bob);
+    let store = WorldStore::open(&db).unwrap();
+    let state = ServerState::new(world, Some(store), ServerConfig::default()).unwrap();
+    state.flush_snapshot().unwrap();
+    let signing_up = state.clone();
+    let signup = std::thread::spawn(move || {
+        signing_up.register_user_with_password_and_email("newbie", None, "pw").unwrap();
+    });
+    while state.find_user("newbie").is_none() {
+        std::hint::spin_loop();
+    }
+    state.respawn_user(bob).unwrap();
+    signup.join().unwrap();
+    state.flush_snapshot().unwrap();
+    let live = state.world_clone();
+    drop(state);
+    let saved = WorldStore::open(&db).unwrap().load_world().unwrap().unwrap();
+    assert_eq!(saved.rooms[&room].structures, live.rooms[&room].structures);
+    std::fs::remove_file(&db).unwrap();
+}
+
+#[test]
+fn memory_edits_of_one_tick_are_bounded() {
+    let alice = UserId(1);
+    let (world, ..) = make_server_world(alice);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let set = |path: &str, value: Value| {
+        state.queue_memory_edit(alice, MemoryEdit::Set(path.to_owned(), value))
+    };
+    let megabyte = || Value::from("x".repeat(1024 * 1024 - 100));
+    set("a", megabyte()).unwrap();
+    set("b", megabyte()).unwrap();
+    assert!(set("c", megabyte()).is_err());
+    state.step_once();
+    assert!(state.raw_memory(alice).len() > 2_000_000);
+
+    set("c", megabyte()).unwrap();
+    state.step_once();
+    assert!(state.raw_memory(alice).len() < 2 * 1024 * 1024);
+    assert!(state.recent_logs(alice).iter().any(|l| l.contains("exceeded 2 MB limit")));
+
+    state.queue_memory_edit(alice, MemoryEdit::Raw(b"not json".to_vec())).unwrap();
+    set("a.b", Value::from(1)).unwrap();
+    state.step_once();
+    assert_eq!(state.raw_memory(alice), b"not json", "an edit that throws changes nothing");
+
+    for i in 0..100 {
+        set("n", Value::from(i)).unwrap();
+    }
+    assert!(set("n", Value::from(100)).is_err());
+    state.queue_memory_edit(alice, MemoryEdit::Replace(None)).unwrap();
+    set("n", Value::from(7)).unwrap();
+    state.step_once();
+    assert_eq!(state.raw_memory(alice), br#"{"n":7}"#);
+}
+
+#[test]
+fn a_talkative_player_loses_only_their_own_messages() {
+    let (alice, bob) = (UserId(1), UserId(2_000));
+    let (mut world, ..) = make_server_world(alice);
+    world.register_user(bob, "bob");
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let kept = state.send_user_message(bob, alice, "hello");
+    for i in 0..1_005 {
+        state.send_user_message(alice, alice, &i.to_string());
+    }
+    assert_eq!(state.list_user_messages(alice, bob)[0].id, kept);
+    let own = state.list_user_messages(alice, alice);
+    assert_eq!((own.len(), own[0].text.as_str()), (1_000, "5"));
+    for _ in 0..30 {
+        state.send_user_message(alice, alice, &"x".repeat(100_000));
+    }
+    let own = state.list_user_messages(alice, alice);
+    assert_eq!(own.len(), 20, "2 MiB");
+    assert_eq!(state.list_user_messages(alice, bob).len(), 1);
+}
+
+#[compio::test]
+async fn a_client_that_does_not_read_is_dropped() {
+    let (tx, mut rx) = client_channel();
+    let frame = "x".repeat(1024 * 1024);
+    let mut sent = 0;
+    while tx.send(frame.clone()) {
+        sent += 1;
+        assert!(sent < 100);
+    }
+    assert!(tx.is_closed());
+    assert_eq!(drain_count(&mut rx), sent);
+
+    let (tx, mut rx) = client_channel();
+    for _ in 0..100 {
+        assert!(tx.send(frame.clone()), "a client that keeps up stays");
+        assert!(rx.try_recv().is_some());
+    }
+}
+
+fn drain_count(rx: &mut ClientRx) -> usize {
+    std::iter::from_fn(|| rx.try_recv()).count()
 }

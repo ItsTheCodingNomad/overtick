@@ -631,7 +631,8 @@ fn spawn_sk_stronghold(world: &mut World, seed: u64, time: u32) {
         else {
             continue;
         };
-        let _ = spawn_random_stronghold(world, rname, STRONGHOLD_DEPLOY_TICKS, seed ^ 0x3334);
+        let roll = room_rng(seed ^ 0x3334, rname, u64::from(time)).next_u64();
+        let _ = spawn_random_stronghold(world, rname, STRONGHOLD_DEPLOY_TICKS, roll);
     }
 }
 
@@ -748,6 +749,20 @@ mod tests {
                 assert!(on_wall_spot(room, d.pos));
             }
         }
+    }
+
+    #[test]
+    fn strongholds_differ_between_sectors() {
+        let mut world = generate_sector_world(SectorConfig::multi_sector(4, 4, 1));
+        spawn_sk_stronghold(&mut world, 1, 0);
+        let (mut levels, mut deposits) = (BTreeSet::new(), BTreeSet::new());
+        for s in world.rooms.values().flat_map(|r| &r.structures) {
+            if let StructureData::InvaderCore { level, deposit_type, .. } = &s.data {
+                levels.insert(*level);
+                deposits.insert(format!("{deposit_type:?}"));
+            }
+        }
+        assert!(levels.len() > 2 && deposits.len() > 2, "{levels:?} {deposits:?}");
     }
 
     #[test]

@@ -26,6 +26,7 @@ use overtick_types::{
     constants::{
         CPU_BUCKET_SIZE, NEWBIE_INVADER_GOAL, PLACE_SPAWN_RUIN_DECAY, RAW_MEMORY_MAX_BYTES,
         RESPAWN_RUIN_DECAY, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
+        validate_raw_memory,
     },
 };
 use overtick_wire::record::KEYFRAME_EXPRESSION;
@@ -255,6 +256,11 @@ struct BotTickBatch {
 
 /// Official `JSON.stringify(value).length` limit of `POST /user/memory`.
 const MEMORY_EDIT_MAX_CHARS: usize = 1024 * 1024;
+const MAX_PENDING_MEMORY_EDITS: usize = 100;
+
+/// What one player's sent messages may take up; each save writes them all.
+const MAX_SENT_MESSAGES: usize = 1000;
+const MAX_SENT_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// A queued `POST /user/memory` request.
 #[derive(Debug, Clone)]
@@ -269,26 +275,71 @@ pub enum MemoryEdit {
     Raw(Vec<u8>),
 }
 
+/// A player's edits since the last tick.
+#[derive(Debug, Default)]
+struct PendingMemoryEdits {
+    edits: Vec<MemoryEdit>,
+    chars: usize,
+}
+
+impl PendingMemoryEdits {
+    fn push(&mut self, edit: MemoryEdit, chars: usize) -> Result<(), ServerError> {
+        if matches!(edit, MemoryEdit::Raw(_) | MemoryEdit::Replace(_)) {
+            // Nothing is left of what earlier edits did.
+            *self = Self { edits: vec![edit], chars: 0 };
+            return Ok(());
+        }
+        if self.edits.len() >= MAX_PENDING_MEMORY_EDITS || self.chars + chars > RAW_MEMORY_MAX_BYTES
+        {
+            return Err(ServerError::Rejected("too many memory edits in one tick"));
+        }
+        self.edits.push(edit);
+        self.chars += chars;
+        Ok(())
+    }
+}
+
 /// The edited memory, and the console errors of edits whose hidden expression threw.
 fn apply_memory_edits(raw: Vec<u8>, edits: Vec<MemoryEdit>) -> (Vec<u8>, Vec<String>) {
-    let mut raw = raw;
     let mut errors = Vec::new();
+    let mut replaced = None;
+    let mut root = None;
+    let mut edited = false;
     for edit in edits {
-        let root = match edit {
+        let (path, value) = match edit {
             MemoryEdit::Raw(bytes) => {
-                raw = bytes;
+                (replaced, root, edited) = (Some(bytes), None, false);
                 continue;
             }
-            MemoryEdit::Replace(value) => Ok(lodash_extend_source(value)),
-            MemoryEdit::Set(path, value) => edit_memory_path(&raw, &path, Some(value)),
-            MemoryEdit::Delete(path) => edit_memory_path(&raw, &path, None),
+            MemoryEdit::Replace(value) => {
+                (root, edited) = (Some(lodash_extend_source(value)), true);
+                continue;
+            }
+            MemoryEdit::Set(path, value) => (path, Some(value)),
+            MemoryEdit::Delete(path) => (path, None),
         };
-        match root {
-            Ok(root) => raw = root.encode().into_bytes(),
+        let root = root.get_or_insert_with(|| memory_root(replaced.as_ref().unwrap_or(&raw)));
+        match edit_memory_path(root, &path, value) {
+            Ok(()) => edited = true,
             Err(e) => errors.push(e),
         }
     }
-    (raw, errors)
+    let new = root.filter(|_| edited).map(|root| root.encode().into_bytes()).or(replaced);
+    match new {
+        Some(new) if validate_raw_memory(&new).is_ok() => (new, errors),
+        Some(_) => {
+            errors.push("Error: Raw memory length exceeded 2 MB limit".to_owned());
+            (raw, errors)
+        }
+        None => (raw, errors),
+    }
+}
+
+fn memory_root(raw: &[u8]) -> Value {
+    simd_json::to_owned_value(&mut raw.to_vec())
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(Value::object)
 }
 
 /// lodash 3 `_.extend({}, source)`: object entries, array/string indices, nothing otherwise.
@@ -313,25 +364,20 @@ fn lodash_extend_source(value: Option<Value>) -> Value {
 
 /// JS `Memory['a']['b'] = value` / `delete Memory['a']['b']`: a primitive parent ignores
 /// the write, and a missing one throws the `TypeError` V8 reports (memory unchanged).
-fn edit_memory_path(raw: &[u8], path: &str, value: Option<Value>) -> Result<Value, String> {
-    let mut buf = raw.to_vec();
-    let mut root = simd_json::to_owned_value(&mut buf)
-        .ok()
-        .filter(Value::is_object)
-        .unwrap_or_else(Value::object);
+fn edit_memory_path(root: &mut Value, path: &str, value: Option<Value>) -> Result<(), String> {
     let segs: Vec<&str> = path.split('.').collect();
     let (leaf, parents) = segs.split_last().unwrap_or((&"", &[]));
-    if let Some(e) = memory_path_type_error(&root, parents, leaf, value.is_some()) {
+    if let Some(e) = memory_path_type_error(root, parents, leaf, value.is_some()) {
         return Err(e);
     }
-    let mut cur = Some(&mut root);
+    let mut cur = Some(root);
     for seg in parents {
         cur = cur.and_then(|v| memory_child(v, seg));
     }
     if let Some(parent) = cur {
         set_memory_child(parent, leaf, value);
     }
-    Ok(root)
+    Ok(())
 }
 
 fn memory_path_type_error(root: &Value, parents: &[&str], leaf: &str, set: bool) -> Option<String> {
@@ -436,7 +482,7 @@ struct ServerInner {
     diffs: Mutex<RoomDiffTracker>,
     recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
     pending_console: Mutex<BTreeMap<UserId, Vec<String>>>,
-    pending_memory_edits: Mutex<BTreeMap<UserId, Vec<MemoryEdit>>>,
+    pending_memory_edits: Mutex<BTreeMap<UserId, PendingMemoryEdits>>,
     /// Segments written over HTTP since this tick's bots started; they win over the bots' saves.
     http_segment_writes: Mutex<BTreeSet<(UserId, u8)>>,
     pending_ui_intents: Mutex<RoomIntentsMap>,
@@ -1069,58 +1115,51 @@ impl ServerState {
         {
             return Err(ServerError::UserAlreadyExists);
         }
-        let (user_id, world_snap) = {
-            let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
-            if world.users.values().any(|u| u.username.eq_ignore_ascii_case(trimmed)) {
-                return Err(ServerError::UserAlreadyExists);
-            }
-            let uid = add_user(&mut world, trimmed);
-            (uid, world.clone())
-        };
+        // Slow, so before `create_account` takes its locks.
         let record = auth::hash_password(password);
         let token = auth::generate_token();
-        self.persist_new_user_atomic(
-            &world_snap,
-            NewAccount {
-                user: user_id,
-                password: Some(&record),
-                email_lower: email_norm.as_deref(),
-                steam_id: None,
-                token: &token,
-            },
-        )?;
+        let user_id = self.create_account(trimmed, |user| NewAccount {
+            user,
+            password: Some(&record),
+            email_lower: email_norm.as_deref(),
+            steam_id: None,
+            token: &token,
+        })?;
         self.store_registered_credentials(user_id, record, email_norm, token.clone());
         Ok((user_id, token))
     }
 
-    fn persist_new_user_atomic(
+    /// Adds a player to the world and saves them; an empty `name` is one yet to be picked.
+    fn create_account<'a>(
         &self,
-        world_snap: &World,
-        account: NewAccount<'_>,
-    ) -> Result<(), ServerError> {
-        let Some(ref db_lock) = self.inner.store else {
-            return Ok(());
+        name: &str,
+        account: impl FnOnce(UserId) -> NewAccount<'a>,
+    ) -> Result<UserId, ServerError> {
+        let db = match &self.inner.store {
+            Some(lock) => Some(lock.lock().map_err(|_| ServerError::LockPoisoned)?),
+            None => None,
         };
-        let Ok(db) = db_lock.lock() else {
-            return Err(ServerError::LockPoisoned);
+        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        if !name.is_empty() && world.users.values().any(|u| u.username.eq_ignore_ascii_case(name)) {
+            return Err(ServerError::UserAlreadyExists);
+        }
+        let user = add_user(&mut world, name);
+        let Some(db) = db else {
+            return Ok(user);
         };
+        // The copy and the rooms to save from it are taken under one lock: a change in between
+        // would count as saved without being in the copy.
+        let world_snap = world.clone();
+        let dirty = take_set(&self.inner.dirty_rooms);
+        drop(world);
         let already_persisted = self.inner.persisted_once.load(Ordering::Acquire);
-        let dirty = if already_persisted {
-            Some(take_set(&self.inner.dirty_rooms))
-        } else {
-            if let Ok(mut d) = self.inner.dirty_rooms.lock() {
-                d.clear();
-            }
-            None
-        };
-        if let Err(err) = db.save_new_user_atomic(world_snap, dirty.as_ref(), account) {
-            if let Some(d) = dirty {
-                extend_set(&self.inner.dirty_rooms, d);
-            }
+        let to_save = already_persisted.then_some(&dirty);
+        if let Err(err) = db.save_new_user_atomic(&world_snap, to_save, account(user)) {
+            extend_set(&self.inner.dirty_rooms, dirty);
             return Err(err.into());
         }
         self.inner.persisted_once.store(true, Ordering::Release);
-        Ok(())
+        Ok(user)
     }
 
     fn store_registered_credentials(
@@ -1170,22 +1209,14 @@ impl ServerState {
         if !self.is_registration_open() {
             return Err(ServerError::RegistrationClosed);
         }
-        let (user, world_snap) = {
-            let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
-            let user = add_user(&mut world, "");
-            (user, world.clone())
-        };
         let token = auth::generate_token();
-        self.persist_new_user_atomic(
-            &world_snap,
-            NewAccount {
-                user,
-                password: None,
-                email_lower: None,
-                steam_id: Some(steam_id),
-                token: &token,
-            },
-        )?;
+        let user = self.create_account("", |user| NewAccount {
+            user,
+            password: None,
+            email_lower: None,
+            steam_id: Some(steam_id),
+            token: &token,
+        })?;
         steam_ids.insert(steam_id, user);
         if let Ok(mut tokens) = self.inner.tokens.write() {
             tokens.insert(token.clone(), user);
@@ -1245,35 +1276,20 @@ impl ServerState {
         if trimmed.is_empty() || trimmed.len() > 32 {
             return Err(ServerError::InvalidUsername);
         }
-        let (user_id, created_snap) = {
-            let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
-            if let Some(existing) =
-                world.users.values().find(|u| u.username.eq_ignore_ascii_case(trimmed))
-            {
-                (existing.id, None)
-            } else {
-                let uid = add_user(&mut world, trimmed);
-                (uid, Some(world.clone()))
-            }
-        };
-        if let Some(world_snap) = created_snap {
-            let token = auth::generate_token();
-            self.persist_new_user_atomic(
-                &world_snap,
-                NewAccount {
-                    user: user_id,
-                    password: None,
-                    email_lower: None,
-                    steam_id: None,
-                    token: &token,
-                },
-            )?;
-            if let Ok(mut tokens) = self.inner.tokens.write() {
-                tokens.insert(token.clone(), user_id);
-            }
-            return Ok((user_id, token));
+        if let Some(existing) = self.find_user(trimmed) {
+            return Ok((existing, self.issue_token(existing)?));
         }
-        let token = self.issue_token(user_id)?;
+        let token = auth::generate_token();
+        let user_id = self.create_account(trimmed, |user| NewAccount {
+            user,
+            password: None,
+            email_lower: None,
+            steam_id: None,
+            token: &token,
+        })?;
+        if let Ok(mut tokens) = self.inner.tokens.write() {
+            tokens.insert(token.clone(), user_id);
+        }
         Ok((user_id, token))
     }
 
@@ -1339,20 +1355,19 @@ impl ServerState {
     /// Official `POST /user/memory` queues a hidden console expression, so the edit composes
     /// with the script's own writes; here it is applied before the next tick's bots run.
     pub fn queue_memory_edit(&self, user: UserId, edit: MemoryEdit) -> Result<(), ServerError> {
-        let too_large = match &edit {
-            MemoryEdit::Replace(Some(v)) | MemoryEdit::Set(_, v) => {
-                v.encode().encode_utf16().count() > MEMORY_EDIT_MAX_CHARS
-            }
-            MemoryEdit::Raw(bytes) => bytes.len() > RAW_MEMORY_MAX_BYTES,
-            MemoryEdit::Replace(None) | MemoryEdit::Delete(_) => false,
+        let value_chars = |v: &Value| v.encode().encode_utf16().count();
+        let (chars, max) = match &edit {
+            MemoryEdit::Replace(v) => (v.as_ref().map_or(0, value_chars), MEMORY_EDIT_MAX_CHARS),
+            MemoryEdit::Set(path, v) => (path.len() + value_chars(v), MEMORY_EDIT_MAX_CHARS),
+            MemoryEdit::Delete(path) => (path.len(), MEMORY_EDIT_MAX_CHARS),
+            MemoryEdit::Raw(bytes) => (bytes.len(), RAW_MEMORY_MAX_BYTES),
         };
-        if too_large {
+        if chars > max {
             return Err(ServerError::Rejected("memory size is too large"));
         }
         let mut pending =
             self.inner.pending_memory_edits.lock().map_err(|_| ServerError::LockPoisoned)?;
-        pending.entry(user).or_default().push(edit);
-        Ok(())
+        pending.entry(user).or_default().push(edit, chars)
     }
 
     /// Returns each user's console errors from edits that threw.
@@ -1361,7 +1376,7 @@ impl ServerState {
             self.inner.pending_memory_edits.lock().map_or_default(|mut p| std::mem::take(&mut *p));
         let mut updates = BTreeMap::new();
         let mut errors = BTreeMap::new();
-        for (user, edits) in pending {
+        for (user, PendingMemoryEdits { edits, .. }) in pending {
             let (raw, errs) = apply_memory_edits(self.raw_memory(user), edits);
             updates.insert(user, raw);
             if !errs.is_empty() {
@@ -1879,9 +1894,7 @@ impl ServerState {
         let mem_len = self.raw_memory(user).len();
         if mem_len > 0 {
             let channel = format!("user:{}/cpu", crate::diff::format_user_id(user));
-            let _ = tx.unbounded_send(
-                simd_json::json!([channel, { "cpu": 0, "memory": mem_len }]).encode(),
-            );
+            tx.send(simd_json::json!([channel, { "cpu": 0, "memory": mem_len }]).encode());
         }
         if let Ok(mut hub) = self.inner.hub.lock() {
             hub.subscribe_cpu(client_id, user, tx);
@@ -2688,10 +2701,7 @@ impl ServerState {
         };
         if let Ok(mut list) = self.inner.messages.lock() {
             list.push(msg.clone());
-            if list.len() > 10_000 {
-                let excess = list.len() - 10_000;
-                list.drain(..excess);
-            }
+            drop_oldest_messages(&mut list, sender);
         }
         self.mark_extras_dirty();
         if let Ok(mut hub) = self.inner.hub.lock() {
@@ -3401,7 +3411,10 @@ fn reload_persisted_bots(
         }
     }
     for (uid, branch_state) in db.list_user_branches()? {
-        if let Some(active_mods) = branch_state.branches.get(&branch_state.active_branch) {
+        // A wasm player has branches once the client made one; their active one is empty.
+        if !seated_wasm.contains_key(&uid)
+            && let Some(active_mods) = branch_state.branches.get(&branch_state.active_branch)
+        {
             seat_js(uid, active_mods.clone(), bots);
         }
         user_branches.insert(uid, branch_state);
@@ -3463,6 +3476,25 @@ fn decode_json_entries(entries: Vec<(UserId, String)>) -> BTreeMap<UserId, Value
             simd_json::to_owned_value(&mut bytes).ok().map(|v| (u, v))
         })
         .collect()
+}
+
+/// Keeps what `sender` sent within its limits. Other players' messages stay.
+fn drop_oldest_messages(list: &mut Vec<UserMessage>, sender: UserId) {
+    let (mut count, mut bytes) = (0, 0);
+    let last_dropped = <[_]>::iter(list).rposition(|m| {
+        if m.sender == sender {
+            count += 1;
+            bytes += m.text.len();
+        }
+        count > MAX_SENT_MESSAGES || bytes > MAX_SENT_MESSAGE_BYTES
+    });
+    if let Some(last_dropped) = last_dropped {
+        let mut index = 0;
+        list.retain(|m| {
+            index += 1;
+            m.sender != sender || index > last_dropped + 1
+        });
+    }
 }
 
 fn take_set<T: Ord>(lock: &Mutex<BTreeSet<T>>) -> BTreeSet<T> {

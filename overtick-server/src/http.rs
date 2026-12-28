@@ -10,7 +10,6 @@ use axum::{
     routing::{get, post},
 };
 use cyper_axum::ws::{Message, WebSocket, WebSocketUpgrade};
-use futures_channel::mpsc;
 use futures_util::{FutureExt as _, StreamExt as _};
 use overtick_types::{Pos, RoomName, RoomStatusKind, StructureData, UserId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -22,10 +21,13 @@ use crate::{
     diff::{format_user_id, parse_user_id},
     gzip::{decode_gz_base64, encode_gz_base64, encode_zlib_base64},
     http_extra::mount_extra_routes,
+    hub::{ClientTx, client_channel},
     runtime::{MemoryEdit, ServerState},
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Clients send only sign-ins and channel names.
+const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
 
 pub(crate) struct Json<T>(pub(crate) T);
 
@@ -1256,11 +1258,13 @@ async fn sockjs_info() -> Json<Value> {
 }
 
 async fn ws_raw(ws: WebSocketUpgrade, State(state): State<ServerState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state, false))
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, false))
 }
 
 async fn ws_sockjs(ws: WebSocketUpgrade, State(state): State<ServerState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state, true))
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, true))
 }
 
 fn format_outbound(msg: &str, sockjs: bool, gzip: bool) -> String {
@@ -1298,7 +1302,7 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
         return;
     }
     let client_id = state.alloc_client_id();
-    let (tx, mut rx) = mpsc::unbounded::<String>();
+    let (tx, mut rx) = client_channel();
     let mut conn = WsConnState::default();
 
     enum WsEvent {
@@ -1327,6 +1331,9 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
             | WsEvent::Inbound(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => false,
             WsEvent::Inbound(Some(Ok(Message::Text(text)))) => {
                 for cmd in parse_inbound_commands(&text, sockjs) {
+                    if tx.is_closed() {
+                        break;
+                    }
                     handle_ws_command(&state, client_id, &mut conn, &tx, &cmd);
                 }
                 true
@@ -1360,7 +1367,7 @@ fn handle_ws_command(
     state: &ServerState,
     client_id: u64,
     conn: &mut WsConnState,
-    tx: &mpsc::UnboundedSender<String>,
+    tx: &ClientTx,
     cmd: &str,
 ) {
     let trimmed = cmd.trim();
@@ -1381,14 +1388,14 @@ fn handle_ws_command(
             conn.authed_user = Some(uid);
             token.clone_into(&mut conn.token);
             state.set_client_user(client_id, Some(uid));
-            let _ = tx.unbounded_send(format!("auth ok {token}"));
+            tx.send(format!("auth ok {token}"));
         } else {
             if conn.authed_user.take().is_some() {
                 state.clear_client_user_subs(client_id);
             } else {
                 state.set_client_user(client_id, None);
             }
-            let _ = tx.unbounded_send("auth failed".to_owned());
+            tx.send("auth failed".to_owned());
         }
         return;
     }
@@ -1457,7 +1464,7 @@ fn handle_subscribe(
     state: &ServerState,
     client_id: u64,
     authed_user: Option<UserId>,
-    tx: &mpsc::UnboundedSender<String>,
+    tx: &ClientTx,
     channel: &str,
 ) {
     if let Some(room_str) = channel.strip_prefix("room:")
@@ -1471,11 +1478,11 @@ fn handle_subscribe(
             tx.clone(),
         ) {
             Ok(snapshot) => {
-                let _ = tx.unbounded_send(json!([channel, snapshot]).encode());
+                tx.send(json!([channel, snapshot]).encode());
             }
             Err("subscribe limit reached") => {
                 let err_ch = format!("err@{channel}");
-                let _ = tx.unbounded_send(json!([err_ch, "subscribe limit reached"]).encode());
+                tx.send(json!([err_ch, "subscribe limit reached"]).encode());
             }
             Err(_) => {}
         }
@@ -1486,14 +1493,14 @@ fn handle_subscribe(
         && let Some(map2) =
             state.subscribe_map2_channel(client_id, room, channel.to_owned(), tx.clone())
     {
-        let _ = tx.unbounded_send(json!([channel, map2]).encode());
+        tx.send(json!([channel, map2]).encode());
         return;
     }
     if let Some(uid) = parse_authed_map_visual(channel, authed_user) {
         if let Some(vis) =
             state.subscribe_map_visual(client_id, uid, channel.to_owned(), tx.clone())
         {
-            let _ = tx.unbounded_send(json!([channel, vis]).encode());
+            tx.send(json!([channel, vis]).encode());
         }
         return;
     }
@@ -1509,7 +1516,7 @@ fn handle_subscribe_user_topic(
     uid: UserId,
     topic: &str,
     channel: &str,
-    tx: &mpsc::UnboundedSender<String>,
+    tx: &ClientTx,
 ) {
     match topic {
         "console" => state.subscribe_console(client_id, uid, tx.clone()),
@@ -1519,7 +1526,7 @@ fn handle_subscribe_user_topic(
         "newMessage" => state.subscribe_new_message(client_id, uid, tx.clone()),
         "money" => {
             let credits = state.subscribe_money(client_id, uid, tx.clone());
-            let _ = tx.unbounded_send(json!([channel, credits]).encode());
+            tx.send(json!([channel, credits]).encode());
         }
         "resources" => state.subscribe_resources(client_id, uid, tx.clone()),
         t => {
