@@ -717,20 +717,21 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
     let state = ServerState::new(world, Some(store), ServerConfig::default()).unwrap();
     let app = build_router(state.clone());
 
-    // 1. world-size: official `calcWorldSizeFromBounds` square, `max(w, h, 1 - minX, 1 - minY)`
-    // with E5N5 = (5, -6) and E6N6 = (6, -7).
+    // 1. world-size: the square around (0, 0) that holds E5N5 = (5, -6) and E6N6 = (6, -7).
     let (st, sz) = http_call(
         app.clone(),
         Request::builder().uri("/api/game/world-size").body(Body::empty()).unwrap(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(sz["width"], 8);
-    assert_eq!(sz["height"], 8);
+    assert_eq!(sz["width"], 14);
+    assert_eq!(sz["height"], 14);
 
     let (uid, token) = state.register_or_signin("tester").unwrap();
 
-    // 2. map-stats reports real novice/closed statuses
+    // 2. map-stats reports real novice/closed statuses, after any number of empty places
+    let empty = (0..1000).map(|x| format!("W{x}S0"));
+    let asked: Vec<String> = empty.chain(["E5N5".to_owned(), "E6N6".to_owned()]).collect();
     let (st, ms) = http_call(
         app.clone(),
         Request::builder()
@@ -738,7 +739,7 @@ async fn server_parity_world_size_map_stats_memory_path_shard_channel_and_persis
             .uri("/api/game/map-stats")
             .header("x-token", &token)
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "rooms": ["E5N5", "E6N6"], "statName": "owner0" }).encode()))
+            .body(Body::from(json!({ "rooms": asked, "statName": "owner0" }).encode()))
             .unwrap(),
     )
     .await;

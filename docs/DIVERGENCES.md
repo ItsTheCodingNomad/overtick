@@ -120,6 +120,7 @@ ordering:
 | CPU bucket | Stored in the DB | Saved with periodic snapshots | `overtick-server/src/runtime.rs` |
 | Respawn ruins | Owned by the system user `Screeps` | Unowned (no system user exists) | `overtick-server/src/runtime.rs` |
 | `place-spawn` location | `checkConstructionSpot` blocker list only | Also rejects non-constructible structures, sources, minerals and deposits on the tile | `overtick-server/src/runtime.rs` |
+| `world-size` | The square the rooms span (`calcWorldSize`) | The square around `(0, 0)` that holds them, as the client's map takes it; `Game.map.getWorldSize` stays official | `overtick-server/src/http.rs` |
 | `world-start-room` | Random owned room, else `W5N5` | Owned room, else first claimable room, else first world room (`W5N5` only for an empty world) | `overtick-server/src/http.rs` |
 | `POST /user/memory` | Hidden console expression run in the user's next tick | Applied before the next tick's bots run, even for users without code; a `gz:` string replaces raw memory bytes | `overtick-server/src/runtime.rs` |
 | `POST /user/memory-segment` | Written directly; a bot saving the same segment that tick overwrites it | Written directly; a write during a running tick wins over the bot's save | `overtick-server/src/runtime.rs` |

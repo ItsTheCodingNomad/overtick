@@ -188,9 +188,13 @@ async fn api_game_time(State(state): State<ServerState>) -> Json<Value> {
 }
 
 /// Official `calcWorldSizeFromBounds`: a square of `max(width, height, 1 - minX, 1 - minY)`.
+/// Not `RoomName::world_size`: the client's map is a square of this size around the corner of
+/// `E0S0`, and cannot scroll to rooms far outside it. The two agree for a centred world.
 async fn api_world_size(State(state): State<ServerState>) -> Json<Value> {
-    let size =
-        state.with_world(|world| RoomName::world_size(world.rooms.keys().copied())).flatten();
+    let reach = |c: i16| if c < 0 { -i32::from(c) } else { i32::from(c) + 1 };
+    let size = state
+        .with_world(|world| world.rooms.keys().map(|r| 2 * reach(r.wx).max(reach(r.wy))).max())
+        .flatten();
     Json(json!({ "ok": 1, "width": size, "height": size }))
 }
 
@@ -780,8 +784,10 @@ async fn api_map_stats(
         .with_world(|world| {
             let mut rooms_out = Map::new();
             let mut users_out = Map::new();
-            for rstr in rooms.iter().take(500).filter_map(Value::as_str) {
-                if let Some(rname) = parse_shard_room(rstr)
+            // As many as fit the body: the client asks for all it shows at once, empty places too.
+            for rstr in rooms.iter().filter_map(Value::as_str) {
+                if !rooms_out.contains_key(rstr)
+                    && let Some(rname) = parse_shard_room(rstr)
                     && let Some(room) = world.rooms.get(&rname)
                 {
                     let info =

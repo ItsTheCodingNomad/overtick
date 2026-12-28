@@ -2,6 +2,11 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.2.1 — Unreleased
+
+Nothing to change. The world map of the official client reaches every room of a world of more
+than 3×3 sectors, and shows owners and minerals of all of them when zoomed out.
+
 ## 0.2.0 — 2026-12-28
 
 Terminal nodes are a fixed rule, as in the official engine: every room grows one, and
