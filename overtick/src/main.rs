@@ -10,14 +10,14 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::Engine as _;
 use clap::{Args, Parser, Subcommand};
 use overtick_engine::{
-    LoadedScreepsWorld, SectorConfig, SimRunner, World, generate_sector_world,
-    load_screeps_world_str,
+    LoadedScreepsWorld, SectorConfig, SimRunner, World, WorldLoadError, generate_sector_world,
+    load_screeps_world_json,
 };
 use overtick_runtime_wasm::{SandboxConfig, WasmEngine, WasmError};
 use overtick_sdk::NativeBotAdapter;
@@ -29,6 +29,7 @@ use overtick_types::{
     StructureData, UserId,
     constants::{BOT_MEMORY_MB, CPU_DEFAULT_LIMIT},
 };
+use simd_json::{OwnedValue, prelude::*};
 use thiserror::Error;
 
 use crate::{bot::MultiRoomBot, scenario::build_colony_world};
@@ -326,8 +327,21 @@ fn read_file(path: &Path) -> Result<Vec<u8>, CliError> {
 }
 
 fn load_world_file(path: &Path) -> Result<LoadedScreepsWorld, CliError> {
-    let text = String::from_utf8_lossy(&read_file(path)?).into_owned();
-    load_screeps_world_str(&text)
+    let mut bytes = read_file(path)?;
+    let load = |mut root: OwnedValue| {
+        // An official database has no word on when it was saved, but dates its events.
+        let saved = fs::metadata(path).and_then(|m| m.modified()).ok();
+        let saved_ms = saved.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis());
+        if let Some(ms) =
+            saved_ms.filter(|_| root.get("timestamp").or_else(|| root.get("now")).is_none())
+        {
+            let _ = root.insert("timestamp", ms as u64);
+        }
+        load_screeps_world_json(&root)
+    };
+    simd_json::to_owned_value(&mut bytes)
+        .map_err(WorldLoadError::from)
+        .and_then(load)
         .map_err(|source| CliError::LoadWorld { path: path.to_owned(), source })
 }
 

@@ -17,6 +17,12 @@ What a bot or a server owner has to change, newest first.
 - One player can no longer fill the server's memory: of Memory edits, 100 or 2 MB wait for a tick,
   and their result stays within 2 MB; a player's own oldest messages go after 1000 or 2 MB; a
   connection that leaves 16 MB unread is closed.
+- An official `db.json` brings along novice and respawn areas, rooms yet to open and the energy
+  harvested towards the next raid; what it dates in real time ends when it should.
+- The email given when a Steam player picks a name is kept.
+- Requests for the version, or to write a segment, no longer wait for the bots of the tick.
+- Console commands of a player without code draw on their CPU bucket. They had a full one each tick.
+- The NixOS module allows 65536 open connections.
 
 **Bots**
 
@@ -28,6 +34,10 @@ What a bot or a server owner has to change, newest first.
   - an 11th segment, as after `flush()` or in `on_panic`, is left out instead of the whole tick;
   - a portal to another shard is left out. It led to E0S0;
   - only market calls read the market. Placing a flag did too.
+- `DistanceField` opens the rooms its goals are in before their neighbors. A goal near a border
+  could leave its own room closed when `max_rooms` is small.
+- JS: `WebAssembly.compile` settles, and after `main` throws all modules load anew, as they do on
+  the official server.
 - A log line over 1 KB is cut on `overtick` servers, as it is for JS bots. It was dropped.
 - `hostile_creeps()` leaves out those still in a spawn, as `FIND_HOSTILE_CREEPS` does.
 

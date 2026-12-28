@@ -905,7 +905,13 @@ async fn api_set_username(
     if let Err(e) = check_set_username(&req, has_username) {
         return (StatusCode::OK, Json(json!({ "error": e })));
     }
-    match state.rename_user(uid, &req.username) {
+    if req.email.as_deref().is_some_and(|e| state.email_exists(e)) {
+        return (StatusCode::OK, Json(json!({ "error": "email already exists" })));
+    }
+    let named = state
+        .rename_user(uid, &req.username)
+        .and_then(|()| req.email.as_deref().map_or(Ok(()), |e| state.set_user_email(uid, e)));
+    match named {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
     }

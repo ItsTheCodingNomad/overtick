@@ -13,7 +13,7 @@ use overtick_types::{
     RoomAction, RoomName, RoomStatusKind, Terrain, TickSnapshot, TileTerrain, UserId,
     constants::{
         MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK,
-        RAW_MEMORY_MAX_BYTES,
+        RAW_MEMORY_MAX_BYTES, validate_foreign_segment,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -918,12 +918,21 @@ fn cb_set_intershard_memory(
     rv.set_int32(code);
 }
 
+const MAX_ERROR_BYTES: usize = 16 * 1024;
+
+/// The server keeps errors and sends them to the client: a bot may throw a string of any size.
+pub(crate) fn capped_error(mut text: String) -> String {
+    text.truncate(text.floor_char_boundary(MAX_ERROR_BYTES));
+    text.shrink_to_fit();
+    text
+}
+
 fn cb_console_error(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_>,
 ) {
-    let msg = args.get(0).to_rust_string_lossy(scope);
+    let msg = capped_error(args.get(0).to_rust_string_lossy(scope));
     if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
         active.console_error = Some(msg);
     }
@@ -992,7 +1001,9 @@ fn cb_set_active_foreign_segment(
             .uint32_value(scope)
             .and_then(|n| ((n as usize) < MEMORY_SEGMENT_COUNT).then_some(n as u8))
     };
-    if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
+    if validate_foreign_segment(&username, id_opt).is_ok()
+        && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
+    {
         active.out.foreign_request = Some((username, id_opt));
     }
 }

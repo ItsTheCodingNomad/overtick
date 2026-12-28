@@ -15,7 +15,7 @@ use overtick_types::{
 use v8::script_compiler::{self, CompileOptions, NoCacheReason, Source};
 
 use crate::{
-    callbacks::{ActiveV8Tick, V8HostSlot, install_host_callbacks},
+    callbacks::{ActiveV8Tick, V8HostSlot, capped_error, install_host_callbacks},
     config::{ForeignSegment, JsModule, V8Error, V8SandboxConfig, V8TickOutcome, V8TickResult},
     constants_bridge::screeps_constants_json,
     heap::{HeapGuard, near_heap_limit},
@@ -566,10 +566,11 @@ fn extract_tc_error(tc: &Scope<'_, '_, '_, '_>) -> String {
     if let Some(stack) = tc.stack_trace() {
         let s = stack.to_rust_string_lossy(tc);
         if !s.is_empty() {
-            return s;
+            return capped_error(s);
         }
     }
-    tc.exception().map_or_else(|| "unknown v8 error".to_owned(), |e| e.to_rust_string_lossy(tc))
+    tc.exception()
+        .map_or_else(|| "unknown v8 error".to_owned(), |e| capped_error(e.to_rust_string_lossy(tc)))
 }
 
 enum WorkerCmd {

@@ -87,6 +87,8 @@ in
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
         Restart = "on-failure";
         RestartSec = "5s";
+        # One per open connection; the usual 1024 is soon reached by clients that never close theirs.
+        LimitNOFILE = 65536;
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectSystem = "strict";

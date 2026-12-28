@@ -224,6 +224,10 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> Flood<'_, '
     }
 
     fn seed(&mut self) {
+        // Before `max_rooms` is spent on neighbors a goal's range reaches into.
+        for (g, _) in self.field.goals.clone() {
+            self.open(g);
+        }
         for (g, range) in self.field.goals.clone() {
             let r = range.min(MAX_SEED_RANGE);
             let lo = WPos { x: g.x.saturating_sub(r), y: g.y.saturating_sub(r) };

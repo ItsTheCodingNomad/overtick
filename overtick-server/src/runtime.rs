@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Instant, SystemTime},
@@ -485,6 +485,10 @@ struct ServerInner {
     pending_memory_edits: Mutex<BTreeMap<UserId, PendingMemoryEdits>>,
     /// Segments written over HTTP since this tick's bots started; they win over the bots' saves.
     http_segment_writes: Mutex<BTreeSet<(UserId, u8)>>,
+    /// The same, for the JS bots to hear of before they run: they keep their own copy.
+    unsynced_segments: Mutex<BTreeSet<(UserId, u8)>>,
+    /// As last counted.
+    player_count: AtomicUsize,
     pending_ui_intents: Mutex<RoomIntentsMap>,
     pending_ui_globals: Mutex<GlobalIntentsVec>,
     dirty_rooms: Mutex<BTreeSet<RoomName>>,
@@ -614,6 +618,8 @@ impl ServerState {
                 pending_console: Mutex::new(BTreeMap::new()),
                 pending_memory_edits: Mutex::new(BTreeMap::new()),
                 http_segment_writes: Mutex::new(BTreeSet::new()),
+                unsynced_segments: Mutex::new(BTreeSet::new()),
+                player_count: AtomicUsize::new(0),
                 pending_ui_intents: Mutex::new(BTreeMap::new()),
                 pending_ui_globals: Mutex::new(Vec::new()),
                 dirty_rooms: Mutex::new(BTreeSet::new()),
@@ -1337,10 +1343,12 @@ impl ServerState {
     /// Official `/api/version` `users`: non-bot accounts with running code.
     #[must_use]
     pub fn player_count(&self) -> usize {
-        self.inner
-            .bots
-            .lock()
-            .map_or(0, |b| b.values().filter(|bot| !matches!(bot, SeatedBot::Native(_))).count())
+        // The bots are locked while they run, and a client asks for this all the time.
+        if let Ok(bots) = self.inner.bots.try_lock() {
+            let count = bots.values().filter(|bot| !matches!(bot, SeatedBot::Native(_))).count();
+            self.inner.player_count.store(count, Ordering::Relaxed);
+        }
+        self.inner.player_count.load(Ordering::Relaxed)
     }
 
     fn take_console_queue(&self, user: UserId) -> Vec<String> {
@@ -1408,14 +1416,7 @@ impl ServerState {
         if segment >= 100 || data.as_ref().is_some_and(|d| d.encode_utf16().count() > 100 * 1024) {
             return Err(ServerError::MemoryTooLarge);
         }
-        if let Ok(mut writes) = self.inner.http_segment_writes.lock() {
-            writes.insert((user, segment));
-        }
-        if let Ok(bots) = self.inner.bots.lock()
-            && let Some(SeatedBot::V8(worker)) = bots.get(&user)
-        {
-            worker.sync_segment_updates(BTreeMap::from([(segment, data.clone())]), None);
-        }
+        extend_set(&self.inner.http_segment_writes, BTreeSet::from([(user, segment)]));
         if let Ok(mut segs) = self.inner.user_segments.write() {
             let map = segs.entry(user).or_default();
             match data {
@@ -1423,6 +1424,7 @@ impl ServerState {
                 None => map.remove(&segment),
             };
         }
+        extend_set(&self.inner.unsynced_segments, BTreeSet::from([(user, segment)]));
         if let Ok(mut dirty) = self.inner.dirty_segments.lock() {
             dirty.insert(user);
         }
@@ -2499,11 +2501,18 @@ impl ServerState {
             is_season12: self.inner.config.enable_season12,
             controller_structures: BTreeMap::new(),
         };
+        let unsynced = take_set(&self.inner.unsynced_segments);
         let mut local = Vec::new();
         for (&user, seated) in bots.iter_mut() {
-            if !matches!(seated, SeatedBot::V8(_)) {
+            let SeatedBot::V8(worker) = seated else {
                 local.push((user, seated));
                 continue;
+            };
+            let written = unsynced.range((user, 0)..=(user, u8::MAX));
+            let updates: BTreeMap<_, _> =
+                written.map(|&(_, id)| (id, self.get_user_segment(user, id))).collect();
+            if !updates.is_empty() {
+                worker.sync_segment_updates(updates, None);
             }
             let mem = self.raw_memory(user);
             let snapshot =
@@ -2596,6 +2605,7 @@ impl ServerState {
         let tick_snap = snapshot.to_tick_snapshot();
         let terrains = snapshot.all_terrains();
         let foreign = self.resolve_foreign_segment(&world, user);
+        let bucket = world.users.get(&user).map_or(CPU_BUCKET_SIZE, UserState::cpu_bucket);
         drop(world);
         let Ok(mut inst) = overtick_runtime_v8::V8BotInstance::from_main_js(
             "module.exports.loop = function() {};",
@@ -2603,6 +2613,7 @@ impl ServerState {
         ) else {
             return;
         };
+        inst.set_cpu_bucket(bucket);
         if let Ok(res) = inst.run_owned_snapshot_full(tick_snap, terrains, mem, &cmds, foreign) {
             let mut errors = Vec::new();
             if let Some(cerr) = res.console_error {
@@ -2621,6 +2632,7 @@ impl ServerState {
                 cpu_used: res.cpu_used,
                 ..BotRunOutcome::default()
             };
+            batch.bucket_by_user.insert(user, res.cpu_bucket);
             record_bot_outcome(batch, user, outcome);
         }
     }
@@ -2672,6 +2684,19 @@ impl ServerState {
             map.insert(user, prefs);
         }
         self.mark_extras_dirty();
+    }
+
+    pub fn set_user_email(&self, user: UserId, email: &str) -> Result<(), ServerError> {
+        let lower = email.trim().to_ascii_lowercase();
+        let mut emails = self.inner.emails.write().map_err(|_| ServerError::LockPoisoned)?;
+        if emails.contains_key(&lower) {
+            return Err(ServerError::UserAlreadyExists);
+        }
+        if let Some(ref db_lock) = self.inner.store {
+            db_lock.lock().map_err(|_| ServerError::LockPoisoned)?.save_email(&lower, user)?;
+        }
+        emails.insert(lower, user);
+        Ok(())
     }
 
     pub fn rename_user(&self, user: UserId, new_name: &str) -> Result<(), ServerError> {

@@ -15,8 +15,8 @@ use overtick_types::{
     constants::{
         CPU_BUCKET_SIZE, CPU_MAX_PER_TICK, MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH,
         append_visual, cpu_bucket_after_run, cpu_bucket_after_skip, cpu_loop_timeout_ms,
-        cpu_tick_limit, validate_active_segments, validate_raw_memory, validate_segment_id,
-        validate_segment_ids, validate_segment_write,
+        cpu_tick_limit, validate_active_segments, validate_foreign_segment, validate_raw_memory,
+        validate_segment_id, validate_segment_ids, validate_segment_write,
     },
 };
 use overtick_wire::{
@@ -702,7 +702,7 @@ fn apply_batch_segment_config(
         active.out.default_public_segment = Some(id);
     }
     if let Some(req) = active_foreign_segment
-        && validate_segment_id(req.1).is_ok()
+        && validate_foreign_segment(&req.0, req.1).is_ok()
     {
         active.out.foreign_request = Some(req);
     }

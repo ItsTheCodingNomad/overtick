@@ -38,7 +38,7 @@ Screeps server via `overtick-bridge-js` (zero `wasm-bindgen`).
   blackbox collector, WAL + ZSTD Parquet archive, timeline inspector,
   one-tick world `export`, and Wasmtime single/two-wasm wire replayer
   (`replay` / `diff`).
-- `overtick` — Top-level CLI (`sim` / `bench` / `serve`).
+- `overtick` — Top-level CLI (`sim` / `bench` / `serve` / `admin`).
 - `oracle/` — Node `@screeps/engine` differential testing harness.
 
 Dependency direction flows strictly downward: `overtick-types` sits at the root
@@ -75,7 +75,7 @@ commit that breaks; `scripts/api-check.sh` compares with the last tag.
   - `Terrain([u8; 625])` packs 2 bits/tile (plain / wall / swamp).
   - `Store` uses a compact sparse sorted representation (`SmallVec`) with
     explicit capacity mode (general vs per-resource).
-  - `Effects` live in a sparse side-table (`FxHashMap<ObjId, SmallVec<[Effect; 2]>>`),
+  - `Effects` live in a sparse side-table (`BTreeMap<ObjId, SmallVec<[Effect; 2]>>`),
     zero bytes per unaffected object.
 - **Single source of truth for validation**:
   `validate_intent(&RoomView, user, &Intent) -> Result<(), ErrorCode>` is shared

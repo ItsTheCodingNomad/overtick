@@ -603,6 +603,13 @@ impl WorldStore {
         Ok(out)
     }
 
+    pub(crate) fn save_email(&self, email_lower: &str, user: UserId) -> Result<(), StorageError> {
+        let tx = self.db()?.begin_write()?;
+        tx.open_table(EMAIL_TABLE)?.insert(email_lower, user.0)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_emails(&self) -> Result<Vec<(String, UserId)>, StorageError> {
         self.scan_entries(EMAIL_TABLE, |k, v| (k.to_owned(), UserId(v)))
     }

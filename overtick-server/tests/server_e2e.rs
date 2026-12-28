@@ -2857,6 +2857,19 @@ fn room_frames_resend_flags_and_resume_limited_subscriptions() {
     assert!(drain_frames(&mut rx3)[0][1]["gameTime"].is_u64());
 }
 
+#[test]
+fn console_without_code_draws_on_the_players_bucket() {
+    let user = UserId(5);
+    let mut world = World::new(1);
+    world.register_user(user, "codeless");
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let bucket = || state.with_world(|w| w.users[&user].cpu_bucket()).unwrap();
+    let before = bucket();
+    state.queue_console(user, "while (Game.cpu.getUsed() < 60);".to_owned()).unwrap();
+    state.step_once();
+    assert!(bucket() < before - 30.0, "{before} -> {}", bucket());
+}
+
 /// Official `POST /user/memory` runs as a hidden console expression in the next tick.
 #[compio::test]
 async fn memory_edits_apply_at_tick_boundary_with_official_semantics() {
@@ -3368,8 +3381,10 @@ async fn steam_ticket_creates_an_account_once_and_survives_a_restart() {
     let me = get_json_auth(&app, token, "/api/auth/me").await;
     assert_eq!(me["username"], "");
     assert_eq!(me["steam"]["id"], "76561198000000001");
-    let named = json!({ "username": "alice" });
+    let named = json!({ "username": "alice", "email": "Alice@example.com" });
     assert_eq!(post_json(&app, token, "/api/register/set-username", &named).await["ok"], 1);
+    let me = get_json_auth(&app, token, "/api/auth/me").await;
+    assert_eq!(me["email"], "alice@example.com");
     let other = sign_in(&state, "bb").await;
     let other_token = other["token"].as_str().unwrap();
     assert!(

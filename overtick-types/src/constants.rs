@@ -1121,6 +1121,11 @@ pub fn validate_segment_ids(ids: &[u8]) -> Result<(), ErrorCode> {
     }
 }
 
+/// A name no account can have is not worth keeping for the ticks to come.
+pub const fn validate_foreign_segment(username: &str, id: Option<u8>) -> Result<(), ErrorCode> {
+    if username.len() > 100 { Err(ErrorCode::InvalidArgs) } else { validate_segment_id(id) }
+}
+
 pub const fn validate_segment_id(id: Option<u8>) -> Result<(), ErrorCode> {
     match id {
         Some(i) if (i as usize) >= MEMORY_SEGMENT_COUNT => Err(ErrorCode::InvalidArgs),

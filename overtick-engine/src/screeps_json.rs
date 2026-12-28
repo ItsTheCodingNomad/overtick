@@ -4,8 +4,8 @@ use overtick_types::{
     BodyPart, BodyPartType, Color, ConstructionSite, ControllerSign, Creep, Deposit,
     DroppedResource, Effect, EffectId, Flag, MarketOrder, Mineral, Nuke, ObjId, OrderType, Pos,
     PowerClass, PowerCreep, PowerCreepAccount, PowerCreepTombstone, PowerId, PowerState,
-    Reservation, ResourceType, RoomName, Ruin, Say, Source, SpawningCreep, Store, StoreCapacity,
-    Structure, StructureData, StructureType, Terrain, Tombstone, UserId,
+    Reservation, ResourceType, RoomName, RoomStatusKind, Ruin, Say, Source, SpawningCreep, Store,
+    StoreCapacity, Structure, StructureData, StructureType, Terrain, Tombstone, UserId,
     constants::{
         BODYPART_HITS, CARRY_CAPACITY, CONTAINER_CAPACITY, CONTAINER_HITS,
         EXTENSION_ENERGY_CAPACITY, EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
@@ -108,7 +108,8 @@ pub fn load_screeps_world_str(json_text: &str) -> Result<LoadedScreepsWorld, Wor
 /// Parses a Screeps scenario/DB `simd_json::OwnedValue` into a `LoadedScreepsWorld`.
 ///
 /// Supports both compact scenario worlds (e.g. `rooms: [{name, terrain, objects}]`,
-/// `users: {id: username}`, `marketOrders: [...]`) and full Screeps DB exports.
+/// `users: {id: username}`, `marketOrders: [...]`) and full Screeps DB exports. A `timestamp`
+/// (epoch ms) at the root says when the world was at its `time`, for dates stored in it.
 pub fn load_screeps_world_json(root: &Value) -> Result<LoadedScreepsWorld, WorldLoadError> {
     let Some(collections) = loki_collections(root) else {
         let rooms = root.get("rooms").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
@@ -116,7 +117,7 @@ pub fn load_screeps_world_json(root: &Value) -> Result<LoadedScreepsWorld, World
         return load_scenario(root, storage_ranks(objects));
     };
     let objects = collections.get("rooms.objects").map_or(&[][..], |d| d.as_slice());
-    let scenario = loki_to_scenario(&collections);
+    let scenario = loki_to_scenario(root, &collections);
     let mut loaded = load_scenario(&scenario, storage_ranks(objects.iter()))?;
     let env = collections.get("env").and_then(|d| d.first()).and_then(|e| e.get("data"));
     for (key, value) in env.and_then(Value::as_object).into_iter().flatten() {
@@ -157,7 +158,7 @@ fn loki_collections(root: &Value) -> Option<BTreeMap<&str, &Vec<Value>>> {
 }
 
 /// Reshapes `db.json` collections into the scenario document `load_scenario` reads.
-fn loki_to_scenario(collections: &BTreeMap<&str, &Vec<Value>>) -> Value {
+fn loki_to_scenario(root: &Value, collections: &BTreeMap<&str, &Vec<Value>>) -> Value {
     let data = |name: &str| collections.get(name).map_or(&[][..], |d| d.as_slice());
     let mut terrain: BTreeMap<&str, &Value> = BTreeMap::new();
     for doc in data("rooms.terrain") {
@@ -181,15 +182,22 @@ fn loki_to_scenario(collections: &BTreeMap<&str, &Vec<Value>>) -> Value {
         if doc.get("status").and_then(Value::as_str) == Some("out of borders") {
             closed.push(Value::from(name));
         }
-        rooms.push(simd_json::json!({
+        let mut room = simd_json::json!({
             "name": name,
             "terrain": terrain.get(name).map_or(Value::null(), |t| (*t).clone()),
             "objects": objects.remove(name).unwrap_or_default(),
-        }));
+        });
+        for key in ["invaderGoal", "novice", "respawnArea", "openTime"] {
+            if let Some(value) = doc.get(key) {
+                let _ = room.insert(key, value.clone());
+            }
+        }
+        rooms.push(room);
     }
     let time = data("env").first().and_then(|e| e.get("data")?.get("gameTime")).cloned();
     simd_json::json!({
         "time": time.unwrap_or_else(Value::null),
+        "timestamp": root.get("timestamp").cloned().unwrap_or_else(Value::null),
         "users": data("users").to_vec(),
         "rooms": rooms,
         "closed": closed,
@@ -226,7 +234,7 @@ fn load_scenario(
     load_power_creep_accounts(root, time, ref_epoch_ms, &mut world, &mut mapper);
     load_flags(root, &mut world, &mut mapper);
     for &closed in &closed_rooms {
-        world.set_room_status(closed, overtick_types::RoomStatusKind::Closed, None);
+        world.set_room_status(closed, RoomStatusKind::Closed, None);
     }
     rebuild_terminal_network(&mut world);
 
@@ -413,6 +421,9 @@ fn parse_room(
     if let Some(goal) = doc.get("invaderGoal").and_then(json_u64) {
         world.invader_goal.insert(name, goal as u32);
     }
+    if let Some((status, end)) = parse_room_status(doc, time, ref_epoch_ms) {
+        world.set_room_status(name, status, Some(end));
+    }
 
     if let Some(objs) = doc.get("objects").and_then(Value::as_array) {
         let mut core_strongholds: BTreeMap<ObjId, ObjId> = BTreeMap::new();
@@ -433,6 +444,24 @@ fn parse_room(
         remap_stronghold_defenders(&mut room, &core_strongholds);
     }
     Ok((room, is_all_wall))
+}
+
+/// The first that has not passed, in the driver's order.
+fn parse_room_status(
+    doc: &Value,
+    time: u32,
+    ref_epoch_ms: Option<u64>,
+) -> Option<(RoomStatusKind, u32)> {
+    let marks = [
+        ("novice", RoomStatusKind::Novice),
+        ("respawnArea", RoomStatusKind::Respawn),
+        ("openTime", RoomStatusKind::Closed),
+    ];
+    marks.into_iter().find_map(|(key, status)| {
+        let end = doc.get(key).and_then(json_u64)?;
+        let end = tick_from_tick_or_epoch_ms(end, time, ref_epoch_ms, 0);
+        (end > time).then_some((status, end))
+    })
 }
 
 fn record_core_stronghold_mapping(
@@ -1555,7 +1584,7 @@ mod tests {
     #[test]
     fn loads_loki_env_memory_segments_and_flags_per_user() {
         let plain = "0".repeat(2500);
-        let doc = json!({ "collections": [
+        let doc = json!({ "timestamp": 1_700_000_000_000_u64, "collections": [
             { "name": "env", "data": [{ "data": {
                 "gameTime": 777,
                 "memory:u1": "{\"v\":1}",
@@ -1563,7 +1592,11 @@ mod tests {
                 "memory:ghost": "{}",
             } }] },
             { "name": "users", "data": [{ "_id": "u1", "username": "alice" }] },
-            { "name": "rooms", "data": [{ "_id": "W1N1", "status": "normal" }, { "_id": "W2N1", "status": "out of borders" }] },
+            { "name": "rooms", "data": [
+                { "_id": "W1N1", "status": "normal", "invaderGoal": 90_000, "novice": 1_700_000_030_000_u64 },
+                { "_id": "W2N1", "status": "out of borders" },
+                { "_id": "W3N1", "status": "normal", "novice": 1_600_000_000_000_u64, "respawnArea": 1_700_000_060_000_u64 },
+            ] },
             { "name": "rooms.terrain", "data": [{ "room": "W1N1", "terrain": plain }, { "room": "W2N1", "terrain": plain }] },
             { "name": "rooms.objects", "data": [
                 { "_id": "5a3f00c1e2d4b67", "type": "source", "room": "W1N1", "x": 10, "y": 10, "energy": 3000, "energyCapacity": 3000 }
@@ -1579,6 +1612,17 @@ mod tests {
         assert_eq!(loaded.closed_rooms, BTreeSet::from(["W2N1".parse::<RoomName>().unwrap()]));
         assert_eq!(loaded.world.rooms[&"W1N1".parse::<RoomName>().unwrap()].sources.len(), 1);
         assert_eq!(loaded.world.flags.len(), 1);
+        let at = |room: &str| room.parse::<RoomName>().unwrap();
+        assert_eq!(loaded.world.invader_goal[&at("W1N1")], 90_000);
+        let status = |room| {
+            (
+                loaded.world.room_status[&at(room)].status,
+                loaded.world.room_status[&at(room)].end_time,
+            )
+        };
+        assert_eq!(status("W1N1"), (RoomStatusKind::Novice, Some(787)));
+        assert_eq!(status("W2N1"), (RoomStatusKind::Closed, None));
+        assert_eq!(status("W3N1"), (RoomStatusKind::Respawn, Some(797)));
     }
 
     #[test]

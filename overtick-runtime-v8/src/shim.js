@@ -44,6 +44,8 @@ delete globalThis.SharedArrayBuffer;
     WebAssembly[name] = wrapper;
   }
 
+  // The native one settles from a task the host never runs.
+  WebAssembly.compile = async (source) => new Module(source);
   WebAssembly.instantiate = async (source, imports) => {
     if (source instanceof Module) return new Instance(source, imports);
     const module = new Module(source);
@@ -3113,14 +3115,14 @@ function runTick(snapshotJson, consoleJson) {
   host.tick_start();
   // Terminating a tick skips the `finally` that unmarks a loading module.
   __loadingModules.clear();
-  const mainMod = globalThis.require('main');
-  if (mainMod && typeof mainMod.loop === 'function') {
-    mainMod.loop();
-  } else {
+  // Official: while `main` has no loop, or throws, every module loads anew each tick.
+  if (!__moduleCache.main || typeof __moduleCache.main.loop !== 'function') {
     for (const k of Object.keys(__moduleCache)) {
       if (k !== 'lodash') delete __moduleCache[k];
     }
   }
+  const mainMod = globalThis.require('main');
+  if (mainMod && typeof mainMod.loop === 'function') mainMod.loop();
   // Official game.run evaluates console commands only after a clean loop.
   const consoleCmds = consoleJson ? JSON.parse(consoleJson) : [];
   for (const expr of consoleCmds) {

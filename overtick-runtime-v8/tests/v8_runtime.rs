@@ -312,6 +312,32 @@ fn bots_cannot_reach_the_host() {
     assert_eq!(res.output.logs, ["0", "undefined undefined"]);
 }
 
+/// As `game.js`, which starts from an empty module cache while `main` has no loop in it.
+#[test]
+fn modules_load_anew_after_main_throws_and_its_errors_are_cut() {
+    let user = UserId(1);
+    let mut world = World::new(100);
+    world.register_user(user, "thrower");
+    let mut modules = BTreeMap::new();
+    modules.insert("count".into(), "global.loads = (global.loads || 0) + 1;".into());
+    let main = "require('count');
+        if (Game.time < 102) throw new Error('x'.repeat(1 << 20));
+        WebAssembly.compile(new Uint8Array([0,97,115,109,1,0,0,0])).then(() => { global.compiled = 1; });
+        module.exports.loop = () => console.log(loads, global.compiled);";
+    modules.insert("main".into(), main.into());
+    let mut bot = V8BotInstance::new(&modules, V8SandboxConfig::default()).unwrap();
+    let mut run = |time| {
+        world.time = time;
+        bot.run_tick(&world, user).unwrap()
+    };
+    for time in 100..102 {
+        let V8TickOutcome::Exception(error) = run(time).outcome else { panic!("no error") };
+        assert!(error.contains("xxx") && error.len() < 20_000, "{} bytes", error.len());
+    }
+    run(102);
+    assert_eq!(run(103).output.logs, ["3 1"]);
+}
+
 /// `(module (memory (export "m") 1))`, as JS bytes to append more sections to.
 const WASM_MEMORY: &str = "0,97,115,109,1,0,0,0, 5,3,1,0,1, 7,5,1,1,109,2,0";
 

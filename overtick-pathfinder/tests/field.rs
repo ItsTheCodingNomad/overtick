@@ -216,3 +216,19 @@ fn a_matrix_cost_opens_a_wall_to_the_transform() {
     m.set(centre, 1);
     assert_eq!(distance_transform(&t, Some(&m)).get(centre), 25);
 }
+
+#[test]
+fn a_goal_near_a_border_opens_its_own_room_first() {
+    let home = RoomName::from_coords(0, 0);
+    let terrains: BTreeMap<_, _> = (-1..=1)
+        .flat_map(|x| (-1..=1).map(move |y| (RoomName::from_coords(x, y), Terrain::plain())))
+        .collect();
+    let from = WorldPos::new(home, Pos::new(25, 10).unwrap());
+    let opts = SearchOpts { max_rooms: 1, ..SearchOpts::default() };
+    for at in [2, 47] {
+        let goals = [Goal { pos: WorldPos::new(home, Pos::new(at, at).unwrap()), range: 3 }];
+        let field = DistanceField::new(&goals, &opts, &terrains, |_| RoomDecision::Default);
+        let found = search(from, &goals, &opts, &terrains, |_| RoomDecision::Default);
+        assert_eq!(field.cost(from), Some(found.cost), "goal at {at}");
+    }
+}
