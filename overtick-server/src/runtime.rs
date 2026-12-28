@@ -36,10 +36,10 @@ use thiserror::Error;
 use crate::{
     auth,
     diff::{
-        ObjectMap, RoomDiffTracker, collect_room_users_with_badges, compute_object_diff,
-        private_says_for_user, serialize_room_flags_for_user, serialize_room_map2,
-        serialize_room_objects_for_viewer, serialize_room_objects_public,
+        RoomDiffTracker, collect_room_users_with_badges, private_says_for_user,
+        serialize_room_flags_for_user, serialize_room_map2, serialize_room_objects_for_viewer,
     },
+    history::{HISTORY_CHUNK_SIZE, RoomHistory},
     hub::{ClientTx, SubscriptionHub, UserRoomOverlay},
     persistence::{
         NewAccount, PersistedUserExtras, PersistedUserSegments, StorageError, UserCodeBranches,
@@ -232,11 +232,6 @@ struct UserTickLogs {
 type RoomIntentsMap = BTreeMap<RoomName, Vec<(UserId, Intent)>>;
 type GlobalIntentsVec = Vec<(UserId, GlobalIntent)>;
 
-#[derive(Default)]
-struct RoomHistoryChunk {
-    last_snapshot: ObjectMap,
-    ticks: BTreeMap<u32, Value>,
-}
 #[derive(Default)]
 struct BotTickBatch {
     room_intents: RoomIntentsMap,
@@ -432,7 +427,7 @@ struct ServerInner {
     messages: Mutex<Vec<UserMessage>>,
     next_message_seq: AtomicU64,
     extras_dirty: AtomicBool,
-    room_history: Mutex<BTreeMap<(u32, RoomName), RoomHistoryChunk>>,
+    room_history: RoomHistory,
     hub: Mutex<SubscriptionHub>,
     diffs: Mutex<RoomDiffTracker>,
     recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
@@ -561,7 +556,7 @@ impl ServerState {
                 messages: Mutex::new(extras.messages),
                 next_message_seq: AtomicU64::new(extras.next_message_seq.max(1)),
                 extras_dirty: AtomicBool::new(false),
-                room_history: Mutex::new(BTreeMap::new()),
+                room_history: RoomHistory::start()?,
                 hub: Mutex::new(SubscriptionHub::default()),
                 diffs: Mutex::new(RoomDiffTracker::default()),
                 recent_logs: Mutex::new(BTreeMap::new()),
@@ -2231,7 +2226,7 @@ impl ServerState {
         ) else {
             return 0;
         };
-        self.record_room_history(new_time, &stepped_rooms);
+        self.with_world(|world| self.inner.room_history.record(world, &stepped_rooms));
         extend_set(&self.inner.dirty_rooms, stepped_rooms);
 
         if let Ok(mut vis) = self.inner.room_visuals.write() {
@@ -2755,58 +2750,15 @@ impl ServerState {
         true
     }
 
-    fn record_room_history(&self, time: u32, rooms: &BTreeSet<RoomName>) {
-        if rooms.is_empty() {
-            return;
-        }
-        let Ok(world) = self.inner.world.read() else {
-            return;
-        };
-        let Ok(mut hist) = self.inner.room_history.lock() else {
-            return;
-        };
-        let base = (time / HISTORY_CHUNK_SIZE) * HISTORY_CHUNK_SIZE;
-        for &rn in rooms {
-            let Some(room) = world.rooms.get(&rn) else {
-                continue;
-            };
-            // Official `history.upload` needs the full snapshot at `base` and stops at the
-            // first missing tick, so a chunk only grows from `base` without gaps.
-            let chunk = if time == base {
-                hist.entry((base, rn)).or_default()
-            } else {
-                match hist.get_mut(&(base, rn)) {
-                    Some(c) if c.ticks.contains_key(&(time - 1)) => c,
-                    _ => continue,
-                }
-            };
-            let objs = serialize_room_objects_public(room);
-            let entry_val = if time == base {
-                Value::from(objs.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Map>())
-            } else {
-                Value::from(compute_object_diff(&chunk.last_snapshot, &objs))
-            };
-            chunk.last_snapshot = objs;
-            chunk.ticks.insert(time, entry_val);
-        }
-        while hist.len() > 256 {
-            let _ = hist.pop_first();
-        }
-    }
-
     #[must_use]
     pub fn room_history_chunk(&self, room: RoomName, base_tick: u32) -> Option<Value> {
         let base = (base_tick / HISTORY_CHUNK_SIZE) * HISTORY_CHUNK_SIZE;
-        let ticks = self.inner.room_history.lock().ok()?.get(&(base, room))?.ticks.clone();
-        let mut ticks_obj = Map::new();
-        for (t, objs) in ticks {
-            ticks_obj.insert(t.to_string(), objs);
-        }
+        let ticks = self.inner.room_history.ticks(room, base)?;
         Some(simd_json::json!({
             "timestamp": now_epoch_ms(),
             "room": room.to_string(),
             "base": base,
-            "ticks": ticks_obj,
+            "ticks": ticks,
         }))
     }
 
@@ -3377,7 +3329,6 @@ fn seed_all_v8_segments(
 
 const DEFAULT_BRANCH: &str = "default";
 /// Advertised as `serverData.historyChunkSize` by `/api/version`.
-pub(crate) const HISTORY_CHUNK_SIZE: u32 = 20;
 const MAX_BRANCHES: usize = 30;
 
 fn is_tutorial_branch(name: &str) -> bool {

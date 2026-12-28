@@ -160,7 +160,10 @@ pub struct WasmBotInstance {
     tick_seq: u64,
     last_revs: [u64; CHANNEL_COUNT],
     last_channel_hashes: [u64; CHANNEL_COUNT],
-    last_result: Option<WasmTickResult>,
+    /// What the last tick was sent, to tell the guest whether its copy still holds.
+    last_memory: Vec<u8>,
+    last_segments: BTreeMap<u8, String>,
+    last_outcome: Option<TickOutcome>,
     cpu_bucket: f64,
 }
 
@@ -171,7 +174,7 @@ impl std::fmt::Debug for WasmBotInstance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WasmBotInstance")
             .field("config", &self.store.data().config)
-            .field("last_outcome", &self.last_result.as_ref().map(|r| &r.outcome))
+            .field("last_outcome", &self.last_outcome)
             .finish()
     }
 }
@@ -236,7 +239,9 @@ impl WasmBotInstance {
             tick_seq: 0,
             last_revs: [0; CHANNEL_COUNT],
             last_channel_hashes: [0; CHANNEL_COUNT],
-            last_result: None,
+            last_memory: Vec::new(),
+            last_segments: BTreeMap::new(),
+            last_outcome: None,
             cpu_bucket: CPU_BUCKET_SIZE,
         })
     }
@@ -287,15 +292,20 @@ impl WasmBotInstance {
         );
         let mut rules_buf = Vec::new();
         encode_rules(&mut Writer::new(&mut rules_buf), &tick_snapshot.rules);
-        let mut seg_hash = FNV_OFFSET;
-        for (&id, data) in &tick_snapshot.segments {
-            seg_hash = fnv_mix(fnv_mix(seg_hash, u64::from(id)), hash_bytes(data.as_bytes()));
+        let memory_changed = self.last_memory != snapshot.raw_memory();
+        if memory_changed {
+            self.last_memory.clear();
+            self.last_memory.extend_from_slice(snapshot.raw_memory());
         }
+        let segments_changed = self.last_segments != tick_snapshot.segments;
+        let bump = |ch: ChannelId, changed: bool| {
+            self.last_channel_hashes[ch.index()].wrapping_add(u64::from(changed))
+        };
         let own_hash = tick_snapshot.own_order.iter().fold(FNV_OFFSET, |h, id| {
             fnv_mix(fnv_mix(h, id.raw() as u64), (id.raw() >> 64) as u64)
         });
         let hashes = [
-            hash_bytes(snapshot.raw_memory()),
+            bump(ChannelId::RawMemory, memory_changed),
             tick_snapshot.orders.len() as u64,
             tick_snapshot.market_history.len() as u64,
             tick_snapshot.transactions.len() as u64,
@@ -306,7 +316,7 @@ impl WasmBotInstance {
             tick_snapshot.my_construction_sites.len() as u64,
             hash_bytes(&net_buf),
             hash_bytes(&rules_buf),
-            seg_hash,
+            bump(ChannelId::Segments, segments_changed),
             own_hash,
             0,
         ];
@@ -329,9 +339,8 @@ impl WasmBotInstance {
         let config = self.store.data().config;
         if let Some(next) = cpu_bucket_after_skip(self.cpu_bucket, config.cpu_limit) {
             self.cpu_bucket = next;
-            let result = WasmTickResult::empty(TickOutcome::BucketEmpty, self.cpu_bucket);
-            self.last_result = Some(result.clone());
-            return Ok(result);
+            self.last_outcome = Some(TickOutcome::BucketEmpty);
+            return Ok(WasmTickResult::empty(TickOutcome::BucketEmpty, self.cpu_bucket));
         }
         self.tick_seq += 1;
         let tick_snapshot = snapshot.to_tick_snapshot();
@@ -375,7 +384,7 @@ impl WasmBotInstance {
         let validation_ctx = IntentValidationCtx::from_snapshot(&tick_snapshot);
         self.store.data_mut().active = Some(ActiveTick {
             snapshot: tick_snapshot,
-            raw_memory: snapshot.raw_memory().to_vec(),
+            raw_memory: std::mem::take(&mut self.last_memory),
             out: BotOutput::default(),
             validation_ctx,
             global_ctx: GlobalValidationCtx::default(),
@@ -394,7 +403,7 @@ impl WasmBotInstance {
         let cpu_used = self.store.data().active.as_ref().map_or(0.0, ActiveTick::cpu_used);
 
         let result = self.finish_tick(outcome, cpu_used, config)?;
-        self.last_result = Some(result.clone());
+        self.last_outcome = Some(result.outcome.clone());
         Ok(result)
     }
 
@@ -416,6 +425,8 @@ impl WasmBotInstance {
         let mut result = WasmTickResult::empty(outcome, self.cpu_bucket);
         result.cpu_used = cpu_used;
         if let Some(a) = active {
+            self.last_memory = a.raw_memory;
+            self.last_segments = a.snapshot.segments;
             if timed_out {
                 result.output.logs = a.out.logs;
             } else {

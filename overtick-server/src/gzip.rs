@@ -11,10 +11,19 @@ use overtick_types::constants::RAW_MEMORY_MAX_BYTES;
 /// Compresses `input` into official Screeps HTTP `"gz:<base64(gzip)>"` format (RFC 1952).
 #[must_use]
 pub fn encode_gz_base64(input: &[u8]) -> String {
+    format!("gz:{}", STANDARD.encode(gzip(input)))
+}
+
+pub(crate) fn gzip(input: &[u8]) -> Vec<u8> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     let _ = enc.write_all(input);
-    let gz = enc.finish().unwrap_or_default();
-    format!("gz:{}", STANDARD.encode(&gz))
+    enc.finish().unwrap_or_default()
+}
+
+pub(crate) fn gunzip(input: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    MultiGzDecoder::new(input).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 /// Compresses `input` into official Screeps SockJS `"gz:<base64(zlib)>"` format (RFC 1950).

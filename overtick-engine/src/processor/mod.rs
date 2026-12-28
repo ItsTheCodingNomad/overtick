@@ -139,8 +139,8 @@ pub(crate) fn step_world(
             let room_site_counts = running_site_counts.clone();
             let room_claimed_rooms = running_claimed_rooms.clone();
             let room_gcl_slots = remaining_gcl_slots.clone();
-            let room_creep_names = running_creep_names.clone();
-            let room_spawn_names = running_spawn_names.clone();
+            let room_creep_names = names_in_play(&running_creep_names, &room_intents);
+            let room_spawn_names = names_in_play(&running_spawn_names, &room_intents);
             advance_global_site_counts(&room, time, &room_intents, &mut running_site_counts);
             let room_gcl_capped = advance_global_claim_slots(
                 &room,
@@ -1065,6 +1065,16 @@ fn advance_global_claim_slots(
         }
     }
     capped
+}
+
+/// The names a room's intents are checked against: only their own users'. A world holds hundreds of
+/// keepers, too many to copy for every active room.
+fn names_in_play(
+    names: &BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>>,
+    room_intents: &[(UserId, Intent)],
+) -> BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>> {
+    let users: std::collections::BTreeSet<UserId> = room_intents.iter().map(|(u, _)| *u).collect();
+    users.into_iter().filter_map(|u| Some((u, names.get(&u)?.clone()))).collect()
 }
 
 fn advance_global_names(

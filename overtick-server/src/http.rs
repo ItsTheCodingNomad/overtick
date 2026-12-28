@@ -176,7 +176,7 @@ async fn api_version(State(state): State<ServerState>) -> Json<Value> {
         "serverData": {
             "welcomeText": state.config().welcome_text,
             "customObjectTypes": {},
-            "historyChunkSize": crate::runtime::HISTORY_CHUNK_SIZE,
+            "historyChunkSize": crate::history::HISTORY_CHUNK_SIZE,
             "socketUpdateThrottle": 200,
             "shards": ["shard0"],
         }

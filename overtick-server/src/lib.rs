@@ -4,6 +4,7 @@ pub mod auth;
 mod badge;
 pub mod diff;
 pub mod gzip;
+mod history;
 pub mod http;
 mod http_extra;
 mod http_game;

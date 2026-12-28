@@ -2,6 +2,16 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- A tick of a large world costs a fraction of what it did, as recording room replays no longer
+  holds it up.
+- Room replays go back as far as fits in 64 MiB, roughly an hour or two on a 4x4 map at a tick a
+  second, and are still lost at a restart. More than a hundred active rooms used to leave 40 ticks.
+- An uploaded `.wasm` compiles on half the cores instead of one, and at a restart on all of them.
+
 ## 0.2.5 — 2026-12-28
 
 **Servers**
