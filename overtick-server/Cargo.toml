@@ -28,6 +28,7 @@ overtick-wire.workspace = true
 postcard.workspace = true
 rayon.workspace = true
 redb.workspace = true
+rustc-hash.workspace = true
 serde.workspace = true
 sha2.workspace = true
 simd-json.workspace = true

@@ -136,6 +136,21 @@ pub(crate) fn step_world(
     for name in active_names {
         if let Some(room) = world.rooms.remove(&name) {
             let room_intents = intents.get(&name).cloned().unwrap_or_default();
+            let status_info = room_status_snapshot.get(&name).copied();
+            let is_novice =
+                status_info.is_some_and(|st| st.at(time).status == RoomStatusKind::Novice);
+            let is_protected_area = status_info.is_some_and(|st| st.is_protected(time));
+            // Only players' intents are checked against the rest: too much to copy for every room.
+            if room_intents.is_empty() {
+                let limits = RoomWorldLimits {
+                    gcl_capped_users: users_without_gcl_slots(&remaining_gcl_slots),
+                    is_novice,
+                    is_protected_area,
+                    ..RoomWorldLimits::default()
+                };
+                work.push((name, room, room_intents, limits));
+                continue;
+            }
             let room_site_counts = running_site_counts.clone();
             let room_claimed_rooms = running_claimed_rooms.clone();
             let room_gcl_slots = remaining_gcl_slots.clone();
@@ -160,10 +175,6 @@ pub(crate) fn step_world(
                 &mut running_spawn_names,
             );
             let suppressed_safe_mode = suppressed_safe_mode_for_room(name, &last_safe_mode_room);
-            let status_info = room_status_snapshot.get(&name).copied();
-            let is_novice =
-                status_info.is_some_and(|st| st.at(time).status == RoomStatusKind::Novice);
-            let is_protected_area = status_info.is_some_and(|st| st.is_protected(time));
             let limits = RoomWorldLimits {
                 safe_mode_users: safe_mode_users.clone(),
                 suppressed_safe_mode,
@@ -1037,8 +1048,7 @@ fn advance_global_claim_slots(
     claimed_rooms: &mut BTreeMap<UserId, u32>,
     remaining_slots: &mut BTreeMap<UserId, u32>,
 ) -> std::collections::BTreeSet<UserId> {
-    let capped: std::collections::BTreeSet<UserId> =
-        remaining_slots.iter().filter_map(|(&u, &rem)| (rem == 0).then_some(u)).collect();
+    let capped = users_without_gcl_slots(remaining_slots);
     let has_claim = room_intents
         .iter()
         .any(|(_, i)| matches!(i, Intent::Creep { action: CreepAction::ClaimController(_), .. }));
@@ -1065,6 +1075,12 @@ fn advance_global_claim_slots(
         }
     }
     capped
+}
+
+fn users_without_gcl_slots(
+    remaining: &BTreeMap<UserId, u32>,
+) -> std::collections::BTreeSet<UserId> {
+    remaining.iter().filter_map(|(&u, &rem)| (rem == 0).then_some(u)).collect()
 }
 
 /// The names a room's intents are checked against: only their own users'. A world holds hundreds of

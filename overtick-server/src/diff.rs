@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_engine::{Room, World, room_objects};
 pub use overtick_engine::{format_user_id, parse_user_id};
-use overtick_types::{ResourceType, RoomName, RoomState, Structure, StructureData, UserId};
+use overtick_types::{
+    ObjId, Pos, ResourceType, RoomName, RoomState, Structure, StructureData, UserId,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 use simd_json::{OwnedValue as Value, StaticNode, json, owned::Object as Map, prelude::*};
 
 pub type ObjectMap = BTreeMap<String, Value>;
@@ -185,8 +188,115 @@ fn serialize_room_objects_inner(
     let mut out = room_objects(room);
     seed_action_logs(&mut out);
     attach_says(room, viewer, include_all_private, &mut out);
-    attach_action_logs(room, &mut out);
+    write_action_logs(action_log_updates(room), &mut out);
     out
+}
+
+/// A room as spectators saw it tick by tick, serializing only the objects that change.
+#[derive(Default)]
+pub(crate) struct RoomReplay<'a> {
+    room: Option<&'a Room>,
+    objects: ObjectMap,
+    /// What acted or was acted on, whose `actionLog` is empty again a tick later.
+    logged: FxHashSet<ObjId>,
+}
+
+impl<'a> RoomReplay<'a> {
+    /// The [`compute_object_diff`] between `serialize_room_objects_public` of the last room and
+    /// of this one.
+    pub(crate) fn advance(&mut self, room: &'a Room) -> Map {
+        let updates = action_log_updates(room);
+        let logged = updates.iter().map(|u| u.0).collect();
+        let mut stale = std::mem::replace(&mut self.logged, logged);
+        stale.extend(&self.logged);
+        let mut next = match self.room.replace(room) {
+            Some(last) if last.power_enabled == room.power_enabled => {
+                collect_changed_objects(last, room, &mut stale);
+                room_objects(&with_objects(room, &stale))
+            }
+            _ => {
+                stale.extend(self.objects.keys().filter_map(|id| id.parse::<ObjId>().ok()));
+                room_objects(room)
+            }
+        };
+        seed_action_logs(&mut next);
+        attach_says(room, None, false, &mut next);
+        write_action_logs(updates, &mut next);
+        let last: ObjectMap =
+            stale.iter().filter_map(|id| self.objects.remove_entry(&id.to_string())).collect();
+        let changes = compute_object_diff(&last, &next);
+        self.objects.append(&mut next);
+        changes
+    }
+}
+
+/// `room` without the objects not in `ids`.
+fn with_objects(room: &RoomState, ids: &FxHashSet<ObjId>) -> RoomState {
+    fn pick<T: Clone>(all: &[T], ids: &FxHashSet<ObjId>, id: fn(&T) -> ObjId) -> Vec<T> {
+        all.iter().filter(|o| ids.contains(&id(o))).cloned().collect()
+    }
+    RoomState {
+        creeps: pick(&room.creeps, ids, |o| o.id),
+        power_creeps: pick(&room.power_creeps, ids, |o| o.id),
+        structures: pick(&room.structures, ids, |o| o.id),
+        sources: pick(&room.sources, ids, |o| o.id),
+        minerals: pick(&room.minerals, ids, |o| o.id),
+        deposits: pick(&room.deposits, ids, |o| o.id),
+        resources: pick(&room.resources, ids, |o| o.id),
+        tombstones: pick(&room.tombstones, ids, |o| o.id),
+        ruins: pick(&room.ruins, ids, |o| o.id),
+        sites: pick(&room.sites, ids, |o| o.id),
+        nukes: pick(&room.nukes, ids, |o| o.id),
+        effects: room
+            .effects
+            .iter()
+            .filter(|(id, _)| ids.contains(id))
+            .map(|(&id, effects)| (id, effects.clone()))
+            .collect(),
+        power_enabled: room.power_enabled,
+        ..RoomState::empty(room.name, room.terrain.clone())
+    }
+}
+
+fn collect_changed_objects(last: &RoomState, next: &RoomState, changed: &mut FxHashSet<ObjId>) {
+    fn compare<'a, T: PartialEq + 'a>(
+        last: impl Iterator<Item = (ObjId, &'a T)>,
+        next: impl Iterator<Item = (ObjId, &'a T)>,
+        changed: &mut FxHashSet<ObjId>,
+    ) {
+        let mut last: FxHashMap<ObjId, &T> = last.collect();
+        changed.extend(next.filter(|(id, o)| last.remove(id) != Some(o)).map(|(id, _)| id));
+        changed.extend(last.into_keys());
+    }
+    macro_rules! compare_lists {
+        ($($list:ident),*) => {$(
+            if last.$list != next.$list {
+                compare(
+                    last.$list.iter().map(|o| (o.id, o)),
+                    next.$list.iter().map(|o| (o.id, o)),
+                    changed,
+                );
+            }
+        )*};
+    }
+    compare_lists!(
+        creeps,
+        power_creeps,
+        structures,
+        sources,
+        minerals,
+        deposits,
+        resources,
+        tombstones,
+        ruins,
+        sites,
+        nukes
+    );
+    compare(
+        last.effects.iter().map(|(&id, e)| (id, e)),
+        next.effects.iter().map(|(&id, e)| (id, e)),
+        changed,
+    );
 }
 
 #[must_use]
@@ -212,8 +322,8 @@ pub fn private_says_for_user(room: &RoomState, viewer: UserId) -> BTreeMap<Strin
 }
 
 /// Official `processor.js` resets `actionLog` to these null keys every tick.
-fn null_action_log(object_type: &str) -> Option<Value> {
-    let keys: &[&str] = match object_type {
+fn action_log_keys(object_type: &str) -> Option<&'static [&'static str]> {
+    Some(match object_type {
         "creep" => &[
             "attacked",
             "healed",
@@ -238,18 +348,15 @@ fn null_action_log(object_type: &str) -> Option<Value> {
         "lab" => &["runReaction", "reverseReaction"],
         "factory" => &["produce"],
         _ => return None,
-    };
-    let mut log = Value::object();
-    for &k in keys {
-        let _ = log.insert(k, Value::Static(StaticNode::Null));
-    }
-    Some(log)
+    })
 }
 
 fn seed_action_logs(out: &mut ObjectMap) {
     for obj in out.values_mut() {
-        if let Some(log) = obj.get("type").and_then(Value::as_str).and_then(null_action_log) {
-            let _ = obj.insert("actionLog", log);
+        if let Some(keys) = obj.get("type").and_then(Value::as_str).and_then(action_log_keys) {
+            let log: Map =
+                keys.iter().map(|&k| (k.to_owned(), Value::Static(StaticNode::Null))).collect();
+            let _ = obj.insert("actionLog", Value::from(log));
         }
     }
 }
@@ -278,168 +385,144 @@ fn attach_says(
     }
 }
 
-fn lookup_target_pos(
-    room: &RoomState,
-    out: &ObjectMap,
-    id: overtick_types::ObjId,
-) -> Option<(u8, u8)> {
-    if let Some(obj) = out.get(&id.to_string())
-        && let (Some(x), Some(y)) =
-            (obj.get("x").and_then(Value::as_u64), obj.get("y").and_then(Value::as_u64))
-    {
-        return Some((x as u8, y as u8));
+/// The objects events name, with the type of those that keep an `actionLog`.
+struct ObjectIndex<'a> {
+    room: &'a RoomState,
+    objects: FxHashMap<ObjId, (&'static str, Pos)>,
+}
+
+impl<'a> ObjectIndex<'a> {
+    fn new(room: &'a RoomState) -> Self {
+        let mut objects = FxHashMap::default();
+        if !room.events.is_empty() {
+            objects.extend(room.sources.iter().map(|o| (o.id, ("", o.pos))));
+            objects.extend(room.minerals.iter().map(|o| (o.id, ("", o.pos))));
+            objects.extend(room.creeps.iter().map(|o| (o.id, ("creep", o.pos))));
+            objects.extend(room.power_creeps.iter().map(|o| (o.id, ("powerCreep", o.pos))));
+            objects.extend(room.deposits.iter().map(|o| (o.id, ("", o.pos))));
+            let structure = |s: &Structure| (s.id, (s.structure_type().screeps_name(), s.pos));
+            objects.extend(room.structures.iter().map(structure));
+            objects.extend(room.sites.iter().map(|o| (o.id, ("", o.pos))));
+            objects.extend(room.resources.iter().map(|o| (o.id, ("", o.pos))));
+            objects.extend(room.tombstones.iter().map(|o| (o.id, ("", o.pos))));
+            objects.extend(room.ruins.iter().map(|o| (o.id, ("", o.pos))));
+            objects.extend(room.nukes.iter().map(|o| (o.id, ("", o.pos))));
+        }
+        Self { room, objects }
     }
-    if let Some(t) = room.tombstones.iter().find(|t| t.creep_id == id) {
-        return Some((t.pos.x(), t.pos.y()));
+
+    fn type_of(&self, id: ObjId) -> &'static str {
+        self.objects.get(&id).map_or("", |o| o.0)
     }
-    if let Some(r) = room.ruins.iter().find(|r| r.structure_id == id) {
-        return Some((r.pos.x(), r.pos.y()));
+
+    /// Where an object is, or was when it died.
+    fn xy(&self, id: ObjId) -> Option<Value> {
+        let dead = || {
+            let tomb = self.room.tombstones.iter().find(|t| t.creep_id == id).map(|t| t.pos);
+            tomb.or_else(|| self.room.ruins.iter().find(|r| r.structure_id == id).map(|r| r.pos))
+        };
+        self.objects.get(&id).map(|o| o.1).or_else(dead).map(xy)
     }
-    None
+}
+
+fn xy(pos: Pos) -> Value {
+    json!({ "x": pos.x(), "y": pos.y() })
 }
 
 fn event_action_log_entry(
-    room: &RoomState,
-    actor_id: overtick_types::ObjId,
+    index: &ObjectIndex<'_>,
+    actor: ObjId,
     kind: &overtick_types::EventKind,
-    ctrl_pos: Option<overtick_types::Pos>,
-    out: &ObjectMap,
+    controller: Option<Pos>,
 ) -> Option<(&'static str, Value)> {
     use overtick_types::{AttackType, EventKind, HealType};
-    let xy_val = |(x, y): (u8, u8)| json!({ "x": x, "y": y });
-    let actor_type =
-        out.get(&actor_id.to_string()).and_then(|o| o.get("type")).and_then(Value::as_str);
-    let is_tower = actor_type == Some("tower");
+    let is_tower = index.type_of(actor) == "tower";
     match *kind {
         EventKind::Attack { target_id, attack_type, .. } => match attack_type {
             AttackType::Ranged => {
                 let field = if is_tower { "attack" } else { "rangedAttack" };
-                lookup_target_pos(room, out, target_id).map(|p| (field, xy_val(p)))
+                index.xy(target_id).map(|p| (field, p))
             }
             AttackType::RangedMass => Some(("rangedMassAttack", Value::object())),
-            AttackType::Melee | AttackType::Dismantle => {
-                lookup_target_pos(room, out, target_id).map(|p| ("attack", xy_val(p)))
-            }
+            AttackType::Melee | AttackType::Dismantle => index.xy(target_id).map(|p| ("attack", p)),
             AttackType::HitBack | AttackType::Nuke => None,
         },
         EventKind::Heal { target_id, heal_type, .. } => {
-            let field = if is_tower {
-                "heal"
-            } else {
-                match heal_type {
-                    HealType::Ranged => "rangedHeal",
-                    HealType::Melee => "heal",
-                }
+            let field = match heal_type {
+                HealType::Ranged if !is_tower => "rangedHeal",
+                _ => "heal",
             };
-            lookup_target_pos(room, out, target_id).map(|p| (field, xy_val(p)))
+            index.xy(target_id).map(|p| (field, p))
         }
-        EventKind::Repair { target_id, .. } => {
-            lookup_target_pos(room, out, target_id).map(|p| ("repair", xy_val(p)))
-        }
-        EventKind::Build { pos, .. } => Some(("build", xy_val((pos.x(), pos.y())))),
-        EventKind::Harvest { target_id, .. } => {
-            lookup_target_pos(room, out, target_id).map(|p| ("harvest", xy_val(p)))
-        }
-        EventKind::UpgradeController { .. } => {
-            ctrl_pos.map(|p| ("upgradeController", xy_val((p.x(), p.y()))))
-        }
-        EventKind::ReserveController { .. } => {
-            ctrl_pos.map(|p| ("reserveController", xy_val((p.x(), p.y()))))
-        }
+        EventKind::Repair { target_id, .. } => index.xy(target_id).map(|p| ("repair", p)),
+        EventKind::Build { pos, .. } => Some(("build", xy(pos))),
+        EventKind::Harvest { target_id, .. } => index.xy(target_id).map(|p| ("harvest", p)),
+        EventKind::UpgradeController { .. } => controller.map(|p| ("upgradeController", xy(p))),
+        EventKind::ReserveController { .. } => controller.map(|p| ("reserveController", xy(p))),
         EventKind::AttackController => {
-            let field =
-                if actor_type == Some("invaderCore") { "reserveController" } else { "attack" };
-            ctrl_pos.map(|p| (field, xy_val((p.x(), p.y()))))
+            let is_core = index.type_of(actor) == "invaderCore";
+            let field = if is_core { "reserveController" } else { "attack" };
+            controller.map(|p| (field, xy(p)))
         }
         EventKind::Power { power, target_id } => {
-            let pos = target_id
-                .and_then(|tid| lookup_target_pos(room, out, tid))
-                .or_else(|| lookup_target_pos(room, out, actor_id))?;
-            Some(("power", json!({ "id": power as u16, "x": pos.0, "y": pos.1 })))
+            let mut entry = target_id.and_then(|id| index.xy(id)).or_else(|| index.xy(actor))?;
+            let _ = entry.insert("id", power as u16);
+            Some(("power", entry))
         }
         _ => None,
     }
 }
 
-fn attach_action_logs(room: &Room, out: &mut ObjectMap) {
-    let ctrl_pos = room.controller().map(|c| c.pos);
-    let mut updates: Vec<(String, &'static str, Value)> = Vec::new();
+type ActionLogUpdate = (ObjId, &'static str, Value);
+
+/// The `actionLog` fields the tick's events and actions set, later ones over earlier ones.
+fn action_log_updates(room: &Room) -> Vec<ActionLogUpdate> {
+    let controller = room.controller().map(|c| c.pos);
+    let index = ObjectIndex::new(room);
+    let mut updates = Vec::new();
+    let logged = |a: &overtick_engine::LoggedAction| {
+        let (field, val) = overtick_engine::action_log_entry(&a.kind);
+        (a.object_id, field, val)
+    };
     let mut actions = room.actions.iter().peekable();
     for (i, ev) in room.events.iter().enumerate() {
         while let Some(a) = actions.next_if(|a| a.after_events <= i) {
-            let (field, val) = overtick_engine::action_log_entry(&a.kind);
-            updates.push((a.object_id.to_string(), field, val));
+            updates.push(logged(a));
         }
-        let actor_key = ev.object_id.to_string();
-        if let Some((field, val)) =
-            event_action_log_entry(room, ev.object_id, &ev.kind, ctrl_pos, out)
-        {
-            updates.push((actor_key.clone(), field, val));
-        }
-        collect_reciprocal_action_log(room, &ev.kind, &actor_key, out, &mut updates);
+        let entry = event_action_log_entry(&index, ev.object_id, &ev.kind, controller);
+        updates.extend(entry.map(|(field, val)| (ev.object_id, field, val)));
+        updates.extend(reciprocal_action_log(&index, ev.object_id, &ev.kind));
     }
-    for a in actions {
-        let (field, val) = overtick_engine::action_log_entry(&a.kind);
-        updates.push((a.object_id.to_string(), field, val));
-    }
-    for (obj_key, field, val) in updates {
-        if let Some(log) = out.get_mut(&obj_key).and_then(|o| o.get_mut("actionLog")) {
+    updates.extend(actions.map(logged));
+    updates
+}
+
+fn write_action_logs(updates: Vec<ActionLogUpdate>, out: &mut ObjectMap) {
+    for (id, field, val) in updates {
+        if let Some(log) = out.get_mut(&id.to_string()).and_then(|o| o.get_mut("actionLog")) {
             let _ = log.insert(field, val);
         }
     }
 }
 
-fn collect_reciprocal_action_log(
-    room: &RoomState,
+fn reciprocal_action_log(
+    index: &ObjectIndex<'_>,
+    actor: ObjId,
     kind: &overtick_types::EventKind,
-    actor_key: &str,
-    out: &ObjectMap,
-    updates: &mut Vec<(String, &'static str, Value)>,
-) {
+) -> Option<ActionLogUpdate> {
     use overtick_types::EventKind;
-    let pos_of_key = |key: &str| -> Option<(u8, u8)> {
-        if let Some(obj) = out.get(key) {
-            return Some((obj.get("x")?.as_u64()? as u8, obj.get("y")?.as_u64()? as u8));
-        }
-        let oid = key.parse::<overtick_types::ObjId>().ok()?;
-        lookup_target_pos(room, out, oid)
-    };
     match *kind {
         EventKind::Attack { target_id, .. } => {
-            let tkey = target_id.to_string();
-            let target_has_log =
-                out.get(&tkey).and_then(|o| o.get("type")).and_then(Value::as_str).is_some_and(
-                    |t| {
-                        matches!(
-                            t,
-                            "creep"
-                                | "powerCreep"
-                                | "tower"
-                                | "link"
-                                | "lab"
-                                | "factory"
-                                | "invaderCore"
-                        )
-                    },
-                );
-            if target_has_log && let Some((x, y)) = pos_of_key(actor_key) {
-                updates.push((tkey, "attacked", json!({ "x": x, "y": y })));
-            }
+            action_log_keys(index.type_of(target_id))?;
+            Some((target_id, "attacked", index.xy(actor)?))
         }
-        EventKind::Heal { target_id, .. } => {
-            if let Some((x, y)) = pos_of_key(actor_key) {
-                updates.push((target_id.to_string(), "healed", json!({ "x": x, "y": y })));
-            }
+        EventKind::Heal { target_id, .. } => Some((target_id, "healed", index.xy(actor)?)),
+        EventKind::Transfer { target_id, .. }
+            if matches!(index.type_of(actor), "link" | "invaderCore") =>
+        {
+            Some((actor, "transferEnergy", index.xy(target_id)?))
         }
-        EventKind::Transfer { target_id, .. } => {
-            let actor_type = out.get(actor_key).and_then(|o| o.get("type")).and_then(Value::as_str);
-            if matches!(actor_type, Some("link" | "invaderCore"))
-                && let Some((x, y)) = lookup_target_pos(room, out, target_id)
-            {
-                updates.push((actor_key.to_owned(), "transferEnergy", json!({ "x": x, "y": y })));
-            }
-        }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -683,10 +766,153 @@ pub fn serialize_room_map2(room: &RoomState) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use overtick_types::{BodyPartType, Creep, ObjId, Pos, RoomName, RoomState, Terrain, UserId};
+    use overtick_engine::{LoggedActionKind, load_screeps_world_str};
+    use overtick_types::{
+        AttackType, BodyPartType, Creep, Effect, EffectId, EventKind, HealType, ObjId, Pos,
+        PowerId, ResourceType, RoomEvent, RoomName, RoomState, Say, Terrain, UserId,
+    };
     use simd_json::prelude::*;
 
-    use super::{Room, RoomDiffTracker};
+    use super::{
+        ObjectMap, Room, RoomDiffTracker, RoomReplay, compute_object_diff,
+        serialize_room_objects_public,
+    };
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        fn one_in(&mut self, n: usize) -> bool {
+            self.below(n) == 0
+        }
+
+        /// Drops one of `list`, or takes one back from `all`.
+        fn swap_one<T: Clone>(&mut self, list: &mut Vec<T>, all: &[T], id: fn(&T) -> ObjId) {
+            if self.one_in(4) && !list.is_empty() {
+                list.remove(self.below(list.len()));
+            }
+            let back = &all[self.below(all.len())];
+            if self.one_in(3) && list.iter().all(|o| id(o) != id(back)) {
+                list.insert(self.below(list.len() + 1), back.clone());
+            }
+        }
+    }
+
+    /// Every kind of object `room_objects` writes.
+    fn full_room() -> Room {
+        let doc = r#"{ "time": 1000, "users": { "u1": "alice", "u7": "bob" }, "rooms": [{ "name": "E1N1", "objects": [
+            { "type": "controller", "x": 1, "y": 1, "user": "u1", "level": 4 },
+            { "type": "tower", "x": 2, "y": 1, "user": "u1", "store": { "energy": 7 }, "storeCapacityResource": { "energy": 1000 } },
+            { "type": "link", "x": 3, "y": 1, "user": "u1", "store": { "energy": 7 }, "storeCapacityResource": { "energy": 800 } },
+            { "type": "lab", "x": 4, "y": 1, "user": "u1", "store": {}, "storeCapacityResource": { "energy": 2000 } },
+            { "type": "factory", "x": 5, "y": 1, "user": "u1", "store": {}, "storeCapacity": 50000 },
+            { "type": "invaderCore", "x": 6, "y": 1, "user": "2", "level": 2 },
+            { "type": "road", "x": 7, "y": 1, "nextDecayTime": 1009 },
+            { "type": "source", "x": 8, "y": 1, "energy": 25, "energyCapacity": 3000 },
+            { "type": "mineral", "x": 9, "y": 1, "mineralType": "H", "mineralAmount": 5, "density": 3 },
+            { "type": "deposit", "x": 10, "y": 1, "depositType": "mist", "harvested": 50, "cooldownTime": 1009, "decayTime": 9000 },
+            { "type": "energy", "x": 11, "y": 1, "energy": 150, "resourceType": "energy" },
+            { "type": "creep", "x": 12, "y": 1, "user": "u7", "name": "c1", "hits": 100, "hitsMax": 100, "body": [{ "type": "move", "hits": 100 }] },
+            { "type": "creep", "x": 13, "y": 1, "user": "u1", "name": "c2", "hits": 100, "hitsMax": 100, "body": [{ "type": "work", "hits": 100 }] },
+            { "type": "powerCreep", "x": 14, "y": 1, "user": "u1", "name": "op", "className": "operator", "level": 3, "powers": {} },
+            { "type": "tombstone", "x": 15, "y": 1, "user": "u7", "deathTime": 990, "decayTime": 1009, "creepId": "507f1f77bcf86cd799439011", "creepName": "gone", "creepBody": ["work"], "store": { "energy": 5 } },
+            { "type": "ruin", "x": 16, "y": 1, "destroyTime": 990, "decayTime": 1009, "structure": { "id": "507f1f77bcf86cd799439012", "type": "tower", "hits": 0, "hitsMax": 3000, "user": "u7" }, "store": {} },
+            { "type": "constructionSite", "x": 17, "y": 1, "user": "u1", "structureType": "road", "progress": 3, "progressTotal": 300 },
+            { "type": "nuke", "x": 18, "y": 1, "landTime": 1009, "launchRoomName": "E2N2" }
+        ] }] }"#;
+        let world = load_screeps_world_str(doc).unwrap().world;
+        world.rooms.values().next().unwrap().clone()
+    }
+
+    fn random_event(rng: &mut Rng, ids: &[ObjId]) -> RoomEvent {
+        let object_id = ids[rng.below(ids.len())];
+        let target_id = ids[rng.below(ids.len())];
+        let attack = |attack_type| EventKind::Attack { target_id, damage: 1, attack_type };
+        let heal = |heal_type| EventKind::Heal { target_id, amount: 1, heal_type };
+        let kind = match rng.below(9) {
+            0 => attack(AttackType::Melee),
+            1 => attack(AttackType::Ranged),
+            2 => attack(AttackType::RangedMass),
+            3 => heal(HealType::Melee),
+            4 => heal(HealType::Ranged),
+            5 => EventKind::AttackController,
+            6 => EventKind::Harvest { target_id, amount: 1 },
+            7 => EventKind::Power { power: PowerId::OperateLab, target_id: Some(target_id) },
+            _ => EventKind::Transfer { target_id, resource_type: ResourceType::Energy, amount: 1 },
+        };
+        RoomEvent { object_id, kind }
+    }
+
+    fn change(room: &mut Room, full: &Room, ids: &[ObjId], rng: &mut Rng) {
+        room.events.clear();
+        room.actions.clear();
+        rng.swap_one(&mut room.creeps, &full.creeps, |o| o.id);
+        rng.swap_one(&mut room.power_creeps, &full.power_creeps, |o| o.id);
+        rng.swap_one(&mut room.structures, &full.structures, |o| o.id);
+        rng.swap_one(&mut room.sources, &full.sources, |o| o.id);
+        rng.swap_one(&mut room.minerals, &full.minerals, |o| o.id);
+        rng.swap_one(&mut room.deposits, &full.deposits, |o| o.id);
+        rng.swap_one(&mut room.resources, &full.resources, |o| o.id);
+        rng.swap_one(&mut room.tombstones, &full.tombstones, |o| o.id);
+        rng.swap_one(&mut room.ruins, &full.ruins, |o| o.id);
+        rng.swap_one(&mut room.sites, &full.sites, |o| o.id);
+        rng.swap_one(&mut room.nukes, &full.nukes, |o| o.id);
+        for creep in &mut room.creeps {
+            creep.pos = Pos::new(12 + rng.below(3) as u8, 2).unwrap();
+            let is_public = rng.one_in(2);
+            creep.say = rng.one_in(3).then(|| Say { message: "hi".into(), is_public });
+        }
+        for structure in &mut room.structures {
+            structure.hits += u32::from(rng.one_in(4));
+        }
+        let id = ids[rng.below(ids.len())];
+        if room.effects.remove(&id).is_none() {
+            let effect = Effect { id: EffectId(1 + rng.below(9) as u16), level: 1, end_time: 9 };
+            room.effects.insert(id, [effect].into_iter().collect());
+        }
+        room.power_enabled ^= rng.one_in(10);
+        for _ in 0..rng.below(4) {
+            let event = random_event(rng, ids);
+            room.events.push(event);
+            let by = Pos::new(1, 1).unwrap();
+            room.log_action(ids[rng.below(ids.len())], LoggedActionKind::Healed { by });
+        }
+    }
+
+    #[test]
+    fn a_replay_changes_as_the_whole_room_serialized_each_tick_does() {
+        let mut full = full_room();
+        // A finished building keeps the id of its site.
+        let mut built = full.structures[6].clone();
+        built.id = full.sites[0].id;
+        full.structures.push(built);
+        let ids: Vec<ObjId> = serialize_room_objects_public(&full)
+            .keys()
+            .map(|id| id.parse().unwrap())
+            .chain([full.tombstones[0].creep_id, full.ruins[0].structure_id])
+            .collect();
+        let mut rng = Rng(7);
+        let mut rooms = vec![full.clone()];
+        for _ in 0..2000 {
+            let mut next = rooms[rooms.len() - 1].clone();
+            change(&mut next, &full, &ids, &mut rng);
+            rooms.push(next);
+        }
+
+        let mut replay = RoomReplay::default();
+        let mut last = ObjectMap::new();
+        for (tick, room) in rooms.iter().enumerate() {
+            let objects = serialize_room_objects_public(room);
+            assert_eq!(replay.advance(room), compute_object_diff(&last, &objects), "tick {tick}");
+            last = objects;
+        }
+    }
 
     #[test]
     fn incremental_diff_emits_only_changed_fields_and_null_deletions() {

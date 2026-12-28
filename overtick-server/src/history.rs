@@ -14,7 +14,7 @@ use overtick_types::RoomName;
 use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::Writable};
 
 use crate::{
-    diff::{ObjectMap, compute_object_diff, serialize_room_objects_public},
+    diff::RoomReplay,
     gzip::{gunzip, gzip},
     history_archive::{self, HistoryArchive, HistoryConfig},
 };
@@ -171,15 +171,10 @@ fn pack_chunk(chunks: &Mutex<Chunks>, key: ChunkKey) -> Option<(RoomName, Vec<u8
 }
 
 fn render(base: u32, snapshots: &Snapshots) -> Value {
-    let mut before = ObjectMap::new();
+    let mut replay = RoomReplay::default();
     let mut ticks = Map::new();
     for (time, snapshot) in (base..).zip(snapshots) {
-        let changes = snapshot.as_ref().map_or_else(Map::new, |room| {
-            let objects = serialize_room_objects_public(room);
-            let changes = compute_object_diff(&before, &objects);
-            before = objects;
-            changes
-        });
+        let changes = snapshot.as_ref().map_or_else(Map::new, |room| replay.advance(room));
         ticks.insert(time.to_string(), Value::from(changes));
     }
     Value::from(ticks)

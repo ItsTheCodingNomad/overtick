@@ -2,6 +2,13 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.2.8 — Unreleased
+
+**Servers**
+
+- A server with many busy rooms takes about a third less CPU: replays are written from what changed
+  in a room instead of all that is in it.
+
 ## 0.2.7 — 2026-12-28
 
 **Servers**

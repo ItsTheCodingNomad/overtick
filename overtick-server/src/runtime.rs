@@ -2347,7 +2347,7 @@ impl ServerState {
         if !global_intents.is_empty() {
             collect_global_intent_rooms(&world, global_intents, &mut touched);
         }
-        let before_sigs = track_all_changes.then(|| snapshot_room_sigs(&world));
+        let before_sigs = track_all_changes.then(|| untouched_room_sigs(&world, &touched));
         step_world_with_configured_mods(
             &mut world,
             self.inner.config.enable_director,
@@ -2355,13 +2355,13 @@ impl ServerState {
             room_intents,
             global_intents,
         );
-        touched.extend(world.active_rooms.iter().copied());
         if let Some(before) = before_sigs {
-            let after = snapshot_room_sigs(&world);
+            let after = untouched_room_sigs(&world, &touched);
             touched.extend(
                 after.into_iter().filter(|(rn, sig)| before.get(rn) != Some(sig)).map(|(rn, _)| rn),
             );
         }
+        touched.extend(world.active_rooms.iter().copied());
         Some((world.time, touched))
     }
 
@@ -3579,21 +3579,7 @@ fn collect_global_intent_rooms(
 fn room_content_hash(r: &overtick_engine::RoomState) -> u64 {
     use std::hash::{Hash, Hasher};
 
-    struct Fnv(u64);
-    impl Hasher for Fnv {
-        fn finish(&self) -> u64 {
-            self.0
-        }
-
-        fn write(&mut self, bytes: &[u8]) {
-            for &b in bytes {
-                self.0 ^= u64::from(b);
-                self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-    }
-
-    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut h = rustc_hash::FxHasher::default();
     for s in &r.structures {
         s.id.raw().hash(&mut h);
         s.hits.hash(&mut h);
@@ -3613,10 +3599,11 @@ fn room_content_hash(r: &overtick_engine::RoomState) -> u64 {
     h.finish()
 }
 
-fn snapshot_room_sigs(world: &World) -> BTreeMap<RoomName, RoomSig> {
+fn untouched_room_sigs(world: &World, touched: &BTreeSet<RoomName>) -> BTreeMap<RoomName, RoomSig> {
     world
         .rooms
         .iter()
+        .filter(|(rn, _)| !touched.contains(rn))
         .map(|(&rn, r)| {
             (
                 rn,
