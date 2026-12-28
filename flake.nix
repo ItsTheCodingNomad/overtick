@@ -3,6 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    crane.url = "github:ipetkov/crane";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -13,6 +14,7 @@
     {
       self,
       nixpkgs,
+      crane,
       rust-overlay,
     }:
     let
@@ -36,50 +38,77 @@
       mkCrate =
         pkgs: args:
         let
-          toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = toolchain;
-            rustc = toolchain;
-          };
-        in
-        rustPlatform.buildRustPackage (
-          {
-            version = (pkgs.lib.importTOML ./Cargo.toml).workspace.package.version;
-            src = pkgs.lib.cleanSourceWith {
+          inherit (pkgs) lib;
+          craneLib = (crane.mkLib pkgs).overrideToolchain (
+            p: p.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml
+          );
+          inherit ((lib.importTOML ./Cargo.toml).workspace.package) version;
+          sourceWithout =
+            isExcluded:
+            lib.cleanSourceWith {
+              name = "source";
               src = ./.;
               filter =
                 path: type:
-                let
-                  rel = pkgs.lib.removePrefix (toString ./. + "/") (toString path);
-                in
-                !(
-                  pkgs.lib.hasPrefix "oracle" rel
-                  || pkgs.lib.hasPrefix "target" rel
-                  || pkgs.lib.hasPrefix ".scratch" rel
-                )
-                && pkgs.lib.cleanSourceFilter path type;
+                !isExcluded (lib.removePrefix (toString ./. + "/") (toString path))
+                && lib.cleanSourceFilter path type;
             };
-            cargoLock.lockFile = ./Cargo.lock;
+          isUnused =
+            rel:
+            lib.any (dir: lib.hasPrefix dir rel) [
+              "oracle"
+              "target"
+              ".scratch"
+            ];
+          ownCrates = lib.filter (p: !(p ? source)) (lib.importTOML ./Cargo.lock).package;
+          lockEntry = v: p: "name = \"${p.name}\"\nversion = \"${v}\"\n";
+          common = args // {
+            strictDeps = true;
+            cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ./Cargo.lock; };
+          };
+          # A release changes every version of ours, so the layer of dependencies sees none:
+          # Cargo takes a missing one as 0.0.0.
+          isOwnVersion =
+            path:
+            let
+              key = lib.concatStringsSep "." path;
+            in
+            lib.elem key [
+              "package.version"
+              "workspace.package.version"
+            ]
+            || (lib.hasPrefix "workspace.dependencies.overtick-" key && lib.hasSuffix ".version" key);
+          dependencies = craneLib.buildDepsOnly (
+            common
+            // {
+              version = "0.0.0";
+              dummySrc = craneLib.mkDummySrc {
+                src = sourceWithout (rel: isUnused rel || rel == "Cargo.lock" || lib.hasSuffix "/fixtures" rel);
+                cargoLock = pkgs.writeText "Cargo.lock" (
+                  builtins.replaceStrings (map (lockEntry version) ownCrates) (map (lockEntry "0.0.0") ownCrates) (
+                    builtins.readFile ./Cargo.lock
+                  )
+                );
+                cleanCargoTomlFilter = path: craneLib.filters.cargoTomlDefault path && !isOwnVersion path;
+              };
+            }
+          );
+        in
+        craneLib.buildPackage (
+          common
+          // {
+            inherit version;
+            src = sourceWithout isUnused;
+            cargoArtifacts = dependencies;
           }
-          // args
         );
       mkBlackbox =
         pkgs: features:
         mkCrate pkgs {
           pname = if features == [ ] then "overtick-blackbox" else "overtick-blackbox-replay";
-          buildAndTestSubdir = "overtick-blackbox";
-          cargoBuildFlags = [
-            "-p"
-            "overtick-blackbox"
-          ]
-          ++ pkgs.lib.optionals (features != [ ]) [
-            "--features"
-            (pkgs.lib.concatStringsSep "," features)
-          ];
-          cargoTestFlags = [
-            "-p"
-            "overtick-blackbox"
-          ];
+          cargoExtraArgs =
+            "--locked -p overtick-blackbox"
+            + pkgs.lib.optionalString (features != [ ]) " --features ${pkgs.lib.concatStringsSep "," features}";
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = [
             pkgs.zstd
@@ -119,7 +148,7 @@
         pkgs:
         mkCrate pkgs {
           pname = "overtick";
-          buildAndTestSubdir = "overtick";
+          cargoExtraArgs = "--locked -p overtick";
           env.RUSTY_V8_ARCHIVE = v8Archive pkgs;
           # `scripts/check.sh` runs the tests; here they would compile everything a second time.
           doCheck = false;
