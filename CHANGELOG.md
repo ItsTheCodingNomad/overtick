@@ -2,7 +2,7 @@
 
 What a bot or a server owner has to change, newest first.
 
-## 0.2.0 — Unreleased
+## 0.2.0 — 2026-12-28
 
 Terminal nodes are a fixed rule, as in the official engine: every room grows one, and
 `Terminal.send` and market deals need a connection (`Game.map.hasTerminalConnection`).
