@@ -13,6 +13,7 @@ use crate::{
     NpcMoveMemory, NpcRoute, Room,
     processor::intents::RoomIntentTable,
     state::{RoomIdGen, RoomState},
+    worldgen::is_highway_corridor,
 };
 
 struct SingleRoomTerrain<'a>(&'a RoomState);
@@ -395,9 +396,18 @@ fn move_keeper_to_guard(
     moves: &mut NpcMoves,
     table: &mut RoomIntentTable,
 ) {
-    // Official binds `memory_sourceId` once, on the keeper's first tick, which it spends on its lair.
-    let anchor = keeper_lair_pos(room, &creep.name).unwrap_or(creep.pos);
-    let Some(target_pos) = find_keeper_resource_pos(room, anchor) else {
+    let target = if is_highway_corridor(room.name) {
+        // Season 12 points `memory_sourceId` at the node; only it has lairs on a highway.
+        room.structures
+            .iter()
+            .find(|s| s.structure_type() == StructureType::TerminalNode)
+            .map(|s| s.pos)
+    } else {
+        // Official binds `memory_sourceId` once, on the keeper's first tick, spent on its lair.
+        let anchor = keeper_lair_pos(room, &creep.name).unwrap_or(creep.pos);
+        find_keeper_resource_pos(room, anchor)
+    };
+    let Some(target_pos) = target else {
         return;
     };
     if creep.pos.range_to(target_pos) <= 1 {

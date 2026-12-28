@@ -8,7 +8,8 @@ What a bot or a server owner has to change, newest first.
 
 - `--season12` follows the live season: a sale to a trader scores the price it was paid, not
   1 to 243 points a unit; strongholds hold a fifth of the loot; `--director` no longer puts mineral
-  orders on the traders' terminals.
+  orders on the traders' terminals. A sold out order keeps its place until its time is up. A
+  highway keeper walks as other keepers do: it reads its path again every 50 ticks.
 - A room too cramped for a terminal node 3 tiles from everything gets one at 2, as in
   `@screeps/common` 2.17.1.
 

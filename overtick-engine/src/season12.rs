@@ -1,11 +1,6 @@
-use std::borrow::Cow;
-
-use overtick_pathfinder::{
-    CostMatrix, Goal, RoomDecision, SearchOpts, TerrainProvider, WorldPos, search,
-};
 use overtick_types::{
-    BodyPartType, Creep, CreepAction, Direction, EffectId, Intent, MarketOrder, ObjId, OrderType,
-    Pos, ResourceType, RoomName, Store, Structure, StructureType, Terrain, UserId,
+    BodyPartType, Creep, CreepAction, EffectId, Intent, MarketOrder, ObjId, OrderType, Pos,
+    ResourceType, RoomName, Store, Structure, StructureType, UserId,
     constants::STRONGHOLD_DECAY_TICKS,
 };
 
@@ -248,11 +243,9 @@ fn trader_order_lifetime(order_id: overtick_types::ObjId, cfg: Season12Config) -
 
 fn rotate_season12_traders(world: &mut World, cfg: Season12Config) {
     let time = world.time;
+    // Live, a sold out order stands at 0 units to the end of its time; no other comes before.
     world.orders.retain(|&id, o| {
-        if o.user.is_some() {
-            return true;
-        }
-        o.remaining_amount > 0 && time < o.created.saturating_add(trader_order_lifetime(id, cfg))
+        o.user.is_some() || time < o.created.saturating_add(trader_order_lifetime(id, cfg))
     });
 
     let crossroads: Vec<RoomName> =
@@ -365,14 +358,6 @@ fn push_highway_keeper_intents(
         .min()
         .unwrap_or(u8::MAX);
     let dist = creep.pos.range_to(node_pos);
-    if dist > 1
-        && let Some(dir) = step_toward_node(room, creep.pos, node_pos)
-    {
-        out.push((
-            UserId::SOURCE_KEEPER,
-            Intent::Creep { actor: creep.id, action: CreepAction::Move(dir) },
-        ));
-    }
     if dist <= 1 && hostile > 1 {
         out.push((
             UserId::SOURCE_KEEPER,
@@ -387,43 +372,13 @@ fn push_highway_keeper_intents(
     }
 }
 
-struct RoomTerrainOnly<'a>(&'a RoomState);
-
-impl TerrainProvider for RoomTerrainOnly<'_> {
-    fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>> {
-        (room == self.0.name).then_some(Cow::Borrowed(&self.0.terrain))
-    }
-}
-
-fn step_toward_node(room: &RoomState, from: Pos, target: Pos) -> Option<Direction> {
-    let mut cm = CostMatrix::new();
-    for c in &room.creeps {
-        cm.set(c.pos, CostMatrix::IMPASSABLE);
-    }
-    for s in &room.structures {
-        if s.structure_type().is_obstacle() {
-            cm.set(s.pos, CostMatrix::IMPASSABLE);
-        }
-    }
-    let goal = Goal { pos: WorldPos::new(room.name, target), range: 1 };
-    let opts = SearchOpts { plain_cost: 2, swamp_cost: 10, max_rooms: 1, ..SearchOpts::default() };
-    let res = search(WorldPos::new(room.name, from), &[goal], &opts, &RoomTerrainOnly(room), |r| {
-        if r == room.name {
-            RoomDecision::Matrix(Cow::Borrowed(&cm))
-        } else {
-            RoomDecision::Blocked
-        }
-    });
-    from.direction_to(res.path.first()?.pos)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use overtick_types::{
-        BodyPartType, Creep, MarketOrder, ObjId, OrderType, Pos, ResourceType, RoomName, Store,
-        Structure, StructureData, StructureType, Terrain, TileTerrain, UserId,
+        BodyPartType, Creep, Direction, MarketOrder, ObjId, OrderType, Pos, ResourceType, RoomName,
+        Store, Structure, StructureData, StructureType, Terrain, TileTerrain, UserId,
         constants::{TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS},
     };
 
@@ -631,6 +586,46 @@ mod tests {
             // Each stack is rounded up or down on its own.
             assert!(full > 25 && thin.abs_diff(full / 5) <= 9, "{full} became {thin}");
         }
+    }
+
+    #[test]
+    fn season12_keeper_walks_from_its_lair_to_the_node() {
+        let cfg = SectorConfig { enable_highway_lairs: true, ..SectorConfig::default() };
+        let mut world = generate_sector_world(cfg);
+        let name = *world.rooms.keys().find(|&&r| is_highway_corridor(r)).unwrap();
+        world.rooms.retain(|&r, _| r == name);
+        let s12 = Season12Mod::default();
+        for _ in 0..600 {
+            world.step_with_mod(&BTreeMap::new(), &s12);
+        }
+        let room = &world.rooms[&name];
+        let node =
+            room.structures.iter().find(|s| s.structure_type() == StructureType::TerminalNode);
+        let node = node.unwrap();
+        assert_eq!(room.creeps.len(), 1);
+        assert_eq!(room.creeps[0].pos.range_to(node.pos), 1);
+        assert!(node.hits < TERMINAL_NODE_HITS);
+    }
+
+    #[test]
+    fn season12_sold_out_order_keeps_its_place() {
+        let mut world = generate_sector_world(SectorConfig::default());
+        let s12 = Season12Mod::new(Season12Config {
+            trader_lifetime_min: 10,
+            trader_lifetime_max: 11,
+            ..Season12Config::default()
+        });
+        world.step_with_mod(&BTreeMap::new(), &s12);
+        let sold = *world.orders.keys().next().unwrap();
+        world.orders.get_mut(&sold).unwrap().remaining_amount = 0;
+        let count = world.orders.len();
+        for _ in 0..9 {
+            world.step_with_mod(&BTreeMap::new(), &s12);
+            assert!(world.orders.contains_key(&sold));
+        }
+        world.step_with_mod(&BTreeMap::new(), &s12);
+        assert!(!world.orders.contains_key(&sold));
+        assert_eq!(world.orders.len(), count);
     }
 
     #[test]
